@@ -96,6 +96,7 @@ priv fn sensor_tile(frame: heme.raw.Frame, rect: heme.core.TileRect) -> heme.cor
     heme.raw.render_rect_parallel(frame, rect, heme.raw.RenderOptions {
         demosaic: .Rcd, wb: .AsShot, highlights: .Blend, output_space: .LinearDisplayP3,
         output_format: .F32, apply_crop: true, auto_orient: true,
+        lens_corrections: heme.raw.LensCorrectionOptions.optical(),
     })?
 }
 

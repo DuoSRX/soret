@@ -169,7 +169,9 @@ priv fn synthetic_frame() -> heme.raw.Frame {
 test "portrait 1:1 crop is an exact slice after EXIF, including both pan stops" {
     provide { std.tasks.PoolTasks } {
         let frame = synthetic_frame()
-        let full = heme.raw.render_parallel(frame, heme.raw.RenderOptions { auto_orient: true })?
+        let full = heme.raw.render_parallel(frame, heme.raw.RenderOptions {
+            auto_orient: true, lens_corrections: heme.raw.LensCorrectionOptions.optical(),
+        })?
         for pos in [0i64, -1, 9999] {
             let v = Viewport { x: pos, y: pos, w: 55, h: 87 }
             let a = raw_region(frame.probe, soret.catalog.Crop {}, v)
@@ -599,7 +601,9 @@ test "512 exact RAW slices across all EXIF orientations, quarter turns, flips, c
         for tag in 1..9u16 {
             let frame = synthetic_frame()
             frame.probe.info.orientation = heme.core.ExifOrientation.from_tag(tag)
-            let full = heme.raw.render_parallel(frame, heme.raw.RenderOptions { auto_orient: true })?
+            let full = heme.raw.render_parallel(frame, heme.raw.RenderOptions {
+                auto_orient: true, lens_corrections: heme.raw.LensCorrectionOptions.optical(),
+            })?
             let slot = Slot { id: "sensor", sensor: .Some(move frame) }
             for transform in 0..16u8 {
                 let crop = soret.catalog.Crop {

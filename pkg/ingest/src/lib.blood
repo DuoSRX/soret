@@ -85,6 +85,7 @@ priv fn sensor(frame: heme.raw.Frame, preview: bool) -> heme.core.RasterImage
     heme.raw.render_parallel(frame, heme.raw.RenderOptions {
         demosaic: if half { .HalfSize } else { .Rcd }, wb: .AsShot, highlights: .Blend,
         output_space: .LinearDisplayP3, output_format: .F32, apply_crop: true, auto_orient: true,
+        lens_corrections: heme.raw.LensCorrectionOptions.optical(),
     })?
 }
 
