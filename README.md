@@ -2,7 +2,7 @@
 
 # soret
 
-Build the local catalog server and the browser editor with Blood 0.0.23 and `wasm-ld`.
+Build the local catalog server and the browser editor with Blood 0.0.25 and `wasm-ld`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

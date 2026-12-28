@@ -1,6 +1,6 @@
 # Soret Desktop
 
-Build on macOS with Blood 0.0.23 from the workspace root.
+Build on macOS with Blood 0.0.25 from the workspace root.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
