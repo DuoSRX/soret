@@ -1,0 +1,126 @@
+namespace soret.ingest
+
+// Beyond Heme's per-image sample budget, assemble one Modular frame from
+// independent 256x256 groups. A full-width strip ends on a group boundary,
+// so its compressed groups are already in final raster order.
+priv struct Groups {
+    global: Vec<u8> = [],
+    sizes: Vec<u64> = [],
+    data: Vec<u8> = [],
+}
+
+priv fn put_bits(mut d: Vec<u8>, mut bit: u64, value: u64, n: u64) {
+    for i in 0..n {
+        if bit % 8 == 0 { d.push(0) }
+        d[bit / 8] |= (((value >> i) & 1) << (bit % 8)).to_u8()
+        bit += 1
+    }
+}
+
+priv fn get_bits(b: [u8], mut bit: u64, n: u64) -> u64 fails { heme.core.HemeError } {
+    if bit + n > b.len() * 8 { fail .MalformedInput { detail: "truncated JPEG XL group table" } }
+    let v = 0u64
+    for i in 0..n {
+        v |= ((b[bit / 8].to_u64() >> (bit % 8)) & 1) << i
+        bit += 1
+    }
+    v
+}
+
+priv fn group_count(w: u64, h: u64, edge: u64) -> u64 {
+    ((w + edge - 1) / edge) * ((h + edge - 1) / edge)
+}
+
+priv fn read_size(b: [u8], mut bit: u64) -> u64 fails { heme.core.HemeError } {
+    let widths = [9u64, 13, 18, 30]
+    let kind = get_bits(b, mut bit, 2)?
+    1 + get_bits(b, mut bit, widths[kind])?
+}
+
+priv fn collect_groups(mut groups: Groups, data: [u8], w: u64, h: u64) fails { heme.core.HemeError } {
+    // Only accept the fixed header and unpermuted TOC produced by the
+    // pinned encoder for an opaque, 8-bit Modular RGB strip.
+    let bit = 0u64
+    if get_bits(data, mut bit, 17)? != 0xaff || read_size(data, mut bit)? != h
+        || get_bits(data, mut bit, 3)? != 0 || read_size(data, mut bit)? != w
+        || get_bits(data, mut bit, 9)? != 32 || get_bits(data, mut bit, 6)? != 16
+        || get_bits(data, mut bit, 6)? != 38 || get_bits(data, mut bit, 7)? != 92
+        || get_bits(data, mut bit, 5)? != 17 {
+        fail .UnsupportedFormat { detail: "unexpected JPEG XL strip encoding" }
+    }
+    bit = (bit + 7) / 8 * 8
+    if get_bits(data, mut bit, 32)? != 0x10208 { fail .UnsupportedFormat { detail: "expected Modular JPEG XL" } }
+    let lf = group_count(w, h, 2048)
+    let n = group_count(w, h, 256)
+    let widths = [10u64, 14, 22, 30]
+    let base = [0u64, 1024, 17408, 4211712]
+    let global_size = 0u64
+    let total = 0u64
+    for i in 0..n + lf + 2 {
+        let code = get_bits(data, mut bit, 2)?
+        let size = base[code] + get_bits(data, mut bit, widths[code])?
+        if i == 0 { global_size = size }
+        else if i > lf + 1 { groups.sizes.push(size) }
+        else if size != 0 { fail .UnsupportedFormat { detail: "unexpected JPEG XL low-frequency group" } }
+        total += size
+    }
+    let start = (bit + 7) / 8
+    if global_size == 0 || start + total != data.len() { fail .MalformedInput { detail: "invalid JPEG XL group sizes" } }
+    let common = data[start..start + global_size]
+    if groups.global.is_empty() { groups.global.push_bytes(common) }
+    else if groups.global.view_of() != common { fail .UnsupportedFormat { detail: "incompatible JPEG XL groups" } }
+    groups.data.push_bytes(data[start + global_size..])
+}
+
+priv fn put_length(mut out: Vec<u8>, mut bit: u64, size: u64) {
+    if size < 1024 { put_bits(mut out, mut bit, size << 2, 12) }
+    else if size < 17408 { put_bits(mut out, mut bit, ((size - 1024) << 2) | 1, 16) }
+    else { put_bits(mut out, mut bit, ((size - 17408) << 2) | 2, 24) }
+}
+
+priv fn jxl_strips(image: heme.core.RasterImage, metadata: heme.codecs.ImageMetadata, quality: u8, rows: u64)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let w = image.meta.width.to_u64()
+    let h = image.meta.height.to_u64()
+    let groups = Groups {}
+    let y = 0u64
+    while y < h {
+        let height = std.num.min(rows, h - y)
+        let strip = cell(image, 0, y, w, height)?
+        // Heme 3af3d2b selects Modular for P3 at all qualities. This tag
+        // affects only the discarded strip header. Modular codes the input
+        // RGB integers without a primaries transform. The final file is sRGB.
+        strip.meta.color_space = .DisplayP3
+        let encoded = heme.codecs.encode_jxl_parallel(strip, heme.codecs.ImageMetadata.empty(),
+            heme.codecs.EncodeOptions { quality, strip_metadata: true })?
+        collect_groups(mut groups, encoded, w, height)?
+        y += height
+    }
+    let out: Vec<u8> = []
+    let exif = metadata.exif.view_of()
+    if !exif.is_empty() {
+        out.push_bytes(b"\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl ")
+        out.push_u32_be((12 + exif.len()).to_u32())
+        out.push_bytes(b"Exif")
+        out.push_u32_be(if exif.starts_with(b"Exif\x00\x00") { 6 } else { 0 })
+        out.push_bytes(exif)
+        // A final box with size zero occupies the rest of the file.
+        out.push_u32_be(0)
+        out.push_bytes(b"jxlc")
+    }
+    let bit = out.len() * 8
+    put_bits(mut out, mut bit, 0xaff, 17)
+    put_bits(mut out, mut bit, ((h - 1) << 2) | 3, 32)
+    put_bits(mut out, mut bit, 0, 3)
+    put_bits(mut out, mut bit, ((w - 1) << 2) | 3, 32)
+    // Normal orientation, U8 RGB, default sRGB encoding, no extensions.
+    put_bits(mut out, mut bit, 0x1220, 13)
+    out.push_u32_le(0x10208)
+    bit = out.len() * 8
+    put_length(mut out, mut bit, groups.global.len())
+    for _ in 0..group_count(w, h, 2048) + 1 { put_length(mut out, mut bit, 0) }
+    for size in groups.sizes { put_length(mut out, mut bit, size) }
+    out.append_move(move groups.global)
+    out.append_move(move groups.data)
+    move out
+}

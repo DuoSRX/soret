@@ -41,7 +41,7 @@ pub shareable service Library {
     fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta
     fn apply(ops: [SyncOp]) -> Applied fails { Error, std.sys.IoError }
     fn restore(id: str) -> bool fails { Error, std.sys.IoError }
-    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8]) -> bool fails { Error, std.sys.IoError }
+    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8]) -> bool fails { Error, std.sys.IoError }
 }
 
 // Serialize only log operations. Blob reads, decoding, rendering, JSON
@@ -105,8 +105,15 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
         true
     }
 
-    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8]) -> bool fails { Error, std.sys.IoError } {
-        let seq = publishing.with({ mut _gate =>
+    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8]) -> bool fails { Error, std.sys.IoError } {
+        if meta.smart_preview_key is .Some(key) && key != blob_key("smart", meta.id, "hsp1")? {
+            fail .InvalidParameter { detail: "invalid smart preview key" }
+        }
+        if (meta.smart_preview_key is .Some) != !smart_preview.is_empty()
+            || (meta.smart_preview_size ?? 0) != smart_preview.len() {
+            fail .InvalidParameter { detail: "smart preview size or key mismatch" }
+        }
+        let (seq, added) = publishing.with({ mut _gate =>
             let fresh = !db.with({ mut log => log.contains(meta.id) })
             // Cleanup is safe only for blobs created by this publication.
             let created: Vec<str> = []
@@ -115,15 +122,20 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
                     if !BlobStore.exists(key)? { created.push(key.clone()) }
                 }
             }
+            if meta.smart_preview_key is .Some(key) {
+                if !BlobStore.exists(key)? { created.push(key.clone()) }
+            }
             try {
                 BlobStore.put_durable(meta.original_key, original)?
                 BlobStore.put(meta.preview_key, preview)?
                 BlobStore.put(meta.thumb_key, thumb)?
+                if meta.smart_preview_key is .Some(key) { BlobStore.put_durable(key, smart_preview)? }
                 db.with({ mut log =>
-                    if !record_ingest(mut log, meta)? { return 0u64 }
+                    let added = fresh || log.photo(meta.id)?.state.deleted
+                    if !record_ingest(mut log, meta)? { return (0u64, false) }
                     photo_count.store(log.count(), .Release)
                     head_seq.store(log.seq(), .Release)
-                    log.seq()
+                    (log.seq(), added)
                 })
             } catch {
                 err => {
@@ -136,7 +148,7 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
         })
         if seq == 0 { return false }
         Changes.notify(seq)
-        true
+        added
     }
 }
 

@@ -1,3 +1,5 @@
+import { exportPhoto } from './api.js';
+
 // [wire key, label, minimum, maximum, step]. Unspecified ranges are signed.
 const groups = [
   ['wb', 'White balance', [['temp', 'Temp'], ['tint', 'Tint']]],
@@ -7,9 +9,10 @@ const groups = [
   ]],
   ['color', 'Color', [['vibrance', 'Vibrance'], ['saturation', 'Saturation']]],
   ['detail', 'Detail', [
-    ['clarity', 'Clarity'], ['dehaze', 'Dehaze'], ['sharpen_amount', 'Sharpen', 0, 150], ['vignette', 'Vignette'],
+    ['clarity', 'Clarity'], ['dehaze', 'Dehaze'], ['sharpen_amount', 'Sharpen', 0, 150],
+    ['sharpen_radius', 'Radius', .5, 3, .1], ['sharpen_masking', 'Masking', 0], ['vignette', 'Vignette'],
   ]],
-  ['denoise', 'Denoise', [['luma', 'Luma', 0], ['chroma', 'Chroma', 0]]],
+  ['denoise', 'Denoise', [['luma', 'Luma', 0], ['luma_detail', 'Detail', 0], ['chroma', 'Chroma', 0]]],
   ['crop', 'Transform & crop', [
     ['angle_deg', 'Straighten', -45, 45, .1], ['left', 'Left', 0, 1, .001],
     ['top', 'Top', 0, 1, .001], ['right', 'Right', 0, 1, .001], ['bottom', 'Bottom', 0, 1, .001],
@@ -17,7 +20,7 @@ const groups = [
 ];
 const edges = { left: 0, top: 0, right: 1, bottom: 1 };
 const cropDefaults = { ...edges, turns: 0, angle_deg: 0, flip_h: false, flip_v: false };
-const savedOnly = ['clarity', 'dehaze', 'sharpen_amount', 'luma', 'chroma'];
+const defaults = defaultRecipe();
 
 // Mirror Recipe v1, including defaults for fields without a slider.
 export function defaultRecipe() {
@@ -72,7 +75,17 @@ export class Develop {
     this.commit = commit;
     this.finished = finished;
     root.innerHTML = `
-      <div class="recipe-bar"><button id="copy">Copy recipe</button><button id="paste" disabled>Paste</button><button id="reset">Reset all</button></div>`;
+      <div class="develop-header">
+        <div class="engine-bar"><span id="engine">Loading…</span>
+          <button id="full-export"><svg><use href="#i-download"/></svg><span>Full-Res Export</span></button>
+        </div>
+        <div class="scope">
+          <canvas id="histogram" width="768" height="216" role="img" aria-label="RGB and luma histogram"></canvas>
+          <i id="clip-shadows" title="Shadow clipping"></i><i id="clip-highlights" title="Highlight clipping"></i>
+        </div>
+        <div class="recipe-bar"><button id="copy">Copy recipe</button><button id="paste" disabled>Paste</button><button id="reset">Reset all</button></div>
+      </div>`;
+    this.exportControls(notify);
     root.querySelector('#copy').onclick = () => {
       this.clipboard = structuredClone(this.recipe);
       root.querySelector('#paste').disabled = false;
@@ -96,13 +109,47 @@ export class Develop {
       group.innerHTML = `<summary>${title}</summary>`;
       if (section === 'crop') this.transforms(group);
       for (const spec of sliders) this.slider(group, section, ...spec);
-      if (section === 'detail' || section === 'denoise') {
-        const hint = document.createElement('small');
-        hint.textContent = '• Saved in recipe only. Preview support is pending.';
-        group.append(hint);
-      }
       root.append(group);
     }
+  }
+
+  exportControls(notify) {
+    const dialog = document.querySelector('#export');
+    const button = this.root.querySelector('#full-export');
+    const format = dialog.querySelector('#export-format');
+    const quality = dialog.querySelector('#export-quality');
+    format.onchange = () => { quality.disabled = format.value === 'png'; };
+    button.onclick = () => {
+      const { id, filename, mime } = this.meta;
+      const recipe = structuredClone(this.recipe);
+      dialog.querySelector('#export-name').textContent = filename +
+        (mime === 'image/x-adobe-dng' ? ' · Embedded DNG preview' : '');
+      dialog.showModal();
+      dialog.querySelector('form').onsubmit = async event => {
+        event.preventDefault();
+        const type = format.value;
+        const ext = type === 'jpeg' ? 'jpg' : type;
+        dialog.close();
+        button.disabled = true;
+        const label = button.querySelector('span');
+        label.textContent = 'Exporting…';
+        try {
+          const blob = await exportPhoto(id, recipe, type, quality.disabled ? 92 : quality.valueAsNumber);
+          const link = document.createElement('a');
+          link.download = filename.replace(/\.[^.]*$/, '') + '.' + ext;
+          link.href = URL.createObjectURL(blob);
+          // Firefox consumes the URL asynchronously after the click.
+          try { link.click(); }
+          finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+        } catch (error) {
+          notify('Export failed. ' + error.message);
+        } finally {
+          label.textContent = 'Full-Res Export';
+          button.disabled = false;
+        }
+      };
+    };
+    dialog.onclose = () => { dialog.querySelector('form').onsubmit = null; };
   }
 
   transforms(group) {
@@ -140,19 +187,20 @@ export class Develop {
     const row = document.createElement('div');
     row.className = 'slider';
     row.title = 'Double-click to reset ' + name.toLowerCase();
-    row.innerHTML = `<label for="s-${key}">${name}${savedOnly.includes(key) ? ' •' : ''}</label>
+    row.innerHTML = `<label for="s-${key}">${name}</label>
       <input id="s-${key}" type="range" min="${min}" max="${max}" step="${step}">
       <output for="s-${key}"></output>`;
     const input = row.querySelector('input'), output = row.querySelector('output');
+    const neutral = defaults[section][key];
     const redraw = () => {
       const v = this.recipe[section][key];
       input.value = v;
       const percent = n => (n - min) / (max - min) * 100 + '%';
-      input.style.setProperty('--start', percent(Math.min(v, 0)));
-      input.style.setProperty('--end', percent(Math.max(v, 0)));
+      input.style.setProperty('--start', percent(Math.min(v, neutral)));
+      input.style.setProperty('--end', percent(Math.max(v, neutral)));
       output.value = key in edges ? (v * 100).toFixed(1) + '%'
         : key === 'angle_deg' ? v.toFixed(1) + '°' : v.toFixed(step === 1 ? 0 : 2);
-      row.classList.toggle('changed', v !== (edges[key] ?? 0));
+      row.classList.toggle('changed', v !== neutral);
     };
     input.onpointerdown = event => {
       if (event.button === 0) this.dragPhotoId = this.meta.id;
@@ -173,7 +221,7 @@ export class Develop {
     input.onchange = input.onpointerup = input.onpointercancel = input.onblur = () => this.finishDrag();
     row.ondblclick = event => {
       event.preventDefault();
-      this.recipe[section][key] = edges[key] ?? 0;
+      this.recipe[section][key] = neutral;
       this.save();
     };
     this.controls.push(redraw);

@@ -74,7 +74,7 @@ class Tile {
   }
 
   bind(photo, cache) {
-    const key = photo && `${photo.id}:${photo.recipe_rev}`;
+    const key = photo && `${photo.id}:${photo.recipe_rev}:${photo.has_smart_preview}`;
     if (key !== this.key) {
       this.detach(cache);
       this.key = key;
@@ -212,16 +212,19 @@ export class PhotoGrid {
 
   // Search order/filter membership may have changed. Revalidate in place so
   // unaffected images stay pinned. Drop distant pages instead of reloading them.
-  refresh(ids = null) {
+  refresh(ids = null, through = Infinity) {
     const wanted = this.wantedPages();
     for (const [page, data] of this.pages) {
+      if (data.seq >= through) continue;
       if (ids && !data.items.some(p => ids.has(p.id))) continue;
       if (wanted.has(page)) data.stale = true;
       else this.pages.delete(page);
     }
     // A slow page must still paint during continuous imports. Coalesce all
     // invalidations during its request into a single trailing revalidation.
-    for (const request of this.requests.values()) request.dirty = true;
+    // An SSE batch may arrive after a new request has already taken a
+    // snapshot containing those edits. Compare sequences once it completes.
+    for (const request of this.requests.values()) request.dirtyThrough = Math.max(request.dirtyThrough, through);
     this.schedule();
   }
 
@@ -244,7 +247,7 @@ export class PhotoGrid {
 
   load(page) {
     if (this.requests.has(page)) return;
-    const request = { controller: new AbortController(), dirty: false };
+    const request = { controller: new AbortController(), dirtyThrough: 0 };
     const { signal } = request.controller;
     this.requests.set(page, request);
     fetchPhotos({ q: this.q, sort: this.sort, offset: page * PAGE, limit: PAGE }, signal)
@@ -252,7 +255,7 @@ export class PhotoGrid {
         if (signal.aborted) return;
         this.pages.delete(page);
         for (const p of data.items) this.events.overlay(p);
-        data.stale = request.dirty;
+        data.stale = data.seq < request.dirtyThrough;
         this.pages.set(page, data);
         if (data.seq >= this.seq) {
           this.seq = data.seq;

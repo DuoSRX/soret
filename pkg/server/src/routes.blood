@@ -15,6 +15,8 @@ priv const UPLOAD: u32 = 12
 priv const EVENTS: u32 = 13
 priv const STATIC: u32 = 14
 priv const FACETS: u32 = 15
+priv const SMART_PREVIEW: u32 = 16
+priv const EXPORT: u32 = 17
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -78,6 +80,8 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         b.add_with_plan(.Get, "/api/photos/{id}", PHOTO, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/preview", PREVIEW, read)?
+        b.add_with_plan(.Get, "/api/photos/{id}/smart-preview", SMART_PREVIEW, read)?
+        b.add_with_plan(.Post, "/api/photos/{id}/export", EXPORT, json)?
         b.add_with_plan(.Get, "/api/photos/{id}/original", ORIGINAL, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/sidecar", SIDECAR, read)?
         b.add_with_plan(.Post, "/api/photos/{id}/develop", DEVELOP, json)?
@@ -110,6 +114,15 @@ priv struct Batch { ops: Vec<soret.catalog.SyncOp> }
 @std.Json(deny_unknown_fields)
 priv struct DevelopInput { recipe: soret.catalog.Recipe, max_edge: u32 = 1200 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExportInput {
+    format: str = "jpeg",
+    quality: u8 = 92,
+    max_edge: u32 = 0,
+    recipe: Option<soret.catalog.Recipe> = .None,
+}
+
 priv fn bad(detail: str) -> soret.catalog.Error { .InvalidParameter { detail: detail.clone() } }
 
 priv fn query(req: http.Request) -> Map<str, str> fails { soret.catalog.Error } {
@@ -125,14 +138,38 @@ priv fn number(params: Map<str, str>, key: str, fallback: u64) -> u64 fails { so
     std.num.parse_u64(v) ?? fail bad("invalid $key")
 }
 
+priv fn smart_response(req: http.Request, meta: soret.catalog.PhotoMeta, version: Option<str>) -> http.Response
+    needs { soret.catalog.BlobStore, Previews } fails { soret.catalog.Error, std.sys.IoError } {
+    let (data, kind, mime, crc) = match Previews.smart(meta)? {
+        .Some(smart) => (move smart.bytes, "hsp1", "application/octet-stream", move smart.crc),
+        .None => {
+            let jpeg = soret.catalog.BlobStore.get(meta.preview_key)?
+            let checksum = crc_hex(std.hash.crc32(jpeg))
+            (move jpeg, "jpeg", "image/jpeg", move checksum)
+        },
+    }
+    let tag = "\"${meta.id}-smart-$kind-$crc\""
+    let policy = if kind == "hsp1" && version == .Some(crc.clone()) {
+        "public, max-age=31536000, immutable"
+    } else { "private, no-cache" }
+    let res = match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone())) {
+        .NotModified => http.Response.empty(304),
+        .PreconditionFailed => return http.Response.empty(412),
+        .Proceed => http.Response.bytes(200, move data).with_content_type(mime),
+    }
+    res.with_header("X-Soret-Preview-Kind", kind).with_header("ETag", tag).with_header("Cache-Control", policy)
+}
+
 priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u32, explicit_rev: Option<u64>) -> http.Response
     needs { soret.catalog.BlobStore, Previews }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
     let route = req.route_id()
     let rev = r.state.recipe_rev
     let developed = !r.state.recipe.is_default()
-    let tag = if route == PREVIEW { "\"${r.meta.id}-preview-$rev-$edge-$RENDER_VERSION\"" }
-        else if route == THUMB { "\"${r.meta.id}-thumb-$rev-$RENDER_VERSION\"" }
+    let smart: Option<SmartPreview> = if route == PREVIEW || (route == THUMB && developed) { Previews.smart(r.meta)? } else { .None }
+    let version = source_version(smart)
+    let tag = if route == PREVIEW { "\"${r.meta.id}-preview-$rev-$edge-$version\"" }
+        else if route == THUMB { "\"${r.meta.id}-thumb-$rev-$version\"" }
         else { "\"${r.meta.id}-$route\"" }
     let immutable = route == THUMB && rev == 0 && explicit_rev == .Some(0u64)
     let policy = if immutable { "public, max-age=31536000, immutable" } else { "private, no-cache" }
@@ -150,7 +187,7 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
         let mime = if r.meta.thumb_key.ends_with(".webp") { "image/webp" } else { "image/jpeg" }
         http.Response.bytes(200, soret.catalog.BlobStore.get(r.meta.thumb_key)?).with_content_type(mime)
     } else {
-        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge })?).with_content_type("image/jpeg")
+        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge }, smart)?).with_content_type("image/jpeg")
     }
     res.with_header("ETag", tag).with_header("Cache-Control", policy)
 }
@@ -171,11 +208,30 @@ priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
         if format != "json" { fail bad("unknown sidecar format") }
         return http.Response.text(200, soret.catalog.export_sidecar_json(record)).with_content_type("application/json")
     }
+    if route == SMART_PREVIEW { return smart_response(req, record.meta, params.lookup("v"))? }
+    if route == EXPORT {
+        if record.meta.width.to_u64() * record.meta.height.to_u64() > soret.ingest.MAX_EXPORT_PIXELS {
+            fail bad("export exceeds 100 megapixels")
+        }
+        let input = std.json.decode_bytes<ExportInput>(req.body_bytes())?
+        let recipe = input.recipe ?? record.state.recipe.clone()
+        recipe.validate()?
+        if input.format == "webp" {
+            soret.ingest.check_webp_dimensions(record.meta.width, record.meta.height, recipe.crop, input.max_edge)?
+        }
+        let source = soret.catalog.BlobStore.get(record.meta.original_key)?
+        let (data, mime) = soret.ingest.export_full_resolution(source, recipe, input.format, input.quality, input.max_edge)?
+        let stem = if (try record.meta.filename.rsplit_once(".")) is .Ok(pair) { pair.before.clone() } else { record.meta.filename.clone() }
+        let ext = if input.format == "jpeg" { "jpg" } else { input.format.clone() }
+        let name = ""
+        std.url.encode_component(mut name, "$stem.$ext")
+        return http.Response.bytes(200, move data).with_content_type(mime)
+            .with_header("Content-Disposition", "attachment; filename*=UTF-8''$name").with_header("Cache-Control", "no-store")
+    }
     if route == DEVELOP {
         let input = std.json.decode_bytes<DevelopInput>(req.body_bytes())?
         input.recipe.validate()?
-        let bytes = soret.catalog.BlobStore.get(record.meta.preview_key)?
-        let rendered = soret.ingest.render_developed_preview(bytes, input.recipe, input.max_edge)?
+        let rendered = render_source(record.meta, Previews.smart(record.meta)?, input.recipe, input.max_edge)?
         return http.Response.bytes(200, move rendered).with_content_type("image/jpeg").with_header("Cache-Control", "no-store")
     }
     let edge = number(params, "max_edge", 2048)?
@@ -220,7 +276,7 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
         let page = soret.catalog.Library.search(params.lookup("q") ?? "", params.lookup("sort") ?? "date_desc", offset, limit)?
         return http.Response.json(200, page)
     }
-    if route >= PHOTO && route <= DEVELOP { return handle_photo(req, params)? }
+    if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT { return handle_photo(req, params)? }
     if route == SYNC {
         let seq = number(params, "since", 0)?
         let limit = std.num.min(1000u64, number(params, "limit", 500)?)
@@ -293,7 +349,15 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
 priv layer Handlers(move web: str): Api needs {
     soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
 } {
+    let exporting: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
     fn reply(req: http.Request) -> http.Response {
+        let export = req.route_id() == EXPORT
+        if export {
+            let (_, admitted) = exporting.compare_exchange(false, true, .Acquire, .Relaxed)
+            if !admitted { return http.Response.status_json(503).with_header("Retry-After", "2") }
+        }
+        defer { if export { exporting.store(false, .Release) } }
         try {
             dispatch(req, web)?
         } catch {

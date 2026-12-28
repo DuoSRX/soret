@@ -73,7 +73,7 @@ def burst(port, ids, rev):
         path = f"/api/photos/{photo_id}/thumb?rev={rev}"
         status, data, tag = request(port, "GET", path, barrier=barrier)
         if status == 200:
-            assert data.startswith(b"\xff\xd8") and tag == f'"{photo_id}-thumb-{rev}-shim-v1"'
+            assert data.startswith(b"\xff\xd8") and tag == f'"{photo_id}-thumb-{rev}-heme-develop-v1"'
         return status
 
     with ThreadPoolExecutor(max_workers=len(ids)) as pool:

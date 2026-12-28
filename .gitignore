@@ -3,3 +3,4 @@ soret-server
 *.db
 .DS_Store
 /soret-data/
+/web/soret.wasm

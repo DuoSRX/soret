@@ -1,0 +1,16 @@
+Package {
+    name: "soret.wasm"
+    ffi: Ffi { symbols: [
+        "soret_wasm_version", "soret_prepare_proxy", "soret_develop_proxy_rgba", "soret_develop_rgba"
+    ] }
+    caps: [.Fs, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
+        Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
+        Dep { name: "heme.core", source: .Path { path: "../../vendor/heme/pkg/core" }, caps: [.Scheduler] }
+        Dep { name: "heme.ops", source: .Path { path: "../../vendor/heme/pkg/ops" }, caps: [.Scheduler] }
+        Dep { name: "heme.codecs", source: .Path { path: "../../vendor/heme/pkg/codecs" }, caps: [.Scheduler] }
+        Dep { name: "heme.develop", source: .Path { path: "../../vendor/heme/pkg/develop" }, caps: [.Scheduler] }
+    ]
+}

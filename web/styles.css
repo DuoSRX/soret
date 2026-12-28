@@ -303,7 +303,7 @@ form > div input { flex: 1; }
 .actions button, #original { grid-column: 1/-1; }
 #delete, #reset { color: #f0837b; }
 .recipe-bar, .transforms { display: flex; gap: 6px; font-size: 12px; }
-.recipe-bar { position: sticky; top: 0; z-index: 1; padding: 12px 15px; background: var(--panel); }
+.recipe-bar { padding: 12px 0; }
 .recipe-bar button { flex: auto; padding: 0 6px; }
 #develop details { border-top: 1px solid var(--line); padding: 0 17px 0; }
 #develop details[open] { padding-bottom: 14px; }
@@ -401,4 +401,40 @@ code { display: block; margin-top: 10px; font: 12px/1.8 ui-monospace, monospace;
 @media (max-height: 490px) and (orientation: landscape) {
   #loupe { grid-template: 44px minmax(0, 1fr) / minmax(0, 1fr) auto; }
   #inspector { width: 292px; height: auto; }
+}
+
+#live-preview { pointer-events: none; }
+.develop-header { padding: 12px 15px 0; background: var(--panel); }
+.engine-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+#engine {
+  border-radius: 20px;
+  color: var(--muted);
+  background: var(--control);
+  padding: 4px 9px;
+  font-size: 10px;
+  letter-spacing: .5px;
+  font-weight: 600;
+}
+#engine.local { color: #9fddc4; background: #20352f; }
+#full-export { font-size: 12px; min-height: 29px; }
+#full-export svg { width: 14px; height: 14px; }
+.scope {
+  position: relative;
+  border: 1px solid var(--line);
+  background: repeating-linear-gradient(90deg, transparent 0, transparent calc(25% - 1px), #ffffff12 calc(25% - 1px), #ffffff12 25%), var(--base);
+  border-radius: 5px;
+  overflow: hidden;
+}
+#histogram { display: block; width: 100%; height: 82px; }
+.scope i { position: absolute; top: 6px; width: 8px; height: 8px; border-radius: 50%; background: #34373f; box-shadow: 0 0 0 1px #121316; }
+#clip-shadows { left: 6px; }
+#clip-highlights { right: 6px; }
+#clip-shadows.clipped { background: #74b4ff; }
+#clip-highlights.clipped { background: #ff826e; }
+#export { max-width: min(360px, 95vw); }
+#export-form { display: grid; gap: 14px; }
+#export-name { overflow-wrap: anywhere; color: var(--muted); }
+#export-form label { display: grid; grid-template-columns: 1fr 1fr; align-items: center; }
+@media (min-height: 660px) and (min-width: 760px) {
+  .develop-header { position: sticky; top: 0; z-index: 2; }
 }

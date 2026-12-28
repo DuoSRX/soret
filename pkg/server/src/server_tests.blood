@@ -40,7 +40,17 @@ test "HTTP catalog, photos, render, cache validators, sidecars, sync, edits, imp
             let original = get("$path/original")
             assert original.body == bytes && original.has_header("Content-Disposition")
             let before = get("$path/preview")
-            for variant in ["thumb", "preview", "original"] {
+            let fallback = get("$path/smart-preview")
+            assert fallback.header("X-Soret-Preview-Kind") == .Some("jpeg") && fallback.body == before.body
+            assert fallback.header("Cache-Control") == .Some("private, no-cache")
+            let export = post("$path/export", "{\"format\":\"png\",\"recipe\":{\"crop\":{\"turns\":1}}}")
+            assert export.status == 200 && export.content_type() == .Some("image/png")
+            assert export.header("Content-Disposition") == .Some("attachment; filename*=UTF-8''one%20image.png")
+            assert heme.codecs.decode_png(export.body, heme.codecs.DecodeOptions {})?.image.meta.width == 32
+            assert post("$path/export", "{\"quality\":101}").status == 400
+            assert post("$path/export", "{\"format\":\"svg\"}").status == 400
+            assert post("$path/export", "{\"recipe\":{\"version\":2}}").status == 400
+            for variant in ["thumb", "preview", "original", "smart-preview"] {
                 let url = "$path/$variant"
                 let reply = get(url)
                 assert reply.status == 200 && reply.content_type() == .Some("image/jpeg")
@@ -312,11 +322,11 @@ test "developed 400px thumbnail uses revision and renderer cache keys" {
             recipe.tone.exposure_ev = 1.5f32
             let _ = soret.catalog.Library.apply([edit_op(id, "edit", 2, .SetRecipe(recipe.clone()))])?
             let after = get("$url?rev=1")
-            let tag = "\"$id-thumb-1-shim-v1\""
+            let tag = "\"$id-thumb-1-heme-develop-v1\""
             assert after.status == 200 && after.body != before.body && after.header("ETag") == .Some(tag)
             let decoded = heme.codecs.decode_jpeg(after.body, heme.codecs.DecodeOptions {})?
             assert decoded.image.meta.width == 400 && decoded.image.meta.height == 300
-            let preview_tag = "\"$id-preview-1-2048-shim-v1\""
+            let preview_tag = "\"$id-preview-1-2048-heme-develop-v1\""
             assert get("/api/photos/$id/preview").header("ETag") == .Some(preview_tag)
             assert get(url).header("Cache-Control") == .Some("private, no-cache")
             assert get("$url?rev=0").header("Cache-Control") == .Some("private, no-cache")
@@ -448,5 +458,198 @@ test "health and SSE connect see last committed stats while a writer holds the c
         let started = std.sync.Atomic.new(false)
         let resume = std.sync.Atomic.new(false)
         check_readers(id, move log, started, resume)?
+    }
+}
+
+test "content-versioned HSP1 is the source for temporary and saved renders and exports use the original" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let original = sample()?
+            let id = std.enc.hex_32(std.hash.blake3(original))
+            let m = heme.core.ImageMeta.new(32, 16, .F32, .LinearDisplayP3, .Rgb)?
+            let linear = heme.core.RasterImage.from_f32(m, Vec.filled<f32>(m.total_samples(), 2.0f32))?
+            let smart = heme.develop.encode_smart_preview(linear, heme.develop.SmartPreviewOptions {})?
+            let meta = soret.catalog.PhotoMeta {
+                id: id.clone(), filename: "one.jpg", width: 48, height: 32, original_key: "originals/one.jpg",
+                preview_key: "previews/one.jpg", thumb_key: "thumbs/one.jpg",
+                smart_preview_key: .Some(soret.catalog.blob_key("smart", id, "hsp1")?), smart_preview_size: .Some(smart.len()),
+            }
+            assert soret.catalog.Library.ingest(meta, original, original, original, smart)?
+            let path = "/api/photos/$id"
+            let response = get("$path/smart-preview")
+            assert response.status == 200 && response.body == smart
+            assert response.content_type() == .Some("application/octet-stream")
+            assert response.header("X-Soret-Preview-Kind") == .Some("hsp1")
+            assert response.header("Cache-Control") == .Some("private, no-cache")
+            let tag = (response.header("ETag") ?? "").to_owned()
+            let crc = std.enc.hex_str([smart[15], smart[14], smart[13], smart[12]])
+            assert tag == "\"$id-smart-hsp1-$crc\""
+            assert get("$path/smart-preview?v=$crc").header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            assert get("$path/smart-preview?v=old").header("Cache-Control") == .Some("private, no-cache")
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.highlights = -100.0f32
+            let draft = post("$path/develop", std.json.encode(DevelopInput { recipe: recipe.clone(), max_edge: 2048 }))
+            let expected = soret.ingest.render_developed_preview(smart, recipe, 2048)?
+            assert draft.body == expected && get("$path/preview").body != expected
+            let _ = soret.catalog.Library.apply([edit_op(id, "edit", 5, .SetRecipe(recipe.clone()))])?
+            assert get("$path/preview").body == expected
+            assert get("$path/thumb").body == soret.ingest.render_developed_preview(smart, recipe, 400)?
+            let cached = http.call_exchange(http.TestReq.get("$path/smart-preview").host("localhost:8090").header("If-None-Match", tag))
+            assert cached.status == 304 && cached.body.is_empty()
+            let full = post("$path/export", "{}")
+            assert full.body == soret.ingest.export_full_resolution(original, recipe, "jpeg", 92, 0)?.0
+            assert heme.codecs.decode_jpeg(full.body, heme.codecs.DecodeOptions {})?.image.meta.width == 48
+        }
+    }
+}
+
+priv fn revalidate(url: str, tag: str) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(http.TestReq.get(url).host("localhost:8090").header("If-None-Match", tag))
+}
+
+test "missing and damaged HSP1 bypass warm render caches and repair invalidates stale ETags" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let jpeg = sample()?
+            let id = std.enc.hex_32(std.hash.blake3(jpeg))
+            let key = soret.catalog.blob_key("smart", id, "hsp1")?
+            let m = heme.core.ImageMeta.new(32, 16, .F32, .LinearDisplayP3, .Rgb)?
+            let linear = heme.core.RasterImage.zeros(m)?
+            let smart = heme.develop.encode_smart_preview(linear, heme.develop.SmartPreviewOptions {})?
+            let meta = soret.catalog.PhotoMeta {
+                id: id.clone(), filename: "one.jpg", width: 48, height: 32, original_key: "originals/one.jpg",
+                preview_key: "previews/one.jpg", thumb_key: "thumbs/one.jpg",
+                smart_preview_key: .Some(key.clone()), smart_preview_size: .Some(smart.len()),
+            }
+            assert soret.catalog.Library.ingest(meta, jpeg, jpeg, jpeg, smart)?
+            let path = "/api/photos/$id"
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 1.0f32
+            let _ = soret.catalog.Library.apply([edit_op(id, "edit", 5, .SetRecipe(recipe.clone()))])?
+            let body = std.json.encode(DevelopInput { recipe: recipe.clone(), max_edge: 2048 })
+            let expected = soret.ingest.render_developed_preview(jpeg, recipe, 2048)?
+            let first = get("$path/preview")
+            assert first.status == 200 && first.body != expected
+            let saved_tag = (first.header("ETag") ?? "").to_owned()
+            let tag = (get("$path/smart-preview").header("ETag") ?? "").to_owned()
+            let damaged = smart.clone()
+            damaged[17] ^= 1
+            soret.catalog.BlobStore.delete(key)?
+            for i in 0..3u64 {
+                if i == 1 { soret.catalog.BlobStore.put(key, damaged)? }
+                if i == 2 {
+                    // A matching checksum alone is insufficient for a broken JXL carrier.
+                    let crc = std.hash.crc32_from(std.hash.crc32(damaged.view_of()[..12]), damaged.view_of()[16..])
+                    std.bytes.store_u32_le_slice(mut damaged[..], 12, crc)
+                    soret.catalog.BlobStore.put(key, damaged)?
+                }
+                let fallback = revalidate("$path/smart-preview", tag)
+                assert fallback.status == 200 && fallback.body == jpeg && fallback.content_type() == .Some("image/jpeg")
+                assert fallback.header("X-Soret-Preview-Kind") == .Some("jpeg")
+                assert fallback.header("Cache-Control") == .Some("private, no-cache")
+                let saved = revalidate("$path/preview", saved_tag)
+                assert saved.status == 200 && saved.body == expected
+                assert post("$path/develop", body).body == expected
+            }
+            let fallback_tag = (get("$path/smart-preview").header("ETag") ?? "").to_owned()
+            for i in 0..linear.tile.f32_data.len() { linear.tile.f32_data[i] = 0.5f32 }
+            let repaired = heme.develop.encode_smart_preview(linear, heme.develop.SmartPreviewOptions {})?
+            soret.catalog.BlobStore.put_durable(key, repaired)?
+            for stale in [tag.clone(), fallback_tag.clone()] {
+                let fresh = revalidate("$path/smart-preview", stale)
+                assert fresh.status == 200 && fresh.body == repaired && fresh.header("ETag") != .Some(stale)
+                assert fresh.header("X-Soret-Preview-Kind") == .Some("hsp1")
+            }
+            let fresh = revalidate("$path/preview", saved_tag)
+            assert fresh.status == 200 && fresh.body == soret.ingest.render_developed_preview(repaired, recipe, 2048)?
+        }
+    }
+}
+
+priv layer PausedOriginal(started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Clock } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path.ends_with("original/one.jpg") {
+            started.store(true, .Release)
+            if !wait_flag(resume) { fail std.sys.io(.TimedOut, "export admission blocked") }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+priv fn check_concurrent_export(id: str, move log: soret.catalog.SyncLog,
+    started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+    provide {
+        PausedOriginal(started, resume), http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+        soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+    } {
+        soret.catalog.BlobStore.put("original/one.jpg", sample()?)?
+        let url = "/api/photos/$id/export"
+        scope {
+            let first = fork {
+                provide { Routes(http.LOOPBACK, 8090) } { post(url, "{}").status }
+            }
+            let waiting = wait_flag(started)
+            let busy = post(url, "{}")
+            let list = get("/api/photos")
+            resume.store(true, .Release)
+            let status = std.tasks.Task.join_ok(move first)
+            assert waiting && status == 200 && list.status == 200
+            assert busy.status == 503 && busy.header("Retry-After") == .Some("2")
+        }
+        assert post(url, "{").status == 400
+        assert post(url, "{}").status == 200
+    }
+}
+
+test "a concurrent export gets 503 and Retry-After while reads and later exports succeed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let id = std.enc.hex_32(std.hash.blake3("id"))
+        let log = seeded_log(id)?
+        let started = std.sync.Atomic.new(false)
+        let resume = std.sync.Atomic.new(false)
+        check_concurrent_export(id, move log, started, resume)?
+    }
+}
+
+test "HTTP export rejects excessive dimensions before opening the original and checks the actual header" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let id = std.enc.hex_32(std.hash.blake3("wide"))
+        let log = seeded_log(id)?
+        let meta = log.photo(id)?.meta
+        meta.width = 16384
+        let _ = log.append([edit_op(id, "wide", 2, .UpsertPhoto(meta.clone()))])?
+        let huge = std.enc.hex_32(std.hash.blake3("huge"))
+        meta.id = huge.clone()
+        meta.width = 13000
+        meta.height = 13000
+        let _ = log.append([edit_op(huge, "huge", 3, .UpsertPhoto(meta.clone()))])?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let url = "/api/photos/$id/export"
+            // With no original on disk, reaching BlobStore.get would return 404.
+            assert post("/api/photos/$huge/export", "{\"max_edge\":400}").status == 400
+            assert post(url, "{\"format\":\"webp\"}").status == 400
+            assert post(url, "{\"format\":\"webp\",\"max_edge\":400}").status == 404
+            let header: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+            header.push_u32_be(13000)
+            header.push_u32_be(13000)
+            soret.catalog.BlobStore.put(meta.original_key, header)?
+            let rejected = post(url, "{}")
+            assert rejected.status == 400 && rejected.body_text()?.contains("100 megapixels")
+        }
     }
 }

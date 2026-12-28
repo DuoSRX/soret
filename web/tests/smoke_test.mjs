@@ -17,7 +17,7 @@ globalThis.fetch = async (path, options) => {
 };
 
 async function assets() {
-  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/thumbhash.js'];
+  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/thumbhash.js', '/wasm-client.js', '/wasm-worker.js', '/histogram.js'];
   const loaded = new Set();
   async function check(path) {
     if (loaded.has(path)) return;
@@ -30,7 +30,7 @@ async function assets() {
       assert.equal(mime, 'text/html');
       assert.match(body, /<script type="module" src="\/app.js">/);
       assert.match(body, /href="\/styles.css"/);
-      assert.ok(body.includes(`<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'">`));
+      assert.ok(body.includes(`<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'">`));
       await check('/styles.css');
       await check('/app.js');
     } else if (path.endsWith('.css')) assert.equal(mime, 'text/css');
@@ -43,8 +43,9 @@ async function assets() {
     }
   }
   await check('/');
+  await check('/wasm-worker.js');
   assert.deepEqual([...loaded].sort(), required.sort());
-  console.log('PASS static assets: 9 HTTP 200, MIME types and module graph');
+  console.log('PASS static assets: 12 HTTP 200, MIME types and module graph');
 }
 
 async function jpeg(blob) {
@@ -97,7 +98,8 @@ async function exercise() {
   assert.equal(report.storage_errors, 0);
   assert.equal(report.added, report.photo_ids.length);
   assert.ok(report.added >= (raws.length || 1));
-  for (const message of report.errors) console.log('Import warning:', message);
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.failed, 0);
   const page = await api.fetchPhotos({ q: raws.length ? 'raw:true' : '', sort: 'name_asc' });
   assert.equal(page.offset, 0);
   assert.equal(page.limit, 200);
@@ -106,7 +108,7 @@ async function exercise() {
   for (const p of page.items) {
     assert.match(p.id, /^[0-9a-f]{64}$/);
     assert.ok(p.width && p.height && p.thumbhash_b64 && p.recipe_rev === 0);
-    if (raws.length) assert.ok(p.is_raw && p.make && p.model);
+    if (raws.length) assert.ok(p.is_raw && p.make && p.model && p.has_smart_preview);
   }
   console.log('PASS folder import:', page.items.map(p => p.filename).join(', '));
   const upload = await api.uploadFile(new File([png(184)], 'upload + test.png', { type: 'image/png' }));
@@ -120,6 +122,11 @@ async function exercise() {
   const record = await api.fetchPhoto(id);
   assert.ok(!('source_path' in record.meta));
   assert.equal(record.meta.id, id);
+  const smart = await fetch(api.photoPath(id) + '/smart-preview');
+  assert.equal(smart.headers.get('X-Soret-Preview-Kind'), raws.length ? 'hsp1' : 'jpeg');
+  const data = Buffer.from(await smart.arrayBuffer());
+  if (raws.length) assert.equal(data.toString('ascii', 0, 4), 'HSP1');
+  else assert.equal(data.readUInt16BE(), 0xffd8);
   const recipe = structuredClone(record.state.recipe);
   assert.deepEqual(recipe, defaultRecipe());
   recipe.tone.exposure_ev = 1.25;

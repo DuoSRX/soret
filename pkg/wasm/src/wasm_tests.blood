@@ -1,0 +1,89 @@
+namespace soret.wasm
+
+@derive(std.Json)
+priv struct TestHistogram {
+    r: Vec<u64>, g: Vec<u64>, b: Vec<u64>, luma: Vec<u64>,
+    clipped_shadows: u64, clipped_highlights: u64,
+}
+
+@derive(std.Json)
+priv struct TestFrame { width: u32, height: u32, histogram: TestHistogram }
+
+priv fn json_data(buf: [u8]) -> str {
+    for i in 0..buf.len() {
+        if buf[i] == 0 { return std.text.from_utf8_slice(buf[..i]) ?? "" }
+    }
+    ""
+}
+
+test "SPRX HDR headroom, clipping and all four histogram channels" {
+    assert soret_wasm_version() == 1
+    let input = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(32, 16, .F32, .LinearDisplayP3, .Rgb)?)?
+    for i in 0..input.tile.f32_data.len() { input.tile.f32_data[i] = 2.0f32 }
+    let hsp = heme.develop.encode_smart_preview(input, heme.develop.SmartPreviewOptions { quality: 100 })?
+    let buf = Vec.filled<u8>(4, 0)
+    let meta = Vec.filled<u8>(4, 0)
+    assert soret_prepare_proxy(hsp, 16, mut buf[..], mut meta[..]) == -2
+    let n = buf.view_of().load_u32_le(0)
+    let need = meta.view_of().load_u32_le(0)
+    assert n == 16 + 16 * 8 * 12 && need > 4
+    buf.resize_u8(n.to_u64(), 0)
+    meta.resize_u8(16384, 0)
+    assert soret_prepare_proxy(hsp, 16, mut buf[..], mut meta[..]) == n.to_i32()
+    assert buf.view_of().starts_with(b"SPRX") && buf[12] == 2
+    assert json_data(meta) == "{\"width\":16,\"height\":8,\"space\":2,\"hdr\":true}"
+    assert json_data(meta).len() + 1 == need.to_u64()
+    let rgba = Vec.filled<u8>(512, 0)
+    assert soret_develop_proxy_rgba(buf, "{}", mut rgba[..], mut meta[..]) == 512
+    let first = std.json.decode<TestFrame>(json_data(meta))?
+    assert first.width == 16 && first.height == 8 && first.histogram.clipped_highlights == 128
+    assert first.histogram.r[255] == 128 && first.histogram.g[255] == 128 && first.histogram.b[255] == 128
+    assert first.histogram.luma.len() == 256 && first.histogram.luma[255] == 128
+    let recipe = "{\"version\":1,\"tone\":{\"highlights\":-100}}"
+    assert soret_develop_proxy_rgba(buf, recipe, mut rgba[..], mut meta[..]) == 512
+    let recovered = std.json.decode<TestFrame>(json_data(meta))?
+    assert recovered.histogram.clipped_highlights == 0 && recovered.histogram.clipped_shadows == 0
+    assert rgba[0] < 255 && rgba[0] > 0 && rgba[3] == 255
+    for invalid in ["", "{\"version\":2}", "{\"detail\":{\"sharpen_radius\":0}}"] {
+        assert soret_develop_proxy_rgba(buf, invalid, mut rgba[..], mut meta[..]) == -1
+    }
+    for offset in [0u64, 4, 8, 12, 13] {
+        let bad = buf.clone()
+        bad[offset] = 255
+        assert soret_develop_proxy_rgba(bad, "{}", mut rgba[..], mut meta[..]) == -1
+    }
+}
+
+test "SDR preview codecs, one-shot, rotation, proxy and short output" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 16)?)?
+    let buf = Vec.filled<u8>(6160, 0)
+    let meta = Vec.filled<u8>(16384, 0)
+    let rgba = Vec.filled<u8>(2048, 0)
+    let recipe = "{\"crop\":{\"turns\":1}}"
+    for codec in [heme.codecs.CodecFormat.Png, .Jpeg, .Webp] {
+        let data = heme.codecs.encode_image(image, codec, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        assert soret_prepare_proxy(data, 32, mut buf[..], mut meta[..]) == 6160
+        assert json_data(meta).contains("\"hdr\":false") && buf[12] == 1
+        assert soret_develop_proxy_rgba(buf, recipe, mut rgba[..4], mut meta[..]) == -2
+        assert rgba.view_of().load_u32_le(0) == 2048 && meta.view_of().load_u32_le(0) > 2048
+        assert soret_develop_proxy_rgba(buf, recipe, mut rgba[..], mut meta[..]) == 2048
+        let result = std.json.decode<TestFrame>(json_data(meta))?
+        assert result.width == 16 && result.height == 32 && result.histogram.clipped_shadows == 512
+        let copy = rgba.clone()
+        assert soret_develop_rgba(data, recipe, 32, mut rgba[..], mut meta[..]) == 2048
+        assert copy == rgba
+    }
+}
+
+test "both Wasm entry points reject unknown top-level and nested recipe fields" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(2, 2)?)?
+    let data = heme.codecs.encode_png(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    let buf = Vec.filled<u8>(64, 0)
+    let meta = Vec.filled<u8>(16384, 0)
+    let rgba = Vec.filled<u8>(16, 0)
+    assert soret_prepare_proxy(data, 2, mut buf[..], mut meta[..]) == 64
+    for invalid in ["{\"bogus\":1}", "{\"tone\":{\"exposure\":5}}"] {
+        assert soret_develop_proxy_rgba(buf, invalid, mut rgba[..], mut meta[..]) == -1
+        assert soret_develop_rgba(data, invalid, 2, mut rgba[..], mut meta[..]) == -1
+    }
+}

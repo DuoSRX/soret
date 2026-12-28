@@ -1,12 +1,15 @@
 # Soret server
 
-From the workspace root, build and run a local catalog with Blood 0.0.23.
+From the workspace root, build and run a local catalog with Blood 0.0.23. The browser build also needs `wasm-ld` on PATH (on macOS, `brew install lld`) or `BLOOD_WASM_LD` set to its absolute path.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_CPU=native blood build soret.server.main --opt 3 --lto thin -o ./soret-server
-./soret-server --data ./soret-data --host 127.0.0.1 --port 8090
+blood build soret.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o ./web/soret.wasm
+./soret-server --data ./soret-data --web ./web --host 127.0.0.1 --port 8090
 ```
+
+The generated `web/soret.wasm` is ignored by Git. Build it after checkout or after updating Heme. Loupe loads it lazily and keeps one 1200-pixel linear proxy in a worker. Each slider frame includes a 256-bin RGB and luma histogram. The two dots indicate any channel clipped at black or white. If Wasm is unavailable the editor uses the server and measures the displayed JPEG. The engine label shows `WASM · HDR`, `WASM · SDR` or `Server`.
 
 Use `--import DIR` for a recursive import before serving. Use `--web DIR` to serve a separate, trusted static tree. Keep that tree separate from the catalog and protect it against concurrent directory replacement. The server takes an exclusive lock on the data directory.
 
@@ -16,7 +19,7 @@ The API has no authentication. Keep it on loopback or behind access controls. Fo
 
 - Every request needs a `Host` matching the configured IPv4 address and port. For the default binding, use `127.0.0.1:8090`, `localhost:8090` or `[::1]:8090`. Port 80 may be omitted when configured. A wildcard bind does not authorize arbitrary Host values.
 - For `POST`, `PUT`, `PATCH` and `DELETE`, an optional `Origin` must be `http://` or `https://` followed by the same Host value. The server rejects `Origin: null` and `Sec-Fetch-Site: cross-site`. Non-browser clients can omit both headers.
-- Send `Content-Type: application/json` to `POST /api/ops`, `POST /api/import/folder` and `POST /api/photos/{id}/develop`. A charset parameter is allowed.
+- Send `Content-Type: application/json` to `POST /api/ops`, `POST /api/import/folder`, `POST /api/photos/{id}/develop` and `POST /api/photos/{id}/export`. A charset parameter is allowed.
 - Send `X-Soret-Client: 1` to `POST /api/upload`. The body is the original binary file, without multipart framing. The content type is optional.
 
 The request gate responds with HTTP 403 if these checks fail. The maximum body size is 256 MiB for uploads and 8 MiB for JSON. A request can take up to 30 minutes, with at most two minutes between incoming chunks once reading starts. The worker pool admits up to 64 requests in flight. On HTTP 503, honor `Retry-After: 1`.
@@ -44,9 +47,29 @@ curl -H 'Content-Type: application/json' -d '{"path":"/photos","recursive":true}
   'http://127.0.0.1:8090/api/import/folder'
 ```
 
-The server generates a content ID, blob keys and an initial `UpsertPhoto`. Reimport checks blob sizes, repairs missing or damaged copies and restores deleted records. Folder reports count new and restored photos in `added`, existing photos in `skipped`, non-images and oversized files in `ignored`, and errors in `failed`. Storage failures also increment `storage_errors` and return HTTP 500. The default file cap is 256 MiB. DNG requires a decodable embedded JPEG. For Sony RAW files with missing, corrupt or tiny previews, the server renders from the sensor.
+The server generates a content ID, blob keys and an initial `UpsertPhoto`. Reimport checks blob sizes, repairs missing or damaged copies and restores deleted records. Folder reports count new and restored photos in `added`, existing photos in `skipped`, non-images and oversized files in `ignored`, and errors in `failed`. Storage failures also increment `storage_errors` and return HTTP 500. The default file cap is 256 MiB. DNG requires a decodable embedded JPEG. For Sony RAW files with missing, corrupt or tiny previews, the server renders from the sensor. If the sensor cannot be decoded, a valid embedded JPEG still allows import and viewing. Full-resolution Sony export requires decodable sensor data.
 
-Send `{"recipe":{"version":1,"tone":{"exposure_ev":1.5}},"max_edge":1200}` to `POST /api/photos/{id}/develop` to render a temporary JPEG. Omitted fields take defaults, including version 1. Unknown recipe fields and unsupported versions are rejected. Start with the saved recipe to preserve other edits. The preview shim applies geometry, white balance, tone, vibrance, saturation and vignette. All supported recipe fields survive synchronization.
+### Smart previews and development
+
+When sensor decoding succeeds, Sony ARW ingest durably writes `smart/<aa>/<bb>/<id>.hsp1`. This 16-bit preview holds up to four stops above white in linear Display P3 at a maximum edge of 2048 pixels. The JPEG preview and thumbnail remain separate. Summaries expose `has_smart_preview`. Old catalogs still open without migration. Reimport an older ARW to add the missing preview while retaining its original filename, date and edits. A restored photo counts as added, and an upgrade of an existing live photo counts as skipped.
+
+`GET /api/photos/{id}/smart-preview` returns the unedited source. HSP1 uses `application/octet-stream` with `X-Soret-Preview-Kind: hsp1`. When HSP1 is absent or damaged, this endpoint returns `image/jpeg` with `X-Soret-Preview-Kind: jpeg`. Saved and temporary renders also fall back to that JPEG.
+
+The ETag includes the source kind and CRC32. Responses default to `Cache-Control: private, no-cache` and support conditional requests. Only HSP1 requests with a matching `?v=<crc>` are immutable for one year. Use the eight lowercase hexadecimal digits at the end of the ETag.
+
+Send `{"recipe":{"version":1,"tone":{"exposure_ev":1.5}},"max_edge":1200}` to `POST /api/photos/{id}/develop` to render a temporary JPEG. Omitted fields take defaults, including version 1. Unknown recipe fields and unsupported versions are rejected. Start with the saved recipe to preserve other edits. The `heme-develop-v1` renderer prefers HSP1 for previews and edited thumbnails. It applies recipe v1 including curves, HSL, grading, denoise, sharpening, clarity, dehaze and geometry, then produces sRGB JPEG. The catalog retains LUT strength. A Cube asset is required for that control to affect pixels.
+
+### Full-resolution export
+
+`POST /api/photos/{id}/export` accepts JSON such as `{"format":"jpeg","quality":92,"max_edge":0}`. Use `jpeg`, `png`, `webp`, `avif` or `jxl`. Quality ranges from 1 to 100 and PNG is lossless. A positive `max_edge` fits the turned crop without upscaling. Zero preserves full resolution. The optional `recipe` overrides the saved recipe for this response only. The response is an attachment with a UTF-8 filename.
+
+The server admits one export at a time. Concurrent exports receive HTTP 503 with `Retry-After: 2`. The input limit is 100,000,000 pixels even when requesting a smaller output. WebP output dimensions may each be at most 16,383 pixels after cropping and resizing.
+
+Export reads the original, renders Sony ARW using full RCD demosaicing and applies the same developer in sRGB. DNG is limited to the embedded JPEG. EXIF is retained, including any location data. Orientation and dimensions are updated for the rendered pixels.
+
+For large images Soret combines Heme-encoded cells into an AVIF grid or Heme-encoded groups into a single Modular JPEG XL frame. Both paths retain the full pixel dimensions. The pinned Heme decoder limits JPEG XL to 134,217,728 samples, so Soret cannot reimport an RGB JPEG XL above 44,739,242 pixels. To reimport a 3:2 Sony image as JPEG XL, use `max_edge` of 8190 or less.
+
+### Save a recipe
 
 Persist edits with `POST /api/ops`. Replace the example ID with the ID from the upload. Blood encodes single-argument enum variants with the positional key `"0"`.
 
@@ -83,6 +106,8 @@ If the epoch differs or the cursor exceeds the head, `reset_required` is true an
 
 Conflicts resolve by timestamp and then operation ID independently for each field, tag and album. A recipe revision advances only when a winning operation changes the stored recipe. Deletion keeps the original and history.
 
-## Exercise the running server
+## Verify the browser and server
+
+With both builds in place, run `node web/tests/smoke_test.mjs` and `node web/tests/firefox_test.mjs`. Set `SORET_RAWS_DIR` to the directory containing the Sony samples to exercise real ingest. With `DSC01459.ARW` present the Firefox test also verifies HDR slider frames, histogram changes, zero development requests during the drag and a 9504 × 6336 JPEG export.
 
 After building, run `python3 pkg/server/tests/http_burst.py` from the workspace root. It starts a temporary loopback server, checks two 40-request bursts and reopens the catalog. Add `--slow-raw /path/to/file.ARW` to stream a RAW upload over 65 seconds.

@@ -1,14 +1,15 @@
-// Node 22.7+, a built ./soret-server and Firefox with WebDriver BiDi.
+// Node 22.7+, built ./soret-server and web/soret.wasm, and Firefox with WebDriver BiDi.
 // Set FIREFOX_BIN if Firefox isn't installed in the default location.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdir, readFile, rm } from 'node:fs/promises';
+import { appendFile, copyFile, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { catalog, freePort, png } from './fixture.mjs';
 
 const { base, temp, start, stop } = await catalog();
+const web = join(temp, 'web');
 const firefox = process.env.FIREFOX_BIN || (process.platform === 'darwin'
   ? '/Applications/Firefox.app/Contents/MacOS/firefox' : 'firefox');
 let browser, socket;
@@ -39,7 +40,13 @@ async function seed() {
       lines = '';
     }
   }
-  await start();
+  // Serve an isolated web tree with the Wasm binary missing for the
+  // server fallback tests. Add it for the real local-rendering tests.
+  await mkdir(web);
+  for (const file of await readdir(new URL('../', import.meta.url))) {
+    if (/\.(js|html|css)$/.test(file)) await copyFile(new URL('../' + file, import.meta.url), join(web, file));
+  }
+  await start(web);
   assert.equal((await (await fetch(base + '/health')).json()).photos, 100000);
 }
 
@@ -145,6 +152,41 @@ function instrument() {
     renders: [], rendering: 0, maxRenders: 0, cancelled: 0, failures: [],
     slow: location.search === '?slow', thumbError: location.search === '?thumb',
   };
+  t.frames = [];
+  t.workers = [];
+  window.Worker = class extends Worker {
+    constructor(url, options) {
+      super(url, options);
+      t.workers.push(this);
+      this.recipes = [];
+      const start = performance.now();
+      this.addEventListener('message', ({ data }) => {
+        if (data.error === 'Wasm unavailable') t.wasmMissing = true;
+        else if (data.error) t.failures.push(data.error);
+        else if (data.result.histogram) {
+          const { histogram, width, height } = data.result;
+          for (const key of ['r', 'g', 'b', 'luma']) {
+            const bins = histogram[key];
+            check(bins.length === 256 && bins.reduce((a, b) => a + b, 0) === width * height, 'invalid ' + key + ' bins');
+          }
+          t.frames.push({ time: performance.now(), clipped: histogram.clipped_highlights });
+        } else this.proxy = t.proxy = { ...data.result, ms: performance.now() - start };
+      });
+    }
+    postMessage(message) {
+      if (message.url && t.holdWorker) {
+        t.holdWorker = false;
+        t.startWorker = () => super.postMessage(message);
+        return;
+      }
+      if (message.recipe) this.recipes.push(message.recipe);
+      super.postMessage(message);
+    }
+    terminate() {
+      this.closed = true;
+      super.terminate();
+    }
+  };
   addEventListener('error', e => t.failures.push(e.message));
   addEventListener('unhandledrejection', e => t.failures.push(String(e.reason)));
   window.EventSource = class extends EventSource {
@@ -187,6 +229,13 @@ function instrument() {
       if (t.large) url.searchParams.set('offset', offset % 100000);
       const res = await nativeFetch(url, options);
       if (t.large) return Response.json({ ...await res.json(), offset, total: 250000 });
+      // Simulate the grid learning of a JPEG-only record's upgrade on SSE
+      // refresh. Both workers still fetch, decode and render real images.
+      if (t.advertiseSmart !== undefined && url.searchParams.get('q') === 'alignment.png') {
+        const page = await res.json();
+        for (const photo of page.items) photo.has_smart_preview = t.advertiseSmart;
+        return Response.json(page);
+      }
       if (t.slow) {
         if (!t.completed) await until(() => t.release, 'release first snapshot');
         await sleep(320);
@@ -206,6 +255,7 @@ function instrument() {
       t.maxWrites = Math.max(t.maxWrites, ++t.writes);
       try {
         if (t.offline || sessionStorage.offline) throw new Error('offline');
+        if (t.holdWrite) await until(() => !t.holdWrite, 'release write');
         if (t.delayWrite) await sleep(t.delayWrite);
         if (t.reject) {
           const invalid = { ...op, kind: { SetRating: { 0: 6 } } };
@@ -325,11 +375,13 @@ async function uploadDuringDrag() {
 
 async function develop() {
   const { $, check, until, sleep, key, input, saved, inspecting, posts } = test;
+  test.wasmMissing = false;
   test.search('AAA.png');
   await until(() => $('#selection strong').textContent === 'AAA.png' && !$('#selection').hidden, 'new upload');
   key('d');
   await inspecting();
   await until(() => $('#preview').naturalWidth > 0 && !test.rendering, 'initial preview');
+  await until(() => test.wasmMissing && $('#engine').textContent === 'Server', 'missing Wasm fallback');
   test.renderDelay = 85;
   test.maxRenders = test.cancelled = 0;
   test.renders.length = 0;
@@ -592,6 +644,182 @@ async function virtualScroll() {
   return 'L1 250,000 simulated rows, 12,000,000px canvas, full-size middle and last tiles reachable';
 }
 
+
+async function firstEdit() {
+  const { $, check, ready, search, until, input, inspecting, key, sleep, saved } = test;
+  await ready();
+  test.holdWorker = true;
+  test.advertiseSmart = false;
+  search('alignment.png');
+  await until(() => $('#count').textContent === '1' && $('#selection strong').textContent === 'alignment.png', 'large photo');
+  key('d');
+  await inspecting();
+  const img = $('#preview');
+  await until(() => test.startWorker && img.complete && img.naturalWidth === 2048, 'saved preview and stalled worker');
+  const original = img.src;
+  const read = CanvasRenderingContext2D.prototype.getImageData;
+  let failed = false;
+  CanvasRenderingContext2D.prototype.getImageData = function (...args) {
+    if (this.canvas.width === 1200) {
+      failed = true;
+      throw new DOMException('pixel readback disabled', 'SecurityError');
+    }
+    return read.apply(this, args);
+  };
+  try {
+    input('#s-exposure_ev', 1);
+    await sleep(50);
+    check(test.renders.length === 1 && test.renders[0].tone.exposure_ev === 1 && !test.proxy,
+      'first edit waited for the Wasm worker');
+    await until(() => img.src !== original && img.complete && img.naturalWidth === 1200, 'fallback JPEG');
+    const copy = new Image();
+    copy.src = img.src;
+    await copy.decode();
+    check(failed && !img.hidden && copy.naturalWidth === 1200, 'histogram error revoked the displayed image');
+  } finally {
+    CanvasRenderingContext2D.prototype.getImageData = read;
+  }
+  $('#s-exposure_ev').dispatchEvent(new Event('change'));
+  await saved();
+  await until(() => img.complete && img.naturalWidth === 2048, 'saved exposure');
+  test.startWorker();
+  await until(() => $('#engine').textContent === 'WASM · SDR', 'delayed worker');
+  check(!test.failures.length, test.failures);
+  return 'M-5/L-5 immediate server edit with stalled Wasm and failed JPEG histogram readback';
+}
+
+async function compareUpgrade() {
+  const { $, check, until, key, workers } = test;
+  const img = $('#preview'), canvas = $('#live-preview');
+  const rect = el => {
+    const { width, height, x, y } = el.getBoundingClientRect();
+    return [width, height, x, y].join();
+  };
+  const pixel = () => canvas.getContext('2d').getImageData(0, 0, 1, 1).data[0];
+  for (const scale of [1, 2]) {
+    $('#zoom').click();
+    const after = rect(img);
+    check(img.getBoundingClientRect().width === 2048 * scale, 'wrong saved zoom');
+    key('\\');
+    await until(() => !canvas.hidden && canvas.width === 1200, 'zoomed Before proxy');
+    check(rect(canvas) === after, 'Before moved at ' + scale * 100 + '% ' + rect(canvas) + ' vs ' + after);
+    if (scale === 1) {
+      const initial = pixel(), count = test.frames.length;
+      test.advertiseSmart = true;
+      await test.externalEdit();
+      await until(() => workers[1]?.proxy && test.frames.length > count, 'replacement proxy while comparing');
+      check(workers[0].closed && !$('#before-label').hidden && $('#compare').getAttribute('aria-pressed') === 'true',
+        'upgrade dropped Before state');
+      check(!canvas.hidden && pixel() === initial && rect(canvas) === after && !workers[1].recipes.at(-1).tone,
+        'upgrade replaced Before with the saved exposure');
+    }
+    key('\\');
+    await until(() => canvas.hidden && !img.hidden && img.complete, 'return to saved image');
+    check(rect(img) === after && $('#before-label').hidden, 'After moved at ' + scale * 100 + '%');
+  }
+  check(!test.failures.length, test.failures);
+  key('g');
+  return 'M-3/M-4 upgrade retains Before pixels and label, 1200/2048 layouts match at 100% and 200%';
+}
+
+async function dragUpgrade() {
+  const { $, check, until, search, key, inspecting, input, workers, saved } = test;
+  test.advertiseSmart = false;
+  search('alignment.png');
+  await until(() => $('#count').textContent === '1' && !$('#selection').hidden, 'reopen JPEG photo');
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent === 'WASM · SDR', 'first proxy');
+  const active = workers.at(-1), canvas = $('#live-preview');
+  const slider = $('#s-exposure_ev');
+  slider.dispatchEvent(new PointerEvent('pointerdown'));
+  input('#s-exposure_ev', -1);
+  await until(() => !canvas.hidden && active.recipes.length > 0, 'live draft');
+  test.advertiseSmart = true;
+  await test.externalEdit();
+  await until(() => workers.at(-1) !== active && workers.at(-1).proxy, 'pending proxy mid-drag');
+  const next = workers.at(-1);
+  check(!active.closed && !next.recipes.length && !canvas.hidden && slider.value === '-1', 'premature engine swap');
+  const count = test.frames.length;
+  input('#s-exposure_ev', -1.5);
+  await until(() => test.frames.length > count, 'last drag frame');
+  check(active.recipes.at(-1).tone.exposure_ev === -1.5, 'drag switched engines');
+  test.holdWrite = true;
+  slider.dispatchEvent(new Event('change'));
+  await until(() => active.closed && next.recipes.length && test.frames.length > count + 1, 'deferred proxy swap');
+  check(next.recipes.at(-1).tone.exposure_ev === -1.5 && !canvas.hidden && slider.value === '-1.5',
+    'replacement lost the pending draft');
+  test.holdWrite = false;
+  await saved();
+  check(test.posts.at(-1).kind.SetRecipe[0].tone.exposure_ev === -1.5 && !test.failures.length, test.failures);
+  key('g');
+  return 'M-3 proxy swap waits for drag completion and re-renders the latest draft before save acknowledgement';
+}
+
+async function localDevelop() {
+  const { $, check, ready, search, until, input, inspecting, key, sleep } = test;
+  const hdr = location.search === '?hdr';
+  const name = hdr ? 'DSC01459.ARW' : 'local.png';
+  const engine = hdr ? 'WASM · HDR' : 'WASM · SDR';
+  await ready();
+  search(name);
+  await until(() => $('#count').textContent === '1' && !$('#selection').hidden && $('#selection strong').textContent === name, 'local photo');
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent !== 'Loading…', 'worker start');
+  check($('#engine').textContent === engine, 'expected ' + engine + ' ' + test.failures.join());
+  const { width, height, ms } = test.proxy;
+  check(test.proxy.hdr === hdr && Math.max(width, height) === (hdr ? 1200 : 512), 'wrong proxy');
+  const chart = $('#histogram'), canvas = $('#live-preview');
+  const start = performance.now(), histograms = new Set();
+  const slider = $('#s-exposure_ev');
+  slider.dispatchEvent(new PointerEvent('pointerdown'));
+  for (let i = 0; i < 30; i++) {
+    input('#s-exposure_ev', -1 + i / 10);
+    await sleep(20);
+    if (!canvas.hidden) histograms.add(chart.toDataURL());
+  }
+  await until(() => test.frames.length >= 3, 'local frames');
+  check(histograms.size >= 3 && !canvas.hidden && canvas.width === width && canvas.height === height,
+    'histogram or preview did not update');
+  check(!test.renders.length, '/develop requested during ' + engine + ' drag');
+  const times = test.frames.map((frame, i, frames) => frame.time - (i ? frames[i - 1].time : start));
+  const first = times[0], median = times.sort((a, b) => a - b)[Math.floor(times.length / 2)];
+  const count = test.frames.length;
+  if (hdr) check($('#clip-highlights').classList.contains('clipped') &&
+    test.frames.at(-1).clipped > test.frames[0].clipped, 'highlight clipping indicator');
+  slider.dispatchEvent(new Event('change'));
+  await test.saved();
+  check($('#s-sharpen_radius').value === '1' && $('#s-luma_detail').value === '50' &&
+    $('#s-sharpen_masking').value === '0', 'invalid detail defaults');
+  let exported = '';
+  if (hdr) {
+    // Intercept only the OS save dialog. Verify the exact bytes offered to the browser.
+    const urls = new Map(), create = URL.createObjectURL.bind(URL), revoke = URL.revokeObjectURL.bind(URL);
+    URL.createObjectURL = blob => { const url = create(blob); urls.set(url, blob); return url; };
+    URL.revokeObjectURL = url => { urls.delete(url); revoke(url); };
+    let download;
+    HTMLAnchorElement.prototype.click = function () { download = { url: this.href, name: this.download }; };
+    $('#full-export').click();
+    const then = performance.now();
+    $('#download').click();
+    await until(() => download, 'full-resolution export');
+    const elapsed = performance.now() - then;
+    const blob = urls.get(download.url);
+    check(download.name === 'DSC01459.jpg' && blob.type === 'image/jpeg', 'invalid export');
+    const image = await createImageBitmap(blob);
+    check(image.width === 9504 && image.height === 6336, 'RAW export resolution');
+    image.close();
+    await until(() => !urls.has(download.url), 'export URL revocation');
+    exported = ', 9504×6336 JPEG ' + blob.size + ' bytes in ' + elapsed.toFixed(1) + ' ms';
+  }
+  check(!test.failures.length, test.failures);
+  key('g');
+  return engine + ' ready in ' + ms.toFixed(1) + ' ms, ' + count + ' frames, ' + histograms.size +
+    ' distinct histograms, first ' + first.toFixed(1) + ' ms, median interval ' + median.toFixed(1) +
+    ' ms, zero /develop requests' + exported;
+}
+
 try {
   await seed();
   const { navigate, run } = await launch();
@@ -610,6 +838,25 @@ try {
   await navigate('?thumb');
   await run(recoveryAndTrash);
   await run(virtualScroll);
+  await copyFile(new URL('../soret.wasm', import.meta.url), join(web, 'soret.wasm'));
+  const upload = (name, body) => fetch(base + '/api/upload?filename=' + name, {
+    method: 'POST', body, headers: { 'X-Soret-Client': '1' },
+  });
+  assert.ok((await upload('alignment.png', png(115, 2048, 1365))).ok);
+  await navigate('?upgrade');
+  await run(firstEdit);
+  await run(compareUpgrade);
+  await run(dragUpgrade);
+  assert.ok((await upload('local.png', png(99))).ok);
+  await navigate('?sdr');
+  await run(localDevelop);
+  if (process.env.SORET_RAWS_DIR) {
+    const name = 'DSC01459.ARW';
+    const raw = await upload(name, await readFile(join(process.env.SORET_RAWS_DIR, name)));
+    assert.ok(raw.ok && (await raw.json()).meta.smart_preview_key);
+    await navigate('?hdr');
+    await run(localDevelop);
+  }
 } finally {
   socket?.close();
   if (browser?.pid && browser.exitCode === null && browser.signalCode === null) {

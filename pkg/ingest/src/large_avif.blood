@@ -1,0 +1,186 @@
+namespace soret.ingest
+
+// One 60 MP AV1 frame exceeds the AV1 tile limit in Heme. Use the standard
+// HEIF grid item: identical coded cell dimensions, cropped at the right and
+// bottom by the primary item's canvas. Heme still encodes every AV1 sample.
+priv fn box_begin(mut d: Vec<u8>, kind: [u8]) -> u64 {
+    let off = d.len()
+    d.push_u32_be(0)
+    d.push_bytes(kind)
+    off
+}
+
+priv fn box_end(mut d: Vec<u8>, off: u64) {
+    let n = (d.len() - off).to_u32()
+    std.bytes.store_u32_be_slice(mut d[..], off, n)
+}
+
+// Read only boxes from our own Heme still encoder. Never search compressed
+// image bytes for a four-character box type.
+priv fn avif_box(bytes: [u8], kind: [u8], start: u64 = 0) -> (u64, u64) fails { heme.core.HemeError } {
+    let p = start
+    while p + 8 <= bytes.len() {
+        let n = bytes.load_u32_be(p).to_u64()
+        if n < 8 || p + n > bytes.len() { break }
+        if bytes[p+4..p+8] == kind { return (p + 8, p + n) }
+        p += n
+    }
+    fail .MalformedInput { detail: "unexpected AVIF encoder boxes" }
+}
+
+priv fn cell(image: heme.core.RasterImage, x: u64, y: u64, w: u64, h: u64)
+    -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let tile = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(w.to_u32(), h.to_u32())?)?
+    let width = std.num.min(w, image.meta.width.to_u64() - x)
+    for row in 0..h {
+        let sy = std.num.min(y + row, image.meta.height.to_u64() - 1)
+        let src = sy * image.tile.stride_elems + x * 3
+        let dst = row * tile.tile.stride_elems
+        tile.tile.u8_data.copy_from_slice(dst, image.tile.u8_data, src, width * 3)
+        for i in width * 3..w * 3 { tile.tile.u8_data[dst + i] = tile.tile.u8_data[dst + i - 3] }
+    }
+    move tile
+}
+
+priv fn avif_properties(mut d: Vec<u8>, m: heme.core.ImageMeta, props: [u8], cells: u64) {
+    let iprp = box_begin(mut d, b"iprp")
+    let ipco = box_begin(mut d, b"ipco")
+    let ispe = box_begin(mut d, b"ispe")
+    d.push_u32_be(0)
+    d.push_u32_be(m.width)
+    d.push_u32_be(m.height)
+    box_end(mut d, ispe)
+    d.push_bytes(props)
+    box_end(mut d, ipco)
+    let ipma = box_begin(mut d, b"ipma")
+    d.push_u32_be(0)
+    d.push_u32_be((1 + cells).to_u32())
+    // 1 = canvas ispe. Heme's cell properties are 2 = ispe, 3 = av1C
+    // (essential), 4 = pixi, 5 = colr. Only coded cells use av1C.
+    d.push_u16_be(1)
+    d.push_bytes(b"\x03\x01\x04\x05")
+    for i in 0..cells {
+        d.push_u16_be((i + 2).to_u16())
+        d.push_bytes(b"\x04\x02\x83\x04\x05")
+    }
+    box_end(mut d, ipma)
+    box_end(mut d, iprp)
+}
+
+priv fn avif_grid(image: heme.core.RasterImage, metadata: heme.codecs.ImageMetadata, quality: u8, edge: u64)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let m = image.meta
+    let cols = (m.width.to_u64() + edge - 1) / edge
+    let rows = (m.height.to_u64() + edge - 1) / edge
+    if cols > 256 || rows > 256 || cols * rows > 8190 || m.width > 65535 || m.height > 65535 {
+        fail .LimitExceeded { detail: "AVIF grid dimensions" }
+    }
+    let w = std.num.max(64u64, ((m.width.to_u64() + cols * 2 - 1) / (cols * 2)) * 2)
+    let h = std.num.max(64u64, ((m.height.to_u64() + rows * 2 - 1) / (rows * 2)) * 2)
+    let cells = cols * rows
+    let exif = !metadata.exif.is_empty()
+    let count = cells + (if exif { 2u64 } else { 1u64 })
+    let d: Vec<u8> = []
+    let ftyp = box_begin(mut d, b"ftyp")
+    d.push_bytes(b"avif\x00\x00\x00\x00avifmif1miaf")
+    box_end(mut d, ftyp)
+    let meta = box_begin(mut d, b"meta")
+    d.push_u32_be(0)
+    let handler = box_begin(mut d, b"hdlr")
+    d.push_u64_be(0)
+    d.push_bytes(b"pict")
+    d.push_u64_be(0)
+    d.push_u32_be(0)
+    d.push(0)
+    box_end(mut d, handler)
+    let primary = box_begin(mut d, b"pitm")
+    d.push_u32_be(0)
+    d.push_u16_be(1)
+    box_end(mut d, primary)
+    let iloc = box_begin(mut d, b"iloc")
+    d.push_u32_be(0)
+    d.push_u16_be(0x4400)
+    d.push_u16_be(count.to_u16())
+    for i in 1..=count {
+        d.push_u16_be(i.to_u16())
+        d.push_u32_be(1)
+        d.push_u64_be(0)
+    }
+    box_end(mut d, iloc)
+    let info = box_begin(mut d, b"iinf")
+    d.push_u32_be(0)
+    d.push_u16_be(count.to_u16())
+    for i in 1..=count {
+        let item = box_begin(mut d, b"infe")
+        let hidden = i > 1 && i <= cells + 1
+        d.push_u32_be(if hidden { 0x02000001 } else { 0x02000000 })
+        d.push_u16_be(i.to_u16())
+        d.push_u16_be(0)
+        if i == 1 { d.push_bytes(b"grid") } else if hidden { d.push_bytes(b"av01") } else { d.push_bytes(b"Exif") }
+        d.push(0)
+        box_end(mut d, item)
+    }
+    box_end(mut d, info)
+    let refs = box_begin(mut d, b"iref")
+    d.push_u32_be(0)
+    let grid = box_begin(mut d, b"dimg")
+    d.push_u16_be(1)
+    d.push_u16_be(cells.to_u16())
+    for i in 0..cells { d.push_u16_be((i + 2).to_u16()) }
+    box_end(mut d, grid)
+    if exif {
+        let ref = box_begin(mut d, b"cdsc")
+        d.push_u16_be(count.to_u16())
+        d.push_u16_be(1)
+        d.push_u16_be(1)
+        box_end(mut d, ref)
+    }
+    box_end(mut d, refs)
+
+    let mdat = 0u64
+    let offsets: Vec<u64> = []
+    for i in 0..cells {
+        let part = cell(image, i % cols * w, i / cols * h, w, h)?
+        let data = heme.codecs.encode_avif_parallel(part, heme.codecs.ImageMetadata.empty(),
+            heme.codecs.EncodeOptions { quality, strip_metadata: true })?
+        let b = data.view_of()
+        if i == 0 {
+            let top = avif_box(b, b"meta")?
+            let iprp = avif_box(b[..top.1], b"iprp", top.0 + 4)?
+            let ipco = avif_box(b[..iprp.1], b"ipco", iprp.0)?
+            let props = b[ipco.0..ipco.1]
+            let pos = 0u64
+            for kind in [b"ispe", b"av1C", b"pixi", b"colr"] {
+                let span = avif_box(props, kind, pos)?
+                if span.0 != pos + 8 { fail .MalformedInput { detail: "unexpected AVIF cell properties" } }
+                pos = span.1
+            }
+            avif_properties(mut d, m, props, cells)
+            box_end(mut d, meta)
+            mdat = box_begin(mut d, b"mdat")
+            offsets.push(d.len())
+            d.push_u16_be(0)
+            d.push((rows - 1).to_u8())
+            d.push((cols - 1).to_u8())
+            d.push_u16_be(m.width.to_u16())
+            d.push_u16_be(m.height.to_u16())
+        }
+        let payload = avif_box(b, b"mdat")?
+        offsets.push(d.len())
+        d.push_bytes(b[payload.0..payload.1])
+    }
+    if exif {
+        offsets.push(d.len())
+        d.push_u32_be(if metadata.exif.view_of().starts_with(b"Exif\x00\x00") { 6 } else { 0 })
+        d.append_copy(metadata.exif)
+    }
+    offsets.push(d.len())
+    if d.len() > std.u32.MAX.to_u64() { fail .LimitExceeded { detail: "AVIF grid size" } }
+    box_end(mut d, mdat)
+    for i in 0..count {
+        let at = iloc + 22 + 14 * i
+        std.bytes.store_u32_be_slice(mut d[..], at, offsets[i].to_u32())
+        std.bytes.store_u32_be_slice(mut d[..], at + 4, (offsets[i+1] - offsets[i]).to_u32())
+    }
+    move d
+}

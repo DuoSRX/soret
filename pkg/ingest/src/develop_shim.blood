@@ -1,97 +1,184 @@
 namespace soret.ingest
 
-// Phase 1 display-referred preview only. Replace this file's implementation
-// with heme.develop.process_parallel when the pinned Heme exposes it.
-// The catalog always retains the full recipe, including unsupported sliders.
-priv fn adjust(mut image: heme.core.RasterImage, r: soret.catalog.Recipe) needs { std.tasks.Tasks } {
-    let stride = image.tile.stride_elems
-    let width = image.meta.width.to_u64()
-    let height = image.meta.height.to_f32()
-    let gain = std.f32.exp2(r.tone.exposure_ev / 2.2f32)
-    let red = gain * (1.0f32 + r.wb.temp * 0.003f32 + r.wb.tint * 0.001f32)
-    let green = gain * (1.0f32 - r.wb.tint * 0.002f32)
-    let blue = gain * (1.0f32 - r.wb.temp * 0.003f32 + r.wb.tint * 0.001f32)
-    let tone = r.tone
-    let saturation = 1.0f32 + r.color.saturation * 0.01f32
-    let vibrance = r.color.vibrance * 0.01f32
-    let vignette = r.detail.vignette * 0.004f32
-    std.tasks.par_for_chunks_mut(mut image.tile.u8_data.view_of_mut(), stride, { y, mut row =>
-        let dy = (2.0f32 * y.to_f32() + 1.0f32) / height - 1.0f32
-        for x in 0..width {
-            let p = x * 3
-            let a = row[p].to_f32() * red
-            let b = row[p + 1].to_f32() * green
-            let c = row[p + 2].to_f32() * blue
-            let luma = 0.2126f32 * a + 0.7152f32 * b + 0.0722f32 * c
-            let u = std.f32.min(1.0f32, luma / 255.0f32)
-            let v = 1.0f32 - u
-            let dx = (2.0f32 * x.to_f32() + 1.0f32) / width.to_f32() - 1.0f32
-            let falloff = 1.0f32 + vignette * (dx * dx + dy * dy)
-            let value = luma + (luma - 127.5f32) * tone.contrast * 0.01f32
-                + (tone.highlights * u * u + tone.shadows * v * v) * 0.8f32
-                + (tone.whites * u * u * u * u + tone.blacks * v * v * v * v) * 0.65f32
-            let spread = std.f32.max(a, std.f32.max(b, c)) - std.f32.min(a, std.f32.min(b, c))
-            let sat = saturation * (1.0f32 + vibrance * (1.0f32 - std.f32.min(1.0f32, spread / 255.0f32)))
-            row[p] = ((value + (a - luma) * sat) * falloff + 0.5f32).to_u8()
-            row[p + 1] = ((value + (b - luma) * sat) * falloff + 0.5f32).to_u8()
-            row[p + 2] = ((value + (c - luma) * sat) * falloff + 0.5f32).to_u8()
-        }
-    })
+pub const MAX_PREVIEW_PIXELS: u64 = 8388608
+pub const MAX_EXPORT_PIXELS: u64 = 100000000
+priv const WEBP_MAX_EDGE: u32 = 16383
+
+priv fn points(src: [soret.catalog.CurvePoint]) -> Vec<heme.develop.CurvePoint> {
+    let dst: Vec<heme.develop.CurvePoint> = []
+    for p in src { dst.push(heme.develop.CurvePoint { x: p.x, y: p.y }) }
+    move dst
 }
 
-priv fn geometry(mut pipe: heme.core.Pipeline, src: heme.core.NodeId, crop: soret.catalog.Crop)
-    -> heme.core.NodeId fails { heme.core.HemeError } {
-    let root = src
-    if crop.turns != 0 {
-        root = pipe.add_rotate90(root, match crop.turns { 1 => .Deg90, 2 => .Deg180, _ => .Deg270 })?
-    }
-    if crop.flip_h { root = pipe.add_flop(root)? }
-    if crop.flip_v { root = pipe.add_flip(root)? }
-    let m = pipe.meta_of(root)?
-    let x = std.num.min(m.width - 1, (crop.left * m.width.to_f32() + 0.5f32).to_u32())
-    let y = std.num.min(m.height - 1, (crop.top * m.height.to_f32() + 0.5f32).to_u32())
-    let end_x = std.num.max(x + 1, (crop.right * m.width.to_f32() + 0.5f32).to_u32())
-    let end_y = std.num.max(y + 1, (crop.bottom * m.height.to_f32() + 0.5f32).to_u32())
-    let w = end_x - x
-    let h = end_y - y
-    if crop.angle_deg != 0.0f32 {
-        // Rotate about the selected crop center without expanding its canvas.
-        let (sine, cosine) = std.f32.sin_cos(crop.angle_deg * std.f32.PI / 180.0f32)
-        let cx = (w - 1).to_f32() * 0.5f32
-        let cy = (h - 1).to_f32() * 0.5f32
-        // Extend far enough for the rotated rectangle plus bilinear taps.
-        let ax = std.f32.abs(sine) * cy + cosine * cx - cx
-        let ay = std.f32.abs(sine) * cx + cosine * cy - cy
-        let pad = heme.core.Halo.separable(std.f32.max(0.0f32, ax).to_u32() + 2,
-            std.f32.max(0.0f32, ay).to_u32() + 2)
-        root = pipe.add_extend(root, pad, .ClampEdge, [0.0f32; 4])?
-        return heme.ops.add_affine(mut pipe, root, heme.core.AffineParams {
-            m00: cosine, m01: sine, tx: (x + pad.left).to_f32() + cx - cosine * cx - sine * cy,
-            m10: -sine, m11: cosine, ty: (y + pad.top).to_f32() + cy + sine * cx - cosine * cy,
-            out_w: w, out_h: h, kernel: .Bilinear, bg: [0.0f32; 4],
-        })?
-    }
-    if w == m.width && h == m.height { return root }
-    pipe.add_crop(root, heme.core.TileRect { x: x.to_i64(), y: y.to_i64(), w, h })?
+priv fn band(b: soret.catalog.HslBand) -> heme.develop.HslBand {
+    heme.develop.HslBand { hue: b.hue, saturation: b.saturation, luminance: b.luminance }
 }
 
-pub fn render_developed_preview(preview_bytes: [u8], recipe: soret.catalog.Recipe, max_edge: u32)
+priv fn wheel(w: soret.catalog.GradeWheel) -> heme.develop.GradeWheel {
+    heme.develop.GradeWheel { hue_deg: w.hue_deg, saturation: w.saturation, luminance: w.luminance }
+}
+
+pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
+    let t = r.tone
+    let h = r.color.hsl
+    let g = r.color.grade
+    let d = r.detail
+    let c = r.crop
+    heme.develop.Recipe {
+        version: r.version,
+        wb: heme.develop.WhiteBalance { temp: r.wb.temp, tint: r.wb.tint },
+        tone: heme.develop.Tone { exposure_ev: t.exposure_ev, contrast: t.contrast, highlights: t.highlights,
+            shadows: t.shadows, whites: t.whites, blacks: t.blacks },
+        curves: heme.develop.Curves { master: points(r.curves.master), red: points(r.curves.red),
+            green: points(r.curves.green), blue: points(r.curves.blue) },
+        color: heme.develop.Color {
+            vibrance: r.color.vibrance, saturation: r.color.saturation, lut_strength: r.color.lut_strength,
+            hsl: heme.develop.Hsl { red: band(h.red), orange: band(h.orange), yellow: band(h.yellow),
+                green: band(h.green), aqua: band(h.aqua), blue: band(h.blue), purple: band(h.purple), magenta: band(h.magenta) },
+            grade: heme.develop.ColorGrade { shadows: wheel(g.shadows), midtones: wheel(g.midtones),
+                highlights: wheel(g.highlights), balance: g.balance, blending: g.blending },
+        },
+        denoise: heme.develop.Denoise { luma: r.denoise.luma, luma_detail: r.denoise.luma_detail, chroma: r.denoise.chroma },
+        detail: heme.develop.Detail { clarity: d.clarity, dehaze: d.dehaze, sharpen_amount: d.sharpen_amount,
+            sharpen_radius: d.sharpen_radius, sharpen_masking: d.sharpen_masking, vignette: d.vignette },
+        crop: heme.develop.Crop { left: c.left, top: c.top, right: c.right, bottom: c.bottom,
+            angle_deg: c.angle_deg, turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v },
+    }
+}
+
+priv fn convert_profile(mut decoded: heme.codecs.DecodedImage)
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let m = decoded.image.meta
+    if decoded.metadata.icc.is_empty() || (m.icc != .Custom && m.layout != .Cmyk) { return }
+    let profile = heme.ops.parse_icc_profile(decoded.metadata.icc)?
+    let transform = heme.ops.build_icc_transform(profile, heme.ops.IccProfile.srgb(), heme.ops.IccTransformOptions {})?
+    decoded.image = heme.ops.apply_icc_transform_parallel(decoded.image, transform)?
+}
+
+priv fn oriented_rgb(move image: heme.core.RasterImage) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if image.meta.layout == .Rgb && image.meta.orientation == .Normal { return move image }
+    let pipe = heme.core.Pipeline.new()
+    let root = pipe.add_raster(move image)?
+    root = heme.ops.add_auto_orient(mut pipe, root)?
+    if pipe.meta_of(root)?.layout is .Gray | .GrayAlpha | .Cmyk { root = pipe.add_convert_color(root, .Srgb)? }
+    root = heme.ops.add_flatten(mut pipe, root, [255u8; 3])?
+    render(pipe, root)?
+}
+
+priv fn develop(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let output = heme.develop.process_parallel(src, edits(recipe), heme.develop.RenderOptions {
+        max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: false,
+    })?
+    move output.image
+}
+
+pub fn render_developed_preview(source_bytes: [u8], recipe: soret.catalog.Recipe, max_edge: u32)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     recipe.validate()?
     if max_edge == 0 { fail heme.core.HemeError.InvalidParameter { detail: "max_edge must be positive" } }
-    let decoded = heme.codecs.decode_image_parallel(preview_bytes, heme.codecs.DecodeOptions {})?
-    let m = decoded.image.meta
-    if recipe.is_default() && decoded.format == .Jpeg && std.num.max(m.width, m.height) <= max_edge {
-        return preview_bytes.to_vec()
+    let src = if source_bytes.starts_with(b"HSP1") {
+        heme.develop.decode_smart_preview_with_limit(source_bytes, MAX_PREVIEW_PIXELS)?
+    } else {
+        let decoded = heme.codecs.decode_image_parallel(source_bytes, heme.codecs.DecodeOptions { max_pixels: MAX_PREVIEW_PIXELS })?
+        let m = decoded.image.meta
+        if recipe.is_default() && decoded.format == .Jpeg && m.orientation == .Normal && m.layout == .Rgb
+            && m.color_space == .Srgb && (m.icc is .None | .Srgb) && std.num.max(m.width, m.height) <= max_edge {
+            return source_bytes.to_vec()
+        }
+        convert_profile(mut decoded)?
+        oriented_rgb(move decoded.image)?
     }
-    let pipe = heme.core.Pipeline.new()
-    let root = pipe.add_raster(move decoded.image)?
-    root = geometry(mut pipe, root, recipe.crop)?
-    root = fit(mut pipe, root, max_edge)?
-    root = pipe.add_convert_color(root, .Srgb)?
-    root = pipe.add_cast(root, .U8)?
-    root = heme.ops.add_flatten(mut pipe, root, [255u8, 255, 255])?
-    let image = render(pipe, root)?
-    adjust(mut image, recipe)
-    jpeg_bytes(image, 88)?
+    render_preview_raster(src, recipe, max_edge)?
+}
+
+// Reuse a freshly validated HSP1 raster instead of decoding its JXL twice.
+pub fn render_preview_raster(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    recipe.validate()?
+    if max_edge == 0 { fail heme.core.HemeError.InvalidParameter { detail: "max_edge must be positive" } }
+    jpeg_bytes(develop(src, recipe, max_edge)?, if max_edge <= 400 { 82 } else { 88 })?
+}
+
+// Match the developer's rounded crop boundaries after rotation. A crop or
+// explicit resize can make an otherwise oversized WebP export valid.
+priv fn crop_extent(lo: f32, hi: f32, n: u32) -> u32 {
+    let start = std.num.min(n - 1, (lo * n.to_f32() + 0.5f32).to_u32())
+    std.num.clamp((hi * n.to_f32() + 0.5f32).to_u32(), start + 1, n) - start
+}
+
+pub fn check_webp_dimensions(width: u32, height: u32, c: soret.catalog.Crop, max_edge: u32)
+    fails { soret.catalog.Error } {
+    if width == 0 || height == 0 { fail .InvalidParameter { detail: "invalid export dimensions" } }
+    if max_edge > 0 && max_edge <= WEBP_MAX_EDGE { return }
+    let odd = c.turns % 2 == 1
+    let w = crop_extent(c.left, c.right, if odd { height } else { width })
+    let h = crop_extent(c.top, c.bottom, if odd { width } else { height })
+    if std.num.max(w, h) > WEBP_MAX_EDGE {
+        fail .InvalidParameter { detail: "WebP dimensions cannot exceed 16383 pixels" }
+    }
+}
+
+priv fn export_source(bytes: [u8], webp: bool, crop: soret.catalog.Crop, max_edge: u32)
+    -> (heme.core.RasterImage, heme.codecs.ImageMetadata)
+    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let brand = heme.raw.sniff_brand(bytes)
+    if brand == .Some(.SonyArw) {
+        let options = heme.raw.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }
+        if webp {
+            let probe = heme.raw.probe(bytes, options)?
+            let swap = probe.info.orientation.swaps_axes()
+            let r = probe.crop_rect
+            check_webp_dimensions(if swap { r.h } else { r.w }, if swap { r.w } else { r.h }, crop, max_edge)?
+        }
+        let frame = heme.raw.decode_frame_parallel(bytes, options)?
+        let image = sensor(frame, false)?
+        let metadata = heme.codecs.ImageMetadata.empty()
+        metadata.exif = move frame.probe.info.raw_exif
+        return (move image, move metadata)
+    }
+    // Reject an oversized IHDR even when the compressed payload is absent.
+    // Other codecs enforce the same budget as they parse their headers.
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+        && bytes.load_u32_be(16).to_u64() * bytes.load_u32_be(20).to_u64() > MAX_EXPORT_PIXELS {
+        fail soret.catalog.Error.InvalidParameter { detail: "export exceeds 100 megapixels" }
+    }
+    let options = heme.codecs.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }
+    let decoded = if brand == .Some(.Dng) {
+        embedded_image(bytes, "DNG", options)?
+    } else {
+        heme.codecs.decode_image_parallel(bytes, options)?
+    }
+    if webp {
+        let m = decoded.image.meta
+        let swap = m.orientation.swaps_axes()
+        check_webp_dimensions(if swap { m.height } else { m.width }, if swap { m.width } else { m.height }, crop, max_edge)?
+    }
+    // The output is sRGB. Never label it with the source ICC profile.
+    convert_profile(mut decoded)?
+    decoded.metadata.icc.clear()
+    (oriented_rgb(move decoded.image)?, move decoded.metadata)
+}
+
+pub fn export_full_resolution(original_bytes: [u8], recipe: soret.catalog.Recipe, format: str, quality: u8, max_edge: u32)
+    -> (Vec<u8>, str) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    recipe.validate()?
+    let codec: heme.codecs.CodecFormat = match format {
+        "jpeg" => .Jpeg, "png" => .Png, "webp" => .Webp, "avif" => .Avif, "jxl" => .Jxl,
+        _ => fail soret.catalog.Error.InvalidParameter { detail: "unsupported export format" },
+    }
+    if quality < 1 || quality > 100 { fail soret.catalog.Error.InvalidParameter { detail: "quality outside [1,100]" } }
+    let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe.crop, max_edge)?
+    let image = develop(src, recipe, max_edge)?
+    metadata.normalize_orientation()
+    heme.codecs.update_exif_dimensions(mut metadata.exif, image.meta.width, image.meta.height)
+    let bytes = if codec == .Jxl && image.meta.total_samples() > 134217728 {
+        jxl_strips(image, metadata, quality, 512)?
+    } else if codec == .Avif && image.meta.bounds().area() > 16777216 {
+        avif_grid(image, metadata, quality, 2048)?
+    } else {
+        heme.codecs.encode_image_parallel(image, codec, metadata, heme.codecs.EncodeOptions { quality })?
+    }
+    (move bytes, codec.mime_type())
 }

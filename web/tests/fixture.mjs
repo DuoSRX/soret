@@ -23,8 +23,8 @@ export async function catalog() {
   const port = await freePort();
   const base = `http://${host}:${port}`;
   let server;
-  async function start() {
-    server = spawn('./soret-server', ['--data', join(temp, 'catalog'), '--web', './web',
+  async function start(web = './web') {
+    server = spawn('./soret-server', ['--data', join(temp, 'catalog'), '--web', web,
       '--host', host, '--port', String(port)], { cwd: root, stdio: 'inherit' });
     await once(server, 'spawn');
     for (let i = 0; ; i++) {
@@ -43,7 +43,7 @@ export async function catalog() {
   return { temp, base, start, stop };
 }
 
-export function png(value) {
+export function png(value, width = 512, height = 384) {
   function int(n) {
     const b = Buffer.alloc(4);
     b.writeUInt32BE(n);
@@ -53,11 +53,11 @@ export function png(value) {
     const data = Buffer.concat([Buffer.from(type), body]);
     return Buffer.concat([int(body.length), data, int(crc32(data))]);
   }
-  const row = Buffer.concat([Buffer.of(0), Buffer.alloc(512 * 3, Buffer.of(value, 80, 90))]);
+  const row = Buffer.concat([Buffer.of(0), Buffer.alloc(width * 3, Buffer.of(value, 80, 90))]);
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
-    chunk('IHDR', Buffer.concat([int(512), int(384), Buffer.of(8, 2, 0, 0, 0)])),
-    chunk('IDAT', deflateSync(Buffer.concat(Array(384).fill(row)))),
+    chunk('IHDR', Buffer.concat([int(width), int(height), Buffer.of(8, 2, 0, 0, 0)])),
+    chunk('IDAT', deflateSync(Buffer.concat(Array(height).fill(row)))),
     chunk('IEND', Buffer.alloc(0)),
   ]);
 }

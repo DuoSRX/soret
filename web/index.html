@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101113">
   <title>Soret · Photo library</title>
@@ -112,6 +112,7 @@
     </header>
     <section id="stage" aria-label="Photo preview">
       <img id="preview" draggable="false" alt="">
+      <canvas id="live-preview" role="img" hidden></canvas>
       <span id="before-label" hidden>Before</span><span id="loading" role="status" hidden></span>
     </section>
     <aside id="inspector" aria-label="Inspector">
@@ -140,6 +141,21 @@
     <span id="status"></span>
     <span id="memory"></span><span id="total"></span>
   </footer>
+  <dialog id="export" aria-labelledby="export-title">
+    <header><h2 id="export-title">Full-Res Export</h2><button data-close class="icon-btn" aria-label="Close"><svg><use href="#i-close"/></svg></button></header>
+    <form id="export-form">
+      <p id="export-name"></p>
+      <label>Format
+        <select id="export-format">
+          <option value="jpeg">JPEG</option><option value="png">PNG</option><option value="webp">WebP</option>
+          <option value="avif">AVIF</option><option value="jxl">JPEG XL</option>
+        </select>
+      </label>
+      <label>Quality <input id="export-quality" type="number" required min="1" max="100" value="92"></label>
+      <small>Applies the current edits and retains EXIF metadata.</small>
+      <button class="primary" id="download"><svg><use href="#i-download"/></svg>Download</button>
+    </form>
+  </dialog>
   <dialog id="import" aria-labelledby="import-title">
     <header><h2 id="import-title">Import photos</h2><button data-close class="icon-btn" aria-label="Close"><svg><use href="#i-close"/></svg></button></header>
     <button id="drop"><svg><use href="#i-download"/></svg><strong>Drop photos here or browse</strong><small>Choose one or more files · 256 MiB each</small></button>

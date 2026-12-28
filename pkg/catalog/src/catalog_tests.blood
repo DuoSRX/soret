@@ -350,3 +350,68 @@ test "originals and catalog entries are not published when a stable flush fails"
         assert SyncLog.open("db")?.seq() == 0
     }
 }
+
+test "Phase 1 smart preview upgrade replays without losing edits or a restore" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("legacy")?
+        let meta = example(1).meta
+        assert !std.json.encode(meta).contains("smart_preview")
+        assert record_ingest(mut log, meta)?
+        let _ = log.append([operation("rate", 9, .SetRating(5)), operation("del", 15, .SetDeleted(true))])?
+        let upgrade = meta.clone()
+        upgrade.filename = "rename.ARW"
+        upgrade.smart_preview_key = .Some(blob_key("smart", meta.id, "hsp1")?)
+        upgrade.smart_preview_size = .Some(42)
+        assert record_ingest(mut log, upgrade)?
+        assert !record_ingest(mut log, upgrade)?
+        let replay = SyncLog.open("legacy")?
+        let r = replay.photo(meta.id)?
+        assert replay.seq() == 5 && replay.count() == 1
+        assert r.meta.filename == meta.filename && r.meta.ingested_at_ms == meta.ingested_at_ms
+        assert summary(r).has_smart_preview && r.meta.smart_preview_key == upgrade.smart_preview_key
+        assert r.state.rating == 5 && !r.state.deleted
+    }
+}
+
+priv layer RefuseSmartFlush: BlobStore needs { BlobStore } {
+    fn put_durable(key: str, bytes: [u8]) fails { std.sys.IoError, Error } {
+        if key.ends_with(".hsp1") { fail std.sys.io(.Invalid, "smart preview flush refused") }
+        BlobStore.put_durable(key, bytes)?
+    }
+    ..
+}
+
+test "a failed durable HSP1 write rolls back publication before logging" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        provide { Quiet, LocalBlobStore("db"), RefuseSmartFlush, Database(move log) } {
+            let meta = example(1).meta
+            let key = blob_key("smart", meta.id, "hsp1")?
+            meta.smart_preview_key = .Some(key.clone())
+            meta.smart_preview_size = .Some(4)
+            let saved: Option<bool> = try Library.ingest(meta, b"original", b"preview", b"thumb", b"HSP1")
+            assert saved is .None && Library.stats() == (0u64, 0u64)
+            for path in [key.clone(), meta.original_key.clone(), meta.preview_key.clone(), meta.thumb_key.clone()] {
+                assert !BlobStore.exists(path)?
+            }
+        }
+        assert SyncLog.open("db")?.seq() == 0
+    }
+}
+
+test "derivative sizes can return to a previous value without duplicating log operation IDs" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let meta = example(1).meta
+        meta.smart_preview_key = .Some(blob_key("smart", meta.id, "hsp1")?)
+        for n in [40u64, 30, 40] {
+            meta.smart_preview_size = .Some(n)
+            meta.preview_size = n + 1
+            meta.thumb_size = n + 2
+            assert record_ingest(mut log, meta)?
+            assert !record_ingest(mut log, meta)?
+        }
+        let replay = SyncLog.open("db")?
+        assert replay.seq() == 3 && replay.photo(meta.id)?.meta == meta
+    }
+}

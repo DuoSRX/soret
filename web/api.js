@@ -1,5 +1,5 @@
 // Same-origin only. A retry reuses the serialized body, including operation IDs.
-/** @typedef {{id:string,filename:string,width:number,height:number,is_raw:boolean,make:string,model:string,iso:number|null,captured_at:string|null,thumbhash_b64:string,rating:number,flag:string,color_label:string,recipe_rev:number}} PhotoSummary */
+/** @typedef {{id:string,filename:string,width:number,height:number,is_raw:boolean,has_smart_preview:boolean,make:string,model:string,iso:number|null,captured_at:string|null,thumbhash_b64:string,rating:number,flag:string,color_label:string,recipe_rev:number}} PhotoSummary */
 /** @typedef {{op_id:string,client_id:string,photo_id:string,timestamp_ms:number,kind:object|string,seq?:number}} SyncOp */
 
 const uuid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -84,6 +84,8 @@ export const fetchPreview = (id, rev, signal) =>
   request(`${photoPath(id)}/preview?rev=${rev}`, { signal }, true);
 export const renderDevelop = (id, recipe, signal, max_edge = 1200) =>
   post(photoPath(id) + '/develop', { recipe, max_edge }, signal, true);
+export const exportPhoto = (id, recipe, format, quality, signal) =>
+  post(photoPath(id) + '/export', { recipe, format, quality, max_edge: 0 }, signal, true);
 export const importFolder = (path, recursive = true, signal) =>
   post('/api/import/folder', { path, recursive }, signal);
 

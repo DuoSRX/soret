@@ -1,0 +1,139 @@
+namespace soret.wasm
+
+// ABI v1. SPRX contains a 16-byte header and tightly packed little-endian
+// linear RGB f32 samples. Code 1 is sRGB, 2 is Display P3.
+priv const MAX_PIXELS: u64 = 8388608
+
+@export("soret_wasm_version")
+pub fn soret_wasm_version() -> u32 { 1u32 }
+
+priv fn decode(bytes: [u8]) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    if bytes.starts_with(b"HSP1") {
+        return heme.develop.decode_smart_preview_with_limit(bytes, MAX_PIXELS)?
+    }
+    let opts = heme.codecs.DecodeOptions { max_pixels: MAX_PIXELS }
+    let decoded = match heme.codecs.sniff_format(bytes) {
+        .Some(.Jpeg) => heme.codecs.decode_jpeg(bytes, opts)?,
+        .Some(.Png) => heme.codecs.decode_png(bytes, opts)?,
+        .Some(.Webp) => heme.codecs.decode_webp(bytes, opts)?,
+        _ => fail .InvalidParameter { detail: "unsupported preview" },
+    }
+    if decoded.image.meta.layout == .Rgb && decoded.image.meta.orientation == .Normal {
+        return move decoded.image
+    }
+    let pipe = heme.core.Pipeline.new()
+    let id = pipe.add_raster(move decoded.image)?
+    id = heme.ops.add_auto_orient(mut pipe, id)?
+    id = pipe.add_convert_color(id, .Srgb)?
+    id = heme.ops.add_flatten(mut pipe, id, [255u8; 3])?
+    let meta = pipe.meta_of(id)?
+    let (tile, _) = heme.core.render_sequential(heme.ops.FullBackend.new(), pipe, id,
+        meta.bounds(), heme.core.RenderConfig.tiles(256, 64))?
+    heme.core.RasterImage { meta, tile: move tile }
+}
+
+// A short result reports both required capacities, including the JSON NUL.
+priv fn ready(n: u64, json: [u8], mut out: [u8], mut metadata: [u8]) -> bool {
+    if out.len() < n || metadata.len() <= json.len() {
+        if out.len() >= 4 { std.bytes.store_u32_le_slice(mut out, 0, n.to_u32()) }
+        if metadata.len() >= 4 { std.bytes.store_u32_le_slice(mut metadata, 0, (json.len() + 1).to_u32()) }
+        return false
+    }
+    let _ = std.slice.copy_bytes(mut metadata[..json.len()], json)
+    metadata[json.len()] = 0
+    true
+}
+
+@export("soret_prepare_proxy")
+pub fn soret_prepare_proxy(source_bytes: [u8], max_edge: u32, mut out_proxy: [u8], mut out_meta_json: [u8]) -> i32 {
+    let src = decode(source_bytes) ?? return -1
+    let hdr = source_bytes.starts_with(b"HSP1")
+    let space = if hdr { 2u8 } else { 1u8 }
+    let result = heme.develop.process(src, heme.develop.Recipe {}, heme.develop.RenderOptions {
+        max_edge, output_space: if hdr { .LinearDisplayP3 } else { .LinearSrgb },
+        output_format: .F32, compute_histogram: false,
+    }) ?? return -1
+    let m = result.image.meta
+    let n = 16 + m.total_bytes()
+    let json = "{\"width\":${m.width},\"height\":${m.height},\"space\":$space,\"hdr\":$hdr}"
+    if !ready(n, json, mut out_proxy, mut out_meta_json) { return -2 }
+    let _ = std.slice.copy_bytes(mut out_proxy[..4], b"SPRX")
+    std.bytes.store_u32_le_slice(mut out_proxy, 4, m.width)
+    std.bytes.store_u32_le_slice(mut out_proxy, 8, m.height)
+    std.bytes.store_u32_le_slice(mut out_proxy, 12, space.to_u32())
+    let tile = result.image.tile
+    for y in 0..m.height.to_u64() {
+        for x in 0..m.row_elems() {
+            let bits = std.f32.to_bits(tile.f32_data[y * tile.stride_elems + x])
+            std.bytes.store_u32_le_slice(mut out_proxy, 16 + 4 * (y * m.row_elems() + x), bits)
+        }
+    }
+    n.to_i32()
+}
+
+priv fn proxy(bytes: [u8]) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    if bytes.len() < 16 || !bytes.starts_with(b"SPRX") { fail .InvalidParameter { detail: "invalid proxy header" } }
+    let w = bytes.load_u32_le(4)
+    let h = bytes.load_u32_le(8)
+    // Reading the full word checks all three reserved bytes as well.
+    let space: heme.core.ColorSpace = match bytes.load_u32_le(12) {
+        1 => .LinearSrgb, 2 => .LinearDisplayP3,
+        _ => fail .InvalidParameter { detail: "invalid proxy space" },
+    }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels > MAX_PIXELS || bytes.len() != 16 + pixels * 12 { fail .InvalidParameter { detail: "invalid proxy size" } }
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(w, h, .F32, space, .Rgb)?)?
+    for i in 0..pixels * 3 { image.tile.f32_data[i] = std.f32.from_bits(bytes.load_u32_le(16 + 4 * i)) }
+    move image
+}
+
+priv fn bins(values: [u64]) -> str {
+    let json = "["
+    for i in 0..values.len() {
+        if i != 0 { json.push(",") }
+        json.push("${values[i]}")
+    }
+    json.push("]")
+    move json
+}
+
+priv fn render(src: heme.core.RasterImage, recipe_json: [u8], max_edge: u32,
+    mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
+    let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    recipe.validate() ?? return -1
+    let result = heme.develop.process(src, soret.ingest.edits(recipe), heme.develop.RenderOptions {
+        max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: true,
+    }) ?? return -1
+    let h = result.histogram ?? return -1
+    let m = result.image.meta
+    let json = "{\"width\":${m.width},\"height\":${m.height},\"histogram\":{"
+    json.push("\"r\":${bins(h.r)},\"g\":${bins(h.g)},\"b\":${bins(h.b)},\"luma\":${bins(h.luma)},")
+    json.push("\"clipped_shadows\":${h.clipped_shadows},\"clipped_highlights\":${h.clipped_highlights}}}")
+    let n = m.bounds().area() * 4
+    if !ready(n, json, mut out_rgba, mut out_meta_json) { return -2 }
+    let tile = result.image.tile
+    for y in 0..m.height.to_u64() {
+        for x in 0..m.width.to_u64() {
+            let i = y * tile.stride_elems + x * 3
+            let j = (y * m.width.to_u64() + x) * 4
+            out_rgba[j] = tile.u8_data[i]
+            out_rgba[j+1] = tile.u8_data[i+1]
+            out_rgba[j+2] = tile.u8_data[i+2]
+            out_rgba[j+3] = 255
+        }
+    }
+    n.to_i32()
+}
+
+@export("soret_develop_proxy_rgba")
+pub fn soret_develop_proxy_rgba(proxy_bytes: [u8], recipe_json: [u8], mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
+    let image = proxy(proxy_bytes) ?? return -1
+    render(image, recipe_json, 0, mut out_rgba, mut out_meta_json)
+}
+
+@export("soret_develop_rgba")
+pub fn soret_develop_rgba(source_bytes: [u8], recipe_json: [u8], max_edge: u32,
+    mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
+    let image = decode(source_bytes) ?? return -1
+    render(image, recipe_json, max_edge, mut out_rgba, mut out_meta_json)
+}

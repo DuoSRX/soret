@@ -7,6 +7,7 @@ Package {
         Dep { name: "heme.core", source: .Path { path: "../../vendor/heme/pkg/core" }, caps: [.Fs, .Scheduler] }
         Dep { name: "heme.ops", source: .Path { path: "../../vendor/heme/pkg/ops" }, caps: [.Scheduler] }
         Dep { name: "heme.codecs", source: .Path { path: "../../vendor/heme/pkg/codecs" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", source: .Path { path: "../../vendor/heme/pkg/develop" }, caps: [.Scheduler] }
         Dep { name: "heme.raw", source: .Path { path: "../../vendor/heme/pkg/raw" }, caps: [.Scheduler] }
     ]
     test_deps: [

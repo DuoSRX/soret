@@ -1,4 +1,6 @@
 import { fetchPhoto, fetchPreview, photoPath, renderDevelop } from './api.js';
+import { LocalDeveloper } from './wasm-client.js';
+import { jpegHistogram, paintHistogram } from './histogram.js';
 import { Develop } from './develop.js';
 
 const $ = selector => document.querySelector(selector);
@@ -82,6 +84,7 @@ function membership(title, add, remove, edit) {
 export class Loupe {
   root = $('#loupe');
   img = $('#preview');
+  canvas = $('#live-preview');
   stage = $('#stage');
   tab = 'info';
   zoom = 0;
@@ -103,6 +106,7 @@ export class Loupe {
       commit: events.edit, notify: events.notify,
       finished: () => {
         if (this.deferred) this.show(...this.deferred);
+        this.activateEngine();
       },
     });
     $('#back').onclick = events.back;
@@ -159,6 +163,7 @@ export class Loupe {
     $('#prev').disabled = index === 0;
     $('#next').disabled = index + (detached ? 0 : 1) >= total;
     if (photo && this.id === photo.id) {
+      if (this.smart !== photo.has_smart_preview) this.startEngine(photo, true);
       if (this.record && this.record.state.recipe_rev < photo.recipe_rev && !this.metadata) this.reload();
       return;
     }
@@ -166,12 +171,62 @@ export class Loupe {
     $('#viewer-name').textContent = photo?.filename || 'Loading…';
     if (!photo) return;
     this.id = photo.id;
+    // Both the 1200px proxy and the server JPEG occupy the same logical pixels.
+    const scale = Math.min(1, 2048 / Math.max(photo.width, photo.height));
+    this.baseWidth = Math.max(1, Math.round(photo.width * scale));
+    this.baseHeight = Math.max(1, Math.round(photo.height * scale));
     this.img.alt = photo.filename;
+    this.canvas.setAttribute('aria-label', photo.filename);
+    this.startEngine(photo);
     this.render(photo.recipe_rev);
     this.reload();
   }
 
+  startEngine(photo, upgrade = false) {
+    this.pendingEngine?.engine.close();
+    this.smart = photo.has_smart_preview;
+    const engine = new LocalDeveloper(photo);
+    const pending = this.pendingEngine = { engine, upgrade, rev: photo.recipe_rev };
+    if (!upgrade) this.engineLabel('Loading…');
+    engine.ready.then(meta => {
+      if (this.pendingEngine !== pending) return;
+      pending.meta = meta;
+      this.activateEngine();
+    });
+  }
+
+  activateEngine() {
+    const pending = this.pendingEngine;
+    if (!pending || pending.meta === undefined || this.develop.dragging) return;
+    const { engine, meta, upgrade, rev } = pending;
+    this.pendingEngine = null;
+    this.local?.close();
+    this.local = engine;
+    this.engineLabel(meta ? (meta.hdr ? 'WASM · HDR' : 'WASM · SDR') : 'Server');
+    // Choose the mode at swap time. A user may have compared, edited, or
+    // saved while the replacement worker was preparing its proxy.
+    if (!upgrade && (!meta || typeof this.renderKey === 'number')) return;
+    this.cancelRender();
+    if (this.before) this.render('before', { version: 1 }, 2048);
+    else if (this.renderKey === 'draft') this.render('draft', this.develop.recipe);
+    else this.render(this.record?.state.recipe_rev ?? rev);
+  }
+
+  engineLabel(text) {
+    const pill = $('#engine');
+    pill.textContent = text;
+    pill.classList.toggle('local', text.startsWith('WASM'));
+  }
+
   clear() {
+    this.pendingEngine?.engine.close();
+    this.pendingEngine = null;
+    this.local?.close();
+    this.local = null;
+    this.img.hidden = false;
+    this.canvas.hidden = true;
+    this.canvas.width = this.canvas.height = 0;
+    paintHistogram(null);
     this.metadata?.abort();
     this.cancelRender();
     this.img.removeAttribute('src');
@@ -282,6 +337,8 @@ export class Loupe {
   }
 
   async render(key, recipe, edge) {
+    // A fresh drag may preempt a saved JPEG fetch, but never another drag frame.
+    if (key === 'draft' && typeof this.renderKey === 'number' && this.rendering) this.cancelRender();
     this.renderKey = key;
     // Finish and display the current frame, then render just the latest
     // input. A continuous drag must never starve the preview.
@@ -298,6 +355,23 @@ export class Loupe {
     }, 200);
     let next;
     try {
+      if (recipe) {
+        const local = await this.local?.render(structuredClone(recipe), request.signal);
+        if (request.signal.aborted) return;
+        if (local) {
+          const { width, height, rgba, histogram } = local;
+          if (this.canvas.width !== width) this.canvas.width = width;
+          if (this.canvas.height !== height) this.canvas.height = height;
+          this.canvas.getContext('2d').putImageData(new ImageData(rgba, width, height), 0, 0);
+          this.frameSize(width, height, recipe.crop);
+          this.img.hidden = true;
+          this.canvas.hidden = false;
+          paintHistogram(histogram);
+          this.place();
+          return;
+        }
+        this.engineLabel('Server');
+      }
       const blob = recipe ? await renderDevelop(this.id, recipe, request.signal, edge)
         : await fetchPreview(this.id, key, request.signal);
       if (request.signal.aborted) return;
@@ -306,11 +380,16 @@ export class Loupe {
       decoded.src = next;
       await decoded.decode();
       if (request.signal.aborted) return;
-      this.img.src = next;
-      if (this.url) URL.revokeObjectURL(this.url);
-      this.url = next;
-      this.width = decoded.naturalWidth;
-      this.height = decoded.naturalHeight;
+      let histogram = null;
+      try { histogram = jpegHistogram(decoded); }
+      catch { /* Pixel readback can be unavailable even for a displayable JPEG. */ }
+      const previous = this.url;
+      this.img.src = this.url = next;
+      this.canvas.hidden = true;
+      this.img.hidden = false;
+      if (previous) URL.revokeObjectURL(previous);
+      this.frameSize(decoded.naturalWidth, decoded.naturalHeight, recipe ? recipe.crop : this.record?.state.recipe.crop);
+      paintHistogram(histogram);
       this.place();
     } catch (error) {
       if (!request.signal.aborted && !this.pendingRender) {
@@ -333,22 +412,37 @@ export class Loupe {
     }
   }
 
+  frameSize(width, height, crop) {
+    let w = this.baseWidth, h = this.baseHeight;
+    if (crop?.turns % 2) [w, h] = [h, w];
+    if (crop) {
+      w = Math.max(1, Math.round(w * crop.right) - Math.round(w * crop.left));
+      h = Math.max(1, Math.round(h * crop.bottom) - Math.round(h * crop.top));
+    }
+    // An initial saved JPEG can arrive before its crop metadata. Preserve
+    // that frame's own aspect until the recipe is known.
+    const matches = Math.abs(width * h - height * w) <= 2 * Math.max(w, h);
+    this.width = matches ? w : width;
+    this.height = matches ? h : height;
+  }
+
   place() {
-    if (!this.url) return;
+    if (!this.url && this.canvas.hidden) return;
     const { clientWidth: w, clientHeight: h } = this.stage;
     this.scale = this.zoom || Math.min(w / this.width, h / this.height);
     const width = this.width * this.scale, height = this.height * this.scale;
     const dx = Math.max(0, (width - w) / 2), dy = Math.max(0, (height - h) / 2);
     this.x = Math.max(-dx, Math.min(this.x, dx));
     this.y = Math.max(-dy, Math.min(this.y, dy));
-    this.img.style.width = width + 'px';
-    this.img.style.height = height + 'px';
-    this.img.style.transform = `translate(${this.x}px, ${this.y}px)`;
+    const frame = this.canvas.hidden ? this.img : this.canvas;
+    frame.style.width = width + 'px';
+    frame.style.height = height + 'px';
+    frame.style.transform = `translate(${this.x}px, ${this.y}px)`;
     this.stage.classList.toggle('zoomed', Boolean(this.zoom));
   }
 
   cycleZoom(px = 0, py = 0) {
-    if (!this.url) return;
+    if (!this.url && this.canvas.hidden) return;
     this.zoom = (this.zoom + 1) % 3;
     this.x = px - (px - this.x) * this.zoom / this.scale;
     this.y = py - (py - this.y) * this.zoom / this.scale;
@@ -358,7 +452,7 @@ export class Loupe {
 
   panEvents() {
     this.stage.onpointerdown = e => {
-      if (e.button !== 0 || !this.url) return;
+      if (e.button !== 0 || (!this.url && this.canvas.hidden)) return;
       this.stage.setPointerCapture(e.pointerId);
       this.drag = { px: e.clientX, py: e.clientY, x: this.x, y: this.y };
     };

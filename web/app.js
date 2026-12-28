@@ -353,15 +353,17 @@ function trash(id, deleted = true) {
     () => edit(id, 'SetDeleted', !deleted), 'Undo');
 }
 
-let dirty = new Set(), reorder = false, refreshTimer, facetTimer;
-function invalidate(id, kind) {
+let dirty = new Set(), dirtyThrough = 0, reorder = false, refreshTimer, facetTimer;
+function invalidate(id, kind, seq = Infinity) {
+  dirtyThrough = Math.max(dirtyThrough, seq);
   if (kind === 'SetDeleted' || kind === 'UpsertPhoto' || state.q ||
       (kind === 'SetRating' && state.sort === 'rating_desc')) reorder = true;
   if (!reorder) dirty.add(id);
   // Bound coalescing even if imports stream continuously.
   refreshTimer ??= setTimeout(() => {
     refreshTimer = null;
-    grid.refresh(reorder ? null : dirty);
+    grid.refresh(reorder ? null : dirty, dirtyThrough);
+    dirtyThrough = 0;
     dirty.clear();
     reorder = false;
   }, 85);
@@ -415,6 +417,7 @@ function reset() {
   clearTimeout(facetTimer);
   refreshTimer = facetTimer = null;
   dirty.clear();
+  dirtyThrough = 0;
   reorder = false;
   facetRequest?.controller.abort();
   facetRequest = null;
@@ -454,7 +457,7 @@ async function drain() {
       let refreshPhoto = false;
       for (const op of page.ops) {
         if (op.seq > firstSnapshot) {
-          invalidate(op.photo_id, kindOf(op));
+          invalidate(op.photo_id, kindOf(op), op.seq);
           if (op.photo_id === loupe.id && !outbox.pending(op.photo_id).length) refreshPhoto = true;
         }
         state.cursor = op.seq;

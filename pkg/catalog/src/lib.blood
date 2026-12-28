@@ -45,6 +45,11 @@ pub struct PhotoMeta {
     pub thumb_key: str = "",
     pub preview_key: str = "",
     pub original_key: str = "",
+    // Absent fields must leave the Phase 1 ingest operation hash unchanged.
+    @std.Json(omit_empty)
+    pub smart_preview_key: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub smart_preview_size: Option<u64> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -74,6 +79,7 @@ pub struct PhotoSummary {
     pub width: u32,
     pub height: u32,
     pub is_raw: bool,
+    pub has_smart_preview: bool = false,
     pub make: str,
     pub model: str,
     pub iso: Option<u32>,
@@ -89,6 +95,7 @@ pub fn summary(record: PhotoRecord) -> PhotoSummary {
     PhotoSummary {
         id: record.meta.id.clone(), filename: record.meta.filename.clone(),
         width: record.meta.width, height: record.meta.height, is_raw: record.meta.is_raw,
+        has_smart_preview: record.meta.smart_preview_key is .Some,
         make: record.meta.make.clone(), model: record.meta.model.clone(), iso: record.meta.iso,
         captured_at: record.meta.captured_at.clone(), thumbhash_b64: record.meta.thumbhash_b64.clone(),
         rating: record.state.rating, flag: record.state.flag,

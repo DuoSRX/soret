@@ -54,66 +54,115 @@ priv fn standard_exif(decoded: heme.codecs.DecodedImage) -> heme.raw.Metadata {
     move info
 }
 
-priv fn dng_image(bytes: [u8], mut meta: soret.catalog.PhotoMeta) -> heme.core.RasterImage
+priv fn embedded_image(bytes: [u8], name: str, options: heme.codecs.DecodeOptions) -> heme.codecs.DecodedImage
     needs { std.tasks.Tasks } fails { soret.catalog.Error } {
     let jpeg = heme.raw.extract_preview_jpeg(bytes) ?? fail soret.catalog.Error.InvalidParameter {
-        detail: "DNG has no embedded JPEG preview",
+        detail: "$name has no embedded JPEG preview",
     }
-    let decoded = heme.codecs.decode_image_parallel(jpeg, heme.codecs.DecodeOptions {}) ?? fail soret.catalog.Error.InvalidParameter {
-        detail: "DNG embedded JPEG preview is corrupt",
+    let decoded = heme.codecs.decode_image_parallel(jpeg, options) ?? fail soret.catalog.Error.InvalidParameter {
+        detail: "$name embedded JPEG preview is corrupt or exceeds the decode limit",
     }
-    let info = standard_exif(decoded)
-    if (try heme.codecs.parse_exif(bytes)) is .Ok(doc) { merge_exif(mut info, doc) }
-    meta.width = decoded.image.meta.width
-    meta.height = decoded.image.meta.height
-    set_exif(mut meta, info)
-    decoded.image.meta.orientation = info.orientation
-    move decoded.image
+    if (try heme.codecs.parse_exif(bytes)) is .Ok(doc) {
+        // Do not carry pointers to the RAW sensor or embedded JPEG into exports.
+        let editable = doc
+        if (try heme.codecs.parse_exif(decoded.metadata.exif)) is .Ok(embedded) {
+            for tag in embedded.tags {
+                if editable.get_tag(tag.ifd, tag.tag) is .None { editable.set_tag(tag.ifd, tag.tag, tag.value.clone()) }
+            }
+        }
+        for tag in [273u16, 279, 324, 325, 330, 513, 514] { let _ = editable.remove_tag(.Ifd0, tag) }
+        decoded.metadata.exif = heme.codecs.serialize_exif(editable, false) ?? decoded.metadata.exif
+        if editable.get_tag(.Ifd0, 0x0112) is .Some { decoded.image.meta.orientation = editable.orientation() }
+    }
+    move decoded
 }
 
-priv fn raw_image(bytes: [u8], orientation: heme.core.ExifOrientation) -> heme.core.RasterImage
+priv fn sensor(frame: heme.raw.Frame, preview: bool) -> heme.core.RasterImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let half = preview && std.num.max(frame.probe.width, frame.probe.height) >= 4096
+    heme.raw.render_parallel(frame, heme.raw.RenderOptions {
+        demosaic: if half { .HalfSize } else { .Rcd }, wb: .AsShot, highlights: .Blend,
+        output_space: .LinearDisplayP3, output_format: .F32, apply_crop: true, auto_orient: true,
+    })?
+}
+
+priv fn encode_smart(linear: heme.core.RasterImage) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    heme.develop.encode_smart_preview_parallel(linear, heme.develop.SmartPreviewOptions {
+        max_edge: 2048, quality: 88, headroom_stops: 4.0f32,
+    })?
+}
+
+pub fn build_smart_preview_for_raw(raw_bytes: [u8]) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let frame = heme.raw.decode_frame_parallel(raw_bytes, heme.raw.DecodeOptions {})?
+    encode_smart(sensor(frame, true)?)?
+}
+
+priv fn raw_image(bytes: [u8], orientation: heme.core.ExifOrientation, move linear: heme.core.RasterImage)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } {
     if heme.raw.extract_preview_jpeg(bytes) is .Some(jpeg) {
         // Sony's embedded JPEG can lack APP1. Both decoders return stored
         // pixels, so replace the tag and apply the sensor orientation once.
         if (try heme.codecs.decode_image_parallel(jpeg, heme.codecs.DecodeOptions {})) is .Ok(decoded) {
-            if std.num.max(decoded.image.meta.width, decoded.image.meta.height) >= 320 {
+            if std.num.max(decoded.image.meta.width, decoded.image.meta.height) >= 320
+                && (try convert_profile(mut decoded)) is .Ok {
                 let image = decoded.image
                 image.meta.orientation = orientation
                 return move image
             }
         }
     }
-    let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {})?
-    let image = heme.raw.render_parallel(frame, heme.raw.RenderOptions {
-        demosaic: .HalfSize, output_space: .Srgb, output_format: .U8, auto_orient: false,
-    })?
-    image.meta.orientation = orientation
-    move image
+    // Already auto-oriented. Reuse the linear frame if there is no usable JPEG.
+    move linear
 }
 
-priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta) -> heme.core.RasterImage
-    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    if heme.raw.sniff_brand(bytes) is .Some(brand) {
-        meta.is_raw = true
-        meta.mime = if brand == .SonyArw { "image/x-sony-arw" } else { "image/x-adobe-dng" }
-        let ext = if brand == .SonyArw { "arw" } else { "dng" }
-        meta.original_key = soret.catalog.blob_key("originals", meta.id, ext)?
-        if brand == .Dng { return dng_image(bytes, mut meta)? }
-        let p = heme.raw.probe(bytes, heme.raw.DecodeOptions {})?
-        meta.width = p.crop_rect.w
-        meta.height = p.crop_rect.h
-        set_exif(mut meta, p.info)
-        return raw_image(bytes, p.info.orientation)?
-    }
-    let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
-    meta.mime = decoded.format.mime_type()
-    meta.original_key = soret.catalog.blob_key("originals", meta.id, decoded.format.extension())?
+priv fn preview_image(mut decoded: heme.codecs.DecodedImage, mut meta: soret.catalog.PhotoMeta)
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     meta.width = decoded.image.meta.width
     meta.height = decoded.image.meta.height
     let info = standard_exif(decoded)
     set_exif(mut meta, info)
+    convert_profile(mut decoded)?
     decoded.image.meta.orientation = info.orientation
+}
+
+priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8>) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let brand = heme.raw.sniff_brand(bytes)
+    meta.is_raw = brand is .Some
+    if brand == .Some(.SonyArw) {
+        meta.mime = "image/x-sony-arw"
+        meta.original_key = soret.catalog.blob_key("originals", meta.id, "arw")?
+        let frame = match try heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {}) {
+            .Ok(sensor_frame) => move sensor_frame,
+            .Err(err) => {
+                let decoded = embedded_image(bytes, "ARW", heme.codecs.DecodeOptions {}) ?? fail err
+                preview_image(mut decoded, mut meta)?
+                // Distinguish an attempted sensor decode from a legacy JPEG-only import.
+                meta.smart_preview_size = .Some(0)
+                return move decoded.image
+            },
+        }
+        meta.width = frame.probe.crop_rect.w
+        meta.height = frame.probe.crop_rect.h
+        set_exif(mut meta, frame.probe.info)
+        let linear = sensor(frame, true)?
+        smart = encode_smart(linear)?
+        meta.smart_preview_key = .Some(soret.catalog.blob_key("smart", meta.id, "hsp1")?)
+        meta.smart_preview_size = .Some(smart.len())
+        return raw_image(bytes, frame.probe.info.orientation, move linear)
+    }
+    let dng = brand == .Some(.Dng)
+    let decoded = if dng {
+        embedded_image(bytes, "DNG", heme.codecs.DecodeOptions {})?
+    } else {
+        heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
+    }
+    meta.mime = if dng { "image/x-adobe-dng" } else { decoded.format.mime_type() }
+    let ext = if dng { "dng" } else { decoded.format.extension() }
+    meta.original_key = soret.catalog.blob_key("originals", meta.id, ext)?
+    preview_image(mut decoded, mut meta)?
     move decoded.image
 }
 
@@ -158,12 +207,24 @@ priv fn intact(key: str, expected: u64) -> bool
     size > 0 && (expected == 0 || size == expected)
 }
 
+// Check the HSP1 checksum on reimport so a bit flip with unchanged file
+// length can be repaired without decoding the JPEG XL payload.
+priv fn intact_smart(meta: soret.catalog.PhotoMeta) -> bool
+    needs { soret.catalog.BlobStore } fails { std.sys.IoError, soret.catalog.Error } {
+    let key = meta.smart_preview_key ?? return meta.mime != "image/x-sony-arw" || meta.smart_preview_size == .Some(0)
+    if !intact(key, meta.smart_preview_size ?? 0)? { return false }
+    let bytes = soret.catalog.BlobStore.get(key)?
+    let data = bytes.view_of()
+    data.len() >= 18 && data.starts_with(b"HSP1")
+        && data.load_u32_le(12) == std.hash.crc32_from(std.hash.crc32(data[..12]), data[16..])
+}
+
 priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str) -> bool
     needs { std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     if soret.catalog.Library.contains(id) {
         let old = soret.catalog.Library.photo(id)?
-        if old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
+        if intact_smart(old.meta)? && old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
             && intact(old.meta.thumb_key, old.meta.thumb_size)? && intact(old.meta.preview_key, old.meta.preview_size)? {
             if !old.state.deleted { return false }
             return soret.catalog.Library.restore(id)?
@@ -175,7 +236,8 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str) -> b
         thumb_key: soret.catalog.blob_key("thumbs", id, "jpg")?,
         preview_key: soret.catalog.blob_key("previews", id, "jpg")?,
     }
-    let preview = scaled(source(bytes, mut meta)?, 2048)?
+    let smart: Vec<u8> = []
+    let preview = scaled(source(bytes, mut meta, mut smart)?, 2048)?
     let encoded = jpeg_bytes(preview, 88)?
     let thumb = scaled(move preview, 400)?
     meta.phash = heme.ops.compute_phash(thumb)?
@@ -184,7 +246,7 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str) -> b
     let small = jpeg_bytes(thumb, 82)?
     meta.thumb_size = small.len()
     meta.preview_size = encoded.len()
-    soret.catalog.Library.ingest(meta, bytes, encoded, small)?
+    soret.catalog.Library.ingest(meta, bytes, encoded, small, smart)?
 }
 
 priv fn add_bytes(mut report: soret.catalog.IngestReport, bytes: [u8], filename: str, path: Option<str>)
