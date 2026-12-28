@@ -2,13 +2,13 @@
 
 # soret
 
-Build the local catalog server and the browser editor with Blood 0.0.25 and `wasm-ld`.
+Build the local catalog server, browser editor, and native macOS desktop app with Blood 0.0.25 and `wasm-ld`:
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CPU=native blood build soret.server.main --opt 3 --lto thin -o ./soret-server
-blood build soret.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o ./web/soret.wasm
-./soret-server --web ./web
+make               # builds ./soret-server, ./web/soret.wasm, and ./soret-desktop
+make run-server    # starts http://127.0.0.1:8090
+make run-desktop   # opens desktop connected to the server (or TARGET=/path/to/photos)
+make help          # list all build, run, and test targets
 ```
 
 Open [Soret](http://127.0.0.1:8090) and import a folder. See the [server guide](pkg/server/README.md) for smart previews, export and verification.
