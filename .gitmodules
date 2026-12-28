@@ -1,3 +1,3 @@
 [submodule "vendor/heme"]
 	path = vendor/heme
-	url = file:///Users/xavier/.t3/projects/heme
+	url = https://github.com/DuoSRX/heme.git
