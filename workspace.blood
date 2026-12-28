@@ -6,11 +6,6 @@ Workspace {
         "pkg/server"
         "pkg/wasm"
         "pkg/desktop"
-        "vendor/heme/pkg/core"
-        "vendor/heme/pkg/ops"
-        "vendor/heme/pkg/codecs"
-        "vendor/heme/pkg/raw"
-        "vendor/heme/pkg/develop"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

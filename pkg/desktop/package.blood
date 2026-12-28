@@ -4,11 +4,11 @@ Package {
     deps: [
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "heme.core", source: .Path { path: "../../vendor/heme/pkg/core" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.ops", source: .Path { path: "../../vendor/heme/pkg/ops" }, caps: [.Scheduler] }
-        Dep { name: "heme.codecs", source: .Path { path: "../../vendor/heme/pkg/codecs" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.raw", source: .Path { path: "../../vendor/heme/pkg/raw" }, caps: [.Scheduler] }
-        Dep { name: "heme.develop", source: .Path { path: "../../vendor/heme/pkg/develop" }, caps: [.Scheduler] }
+        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/ops" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.raw", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/raw" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
