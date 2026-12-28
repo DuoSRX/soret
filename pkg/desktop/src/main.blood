@@ -1,0 +1,192 @@
+namespace soret.desktop
+
+priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1] [--headless-render OUT.png]"
+
+priv struct Config {
+    server: str = "",
+    data: str = "",
+    input: str = "",
+    positional: bool = false,
+    cache: str = "",
+    out: str = "",
+    mode: Mode = .Grid,
+}
+
+priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails { soret.catalog.Error } {
+    let c = Config {}
+    let path = ""
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if !key.starts_with("-") {
+            if path != "" { fail bad("Expected one folder or file") }
+            path = key.clone()
+            continue
+        }
+        if i == args.len() || args[i] == "" { fail bad("Missing value for $key") }
+        let value = args[i]
+        i += 1
+        match key {
+            "--server" => {
+                if !value.starts_with("http://") || value.len() <= 7 { fail bad("Expected an HTTP server URL") }
+                c.server = value.strip_suffix("/") ?? value.clone()
+            },
+            "--data" => c.data = value.clone(),
+            "--import" => c.input = value.clone(),
+            "--cache" => c.cache = value.clone(),
+            "--headless-render" => c.out = value.clone(),
+            "--view" => c.mode = match value {
+                "grid" => .Grid, "loupe" => .Loupe, "loupe1to1" => .Pixels,
+                _ => fail bad("Unknown view $value"),
+            },
+            _ => fail bad("Unknown option $key"),
+        }
+    }
+    if c.cache == "" { c.cache = "${std.sys.Env.var_non_empty("HOME") ?? "."}/.cache/soret-desktop" }
+    if c.server != "" {
+        if c.data != "" || c.input != "" || path != "" { fail bad("Choose a server or a local catalog") }
+    } else if path != "" {
+        if c.data != "" || c.input != "" { fail bad("Choose a positional path or --data") }
+        c.positional = true
+        c.input = std.sys.Fs.resolve(path) ?? fail bad("Could not resolve $path")
+        c.data = "${c.cache}/catalogs/${std.enc.hex_32(std.hash.blake3(c.input))}"
+    } else if c.data == "" { fail bad("Choose a server, local catalog or image path") }
+    move c
+}
+
+priv fn load_font(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    if win.font(ui.FACE_USER, "DIN Alternate", 0) { s.numerals = ui.FACE_USER }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000 }
+
+priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>)
+    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let jobs = std.sync.Channel.new<Work>(1)
+    let results = std.sync.Channel.new<Result>(1)
+    let events = std.sync.Channel.new<bool>(8)
+    let base = s.server.clone()
+    let ready = false
+    scope {
+        let task = fork { worker(jobs, results, stop.token()) }
+        let listener = fork { listen(base, stop.token(), events) }
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size { w: WINDOW_W, h: WINDOW_H },
+                min: .Some(ui.app.Size { w: 1180.0, h: 720.0 }),
+            }, capacity: 4096,
+        }
+        while runner.next(mut s, ({ _s, mut sh => sh.window_with(ui.app.MAIN, "Soret", spec) }),
+            ({ _id, s, mut v => draw(s, mut v) }), ({ mut s, move msg, mut cmds => s.update(move msg, mut cmds) })) {
+            let changed = !ready
+            let ms = now_ms()
+            while events.try_recv() is .Ok(connected) {
+                s.live = connected
+                if connected { s.sync = true }
+                changed = true
+            }
+            if runner.window(ui.app.MAIN) is .Some(info) {
+                ready = runner.with_window(ui.app.MAIN) { mut win =>
+                    if !ready { load_font(mut s, mut win) }
+                    s.resize(info)
+                    if results.try_recv() is .Ok(result) {
+                        s.settle(mut win, move result, ms)
+                        changed = true
+                    }
+                    if changed || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut win) }
+                }
+            }
+            if s.take_work(ms) is .Some(work) {
+                let _ = jobs.try_send(move work)
+                changed = true
+            }
+            runner.set_idle_wait_ms(if s.busy { 4 } else if !s.edits.is_empty() { 25 } else if base != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+            if changed { runner.invalidate(ui.app.MAIN) }
+        }
+        stop.cancel()
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move listener)
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move events)
+}
+
+priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
+    ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
+    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio,
+} fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
+    let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
+    let s = State { server: c.server.clone(), mode: c.mode, client: "desktop-${std.text.to_hex(token)}" }
+    if c.out != "" { return headless(mut s, c.out, stop.token())? }
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    drive(mut s, stop, mut runner)
+    // A close can race the final worker acknowledgement. Replay with exactly
+    // the original op IDs, so this also safely handles an already-accepted edit.
+    if !s.edits.is_empty() {
+        s.stamp_edits(now_ms())
+        let fresh = std.tasks.CancelSource.new()
+        defer fresh.close()
+        let reply = if c.server == "" { Catalog.push(s.edits)? }
+            else { post_ops(c.server, s.edits, fresh.token(), .Flush)? }
+        let message = acknowledgement(s.edits, reply)?
+        if message != "" { fail bad(move message) }
+    }
+    if runner.open_error_count() != 0 { fail bad("Could not open a window") }
+    0
+}
+
+priv fn launch(move c: Config) -> u8 needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    std.sys.Random, std.sys.Stdio,
+} fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    if c.server != "" {
+        provide { Remote(c.server.clone(), c.cache.clone(), stop) } { return run(c, stop)? }
+    }
+    std.sys.Fs.make_dir_all(c.data)?
+    let lock = std.sys.Fs.try_lock_path("${c.data}/sync.ndjson")? ?? fail bad("Catalog is open. Connect with --server to share it.")
+    defer std.sys.Fs.Lock.release(move lock)
+    let log = soret.catalog.SyncLog.open(c.data)?
+    provide {
+        soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log), Local,
+    } {
+        if c.input != "" {
+            let dir = std.sys.Fs.stat(c.input)?.kind == .Dir
+            let opts = soret.ingest.Options { restore_deleted: !c.positional }
+            let report = if dir { soret.ingest.ingest_folder(c.input, true, opts) } else { soret.ingest.ingest_file(c.input, opts) }
+            std.sys.Stdio.eprintln("Imported ${report.added}, skipped ${report.skipped}, failed ${report.failed}")
+            for issue in report.errors { std.sys.Stdio.eprintln(issue) }
+            if report.storage_errors > 0 || (!dir && report.added + report.skipped == 0) { fail bad("Import failed") }
+        }
+        run(c, stop)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+        try { launch(options(args)?)? } catch {
+            soret.catalog.Error.InvalidParameter { detail } => {
+                std.sys.Stdio.eprintln("soret-desktop: $detail\n$USAGE")
+                2u8
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("soret-desktop: $path ($kind)")
+                1u8
+            },
+            Transient { detail } => { std.sys.Stdio.eprintln("soret-desktop: $detail"); 1u8 },
+            soret.catalog.Error.MissingPhoto => { std.sys.Stdio.eprintln("Photo not found"); 1u8 },
+            soret.catalog.Error.CorruptLog { line } => { std.sys.Stdio.eprintln("Corrupt catalog at line $line"); 1u8 },
+            err => {
+                std.sys.Stdio.eprintln("soret-desktop: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

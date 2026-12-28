@@ -161,6 +161,13 @@ priv fn export_source(bytes: [u8], webp: bool, crop: soret.catalog.Crop, max_edg
     (oriented_rgb(move decoded.image)?, move decoded.metadata)
 }
 
+/// Full-size, oriented RGB with the same profile handling and DNG fallback as export.
+pub fn decode_original_raster(bytes: [u8]) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let (image, _) = export_source(bytes, false, soret.catalog.Crop {}, 0)?
+    move image
+}
+
 pub fn export_full_resolution(original_bytes: [u8], recipe: soret.catalog.Recipe, format: str, quality: u8, max_edge: u32)
     -> (Vec<u8>, str) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     recipe.validate()?

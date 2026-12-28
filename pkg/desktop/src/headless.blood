@@ -1,0 +1,82 @@
+namespace soret.desktop
+
+@derive(Copy, Show)
+priv struct Survey {
+    deviation: f64,
+    dark_per_mille: u64,
+    red_per_mille: u64,
+}
+
+priv fn survey(img: heme.core.RasterImage) -> Survey {
+    let n = img.meta.bounds().area()
+    let data = img.tile.u8_data.view_of()
+    let sum = 0u64
+    let squares = 0u64
+    let dark = 0u64
+    let red = 0u64
+    for i in 0..n {
+        let r = data[3*i].to_u64()
+        let g = data[3*i+1].to_u64()
+        let b = data[3*i+2].to_u64()
+        let y = (54*r + 183*g + 19*b) / 256
+        sum += y
+        squares += y*y
+        if r < 32 && g < 32 && b < 36 { dark += 1 }
+        if r > 150 && g < 90 && b < 110 { red += 1 }
+    }
+    let mean = sum.to_f64() / n.to_f64()
+    Survey {
+        deviation: std.f64.sqrt(std.f64.max(0.0, squares.to_f64()/n.to_f64() - mean*mean)),
+        dark_per_mille: dark * 1000 / n, red_per_mille: red * 1000 / n,
+    }
+}
+
+priv fn Survey.is_sound(s: Survey) -> bool {
+    s.deviation > 8.0 && s.dark_per_mille > 50 && s.red_per_mille >= 2
+}
+
+priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken) -> u8
+    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error } {
+    let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
+    let win = ui.Window.open(WINDOW_W, WINDOW_H, "Soret", .Dark, mode)
+    defer win.close()
+    if !win.is_open() { fail bad("No GPU surface for offscreen rendering") }
+    load_font(mut s, mut win)
+    s.resize(ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0 })
+    let slot = Slot {}
+    while s.take_work(now_ms()) is .Some(work) {
+        let result = run_job(mut slot, work, stop)
+        s.settle(mut win, move result, now_ms())
+        if s.notice != "" { fail bad(s.notice.clone()) }
+        s.prune(mut win)
+    }
+    if s.items.is_empty() { fail bad("No photos in the catalog") }
+    if s.mode == .Grid {
+        for tile in s.tiles { if tile.texture.handle.is_none() { fail bad("Missing thumbnail texture") } }
+        if s.tiles.len() != s.items.len() { fail bad("Incomplete grid") }
+    } else {
+        if s.developed.handle.is_none() { fail bad("No loupe texture") }
+        std.sys.Stdio.eprintln("${s.record.meta.filename} ${s.engine} ${s.developed.w} × ${s.developed.h}, ${ms(s.elapsed)} ms")
+    }
+    s.live = s.server != ""
+    let scene = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+    let kind = scene.step_host_with(s, mut win) { s, mut v => draw(s, mut v) }
+    let _ = win.present_offscreen(mut scene, kind, true)
+    let size = win.pixel_size()
+    let pixels = Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4, 0)
+    if win.read_pixels(mut pixels.view_of_mut()) != pixels.len() { fail bad("GPU returned no pixels") }
+    let rgb = Vec.with_capacity<u8>(pixels.len() / 4 * 3)
+    for i in 0..(pixels.len() / 4) {
+        rgb.push(pixels[4*i+2])
+        rgb.push(pixels[4*i+1])
+        rgb.push(pixels[4*i])
+    }
+    let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(size.w, size.h)?, move rgb)?
+    let look = survey(img)
+    if !look.is_sound() { fail bad("Blank GPU frame: $look") }
+    let png = heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    std.sys.Fs.write_atomic(out, png)?
+    std.sys.Stdio.eprintln("$out: ${size.w} × ${size.h}  $look")
+    0
+}

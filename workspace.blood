@@ -5,6 +5,7 @@ Workspace {
         "pkg/ingest"
         "pkg/server"
         "pkg/wasm"
+        "pkg/desktop"
         "vendor/heme/pkg/core"
         "vendor/heme/pkg/ops"
         "vendor/heme/pkg/codecs"

@@ -1,0 +1,399 @@
+namespace soret.desktop
+
+// Independent timers keep a failing endpoint from stalling other ready work.
+pub struct Backoff {
+    after: u64 = 0,
+    delay: u64 = 250,
+    message: str = "",
+}
+
+pub fn Backoff.wait(mut b: Backoff, ms: u64, detail: str) {
+    b.after = ms + b.delay
+    b.delay = std.num.min(b.delay * 2, 8000u64)
+    b.message = detail.clone()
+}
+
+pub fn Backoff.clear(mut b: Backoff, mut notice: str) {
+    if b.message == notice { notice = "" }
+    b = Backoff {}
+}
+
+priv enum Job {
+    ReleasePixels,
+    Browse(Query, Cursor, bool),
+    Open(str),
+    Push(Vec<soret.catalog.SyncOp>),
+    Thumbs(Vec<soret.catalog.PhotoSummary>),
+    Render(soret.catalog.PhotoRecord, Mode, Viewport),
+    Export(soret.catalog.PhotoRecord),
+}
+
+priv struct Work { generation: u64, epoch: str, job: Job }
+
+priv enum Done {
+    Page(Cursor, Option<soret.catalog.Page>),
+    Record(soret.catalog.PhotoRecord),
+    Committed(str),
+    Released,
+    Tiles(Vec<(str, Option<Pixels>)>, u64, str),
+    Picture(str, Mode, Picture),
+    Saved(str),
+}
+
+priv enum Retry { None, Browse(bool), Open(str), Render(str, Mode) }
+
+priv struct Result {
+    retry: Retry = .None,
+    generation: u64,
+    value: std.Result<Done, soret.catalog.Error>,
+}
+
+priv fn export_jpeg(r: soret.catalog.PhotoRecord, epoch: str) -> str
+    needs { Catalog, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { soret.catalog.Error, Transient } {
+    let bytes = Catalog.asset(soret.catalog.summary(r), .Original, epoch)?
+    let (jpeg, _) = soret.ingest.export_full_resolution(bytes, r.state.recipe, "jpeg", 92, 0)
+        ?? fail bad("Could not develop full-resolution JPEG")
+    let short = r.meta.id.get_view(0, 12) ?? fail bad("Invalid content ID")
+    let path = "soret-$short-${std.sys.Clock.now()}.jpg"
+    std.sys.Fs.write_atomic(path, jpeg) ?? fail bad("Cannot save $path")
+    move path
+}
+
+priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applied) -> str fails { soret.catalog.Error } {
+    if reply.results.len() != ops.len() { fail bad("Incomplete operation acknowledgement") }
+    let rejected: Vec<str> = []
+    let superseded = false
+    for i in 0..ops.len() {
+        let result = reply.results[i]
+        if result.op_id != ops[i].op_id { fail bad("Operation ID mismatch") }
+        match result.status {
+            "applied" | "duplicate" => {},
+            "superseded" => superseded = true,
+            "rejected" => rejected.push(result.error.clone() ?? "Edit rejected"),
+            _ => fail bad("Unknown operation acknowledgement"),
+        }
+    }
+    if !rejected.is_empty() { return std.text.join(rejected, " · ") }
+    if superseded { "A newer edit won. Reloading the saved version." } else { "" }
+}
+
+priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
+    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
+    match work.job {
+        .ReleasePixels => {
+            slot.release_pixels()
+            .Released
+        },
+        .Browse(q, cursor, force) => {
+            let at = cursor.clone()
+            let changed = pull(mut at)?
+            if !changed && !force { return .Page(move at, .None) }
+            if at.epoch != cursor.epoch { slot = Slot {} }
+            let page = Catalog.page(q)?
+            if page.items.is_empty() { slot.select("") }
+            .Page(move at, .Some(move page))
+        },
+        .Open(id) => {
+            slot.select(id)
+            .Record(Catalog.photo(id)?)
+        },
+        .Push(ops) => .Committed(acknowledgement(ops, Catalog.push(ops)?)?),
+        .Thumbs(items) => {
+            let start = std.sys.Clock.now()
+            let tiles: Vec<(str, Option<Pixels>)> = []
+            let retry = ""
+            for item in items {
+                if stop.is_cancelled() { break }
+                try {
+                    let px = thumbnail(item, work.epoch)?
+                    tiles.push((tile_key(item), .Some(move px)))
+                } catch {
+                    Transient { detail } => retry = move detail,
+                    soret.catalog.Error.InvalidParameter { .. } | soret.catalog.Error.MissingPhoto
+                        | soret.catalog.Error.CorruptLog { .. } => tiles.push((tile_key(item), .None)),
+                }
+            }
+            .Tiles(move tiles, std.sys.Clock.now() - start, move retry)
+        },
+        .Render(r, mode, v) => {
+            slot.load(soret.catalog.summary(r), mode, work.epoch)?
+            let pic = slot.render(mode, v, r.state.recipe) ?? fail bad("Could not render ${r.meta.filename}")
+            .Picture(r.meta.id.clone(), mode, move pic)
+        },
+        .Export(r) => .Saved(export_jpeg(r, work.epoch)?),
+    }
+}
+
+priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Result
+    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let generation = work.generation
+    try {
+        Result { generation, value: .Ok(perform(mut slot, work, stop)?) }
+    } catch {
+        Transient { detail } => {
+            let retry: Retry = match work.job {
+                .Browse(_, _, reload) => Retry.Browse(reload),
+                .Open(id) => .Open(id.clone()),
+                .Render(r, mode, _) => .Render(r.meta.id.clone(), mode),
+                _ => .None,
+            }
+            Result { generation, retry: move retry, value: .Err(bad(move detail)) }
+        },
+        err => Result { generation, value: .Err(err) },
+    }
+}
+
+priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, stop: std.tasks.CancelToken)
+    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let slot = Slot {}
+    while !stop.is_cancelled() {
+        let work = jobs.recv() ?? return
+        if stop.is_cancelled() { return }
+        let _ = results.try_send(run_job(mut slot, work, stop))
+    }
+}
+
+pub fn State.tile(s: State, key: str) -> Option<u64> {
+    for i in 0..s.tiles.len() { if s.tiles[i].key == key { return .Some(i) } }
+    .None
+}
+
+pub fn State.visible(s: State, key: str) -> bool {
+    if s.mode != .Grid { return false }
+    for item in s.items { if tile_key(item) == key { return true } }
+    false
+}
+
+// Physical GPU ownership stays on the window thread. Only the rows in the
+// current window survive a page change, with no library-sized texture array.
+pub fn State.prune(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    let i = s.tiles.len()
+    while i > 0 {
+        i -= 1
+        if !s.visible(s.tiles[i].key) {
+            let old = s.tiles.swap_remove(i) ?? continue
+            win.release_image(old.texture.handle)
+        }
+    }
+    if s.mode == .Grid || s.shown != s.id() {
+        win.release_image(s.developed.handle)
+        win.release_image(s.original.handle)
+        s.developed = Texture {}
+        s.original = Texture {}
+    }
+}
+
+priv fn upload(mut win: ui.Window, mut texture: Texture, move px: Pixels) -> bool needs { ui.WindowHost } {
+    let image = win.replace_image(texture.handle, px.rgba, px.w.to_u64(), px.h.to_u64())
+    if image.is_none() { return false }
+    texture = Texture { handle: image, w: px.w, h: px.h, hist: move px.histogram }
+    true
+}
+
+pub fn State.stamp_edits(mut s: State, ms: u64) {
+    for i in 0..s.edits.len() {
+        if s.edits[i].timestamp_ms == 0 {
+            if s.edits[i].photo_id == s.record.meta.id {
+                s.stamp = std.num.max(s.stamp, s.record.state.updated_at_ms)
+            }
+            s.stamp = std.num.max(ms, s.stamp.saturating_add(1))
+            s.edits[i].timestamp_ms = s.stamp
+        }
+    }
+}
+
+priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
+    if s.release_pixels {
+        s.release_pixels = false
+        return .Some(.ReleasePixels)
+    }
+    let recipe = !s.edits.is_empty() && s.edits[s.edits.len() - 1].kind is .SetRecipe
+    if s.last_edit != s.serial {
+        s.last_edit = s.serial
+        s.save_at = if recipe { ms + 120 } else { ms }
+    }
+    let render = s.render && s.mode != .Grid && s.record.meta.id != ""
+        && !s.navigating && ms >= s.render_retry.after
+    // A stale browse must not defeat the debounce or preempt a drag frame.
+    if render && recipe && (s.dragging || ms < s.save_at) {
+        s.render = false
+        return .Some(.Render(s.record.clone(), s.mode, s.viewport))
+    }
+    if !s.edits.is_empty() && ms >= s.push_retry.after && (!recipe || !s.dragging && ms >= s.save_at) {
+        s.stamp_edits(ms)
+        s.sending = s.edits.len()
+        return .Some(.Push(s.edits.clone()))
+    }
+    if s.reload && s.edits.is_empty() && ms >= s.browse_retry.after {
+        s.reload = false
+        s.sync = false
+        let q = Query { text: s.query.clone(), sort: SORTS[s.sort].clone(), offset: s.offset, limit: s.capacity() }
+        return .Some(.Browse(move q, s.cursor.clone(), true))
+    }
+    if s.open && !s.navigating && s.id() != "" && ms >= s.open_retry.after {
+        s.open = false
+        return .Some(.Open(s.id()))
+    }
+    if render {
+        s.render = false
+        return .Some(.Render(s.record.clone(), s.mode, s.viewport))
+    }
+    if std.mem.replace(mut s.export, .None) is .Some(record) { return .Some(.Export(move record)) }
+    if s.sync && !s.reload && !s.navigating && s.edits.is_empty() && ms >= s.browse_retry.after {
+        s.sync = false
+        s.keep_id = true
+        s.target = s.selected
+        let q = Query { text: s.query.clone(), sort: SORTS[s.sort].clone(), offset: s.offset, limit: s.capacity() }
+        return .Some(.Browse(move q, s.cursor.clone(), false))
+    }
+    if s.mode == .Grid && !s.navigating && ms >= s.thumb_retry.after {
+        let missing: Vec<soret.catalog.PhotoSummary> = []
+        for item in s.items {
+            if s.tile(tile_key(item)) is .None { missing.push(item.clone()) }
+            if missing.len() == 4 { break }
+        }
+        if !missing.is_empty() { return .Some(.Thumbs(move missing)) }
+    }
+    .None
+}
+
+pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
+    if s.busy { return .None }
+    let job = next_job(mut s, ms) ?? return .None
+    s.busy = true
+    .Some(Work { job: move job, generation: s.generation, epoch: s.cursor.epoch.clone() })
+}
+
+pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
+    needs { ui.WindowHost } {
+    s.busy = false
+    let current = result.generation == s.generation
+    let value = match move result.value {
+        .Err(err) => {
+            let detail = match err {
+                .InvalidParameter { detail } => detail.clone(),
+                .MissingPhoto => "Photo not found",
+                _ => "Catalog error",
+            }
+            if s.sending > 0 {
+                s.push_retry.wait(ms, detail)
+                s.sending = 0
+            } else {
+                match result.retry {
+                    .Browse(force) => {
+                        if force { s.reload = true } else { s.sync = true }
+                        if !current { return }
+                        s.browse_retry.wait(ms, detail)
+                    },
+                    .Open(id) => {
+                        if s.id() != id { return }
+                        s.open = true
+                        s.open_retry.wait(ms, detail)
+                    },
+                    .Render(id, mode) => {
+                        if s.id() != id || mode != s.mode { return }
+                        s.render = true
+                        s.render_retry.wait(ms, detail)
+                    },
+                    .None => {},
+                }
+            }
+            s.notice = move detail
+            return
+        },
+        .Ok(done) => move done,
+    }
+    match move value {
+        .Released => {},
+        .Page(at, page) => {
+            s.browse_retry.clear(mut s.notice)
+            if !current || !s.edits.is_empty() {
+                s.reload = true
+                return
+            }
+            if at.epoch != s.cursor.epoch {
+                for t in s.tiles { win.release_image(t.texture.handle) }
+                s.tiles.clear()
+                s.shown = ""
+            }
+            s.cursor = move at
+            if page is .Some(p) { s.browse(move p) }
+        },
+        .Record(r) => {
+            if r.meta.id != s.id() || s.navigating { return }
+            s.open_retry.clear(mut s.notice)
+            if !s.edits.is_empty() && s.record.meta.id != "" { return }
+            if s.record.state.recipe != r.state.recipe || s.record.meta.smart_preview_key != r.meta.smart_preview_key || s.shown != r.meta.id {
+                s.stale()
+            }
+            s.record = move r
+        },
+        .Committed(message) => {
+            s.edits = s.edits.slice(s.sending, s.edits.len())
+            s.sending = 0
+            s.push_retry.clear(mut s.notice)
+            s.sync = true
+            if message != "" {
+                s.notice = move message
+                // Rejections don't advance the sync sequence.
+                if !s.reload && !s.navigating {
+                    s.keep_id = true
+                    s.target = s.selected
+                }
+                s.reload = true
+            }
+        },
+        .Tiles(tiles, elapsed, retry) => {
+            if s.mode == .Grid {
+                s.engine = "Grid"
+                s.elapsed = elapsed
+            }
+            for (key, px) in move tiles {
+                if !s.visible(key) || s.tile(key) is .Some { continue }
+                let texture = Texture {}
+                if px is .Some(p) && !upload(mut win, mut texture, move p) {
+                    retry = "Could not upload thumbnail"
+                    continue
+                }
+                s.tiles.push(Tile { key: move key, texture: move texture })
+            }
+            if retry == "" { s.thumb_retry.clear(mut s.notice) }
+            else if s.mode == .Grid {
+                s.thumb_retry.wait(ms, retry)
+                s.notice = move retry
+            }
+        },
+        .Picture(id, mode, pic) => {
+            // During a long drag, present completed frames for this photo while
+            // the newest sample waits. Never rewind the requested coordinates.
+            if mode != s.mode || id != s.id() { return }
+            if !upload(mut win, mut s.developed, move pic.developed) {
+                s.notice = "Could not upload photo"
+                s.render_retry.wait(ms, s.notice)
+                s.render = true
+                return
+            }
+            s.render_retry.clear(mut s.notice)
+            s.shown = move id
+            s.area = pic.area
+            if current && s.mode == .Pixels {
+                s.viewport.x = pic.area.x
+                s.viewport.y = pic.area.y
+            }
+            s.engine = move pic.engine
+            s.elapsed = pic.elapsed
+            if pic.original is .Some(p) {
+                if !upload(mut win, mut s.original, move p) {
+                    s.before = false
+                    s.notice = "Could not upload comparison"
+                    s.render_retry.wait(ms, s.notice)
+                    s.render = true
+                }
+            } else {
+                win.release_image(s.original.handle)
+                s.original = Texture {}
+            }
+        },
+        .Saved(path) => s.notice = "Saved $path",
+    }
+}

@@ -13,4 +13,6 @@ blood build soret.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o 
 
 Open [Soret](http://127.0.0.1:8090) and import a folder. See the [server guide](pkg/server/README.md) for smart previews, export and verification.
 
+The [native macOS desktop](pkg/desktop/README.md) can connect to the same catalog or open a local folder for 1:1 RAW inspection.
+
 Created in [T3 Code](https://t3.codes).

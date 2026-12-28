@@ -1,0 +1,755 @@
+namespace soret.desktop
+
+priv fn example() -> Vec<u8> fails { heme.core.HemeError } {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(80, 48)?)?
+    for i in 0..img.tile.u8_data.len() { img.tile.u8_data[i] = (i % 197).to_u8() }
+    heme.codecs.encode_jpeg(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+}
+
+test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("soret-loopback", { root =>
+            let bytes = example()?
+            let log = soret.catalog.SyncLog.open(root)?
+            provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(root.clone()), soret.catalog.Database(move log) } {
+                let report = soret.ingest.ingest_bytes(bytes, "a test.jpg")
+                assert report.added == 1
+            }
+            let port = 20000 + std.sys.Clock.now() % 30000
+            let url = "http://127.0.0.1:$port"
+            let server = "./soret-server"
+            if !std.sys.Fs.exists(server)? {
+                server = "$root/soret-server"
+                let build = std.sys.command("blood")
+                build.args = ["build", "soret.server.main", "-o", server.clone()]
+                let _ = std.sys.Process.run(build)?
+            }
+            let cmd = std.sys.command(server)
+            cmd.args = ["--data", root.clone(), "--port", "$port"]
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+            })?
+            defer child.abort()
+            let events = std.sync.Channel.new<bool>(4)
+            defer std.sync.Channel.release(move events)
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let cache = "$root/cache"
+            provide { Remote(url.clone(), cache.clone(), stop) } {
+                for _i in 0..100u64 {
+                    let health: Option<Reply> = try fetch("$url/health", stop.token())
+                    if health is .Some { break }
+                    if stop.token().wait_timeout(20000000) { break }
+                }
+                let page = Catalog.page(Query { text: "raw:false" })?
+                assert page.total == 1 && page.facets.total == 1
+                let item = page.items[0]
+                let at = Cursor {}
+                assert pull(mut at)? && at.seq == 1
+                let thumb = Catalog.asset(item, .Thumb, at.epoch)?
+                let smart = Catalog.asset(item, .Smart, at.epoch)?
+                assert !thumb.is_empty() && !smart.is_empty()
+                assert Catalog.asset(item, .Original, at.epoch)? == bytes
+                std.sys.Fs.write_atomic("$root/blocked", b"file")?
+                assert cached(url, "$root/blocked", stop.token(), item, .Original, at.epoch)? == bytes
+                let win = ui.Window.headless(.Dark)
+                let slot = Slot {}
+                let s = State { client: "invalid", record: Catalog.photo(item.id)?, items: page.items.clone(),
+                    cursor: at.clone(), reload: false, sync: false }
+                s.edit(.SetRating(9))
+                let ms = now_ms()
+                if s.take_work(ms) is .Some(work) {
+                    assert work.job is .Push
+                    s.settle(mut win, run_job(mut slot, work, stop.token()), ms)
+                }
+                assert s.notice == "rating outside [0,5]" && s.edits.is_empty() && s.reload
+                if s.take_work(ms) is .Some(work) {
+                    assert work.job is .Browse(_, _, true)
+                    s.settle(mut win, run_job(mut slot, work, stop.token()), ms)
+                }
+                assert !s.reload && s.items[0].rating == 0 && s.notice == "rating outside [0,5]"
+                if s.take_work(ms) is .Some(work) {
+                    assert work.job is .Open
+                    s.settle(mut win, run_job(mut slot, work, stop.token()), ms)
+                }
+                assert s.record.state.rating == 0
+                let path = "$cache/thumbs/${cache_key(url, item, .Thumb, at.epoch)}.soret"
+                let inode = std.sys.Fs.stat(path)?.inode
+                assert Catalog.asset(item, .Thumb, at.epoch)? == thumb && std.sys.Fs.stat(path)?.inode == inode
+                scope {
+                    let listener = fork { listen(url, stop.token(), events) }
+                    defer std.tasks.Task.join_ok(move listener)
+                    defer stop.cancel()
+                    assert events.recv_timeout(3000000000) is .Ok(true)
+                    let recipe = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 1.0 } }
+                    let kinds: Vec<soret.catalog.SyncOpKind> = [.SetRating(4), .SetFlag(.Pick), .SetRecipe(recipe.clone())]
+                    let ops: Vec<soret.catalog.SyncOp> = []
+                    for i in 0..kinds.len() {
+                        ops.push(soret.catalog.SyncOp {
+                            op_id: "loop-$i", client_id: "test", timestamp_ms: std.sys.Clock.wall().ns.to_u64() / 1000000,
+                            photo_id: item.id.clone(), kind: kinds[i].clone(),
+                        })
+                    }
+                    let applied = Catalog.push(ops)?
+                    assert applied.applied.len() == 3
+                    assert events.recv_timeout(3000000000) is .Ok(true)
+                    assert pull(mut at)? && at.seq == 4 && !pull(mut at)?
+                    let r = Catalog.photo(item.id)?
+                    assert r.state.rating == 4 && r.state.flag == .Pick && r.state.recipe == recipe
+                    assert Catalog.asset(soret.catalog.summary(r), .Thumb, at.epoch)? != thumb
+                    let extra: Vec<soret.catalog.SyncOpKind> = [.SetColorLabel(.Green), .ResetRecipe, .SetDeleted(true)]
+                    let batch: Vec<soret.catalog.SyncOp> = []
+                    for i in 0..extra.len() {
+                        batch.push(soret.catalog.SyncOp {
+                            op_id: "second-$i", client_id: "other", timestamp_ms: ops[0].timestamp_ms + 100,
+                            photo_id: item.id.clone(), kind: extra[i].clone(),
+                        })
+                    }
+                    assert Catalog.push(batch)?.applied.len() == 3
+                    assert events.recv_timeout(3000000000) is .Ok(true)
+                    assert pull(mut at)? && at.seq == 7
+                    let after = Catalog.photo(item.id)?
+                    assert after.state.recipe.is_default() && after.state.deleted && after.state.color_label == .Green
+                    assert Catalog.page(Query {})?.total == 0 && Catalog.page(Query { text: "deleted:only" })?.total == 1
+                    at.epoch = "old"
+                    assert pull(mut at)? && at.epoch != "old" && at.seq == 7
+                }
+            }
+        })?
+    }
+}
+
+priv fn synthetic_frame() -> heme.raw.Frame {
+    let probe = heme.raw.Probe {
+        width: 151, height: 111, active_rect: heme.core.TileRect.from_size(151, 111),
+        crop_rect: heme.core.TileRect { x: 3, y: 5, w: 143, h: 103 },
+        bits_per_sample: 14, pattern: .Rggb, black_level: [0.0f32; 4], white_level: [4096.0f32; 4],
+        wb_as_shot: [1.0f32; 3], xyz_to_cam_d65: [1.0f32,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0],
+        brand: .SonyArw, compression: .Uncompressed, info: heme.raw.Metadata { orientation: .Rotate270 },
+    }
+    let samples = Vec.with_capacity<u16>(151 * 111)
+    for i in 0..(151u64 * 111) { samples.push(((i * 713 + i / 7) % 4095).to_u16()) }
+    heme.raw.Frame { probe: move probe, cfa: move samples }
+}
+
+test "portrait 1:1 crop is an exact slice after EXIF, including both pan stops" {
+    provide { std.tasks.PoolTasks } {
+        let frame = synthetic_frame()
+        let full = heme.raw.render_parallel(frame, heme.raw.RenderOptions { auto_orient: true })?
+        for pos in [0i64, -1, 9999] {
+            let v = Viewport { x: pos, y: pos, w: 55, h: 87 }
+            let a = raw_region(frame.probe, soret.catalog.Crop {}, v)
+            assert a.max_x == 48 && a.max_y == 56
+            if pos > 0 { assert a.x == 48 && a.y == 56 }
+            let tile = sensor_tile(frame, a.source)?
+            assert tile == raster_tile(full, a.source)?
+            let px = develop(tile, soret.catalog.Recipe {}, 0)?
+            assert px.rgba.len() == 55 * 87 * 4
+        }
+    }
+}
+
+test "61 MP Sony sensor decode, portrait bounds and 1600 by 1000 RAW viewport timing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["DSC01459.ARW", "DSC05610.ARW"] {
+            let path = "/Users/xavier/Desktop/raws/$name"
+            if !std.sys.Fs.exists(path)? { continue }
+            let bytes = std.sys.Fs.read(path)?
+            let start = std.sys.Clock.now()
+            let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions { preserve_exif: false })?
+            let decode = std.sys.Clock.now() - start
+            if name == "DSC05610.ARW" { assert frame.probe.info.orientation == .Rotate270 }
+            let area = raw_region(frame.probe, soret.catalog.Crop {}, Viewport { x: 99999, y: 99999 })
+            assert area.source.w == 1600 && area.source.h == 1000
+            if name == "DSC05610.ARW" {
+                assert area.source.right() == frame.probe.crop_rect.h.to_i64()
+                assert area.source.bottom() == frame.probe.crop_rect.w.to_i64()
+            }
+            let times: Vec<u64> = []
+            for i in 0..5u64 {
+                let rect = heme.core.TileRect { x: area.x - i.to_i64() * 10, ..area.source }
+                let begin = std.sys.Clock.now()
+                let raw = sensor_tile(frame, rect)?
+                times.push(std.sys.Clock.now() - begin)
+                if i == 0 {
+                    let developed = develop(raw, soret.catalog.Recipe {}, 0)?
+                    assert developed.w == 1600 && developed.h == 1000
+                }
+            }
+            times.sort()
+            std.sys.Stdio.eprintln("$name ${frame.probe.info.orientation} decode ${decode.to_f64()/1e6} ms, RCD median ${times[2].to_f64()/1e6} ms (ns $times)")
+        }
+    }
+}
+
+priv fn fixture(id: str) -> soret.catalog.PhotoRecord {
+    soret.catalog.PhotoRecord { meta: soret.catalog.PhotoMeta {
+        id: id.clone(), filename: "$id.jpg", width: 640, height: 480,
+    } }
+}
+
+priv fn sample_state() -> State {
+    let s = State { client: "test", record: fixture("a"), total: 3, reload: false, sync: false }
+    for id in ["a", "b", "c"] { s.items.push(soret.catalog.summary(fixture(id))) }
+    move s
+}
+
+test "culling queues unique pinned operations and a refresh follows the selected ID" {
+    let s = sample_state()
+    for ch in [112u32,53,54] { s.key(.Char { ch }) }
+    assert s.items[0].flag == .Pick && s.items[0].rating == 5 && s.items[0].color_label == .Red
+    s.key(.Right)
+    s.key(.Char { ch: 120 })
+    s.key(.Char { ch: 117 })
+    s.key(.Char { ch: 48 })
+    assert s.edits[0].photo_id == "a" && s.edits[3].photo_id == "b" && s.edits[3].kind == .SetFlag(.Reject)
+    assert s.items[1].flag == .None && s.items[1].rating == 0
+    s.stamp_edits(200)
+    assert s.edits[0].timestamp_ms == 200 && s.edits[1].timestamp_ms == 201
+    assert s.edits[3].op_id != s.edits[4].op_id
+    s.keep_id = true
+    let items: Vec<soret.catalog.PhotoSummary> = [s.items[1].clone(), s.items[2].clone()]
+    s.browse(soret.catalog.Page { total: 2, limit: 9, items: move items, facets: soret.catalog.Facets {}, offset: 0, seq: 7 })
+    assert s.id() == "b" && s.selected == 0
+    s.key(.Enter)
+    assert s.mode == .Loupe
+    s.key(.Char { ch: 122 })
+    s.area = Region { source: heme.core.TileRect.from_size(50, 50), max_x: 50, max_y: 100 }
+    s.key(.Right)
+    assert s.mode == .Pixels && s.viewport.x == 50 && s.id() == "b"
+    s.key(.Char { ch: 92 })
+    assert s.before
+    s.key(.Escape)
+    assert s.mode == .Grid
+}
+
+test "every develop slider roundtrips and slider bursts coalesce without losing unrelated recipe fields" {
+    let s = sample_state()
+    s.record.state.recipe.color.hsl.blue.hue = 34.0
+    for p in PARAMS {
+        let hi = p.bounds().1
+        s.apply(.Set(p, 999.0))
+        assert p.value(s.record.state.recipe) == hi
+        s.record.state.recipe.validate()?
+    }
+    assert s.edits.len() == 1 && s.mode == .Loupe
+    assert s.record.state.recipe.color.hsl.blue.hue == 34.0
+    s.stamp_edits(3)
+    s.apply(.Reset)
+    assert s.record.state.recipe.is_default() && s.edits.len() == 2
+    assert s.edits[1].kind == .ResetRecipe
+}
+
+test "mirrored rotations remap asymmetric crops and all eight transforms stay in bounds" {
+    let crop = soret.catalog.Crop { left: 0.25, top: 0.25, right: 0.875, bottom: 0.625, flip_h: true }
+    let cw = transform(crop, .Cw)
+    assert cw.turns == 3 && cw.left == 0.375 && cw.top == 0.25 && cw.right == 0.75 && cw.bottom == 0.875
+    assert transform(cw, .Ccw) == crop
+    assert transform(transform(crop, .Horizontal), .Horizontal) == crop
+    assert transform(transform(crop, .Vertical), .Vertical) == crop
+    let c = crop
+    for _turn in 0..4u64 {
+        for flip in [false,true] {
+            c.flip_v = flip
+            for pos in [0i64,-1,9999] {
+                let a = viewport_region(800, 600, c, Viewport { w: 150, h: 130, x: pos, y: pos })
+                assert heme.core.TileRect.from_size(800,600).contains_rect(a.source)
+                assert a.source.area() == 150 * 130
+            }
+        }
+        c = transform(c, .Cw)
+    }
+}
+
+test "GPU eviction retains only visible IDs and current recipe revisions" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        for i in 0..80u64 {
+            s.tiles.push(Tile { key: "old-$i", texture: Texture {} })
+        }
+        for item in s.items { s.tiles.push(Tile { key: tile_key(item), texture: Texture {} }) }
+        s.items[1].recipe_rev = 2
+        s.prune(mut win)
+        assert s.tiles.len() == 2 && s.tile(tile_key(s.items[0])) is .Some
+        s.switch_mode(.Loupe)
+        s.prune(mut win)
+        assert s.tiles.is_empty()
+        let slot = ui.ExternalSlot.new(1) ?? fail bad("Expected an external slot")
+        let old = ui.ImageId.external(slot)
+        let texture = Texture { handle: old, w: 4, h: 5 }
+        let px = Pixels { w: 1, h: 1, rgba: [0u8,0,0,255], histogram: heme.develop.Histogram {} }
+        assert !upload(mut win, mut texture, move px)
+        assert texture.handle == old && texture.w == 4 && texture.h == 5
+        assert layout(8000.0, 9000.0, 2.0, true).rows == 8
+    }
+}
+
+priv fn route(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, ev: ui.Input) {
+    scene.input_with(mut s, ev, { s, mut v => draw(s, mut v) }) { mut s, move msg, move cmds =>
+        s.update(move msg, mut cmds)
+        move cmds
+    }
+    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+}
+
+test "native scene routes keys into focused search and double click opens a tile" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 112 } })
+    assert s.edits.len() == 1
+    route(mut scene, mut s, mut shell, .Down { x: 566.0, y: 26.0 })
+    route(mut scene, mut s, mut shell, .Up { x: 566.0, y: 26.0 })
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 120 } })
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 53 } })
+    assert s.query == "x5" && s.edits.len() == 1
+    route(mut scene, mut s, mut shell, .Key { key: .Enter })
+    assert scene.focused().is_none() && s.mode == .Grid
+    s.browse(sample_page(["a", "b", "c"], 3))
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 80 } })
+    assert s.query == "x5" && s.edits.len() == 2 && s.edits[1].kind == .SetFlag(.Pick)
+    for _i in 0..2u64 {
+        route(mut scene, mut s, mut shell, .Down { x: 630.0, y: 190.0 })
+        route(mut scene, mut s, mut shell, .Up { x: 630.0, y: 190.0 })
+    }
+    assert s.id() == "b" && s.mode == .Loupe
+}
+
+test "disk cache eviction respects both bounds and leaves other files alone" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("thumbs")?
+        for i in 0..8u64 {
+            std.sys.Fs.write_atomic("thumbs/${std.enc.hex_32(std.hash.blake3("$i"))}.soret", [0u8; 12])?
+        }
+        std.sys.Fs.write_atomic("thumbs/keep", [1u8; 3])?
+        trim("thumbs", 40, 5)?
+        assert std.sys.Fs.list("thumbs")?.len() == 4
+        trim("thumbs", 40, 1)?
+        assert std.sys.Fs.list("thumbs")?.len() == 2 && std.sys.Fs.exists("thumbs/keep")?
+    }
+}
+
+test "local catalog, raster zoom, export and repeat folder opening preserve edits and trash" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("photos")?
+        std.sys.Fs.write_atomic("photos/source.jpg", example()?)?
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local,
+        } {
+            assert soret.ingest.ingest_folder("photos", true).added == 1
+            let page = Catalog.page(Query {})?
+            let item = page.items[0]
+            let r = Catalog.photo(item.id)?
+            let slot = Slot {}
+            let advertised = item.clone()
+            advertised.has_smart_preview = true
+            slot.load(advertised, .Loupe, "")?
+            assert slot.render(.Loupe, Viewport {}, r.state.recipe)?.engine == "JPEG"
+            // A JPEG fallback must remain editable even if the blob disappears.
+            let jpeg = soret.catalog.BlobStore.get(r.meta.preview_key)?
+            soret.catalog.BlobStore.delete(r.meta.preview_key)?
+            slot.load(advertised, .Loupe, "")?
+            let light = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 1.0 } }
+            let comparison = slot.render(.Loupe, Viewport {}, light)?
+            assert comparison.original is .Some(before) && before.rgba != comparison.developed.rgba
+            soret.catalog.BlobStore.put(r.meta.preview_key, jpeg)?
+            slot.load(item, .Pixels, "")?
+            let viewport = Viewport { x: 999, y: 999, w: 39, h: 27 }
+            let pic = slot.render(.Pixels, viewport, r.state.recipe)?
+            assert pic.area.x == 41 && pic.area.y == 21 && pic.developed.w == 39 && pic.developed.h == 27
+            slot.select("different-photo")
+            assert slot.full is .None && slot.sensor is .None && slot.preview is .None
+            let edited = r.clone()
+            edited.state.recipe.crop.turns = 1
+            let file = export_jpeg(edited, "")?
+            let out = heme.codecs.decode_jpeg(std.sys.Fs.read(file)?, heme.codecs.DecodeOptions {})?
+            assert out.image.meta.width == 48 && out.image.meta.height == 80
+            let s = State { client: "session", items: page.items.clone(), record: r.clone(), reload: false }
+            s.edit(.SetColorLabel(.Blue))
+            s.edit(.SetDeleted(true))
+            s.stamp_edits(now_ms())
+            assert Catalog.push(s.edits)?.applied.len() == 2
+            assert soret.ingest.ingest_folder("photos", true, soret.ingest.Options { restore_deleted: false }).skipped == 1
+            assert Catalog.page(Query {})?.total == 0
+            let trash = Catalog.page(Query { text: "deleted:only" })?
+            assert trash.total == 1 && trash.items[0].color_label == .Blue
+            assert soret.ingest.ingest_folder("photos", true).added == 1
+        }
+    }
+}
+
+test "native slider pointer changes the recipe and 1:1 dragging pans in device pixels" {
+    let scene = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let s = sample_state()
+    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    let id = ui.Id.root()
+    for name in ["root","body","rack","controls","Tone","Exposure EV","control","hit"] { id = id.child(name) }
+    let rect = scene.rect_of(id) ?? ui.Rect.zero()
+    assert rect.w > 100.0
+    let x = rect.x + rect.w * 0.75
+    let y = rect.y + rect.h * 0.5
+    route(mut scene, mut s, mut shell, .Down { x, y })
+    route(mut scene, mut s, mut shell, .Up { x, y })
+    assert s.mode == .Loupe && s.record.state.recipe.tone.exposure_ev > 2.0
+    assert scene.focused().is_none() && !s.dragging
+    route(mut scene, mut s, mut shell, .Key { key: .Right })
+    assert s.id() == "b"
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 122 } })
+    assert s.mode == .Pixels
+    s.key(.Right)
+    s.apply(.Drag(true, 17.0, 25.0))
+    assert s.viewport.x == -1 && s.viewport.y == -1
+    s.area = Region { source: heme.core.TileRect.from_size(50, 50), x: 500, y: 500, max_x: 1000, max_y: 1000 }
+    s.viewport.x = 500
+    s.viewport.y = 500
+    s.apply(.Drag(false, 23.0, 14.0))
+    assert s.viewport.x == 500 && s.viewport.y == 500
+    route(mut scene, mut s, mut shell, .Down { x: 400.0, y: 300.0 })
+    route(mut scene, mut s, mut shell, .Move { x: 430.0, y: 290.0 })
+    route(mut scene, mut s, mut shell, .Up { x: 430.0, y: 290.0 })
+    assert s.viewport.x == 440 && s.viewport.y == 520
+}
+
+test "edit acknowledgements cannot drop subsequent edits or paint a stale photo" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.apply(.Rate(4))
+        assert s.take_work(500) is .Some
+        s.apply(.Move(1))
+        s.apply(.Flag(.Pick))
+        s.settle(mut win, Result { generation: 0, value: .Ok(.Committed("")) }, 510)
+        assert s.edits.len() == 1 && s.edits[0].photo_id == "b" && s.edits[0].kind == .SetFlag(.Pick)
+        s.settle(mut win, Result { generation: 0, value: .Ok(.Record(fixture("a"))) }, 511)
+        assert s.record.meta.id == "" && s.id() == "b"
+        assert s.take_work(520) is .Some
+        let attempted = s.edits[0].clone()
+        s.settle(mut win, Result { generation: 1, value: .Err(bad("Disconnected")) }, 521)
+        assert s.sending == 0 && s.push_retry.after > 521
+        assert s.take_work(3000) is .Some && s.edits[0] == attempted
+    }
+}
+
+priv fn sample_page(ids: [str], total: u64) -> soret.catalog.Page {
+    let items: Vec<soret.catalog.PhotoSummary> = []
+    for id in ids { items.push(soret.catalog.summary(fixture(id))) }
+    soret.catalog.Page { total, limit: 3, items: move items, facets: soret.catalog.Facets {}, offset: 0, seq: 1 }
+}
+
+test "stale page responses retain cross-page targets and culling waits for the new rows" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.bounds.rows = 1
+        s.bounds.cols = 3
+        s.total = 9
+        s.select(2)
+        s.navigate(1)
+        assert s.navigating && s.offset == 3 && !s.keep_id && s.target == 0
+        assert s.take_work(10) is .Some(w) && w.job is .Browse
+        let generation = s.generation
+        s.switch_mode(.Loupe)
+        for ch in [80u32,88,85,48,53,54,57] { s.key(.Char { ch }) }
+        assert s.edits.is_empty()
+        s.settle(mut win, Result { generation, value: .Ok(.Page(Cursor {}, .Some(sample_page(["d","e","f"], 9)))) }, 12)
+        assert s.reload && s.navigating && !s.keep_id && s.target == 0
+        s.navigate(1)
+        assert s.offset == 3 && s.target == 1 && !s.keep_id
+        assert s.take_work(13) is .Some(w) && w.job is .Browse(q, _, true) && q.offset == 3
+        s.key(.Char { ch: 112 })
+        assert s.edits.is_empty()
+        s.settle(mut win, Result { generation: s.generation, value: .Ok(.Page(Cursor {}, .Some(sample_page(["d","e","f"], 9)))) }, 14)
+        assert s.id() == "e" && !s.navigating
+        s.key(.Char { ch: 88 })
+        assert s.edits.len() == 1 && s.edits[0].photo_id == "e" && s.edits[0].kind == .SetFlag(.Reject)
+    }
+}
+
+test "sync keeps an off-page Loupe or RAW photo editable by ID until navigation" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        for mode in [Mode.Loupe, Mode.Pixels] {
+            let s = sample_state()
+            s.mode = mode
+            s.shown = "a"
+            s.sync = true
+            assert s.take_work(1) is .Some(w) && w.job is .Browse(_, _, false)
+            s.settle(mut win, Result { generation: s.generation, value: .Ok(.Page(Cursor {}, .Some(sample_page(["b","c","d"], 4)))) }, 2)
+            assert s.id() == "a" && s.record.meta.id == "a" && s.shown == "a"
+            assert s.take_work(3) is .Some(w) && w.job is .Open(id) && id == "a"
+            s.settle(mut win, Result { generation: s.generation, value: .Ok(.Record(fixture("a"))) }, 4)
+            s.edit(.SetRating(5))
+            assert s.edits[0].photo_id == "a" && s.record.state.rating == 5 && s.items[0].rating == 0
+            s.browse(sample_page([], 0))
+            assert s.id() == "a" && s.record.meta.id == "a"
+            s.edit(.SetFlag(.Pick))
+            assert s.edits[1].photo_id == "a"
+            s.browse(sample_page(["b","c","d"], 4))
+            s.navigate(1)
+            assert s.pinned == "" && s.id() == "c" && s.record.meta.id == ""
+        }
+    }
+}
+
+test "recipe scrubbing wins over pending reload and saves once after the final sample" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.sync = true
+        assert s.take_work(1) is .Some(w) && w.job is .Browse
+        s.apply(.Slide(.Exposure, 0.5))
+        s.settle(mut win, Result { generation: 0, value: .Ok(.Page(Cursor {}, .None)) }, 10)
+        assert s.reload
+        for i in 1..21u64 {
+            s.apply(.Slide(.Contrast, i.to_f32()))
+            assert next_job(mut s, i * 25) is .Some(.Render)
+            assert s.edits.len() == 1 && s.edits[0].timestamp_ms == 0
+            assert next_job(mut s, i * 25 + 10) is .None
+        }
+        assert next_job(mut s, 700) is .None
+        s.apply(.Slide(.Contrast, 42.0))
+        s.apply(.Blur)
+        assert next_job(mut s, 701) is .Some(.Render)
+        assert next_job(mut s, 820) is .None
+        assert next_job(mut s, 821) is .Some(.Push(ops)) && ops.len() == 1 && ops[0].kind == .SetRecipe(s.record.state.recipe.clone())
+        s.settle(mut win, Result { generation: s.generation, value: .Ok(.Committed("")) }, 830)
+        assert next_job(mut s, 831) is .Some(.Browse(_, _, true))
+    }
+}
+
+test "operation acknowledgement distinguishes conflicts, rejections and malformed responses" {
+    let s = sample_state()
+    s.record.state.updated_at_ms = 5000
+    s.edit(.SetRating(4))
+    s.navigate(1)
+    s.stamp_edits(3000)
+    assert s.edits[0].timestamp_ms == 5001
+    let result = soret.catalog.OpResult { op_id: s.edits[0].op_id.clone(), status: "superseded" }
+    let reply = soret.catalog.Applied { applied: [], results: [move result], seq: 2 }
+    assert acknowledgement(s.edits, reply)?.contains("newer edit")
+    reply.results[0].status = "rejected"
+    reply.results[0].error = .Some("invalid rating")
+    assert acknowledgement(s.edits, reply)? == "invalid rating"
+    reply.results[0].status = "unknown"
+    assert (try acknowledgement(s.edits, reply)) is .Err
+    assert http_detail(400, b"{\"detail\":\"bad value\"}") == "bad value"
+    assert http_detail(422, b"{\"message\":\"render failed\"}") == "render failed"
+    assert http_detail(503, b"") == "HTTP 503"
+}
+
+test "512 exact RAW slices across all EXIF orientations, quarter turns, flips, crops and pans" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cases = 0u64
+        for tag in 1..9u16 {
+            let frame = synthetic_frame()
+            frame.probe.info.orientation = heme.core.ExifOrientation.from_tag(tag)
+            let full = heme.raw.render_parallel(frame, heme.raw.RenderOptions { auto_orient: true })?
+            let slot = Slot { id: "sensor", sensor: .Some(move frame) }
+            for transform in 0..16u8 {
+                let crop = soret.catalog.Crop {
+                    left: 0.125, right: 0.862, top: 0.21, bottom: 0.94,
+                    turns: transform % 4, flip_h: transform & 4 != 0, flip_v: transform & 8 != 0,
+                }
+                let recipe = soret.catalog.Recipe { crop }
+                // The reference develops the entire oriented frame before slicing.
+                let reference = develop(full, recipe, 0)?
+                for (x, y) in [(0i64,0i64),(-1,-1),(13,7),(999,999)] {
+                    let viewport = Viewport { w: 43, h: 37, x, y }
+                    let got = slot.render(.Pixels, viewport, recipe)?
+                    let max_x = reference.w.to_i64() - 43
+                    let max_y = reference.h.to_i64() - 37
+                    let left = if x == -1 { max_x / 2 } else { std.num.min(x, max_x) }
+                    let top = if y == -1 { max_y / 2 } else { std.num.min(y, max_y) }
+                    assert got.area.x == left && got.area.y == top && got.area.max_x == max_x && got.area.max_y == max_y
+                    assert got.developed.w == 43 && got.developed.h == 37
+                    for row in 0..37u64 {
+                        let start = 4 * ((top.to_u64() + row) * reference.w.to_u64() + left.to_u64())
+                        let offset = 4 * row * 43
+                        assert got.developed.rgba.view_of()[offset..offset+172] == reference.rgba.view_of()[start..start+172]
+                    }
+                    cases += 1
+                }
+            }
+        }
+        assert cases == 512
+    }
+}
+
+test "1:1 reuses the linear tile and neutral comparison, omits dehaze and frees the sensor on exit" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let slot = Slot { id: "a", sensor: .Some(synthetic_frame()) }
+        let v = Viewport { w: 51, h: 47 }
+        let r = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.5 } }
+        let first = slot.render(.Pixels, v, r)?
+        assert first.engine == "1:1 RAW" && first.original is .Some
+        assert slot.tile is .Some(tile) && tile.image.meta.format == .F32 && tile.rect == first.area.source
+        r.detail.dehaze = 50.0
+        let explicit = Viewport { x: first.area.x, y: first.area.y, ..v }
+        let dehaze = slot.render(.Pixels, explicit, r)?
+        assert dehaze.engine == "1:1 RAW cached" && dehaze.developed.rgba == first.developed.rgba
+        assert r.detail.dehaze == 50.0
+        // Mark the cached comparison so a fresh neutral render cannot pass.
+        let cached = std.mem.replace(mut slot.before, .None) ?? fail bad("Expected cached comparison")
+        cached.pixels.rgba[3] = 0
+        slot.before = .Some(move cached)
+        r.wb.temp = 21.0
+        r.color.vibrance = 32.0
+        let changed = slot.render(.Pixels, explicit, r)?
+        assert changed.engine == "1:1 RAW cached" && changed.developed.rgba != first.developed.rgba
+        assert changed.original is .Some(px) && px.rgba[3] == 0
+        r.crop.flip_h = true
+        let reflected = slot.render(.Pixels, explicit, r)?
+        assert reflected.original is .Some(px) && px.rgba[3] == 255
+        let pan = slot.render(.Pixels, Viewport { x: 0, y: 1, ..v }, r)?
+        assert pan.area.source != first.area.source && pan.engine == "1:1 RAW"
+        let s = sample_state()
+        s.mode = .Pixels
+        s.switch_mode(.Grid)
+        assert next_job(mut s, 1) is .Some(.ReleasePixels)
+        slot.release_pixels()
+        assert slot.sensor is .None && slot.tile is .None && slot.before is .None
+        slot.sensor = .Some(synthetic_frame())
+        let _ = slot.render(.Pixels, explicit, r)?
+        slot.select("different")
+        assert slot.sensor is .None && slot.tile is .None && slot.before is .None
+    }
+}
+
+// One real HTTP failure per job. This also exercises transport classification
+// and JSON notices without relying on external servers or wall-clock sleeps.
+priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work) -> Result
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Catalog } fails { std.sys.IoError } {
+    scope {
+        let task = fork {
+            let slot = Slot {}
+            run_job(mut slot, work, stop)
+        }
+        errdefer std.tasks.Task.cancel(move task)
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let request_bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(conn, mut request_bytes)?
+        std.sys.Net.send(conn, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"detail\":\"busy\"}")?
+        return std.tasks.Task.join_ok(move task)
+    }
+}
+
+test "HTTP 503 re-arms browse, sync, open and render and never poisons a thumbnail" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        std.test.with_temp_dir("soret-transient", { root =>
+            provide { Remote(url.clone(), root.clone(), stop) } {
+                let win = ui.Window.headless(.Dark)
+                let r = fixture(std.enc.hex_32(std.hash.blake3("image")))
+                for i in 0..5u64 {
+                    let s = State { items: [soret.catalog.summary(r)], record: r.clone(), total: 1,
+                        reload: i == 0, sync: i == 1, open: i == 2, render: i == 3,
+                        mode: if i == 4 { .Grid } else { .Loupe } }
+                    let work = s.take_work(100) ?? fail bad("No initial job")
+                    let result = unavailable(listener, stop.token(), work)?
+                    s.settle(mut win, move result, 100)
+                    assert !s.busy && s.notice == "busy" && s.take_work(349) is .None
+                    assert s.tiles.is_empty()
+                    let retry = s.take_work(350) ?? fail bad("No retry")
+                    match i {
+                        0 => assert retry.job is .Browse(_, _, true),
+                        1 => assert retry.job is .Browse(_, _, false),
+                        2 => assert retry.job is .Open,
+                        3 => assert retry.job is .Render,
+                        _ => assert retry.job is .Thumbs,
+                    }
+                    s.settle(mut win, unavailable(listener, stop.token(), retry)?, 350)
+                    assert s.take_work(849) is .None && s.take_work(850) is .Some
+                }
+            }
+        })?
+        let timer = Backoff {}
+        for i in 0..30u64 { timer.wait(i, "busy") }
+        assert timer.delay == 8000 && timer.after == 8029
+    }
+}
+
+test "quit cancels stalled HTTP headers and original body reads and bounds the final flush" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let timeout = timeout_for(.Original)
+        assert timeout.total_ms == 0 && timeout.idle_ms == 60000
+        for body in [false, true] {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            scope {
+                let task = fork {
+                    let response: Option<Reply> = try fetch(url, stop.token(), .Original)
+                    response is .None
+                }
+                errdefer std.tasks.Task.cancel(move task)
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let request_bytes = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv(conn, mut request_bytes)?
+                if body {
+                    std.sys.Net.send(conn, b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\npartial")?
+                }
+                let _ = stop.token().wait_timeout(50000000)
+                let start = std.sys.Clock.now()
+                stop.cancel()
+                assert std.tasks.Task.join_ok(move task)
+                assert std.sys.Clock.now() - start < 1500000000
+            }
+        }
+        // Leave the socket listening without responding to the POST.
+        let flush = std.tasks.CancelSource.new()
+        defer flush.close()
+        let start = std.sys.Clock.now()
+        let response: Option<soret.catalog.Applied> = try post_ops(url, [], flush.token(), .Flush)
+        let elapsed = std.sys.Clock.now() - start
+        assert response is .None && elapsed >= 1500000000 && elapsed < 4000000000
+    }
+}
+
+test "closing the worker interrupts the active thumbnail and skips remaining items" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let jobs = std.sync.Channel.new<Work>(1)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<Result>(1)
+        defer std.sync.Channel.release(move results)
+        let first = soret.catalog.summary(fixture(std.enc.hex_32(std.hash.blake3("first"))))
+        // An invalid second ID would immediately produce a failed tile if visited.
+        let items: Vec<soret.catalog.PhotoSummary> = [move first, soret.catalog.summary(fixture("invalid"))]
+        assert jobs.try_send(Work { generation: 1, epoch: "test", job: .Thumbs(move items) }) is .Ok
+        std.test.with_temp_dir("soret-stop", { root =>
+            provide { Remote(url.clone(), root.clone(), stop) } {
+                scope {
+                    let task = fork { worker(jobs, results, stop.token()) }
+                    defer std.tasks.Task.join_ok(move task)
+                    errdefer std.sync.Channel.close(jobs)
+                    errdefer stop.cancel()
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let request_bytes = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv(conn, mut request_bytes)?
+                    stop.cancel()
+                    std.sync.Channel.close(jobs)
+                    assert results.recv_timeout(1500000000) is .Ok(result) && result.value is .Ok(.Tiles(tiles, _, _)) && tiles.is_empty()
+                }
+            }
+        })?
+    }
+}

@@ -1,0 +1,253 @@
+namespace soret.desktop
+
+@derive(Copy, Eq)
+priv enum Mode { Grid, Loupe, Pixels }
+
+@derive(Copy, Eq)
+priv struct Viewport {
+    w: u32 = 1600,
+    h: u32 = 1000,
+    // Negative positions request centering on a newly opened photo.
+    x: i64 = -1,
+    y: i64 = -1,
+}
+
+@derive(Copy, Eq)
+priv struct Region {
+    source: heme.core.TileRect = heme.core.TileRect.empty(),
+    x: i64 = 0,
+    y: i64 = 0,
+    max_x: i64 = 0,
+    max_y: i64 = 0,
+}
+
+priv fn extent(n: u32, lo: f32, hi: f32) -> (i64, i64) {
+    let first = std.num.min(n - 1, (lo * n.to_f32() + 0.5f32).to_u32())
+    let end = std.num.clamp((hi * n.to_f32() + 0.5f32).to_u32(), first + 1, n)
+    (first.to_i64(), (end - first).to_i64())
+}
+
+priv fn position(value: i64, limit: i64) -> i64 {
+    if value < 0 { limit / 2 } else { std.num.min(value, limit) }
+}
+
+// Heme expects coordinates relative to the already cropped, EXIF-oriented
+// sensor. Undo the recipe's mirrors and quarter turns, in reverse order, so
+// the pointer and arrow keys always pan in displayed pixel coordinates.
+priv fn viewport_region(width: u32, height: u32, c: soret.catalog.Crop, v: Viewport) -> Region {
+    let odd = c.turns % 2 == 1
+    let tw = if odd { height } else { width }
+    let th = if odd { width } else { height }
+    let (left, cw) = extent(tw, c.left, c.right)
+    let (top, ch) = extent(th, c.top, c.bottom)
+    let w = std.num.min(cw, v.w.to_i64())
+    let h = std.num.min(ch, v.h.to_i64())
+    let x = position(v.x, cw - w)
+    let y = position(v.y, ch - h)
+    let u = if c.flip_h { tw.to_i64() - left - x - w } else { left + x }
+    let t = if c.flip_v { th.to_i64() - top - y - h } else { top + y }
+    let (sx, sy) = match c.turns {
+        1 => (t, height.to_i64() - u - w),
+        2 => (width.to_i64() - u - w, height.to_i64() - t - h),
+        3 => (width.to_i64() - t - h, u),
+        _ => (u, t),
+    }
+    let source = heme.core.TileRect {
+        x: sx, y: sy, w: (if odd { h } else { w }).to_u32(), h: (if odd { w } else { h }).to_u32(),
+    }
+    Region { source, x, y, max_x: cw - w, max_y: ch - h }
+}
+
+priv fn raw_region(probe: heme.raw.Probe, c: soret.catalog.Crop, v: Viewport) -> Region {
+    let crop = probe.crop_rect
+    if probe.info.orientation.swaps_axes() { viewport_region(crop.h, crop.w, c, v) }
+    else { viewport_region(crop.w, crop.h, c, v) }
+}
+
+priv fn sensor_tile(frame: heme.raw.Frame, rect: heme.core.TileRect) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    heme.raw.render_rect_parallel(frame, rect, heme.raw.RenderOptions {
+        demosaic: .Rcd, wb: .AsShot, highlights: .Blend, output_space: .LinearDisplayP3,
+        output_format: .F32, apply_crop: true, auto_orient: true,
+    })?
+}
+
+priv fn raster_tile(img: heme.core.RasterImage, rect: heme.core.TileRect) -> heme.core.RasterImage
+    fails { heme.core.HemeError } {
+    let meta = img.meta.with_size(rect.w, rect.h)?
+    let tile = heme.core.TileBuffer.zeros(rect, meta.format, meta.channels())?
+    tile.blit_from(img.tile, rect)?
+    tile.rect = meta.bounds()
+    heme.core.RasterImage { meta, tile: move tile }
+}
+
+priv struct Pixels {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    histogram: heme.develop.Histogram,
+}
+
+priv fn pixels(img: heme.core.RasterImage, move histogram: heme.develop.Histogram) -> Pixels
+    needs { std.tasks.Tasks } {
+    let w = img.meta.width
+    let h = img.meta.height
+    let rgba = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255)
+    let src = img.tile.u8_data.view_of()
+    std.tasks.par_for_chunks_mut(mut rgba.view_of_mut(), w.to_u64() * 4) { y, mut row =>
+        for i in 0..w.to_u64() {
+            let j = y * img.tile.stride_elems + 3 * i
+            row[4*i] = src[j]
+            row[4*i+1] = src[j+1]
+            row[4*i+2] = src[j+2]
+        }
+    }
+    Pixels { w, h, rgba: move rgba, histogram: move histogram }
+}
+
+priv fn develop(img: heme.core.RasterImage, r: soret.catalog.Recipe, edge: u32) -> Pixels
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let output = heme.develop.process_parallel(img, soret.ingest.edits(r), heme.develop.RenderOptions {
+        max_edge: edge, output_space: .Srgb, output_format: .U8, compute_histogram: true,
+    })?
+    let hist = output.histogram ?? fail .InvalidParameter { detail: "Missing histogram" }
+    pixels(output.image, move hist)
+}
+
+priv fn thumbnail(item: soret.catalog.PhotoSummary, epoch: str) -> Pixels
+    needs { std.tasks.Tasks, Catalog } fails { soret.catalog.Error, Transient } {
+    let bytes = Catalog.asset(item, .Thumb, epoch)?
+    let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions { max_pixels: 1048576 })
+        ?? fail bad("Invalid thumbnail for ${item.filename}")
+    let img = decoded.image
+    if img.meta.format != .U8 || img.meta.layout != .Rgb { fail bad("Expected RGB thumbnail") }
+    let h = heme.develop.compute_histogram(img) ?? fail bad("Could not measure thumbnail")
+    pixels(img, move h)
+}
+
+priv struct SourceTile { rect: heme.core.TileRect, image: heme.core.RasterImage }
+priv struct Before { viewport: Viewport, crop: soret.catalog.Crop, pixels: Pixels }
+
+// This object never leaves the worker. Discard all large allocations as soon
+// as the active content ID changes. Returning from 1:1 to fit can reuse HSP1.
+pub struct Slot {
+    id: str = "",
+    preview: Option<heme.core.RasterImage> = .None,
+    // The catalog may advertise HSP1 while the server supplies a fallback
+    // JPEG. Remember both facts to avoid refetching it on every slider change.
+    advertised_hdr: bool = false,
+    hdr: bool = false,
+    sensor: Option<heme.raw.Frame> = .None,
+    full: Option<heme.core.RasterImage> = .None,
+    // Slot.select owns the photo ID part of both single-entry cache keys.
+    tile: Option<SourceTile> = .None,
+    before: Option<Before> = .None,
+}
+
+pub fn Slot.select(mut s: Slot, id: str) {
+    if s.id != id { s = Slot { id: id.clone() } }
+}
+
+pub fn Slot.release_pixels(mut s: Slot) {
+    s.sensor = .None
+    s.full = .None
+    s.tile = .None
+    s.before = .None
+}
+
+pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoch: str)
+    needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    s.select(item.id)
+    if mode == .Loupe {
+        s.release_pixels()
+        if s.preview is .Some && s.advertised_hdr == item.has_smart_preview { return }
+        let bytes = Catalog.asset(item, .Smart, epoch)?
+        let hdr = bytes.view_of().starts_with(b"HSP1")
+        let image = if hdr {
+            heme.develop.decode_smart_preview_with_limit(bytes, soret.ingest.MAX_PREVIEW_PIXELS)
+                ?? fail bad("Invalid HDR preview")
+        } else {
+            let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {
+                max_pixels: soret.ingest.MAX_PREVIEW_PIXELS,
+            }) ?? fail bad("Cannot decode JPEG preview")
+            move decoded.image
+        }
+        s.advertised_hdr = item.has_smart_preview
+        s.hdr = hdr
+        s.preview = .Some(move image)
+        return
+    }
+    if s.sensor is .Some || s.full is .Some { return }
+    let bytes = Catalog.asset(item, .Original, epoch)?
+    if heme.raw.sniff_brand(bytes) == .Some(.SonyArw) {
+        let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {
+            max_pixels: soret.ingest.MAX_EXPORT_PIXELS, preserve_exif: false,
+        }) ?? fail bad("Cannot decode Sony sensor. Use the fit preview.")
+        s.sensor = .Some(move frame)
+    } else {
+        let full = soret.ingest.decode_original_raster(bytes) ?? fail bad("Cannot decode original")
+        s.full = .Some(move full)
+    }
+}
+
+priv struct Picture {
+    developed: Pixels,
+    original: Option<Pixels>,
+    area: Region,
+    engine: str,
+    elapsed: u64,
+}
+
+pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.Recipe) -> Picture
+    needs { std.tasks.Tasks, std.sys.Clock } fails { heme.core.HemeError } {
+    let start = std.sys.Clock.now()
+    if mode == .Loupe && s.preview is .Some(img) {
+        let edge = std.num.max(v.w, v.h)
+        let developed = develop(img, recipe, edge)?
+        let elapsed = std.sys.Clock.now() - start
+        let original: Option<Pixels> = if recipe.is_default() { .None } else { .Some(develop(img, soret.catalog.Recipe {}, edge)?) }
+        return Picture { developed: move developed, original: move original, area: Region {},
+            engine: if s.hdr { "HSP1" } else { "JPEG" }, elapsed }
+    }
+
+    let c = recipe.crop
+    let area = if s.sensor is .Some(frame) { raw_region(frame.probe, c, v) }
+        else if s.full is .Some(full) { viewport_region(full.meta.width, full.meta.height, c, v) }
+        else { fail .InvalidParameter { detail: "No source" } }
+    let hit = s.tile is .Some(tile) && tile.rect == area.source
+    let rect_ns = 0u64
+    if !hit {
+        let image = if s.sensor is .Some(frame) {
+            let begin = std.sys.Clock.now()
+            let raw = sensor_tile(frame, area.source)?
+            rect_ns = std.sys.Clock.now() - begin
+            move raw
+        } else if s.full is .Some(full) { raster_tile(full, area.source)? }
+        else { fail .InvalidParameter { detail: "No source" } }
+        s.tile = .Some(SourceTile { rect: area.source, image: move image })
+        s.before = .None
+    }
+    let .Some(tile) = s.tile else { fail .InvalidParameter { detail: "No viewport tile" } }
+    // The crop has already been taken in source coordinates. Dehaze needs
+    // full-frame airlight and would otherwise change as the viewport pans.
+    let r = recipe.clone()
+    r.crop = soret.catalog.Crop { turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v, angle_deg: c.angle_deg }
+    r.detail.dehaze = 0.0f32
+    let developed = develop(tile.image, r, 0)?
+    let elapsed = if rect_ns > 0 { rect_ns } else { std.sys.Clock.now() - start }
+    let neutral = soret.catalog.Recipe { crop: r.crop }
+    let original: Option<Pixels> = .None
+    if r != neutral {
+        // Centering becomes an explicit position after the first completed frame.
+        let viewport = Viewport { x: area.x, y: area.y, ..v }
+        if s.before is .Some(before) && before.viewport == viewport && before.crop == c {
+            original = .Some(before.pixels.clone())
+        } else {
+            let px = develop(tile.image, neutral, 0)?
+            s.before = .Some(Before { viewport, crop: c, pixels: px.clone() })
+            original = .Some(move px)
+        }
+    }
+    let engine = if s.sensor is .None { "1:1 RGB" } else if hit { "1:1 RAW cached" } else { "1:1 RAW" }
+    Picture { developed: move developed, original: move original, area, engine: move engine, elapsed }
+}

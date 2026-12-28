@@ -1,5 +1,6 @@
 .blood/
 soret-server
+soret-desktop
 *.db
 .DS_Store
 /soret-data/

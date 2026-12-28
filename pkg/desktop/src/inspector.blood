@@ -1,0 +1,165 @@
+namespace soret.desktop
+
+priv fn histogram_channel(mut v: ui.View<Msg>, key: str, bins: [u64; 256], peak: f32, rgb: u32, luma: bool) {
+    let w = 284.0f32
+    // One canvas per channel keeps each inside the 256-stroke drawing limit.
+    v.canvas(key, ui.Size { w, h: 86.0 }) { mut c, _time =>
+        let style = ui.canvas.StrokeStyle { width: if luma { 1.2 } else { 1.45 }, ink: hex(rgb, if luma { 0.86 } else { 0.5 }) }
+        let prev = ui.canvas.Pt.new(0.0, 85.0)
+        for i in 0..256u64 {
+            let x = (i.to_f32() + 0.5) * w / 256.0
+            let y = 85.0 - 82.0 * std.f32.sqrt(bins[i].to_f32() / peak)
+            let point = ui.canvas.Pt.new(x, y)
+            if luma { c.line(prev, point, style) }
+            else if bins[i] > 0 { c.line(ui.canvas.Pt.new(x, 85.0), point, style) }
+            prev = point
+        }
+    }
+}
+
+priv fn histogram(mut v: ui.View<Msg>, hist: heme.develop.Histogram, t: Theme) {
+    let peak = 1u64
+    for i in 0..256u64 {
+        peak = std.num.max(peak, std.num.max(hist.r[i], hist.g[i]))
+        peak = std.num.max(peak, std.num.max(hist.b[i], hist.luma[i]))
+    }
+    v.row("title", ui.Box { h: fixed(24.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.text("label", "Histogram", t.title)
+        v.space()
+        dot(mut v, "black", if hist.clipped_shadows > 0 { 0x72a9ff } else { LINE }, 6.0)
+        v.text("shadows", "Shadows", t.note)
+        dot(mut v, "white", if hist.clipped_highlights > 0 { CORAL } else { LINE }, 6.0)
+        v.text("highlights", "Highlights", t.note)
+    }
+    v.stack("plot", ui.Box.fixed(284.0, 86.0).with_style(fill(mut v, CANVAS, 4.0))) { mut v =>
+        v.canvas_static("guides", ui.Size { w: 284.0, h: 86.0 }) { mut c =>
+            let stroke = ui.canvas.StrokeStyle { width: 0.75, ink: hex(LINE) }
+            for i in 1..4u64 {
+                let x = i.to_f32() * 71.0
+                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 86.0), stroke)
+            }
+        }
+        histogram_channel(mut v, "red", hist.r, peak.to_f32(), 0xff535b, false)
+        histogram_channel(mut v, "green", hist.g, peak.to_f32(), 0x43cf84, false)
+        histogram_channel(mut v, "blue", hist.b, peak.to_f32(), 0x5f92ff, false)
+        histogram_channel(mut v, "luminance", hist.luma, peak.to_f32(), TEXT, true)
+    }
+}
+
+priv fn culling(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let state = s.record.state
+    let n = s.selected
+    let rating = if s.pinned != "" { state.rating } else if n < s.items.len() { s.items[n].rating } else { 0u8 }
+    let flag = if s.pinned != "" { state.flag } else if n < s.items.len() { s.items[n].flag } else { soret.catalog.Flag.None }
+    let color = if s.pinned != "" { state.color_label } else if n < s.items.len() { s.items[n].color_label } else { soret.catalog.ColorLabel.None }
+    v.col("culling", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("rating", ui.Box { h: fixed(26.0), align: .Center, gap: 2.0 }) { mut v =>
+            for i in 0..6u64 {
+                let style = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(hex(CONTROL)), radius: 4.0,
+                    color: .Some(hex(if i == 0 { MUTED } else if i <= rating.to_u64() { GOLD } else { 0x656c79 })),
+                    font: ui.Font.aligned(if i == 0 { 13.0 } else { 17.0 }, ui.FACE_REGULAR, .Center), pad: ui.Insets.zero(),
+                })
+                v.button_box("star$i", if i == 0 { "0" } else { "★" }, fixed(21.0), fixed(25.0), style, .Rate(i.to_u8()))
+            }
+            v.space()
+            for i in 0..COLORS.len() {
+                let c = COLORS[i]
+                let style = v.style(ui.Style { corners: .Circle, border_w: if color == c { 1.2 } else { 0.0 },
+                    border: .Some(hex(TEXT)), hover_bg: .Some(hex(LINE)) })
+                v.row_at("color", i, ui.Box.fixed(18.0, 18.0).with_align(.Center).with_justify(.Center).with_style(style)) { mut v =>
+                    if i == 0 { v.text("clear", "×", t.note) } else { dot(mut v, "dot", label_color(c), 11.0) }
+                }
+                v.on_click(.Color(c))
+                v.describe(0, "$c")
+            }
+        }
+        v.row("flags", ui.Box { gap: 4.0 }) { mut v =>
+            let labels = ["Pick", "Unflag", "Reject"]
+            let flags = [soret.catalog.Flag.Pick, .None, .Reject]
+            for i in 0..3u64 {
+                v.button_box(labels[i], labels[i], .Fill, fixed(25.0), if flag == flags[i] { t.on } else { t.button }, .Flag(flags[i]))
+            }
+            v.button_box("trash", if state.deleted { "Restore" } else { "Trash" }, .Fill, fixed(25.0), t.button, .Delete)
+        }
+    }
+}
+
+priv fn slider(mut v: ui.View<Msg>, p: Param, label: str, recipe: soret.catalog.Recipe, t: Theme) {
+    let (lo, hi) = p.bounds()
+    let value = p.value(recipe)
+    let x = std.f32.round(144.0 * (value - lo) / (hi - lo))
+    let zero = std.f32.round(-144.0 * lo / (hi - lo))
+    let step = if p == .Exposure { 0.05f32 } else { 1.0f32 }
+    v.row(label, ui.Box { h: fixed(23.0), align: .Center }) { mut v =>
+        v.text_box("label", label, fixed(83.0), .Hug, t.body)
+        v.stack("control", ui.Box.fixed(154.0, 23.0)) { mut v =>
+            let id = v.scope_id().child("hit")
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0) })
+            v.button_box("hit", label, .Fill, .Fill, clear, .Set(p, value + step))
+            v.on_drag { ev =>
+                if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
+                let ratio = std.f32.clamp((ev.x - ev.rect.x - 5.0) / 144.0, 0.0, 1.0)
+                .Some(Msg.Slide(p, lo + (hi - lo) * ratio))
+            }
+            v.on_key(.Left, ui.Mods {}, .Set(p, value - step))
+            v.on_key(.Right, ui.Mods {}, .Set(p, value + step))
+            v.on_key(.Backspace, ui.Mods {}, .Set(p, 0.0))
+            v.stack("track", ui.Box.fill()) { mut v =>
+                v.decorative()
+                let track = fill(mut v, 0x414652, 1.0)
+                let live = fill(mut v, ACCENT, 1.0)
+                let knob = v.style(ui.Style { bg: .Some(hex(if value == 0.0 { 0xbec5ce } else { TEXT })),
+                    corners: .Circle, focus_for: id })
+                v.col("base", at(5.0, 10.5)) { mut v => v.rect("line", ui.Box.fixed(144.0, 2.0).with_style(track)) }
+                if x != zero {
+                    v.col("amount", at(5.0 + std.f32.min(x, zero), 10.5)) { mut v =>
+                        v.rect("line", ui.Box.fixed(std.f32.abs(x - zero), 2.0).with_style(live))
+                    }
+                }
+                v.col("handle", at(x, 6.5)) { mut v => v.rect("thumb", ui.Box.fixed(10.0, 10.0).with_style(knob)) }
+            }
+        }
+        let text = std.text.fmt_f64_fixed(value.to_f64(), if p == .Exposure { 2 } else { 0 })
+        v.text_box("readout", text, .Fill, .Hug, t.value)
+        v.on_click(.Set(p, 0.0))
+    }
+}
+
+priv fn module(mut v: ui.View<Msg>, title: str, start: u64, end: u64, s: State, t: Theme) {
+    v.col(title, ui.Box { gap: 0.0 }) { mut v =>
+        rule(mut v, "line", t)
+        v.row("head", ui.Box { h: fixed(26.0), align: .Center }) { mut v => v.text("title", title, t.title) }
+        for i in start..end { slider(mut v, PARAMS[i], LABELS[i], s.record.state.recipe, t) }
+    }
+}
+
+priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.col("rack", ui.Box { w: fixed(RACK_W), h: .Fill, style: t.panel }) { mut v =>
+        v.scroll("controls", ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+            if s.mode == .Grid && s.selected < s.items.len() && s.tile(tile_key(s.items[s.selected])) is .Some(i) {
+                histogram(mut v, s.tiles[i].texture.hist, t)
+            } else if s.before && !s.original.handle.is_none() { histogram(mut v, s.original.hist, t) }
+            else { histogram(mut v, s.developed.hist, t) }
+            culling(mut v, s, t)
+            module(mut v, "White Balance", 0, 2, s, t)
+            module(mut v, "Tone", 2, 8, s, t)
+            module(mut v, "Color", 8, 10, s, t)
+            module(mut v, "Detail & Denoise", 10, 16, s, t)
+            rule(mut v, "geometry-line", t)
+            v.text("geometry", "Geometry", t.title)
+            v.row("tools", ui.Box { gap: 4.0 }) { mut v =>
+                let c = s.record.state.recipe.crop
+                v.button_box("ccw", "↶ 90°", .Fill, fixed(26.0), t.button, .Geometry(.Ccw))
+                v.button_box("cw", "↷ 90°", .Fill, fixed(26.0), t.button, .Geometry(.Cw))
+                v.button_box("flip-h", "Flip H", .Fill, fixed(26.0), if c.flip_h { t.on } else { t.button }, .Geometry(.Horizontal))
+                v.button_box("flip-v", "Flip V", .Fill, fixed(26.0), if c.flip_v { t.on } else { t.button }, .Geometry(.Vertical))
+            }
+        }
+        rule(mut v, "actions-line", t)
+        v.row("actions", ui.Box { gap: 8.0, pad: ui.Insets.xy(18.0, 13.0) }) { mut v =>
+            v.button_box("reset", "Reset Recipe", fixed(111.0), fixed(32.0), t.button, .Reset)
+            v.button_box("export", "Export JPEG", .Fill, fixed(32.0), t.primary, .Export)
+        }
+    }
+}

@@ -1,0 +1,389 @@
+namespace soret.desktop
+
+priv const WINDOW_W: f32 = 1440.0
+priv const WINDOW_H: f32 = 920.0
+priv const HEADER_H: f32 = 52.0
+priv const STRIP_H: f32 = 64.0
+priv const RAIL_W: f32 = 220.0
+priv const RACK_W: f32 = 320.0
+
+@derive(Copy, Eq)
+priv struct Layout {
+    w: f32, h: f32, scale: f32, cols: u64, rows: u64,
+}
+
+priv fn layout(w: f32, h: f32, scale: f32, rail: bool) -> Layout {
+    let width = std.f32.max(320.0, w - RACK_W - (if rail { RAIL_W } else { 0.0 }))
+    let height = std.f32.max(240.0, h - HEADER_H - STRIP_H)
+    Layout {
+        w: width, h: height, scale,
+        cols: std.num.clamp((width / 250.0).to_u64(), 1u64, 10u64),
+        rows: std.num.clamp((height / 226.0).to_u64(), 1u64, 8u64),
+    }
+}
+
+priv struct Texture {
+    handle: ui.ImageId = ui.ImageId.none(),
+    w: u32 = 0,
+    h: u32 = 0,
+    hist: heme.develop.Histogram = heme.develop.Histogram {},
+}
+
+priv struct Tile {
+    key: str,
+    texture: Texture,
+}
+
+priv fn tile_key(p: soret.catalog.PhotoSummary) -> str { "${p.id}/${p.recipe_rev}/${p.has_smart_preview}" }
+
+priv fn pin(items: [soret.catalog.PhotoSummary], id: str, fallback: u64) -> u64 {
+    for i in 0..items.len() { if items[i].id == id { return i } }
+    if items.is_empty() { 0 } else { std.num.min(fallback, items.len() - 1) }
+}
+
+priv fn blank() -> soret.catalog.PhotoRecord {
+    soret.catalog.PhotoRecord { meta: soret.catalog.PhotoMeta { id: "", filename: "", width: 0, height: 0 } }
+}
+
+pub struct State {
+    server: str = "",
+    live: bool = false,
+    client: str = "",
+    cursor: Cursor = Cursor {},
+    serial: u64 = 0,
+    stamp: u64 = 0,
+    mode: Mode = .Grid,
+    rail: bool = true,
+    before: bool = false,
+    numerals: u8 = ui.FACE_SEMIBOLD,
+    bounds: Layout = layout(WINDOW_W, WINDOW_H, 2.0, true),
+    viewport: Viewport = Viewport {},
+    area: Region = Region {},
+    drag_x: i64 = -1,
+    drag_y: i64 = -1,
+    scroll: f32 = 0.0,
+    query: str = "",
+    sort: u64 = 0,
+    offset: u64 = 0,
+    total: u64 = 0,
+    items: Vec<soret.catalog.PhotoSummary> = [],
+    facets: soret.catalog.Facets = soret.catalog.Facets {},
+    selected: u64 = 0,
+    target: u64 = 0,
+    keep_id: bool = false,
+    // The visible rows still belong to the previous query or page.
+    navigating: bool = false,
+    // A sync may move the open photo outside the visible result window.
+    pinned: str = "",
+    record: soret.catalog.PhotoRecord = blank(),
+    tiles: Vec<Tile> = [],
+    developed: Texture = Texture {},
+    original: Texture = Texture {},
+    shown: str = "",
+    engine: str = "",
+    elapsed: u64 = 0,
+    notice: str = "",
+    busy: bool = false,
+    reload: bool = true,
+    sync: bool = true,
+    open: bool = false,
+    render: bool = false,
+    release_pixels: bool = false,
+    dragging: bool = false,
+    generation: u64 = 0,
+    edits: Vec<soret.catalog.SyncOp> = [],
+    export: Option<soret.catalog.PhotoRecord> = .None,
+    sending: u64 = 0,
+    push_retry: Backoff = Backoff {},
+    browse_retry: Backoff = Backoff {},
+    open_retry: Backoff = Backoff {},
+    render_retry: Backoff = Backoff {},
+    thumb_retry: Backoff = Backoff {},
+    last_edit: u64 = 0,
+    save_at: u64 = 0,
+}
+
+pub fn State.id(s: State) -> str {
+    if s.pinned != "" { return s.pinned.clone() }
+    if s.selected < s.items.len() { s.items[s.selected].id.clone() } else { "" }
+}
+
+pub fn State.capacity(s: State) -> u64 { s.bounds.rows * s.bounds.cols }
+
+pub fn State.stale(mut s: State) {
+    s.generation += 1
+    s.render = s.mode != .Grid
+}
+
+pub fn State.center(mut s: State) {
+    s.viewport.x = -1
+    s.viewport.y = -1
+    s.area = Region {}
+    s.drag_x = -1
+    s.drag_y = -1
+    s.stale()
+}
+
+pub fn State.refresh(mut s: State, keep_id: bool, target: u64) {
+    s.reload = true
+    s.browse_retry.clear(mut s.notice)
+    s.keep_id = keep_id
+    s.target = target
+    if !keep_id { s.navigating = true }
+    s.generation += 1
+}
+
+pub fn State.resize(mut s: State, info: ui.WindowInfo) {
+    let old = s.capacity()
+    s.bounds = layout(info.w, info.h, info.scale, s.rail)
+    let w = std.f32.round(s.bounds.w * info.scale).to_u32()
+    let h = std.f32.round(s.bounds.h * info.scale).to_u32()
+    if w == s.viewport.w && h == s.viewport.h { return }
+    s.viewport.w = w
+    s.viewport.h = h
+    if old != s.capacity() {
+        let pos = s.offset + (if s.navigating { s.target } else { s.selected })
+        s.offset = pos / s.capacity() * s.capacity()
+        s.refresh(!s.navigating || s.keep_id, pos - s.offset)
+    }
+    s.stale()
+}
+
+pub fn State.select(mut s: State, i: u64) {
+    if i >= s.items.len() { return }
+    s.pinned = ""
+    s.selected = i
+    s.open = true
+    if s.record.meta.id == s.id() { return }
+    s.open_retry.clear(mut s.notice)
+    s.render_retry.clear(mut s.notice)
+    s.record = blank()
+    s.before = false
+    s.shown = ""
+    if s.mode != .Grid { s.engine = "" }
+    s.center()
+}
+
+pub fn State.browse(mut s: State, move page: soret.catalog.Page) {
+    let id = if s.keep_id { s.id() } else { "" }
+    let preserve = !s.navigating && s.mode != .Grid && id != ""
+    if s.navigating { s.thumb_retry.clear(mut s.notice) }
+    s.navigating = false
+    s.total = page.total
+    s.facets = move page.facets
+    s.items = move page.items
+    let i = pin(s.items, id, s.target)
+    if s.items.is_empty() && s.offset > 0 {
+        s.offset = if s.total == 0 { 0 } else { (s.total - 1) / s.capacity() * s.capacity() }
+        s.refresh(preserve, 0)
+    }
+    if preserve && (s.items.is_empty() || s.items[i].id != id) {
+        s.pinned = move id
+        s.selected = i
+        s.open = true
+        return
+    }
+    s.pinned = ""
+    if s.items.is_empty() {
+        s.record = blank()
+        s.selected = 0
+        s.shown = ""
+        s.engine = ""
+        s.open = false
+        return
+    }
+    s.select(i)
+}
+
+pub fn State.navigate(mut s: State, delta: i64) {
+    if s.total == 0 { return }
+    let index = if s.navigating { s.target } else { s.selected }
+    let pos = std.num.clamp((s.offset + index).to_i64() + delta, 0i64, s.total.to_i64() - 1).to_u64()
+    if !s.navigating && pos >= s.offset && pos < s.offset + s.items.len() {
+        s.select(pos - s.offset)
+        s.keep_id = true
+        s.target = s.selected
+    } else {
+        s.offset = pos / s.capacity() * s.capacity()
+        s.refresh(false, pos - s.offset)
+    }
+}
+
+pub fn State.pan(mut s: State, x: i64, y: i64) {
+    if s.area.source.is_empty() { return }
+    let nx = std.num.clamp(x, 0i64, s.area.max_x)
+    let ny = std.num.clamp(y, 0i64, s.area.max_y)
+    if nx == s.viewport.x && ny == s.viewport.y { return }
+    s.viewport.x = nx
+    s.viewport.y = ny
+    s.stale()
+}
+
+// Capture the ID at edit time. A delayed commit can never follow selection
+// into the next photo. Only coalesce slider samples that haven't been sent.
+pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind) {
+    if s.navigating { return }
+    let id = s.id()
+    if id == "" { return }
+    let loaded = s.record.meta.id == id
+    let i = s.selected
+    match kind {
+        .SetRating(n) => {
+            if s.pinned == "" { s.items[i].rating = n }
+            if loaded { s.record.state.rating = n }
+        },
+        .SetColorLabel(c) => {
+            if s.pinned == "" { s.items[i].color_label = c }
+            if loaded { s.record.state.color_label = c }
+        },
+        .SetFlag(f) => {
+            if s.pinned == "" { s.items[i].flag = f }
+            if loaded { s.record.state.flag = f }
+        },
+        .SetDeleted(d) => { if loaded { s.record.state.deleted = d } },
+        .SetRecipe(_) | .ResetRecipe => {
+            if !loaded { return }
+            s.record.state.recipe = if kind is .SetRecipe(r) { r.clone() } else { soret.catalog.Recipe {} }
+            s.before = false
+            s.stale()
+            if !s.edits.is_empty() {
+                let prev = s.edits[s.edits.len() - 1]
+                if prev.photo_id == id && prev.timestamp_ms == 0 && prev.kind is .SetRecipe {
+                    s.edits.truncate(s.edits.len() - 1)
+                }
+            }
+        },
+        _ => return,
+    }
+    // Retain the timestamp floor even if selection changes before the send.
+    if loaded { s.stamp = std.num.max(s.stamp, s.record.state.updated_at_ms) }
+    s.serial += 1
+    s.edits.push(soret.catalog.SyncOp {
+        op_id: "${s.client}-${s.serial}", client_id: s.client.clone(), timestamp_ms: 0,
+        photo_id: move id, kind: move kind,
+    })
+    s.notice = ""
+}
+
+pub fn State.switch_mode(mut s: State, mode: Mode) {
+    if mode == s.mode { return }
+    if s.mode == .Pixels {
+        s.release_pixels = true
+        s.area = Region {}
+    }
+    s.mode = mode
+    s.render_retry.clear(mut s.notice)
+    if mode == .Grid && s.pinned != "" {
+        s.pinned = ""
+        if s.items.is_empty() { s.record = blank() }
+        else { s.select(s.selected) }
+    }
+    s.shown = ""
+    s.before = false
+    s.engine = ""
+    s.stale()
+}
+
+pub fn State.key(mut s: State, key: ui.KeyIn) {
+    if s.mode == .Pixels {
+        let x = if s.viewport.x < 0 { s.area.x } else { s.viewport.x }
+        let y = if s.viewport.y < 0 { s.area.y } else { s.viewport.y }
+        match key {
+            .Left => { s.pan(x - 128, y); return },
+            .Right => { s.pan(x + 128, y); return },
+            .Up => { s.pan(x, y - 128); return },
+            .Down => { s.pan(x, y + 128); return },
+            _ => {},
+        }
+    }
+    if shortcut(key, s.mode, s.bounds.cols) is .Some(msg) { s.apply(move msg) }
+}
+
+pub fn State.apply(mut s: State, move msg: Msg) {
+    match move msg {
+        .Key(k) => s.key(k),
+        .Mode(m) => s.switch_mode(m),
+        .ToggleRail => s.rail = !s.rail,
+        .Sort => {
+            s.sort = (s.sort + 1) % SORTS.len()
+            s.offset = 0
+            s.navigating = true
+            s.refresh(true, 0)
+        },
+        .Search(text) => {
+            s.query = move text
+            s.offset = 0
+            s.notice = ""
+            s.refresh(false, 0)
+        },
+        .Select(i, twice) => {
+            if s.navigating { return }
+            s.select(i)
+            if twice { s.switch_mode(.Loupe) }
+        },
+        .Move(d) => s.navigate(d),
+        .Scroll(dy) => {
+            s.scroll += dy
+            if std.f32.abs(s.scroll) < 60.0 { return }
+            let step = s.bounds.cols.to_i64() * (if s.scroll > 0.0 { 1i64 } else { -1i64 })
+            s.scroll = 0.0
+            let next = std.num.max(0i64, s.offset.to_i64() + step).to_u64()
+            if next == s.offset || (next > s.offset && s.offset + s.capacity() >= s.total) { return }
+            s.offset = next
+            s.navigating = true
+            s.refresh(true, s.selected)
+        },
+        .Drag(start, dx, dy) => {
+            if start {
+                // Ignore the entire gesture if its starting point had no image.
+                s.drag_x = if s.area.source.is_empty() { -1 } else { s.area.x }
+                s.drag_y = if s.area.source.is_empty() { -1 } else { s.area.y }
+            }
+            if s.drag_x < 0 || s.drag_y < 0 { return }
+            s.pan(s.drag_x - std.f32.round(dx * s.bounds.scale).to_i64(),
+                s.drag_y - std.f32.round(dy * s.bounds.scale).to_i64())
+        },
+        .Slide(p, v) => {
+            s.dragging = true
+            s.apply(.Set(p, v))
+        },
+        .Blur => s.dragging = false,
+        .Compare => s.before = !s.before,
+        .Rate(n) => s.edit(.SetRating(n)),
+        .Color(c) => s.edit(.SetColorLabel(c)),
+        .Flag(f) => s.edit(.SetFlag(f)),
+        .Delete => { if s.record.meta.id != "" { s.edit(.SetDeleted(!s.record.state.deleted)) } },
+        .Reset => {
+            if s.navigating { return }
+            s.center()
+            s.edit(.ResetRecipe)
+        },
+        .Set(p, v) => {
+            if s.navigating { return }
+            let r = s.record.state.recipe.clone()
+            set_param(p, mut r, v)
+            if r != s.record.state.recipe {
+                if s.mode == .Grid { s.switch_mode(.Loupe) }
+                s.edit(.SetRecipe(move r))
+            }
+        },
+        .Geometry(tool) => {
+            if s.navigating { return }
+            let r = s.record.state.recipe.clone()
+            r.crop = transform(r.crop, tool)
+            s.center()
+            s.edit(.SetRecipe(move r))
+        },
+        .Export => {
+            if s.record.meta.id != "" {
+                s.export = .Some(s.record.clone())
+                s.notice = "Exporting full-resolution JPEG…"
+            }
+        },
+    }
+}
+
+pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Blur { cmds.focus(ui.Id.none()) }
+    s.apply(move msg)
+}
