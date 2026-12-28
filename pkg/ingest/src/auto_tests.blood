@@ -1,0 +1,49 @@
+namespace soret.ingest
+
+test "Auto meters the framed scene and preserves unrelated edits" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(160,80,.F32,.LinearSrgb,.Rgb)?)?
+    for i in 0..12800u64 {
+        let v = if i%160 < 80 { 0.065f32 } else { 1.7f32 }
+        img.tile.f32_data[3*i] = 1.15*v
+        img.tile.f32_data[3*i+1] = v
+        img.tile.f32_data[3*i+2] = 0.85*v
+    }
+    let r = soret.catalog.Recipe {}
+    r.wb.tint = 14.0
+    r.crop.right = 0.5
+    r.detail.clarity = 40.0
+    r.color.lut_strength = 0.2
+    r.color.hsl.red.hue = 12.0
+    let tone = auto_tone(img,r)
+    tone.validate()?
+    assert tone.tone.exposure_ev > 0.0 && tone.color.vibrance > 0.0
+    assert tone.detail == r.detail && tone.crop == r.crop && tone.wb == r.wb && tone.color.hsl == r.color.hsl
+    assert tone.color.lut_strength == r.color.lut_strength && tone == auto_tone(img,tone)
+    let wb = auto_wb(img,tone)
+    wb.validate()?
+    assert wb.wb.temp < 0.0 && wb.color == tone.color && wb.tone == tone.tone
+    r.crop.flip_h = true
+    let sky = auto_tone(img,r)
+    assert sky.tone.exposure_ev < 0.0 && sky.tone.highlights < -20.0
+    r.crop = soret.catalog.Crop { turns: 1, bottom: 0.5 }
+    assert auto_tone(img,r).tone == tone.tone
+    r.crop.flip_v = true
+    assert auto_tone(img,r).tone == sky.tone
+}
+
+priv fn check_auto_raw(name: str, src: heme.core.RasterImage)
+    needs { std.sys.Clock, std.sys.Stdio } fails { heme.core.HemeError, soret.catalog.Error } {
+    let proxy = linear_proxy(src,true)?
+    let base = soret.catalog.Recipe {}
+    let begin = std.sys.Clock.now()
+    let r = auto_tone(proxy,base)
+    let middle = std.sys.Clock.now()
+    let wb = auto_wb(proxy,r)
+    let end = std.sys.Clock.now()
+    wb.validate()?
+    assert wb.tone == r.tone && wb.tone.exposure_ev >= -1.5 && wb.tone.exposure_ev <= 1.5
+    assert std.f32.abs(wb.wb.temp) <= 60.0 && std.f32.abs(wb.wb.tint) <= 40.0
+    std.sys.Stdio.eprintln("$name ${std.json.encode(r.tone)} vibrance ${r.color.vibrance} ${std.json.encode(wb.wb)} ns ${middle-begin} / ${end-middle}")
+    if name == "DSC01459" { assert wb.wb.temp > -20.0 && wb.color.vibrance == 0.0 }
+    if name == "DSC06767" { assert r.tone.exposure_ev < 1.25 }
+}

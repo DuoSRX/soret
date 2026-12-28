@@ -1,0 +1,239 @@
+namespace soret.desktop
+
+priv fn band(h: soret.catalog.Hsl, i: u64) -> soret.catalog.HslBand {
+    match i {
+        0 => h.red, 1 => h.orange, 2 => h.yellow, 3 => h.green,
+        4 => h.aqua, 5 => h.blue, 6 => h.purple, _ => h.magenta,
+    }
+}
+
+priv fn set_band(mut h: soret.catalog.Hsl, i: u64, b: soret.catalog.HslBand) {
+    match i {
+        0 => h.red = b, 1 => h.orange = b, 2 => h.yellow = b, 3 => h.green = b,
+        4 => h.aqua = b, 5 => h.blue = b, 6 => h.purple = b, _ => h.magenta = b,
+    }
+}
+
+priv fn wheel(g: soret.catalog.ColorGrade, i: u64) -> soret.catalog.GradeWheel {
+    match i { 0 => g.shadows, 1 => g.midtones, _ => g.highlights }
+}
+
+priv fn set_wheel(mut g: soret.catalog.ColorGrade, i: u64, w: soret.catalog.GradeWheel) {
+    match i { 0 => g.shadows = w, 1 => g.midtones = w, _ => g.highlights = w }
+}
+
+priv fn polar(x: f32, y: f32, luminance: f32) -> soret.catalog.GradeWheel {
+    let hue = std.f32.atan2(y, x) * 180.0 / std.f32.PI
+    soret.catalog.GradeWheel {
+        hue_deg: if hue < 0.0 { hue + 360.0 } else { hue },
+        saturation: std.f32.min(1.0, std.f32.sqrt(x*x + y*y)) * 100.0, luminance,
+    }
+}
+
+priv fn points(c: soret.catalog.Curves, channel: u64) -> Vec<soret.catalog.CurvePoint> {
+    match channel { 0 => c.master.clone(), 1 => c.red.clone(), 2 => c.green.clone(), _ => c.blue.clone() }
+}
+
+priv fn set_points(mut c: soret.catalog.Curves, channel: u64, move p: Vec<soret.catalog.CurvePoint>) {
+    match channel { 0 => c.master = move p, 1 => c.red = move p, 2 => c.green = move p, _ => c.blue = move p }
+}
+
+priv fn unit(v: f32) -> f32 { std.f32.clamp(v, 0.0, 1.0) }
+
+priv fn identity_points() -> Vec<soret.catalog.CurvePoint> {
+    [soret.catalog.CurvePoint { x: 0.0, y: 0.0 }, soret.catalog.CurvePoint { x: 1.0, y: 1.0 }]
+}
+
+priv fn add_point(mut p: Vec<soret.catalog.CurvePoint>, x: f32, y: f32) -> u64 {
+    if p.is_empty() { p = identity_points() }
+    let i = 0u64
+    for k in 0..p.len() {
+        let dx = x - p[k].x
+        let dy = y - p[k].y
+        if std.f32.abs(dx) < 0.001 || dx*dx + dy*dy < 0.002 { return k }
+        if dx > 0.0 { i += 1 }
+    }
+    p.push(soret.catalog.CurvePoint { x, y })
+    let j = p.len() - 1
+    while j > i { p[j] = p[j-1]; j -= 1 }
+    p[i] = soret.catalog.CurvePoint { x, y }
+    i
+}
+
+priv fn move_point(mut p: Vec<soret.catalog.CurvePoint>, i: u64, x: f32, y: f32) {
+    if i >= p.len() { return }
+    let lo = if i == 0 { 0.0f32 } else { p[i-1].x + 0.001 }
+    let hi = if i+1 == p.len() { 1.0f32 } else { p[i+1].x - 0.001 }
+    if lo <= hi { p[i].x = std.f32.clamp(x, lo, hi) }
+    p[i].y = unit(y)
+}
+
+// The same Fritsch–Carlson slopes and limiter as heme.develop, in f64
+// for imported recipes with closely spaced single-precision coordinates.
+priv fn curve_samples(p: [soret.catalog.CurvePoint]) -> Vec<f32> {
+    let n = p.len()
+    let samples: Vec<f32> = []
+    if n < 2 {
+        for k in 0..193u64 { samples.push(k.to_f32()/192.0) }
+        return move samples
+    }
+    let slopes: Vec<f64> = []
+    let m = Vec.filled<f64>(n, 0.0)
+    for i in 0..n-1 {
+        let d = (p[i+1].y.to_f64() - p[i].y.to_f64()) / (p[i+1].x.to_f64() - p[i].x.to_f64())
+        slopes.push(d)
+        if i == 0 { m[0] = d }
+        else if d*slopes[i-1] > 0.0 { m[i] = (d+slopes[i-1])*0.5 }
+    }
+    m[n-1] = slopes[n-2]
+    for i in 0..n-1 {
+        let d = slopes[i]
+        if d == 0.0 { m[i] = 0.0; m[i+1] = 0.0 }
+        else {
+            let a = m[i]/d
+            let b = m[i+1]/d
+            let scale = std.f64.max(1.0, std.f64.sqrt(a*a+b*b)/3.0)
+            m[i] /= scale
+            m[i+1] /= scale
+        }
+    }
+    let i = 0u64
+    for k in 0..193u64 {
+        let x = k.to_f64()/192.0
+        while i+2 < n && x > p[i+1].x.to_f64() { i += 1 }
+        let dx = p[i+1].x.to_f64() - p[i].x.to_f64()
+        let t = std.f64.clamp((x-p[i].x.to_f64())/dx, 0.0, 1.0)
+        let u = 1.0-t
+        let y = u*u*((1.0+2.0*t)*p[i].y.to_f64() + t*dx*m[i])
+            + t*t*((1.0+2.0*u)*p[i+1].y.to_f64() - u*dx*m[i+1])
+        samples.push(y.to_f32())
+    }
+    move samples
+}
+
+priv const ASPECTS: [str; 8] = ["Free", "Original", "1:1", "3:2", "2:3", "4:3", "4:5", "16:9"]
+
+priv struct CropDraft {
+    angle_start: Option<soret.catalog.Crop> = .None,
+    initial: soret.catalog.Crop = soret.catalog.Crop {},
+    box: soret.catalog.Crop = soret.catalog.Crop {},
+    start: soret.catalog.Crop = soret.catalog.Crop {},
+    aspect: u64 = 0,
+    ratio: f32 = 0.0,
+    horizontal: i64 = 0,
+    vertical: i64 = 0,
+    moving: bool = false,
+}
+
+priv fn lock_aspect(mut draft: CropDraft, i: u64, width: u32, height: u32) {
+    draft.aspect = i
+    let c = draft.box
+    let source = if c.turns % 2 == 0 { width.to_f32()/height.to_f32() } else { height.to_f32()/width.to_f32() }
+    let ratios = [0.0f32, source, 1.0, 1.5, 2.0/3.0, 4.0/3.0, 0.8, 16.0/9.0]
+    draft.ratio = ratios[i]/source
+    if i == 0 { return }
+    let w = std.f32.min(1.0, draft.ratio)
+    let h = std.f32.min(1.0, 1.0/draft.ratio)
+    draft.box = soret.catalog.Crop {
+        left: (1.0-w)/2.0, top: (1.0-h)/2.0, right: (1.0+w)/2.0, bottom: (1.0+h)/2.0, ..c
+    }
+}
+
+priv fn hit_side(p: f32, lo: f32, hi: f32, tolerance: f32) -> i64 {
+    if std.f32.abs(p-lo) <= tolerance && p <= (lo+hi)/2.0 { -1 }
+    else if std.f32.abs(p-hi) <= tolerance { 1 } else { 0 }
+}
+
+priv fn drag_crop(mut d: CropDraft, ev: ui.DragEvent) {
+    if ev.kind == .Start {
+        d.start = d.box
+        let x = ev.ratio_x()
+        let y = ev.ratio_y()
+        let c = d.box
+        d.horizontal = hit_side(x, c.left, c.right, 12.0/ev.rect.w)
+        d.vertical = hit_side(y, c.top, c.bottom, 12.0/ev.rect.h)
+        d.moving = x >= c.left && x <= c.right && y >= c.top && y <= c.bottom
+        if x < c.left-12.0/ev.rect.w || x > c.right+12.0/ev.rect.w
+            || y < c.top-12.0/ev.rect.h || y > c.bottom+12.0/ev.rect.h {
+            d.horizontal = 0
+            d.vertical = 0
+        }
+        return
+    }
+    let c = d.start
+    let dx = (ev.x-ev.start_x)/ev.rect.w
+    let dy = (ev.y-ev.start_y)/ev.rect.h
+    let a = d.horizontal
+    let b = d.vertical
+    if a == 0 && b == 0 {
+        if !d.moving { return }
+        dx = std.f32.clamp(dx, -c.left, 1.0-c.right)
+        dy = std.f32.clamp(dy, -c.top, 1.0-c.bottom)
+        d.box = soret.catalog.Crop { left: c.left+dx, right: c.right+dx, top: c.top+dy, bottom: c.bottom+dy, ..c }
+        return
+    }
+    let mx = (c.left+c.right)/2.0
+    let my = (c.top+c.bottom)/2.0
+    let w = c.right-c.left + a.to_f32()*dx
+    let h = c.bottom-c.top + b.to_f32()*dy
+    let max_w = if a < 0 { c.right } else if a > 0 { 1.0-c.left } else { 2.0*std.f32.min(mx,1.0-mx) }
+    let max_h = if b < 0 { c.bottom } else if b > 0 { 1.0-c.top } else { 2.0*std.f32.min(my,1.0-my) }
+    if d.ratio > 0.0 {
+        if a == 0 || b != 0 && std.f32.abs(dy*d.ratio) > std.f32.abs(dx) { w = h*d.ratio }
+        let limit = std.f32.min(max_w, max_h*d.ratio)
+        w = std.f32.min(limit, std.f32.max(w, 0.01*std.f32.max(1.0,d.ratio)))
+        h = w/d.ratio
+    } else {
+        w = std.f32.min(max_w, std.f32.max(w,0.01))
+        h = std.f32.min(max_h, std.f32.max(h,0.01))
+    }
+    let x = if a < 0 { c.right-w } else if a > 0 { c.left } else { mx-w/2.0 }
+    let y = if b < 0 { c.bottom-h } else if b > 0 { c.top } else { my-h/2.0 }
+    d.box = soret.catalog.Crop { left: unit(x), top: unit(y), right: unit(x+w), bottom: unit(y+h), ..c }
+}
+
+// The overlay is on a frame rotated about its centre. Heme samples the
+// stored rectangle about its own centre. Change only the centre, in turned
+// pixel units, before converting back to normalized edges.
+priv fn crop_space(c: soret.catalog.Crop, ratio: f32, inverse: bool) -> soret.catalog.Crop {
+    if c.angle_deg == 0.0 { return c }
+    let (sin,cos) = std.f32.sin_cos(c.angle_deg*std.f32.PI/180.0)
+    if inverse { sin = -sin }
+    let x = (c.left+c.right-1.0)/2.0
+    let y = (c.top+c.bottom-1.0)/2.0
+    let dx = (cos-1.0)*x + sin*y*ratio
+    let dy = (cos-1.0)*y - sin*x/ratio
+    soret.catalog.Crop { left: c.left+dx, right: c.right+dx, top: c.top+dy, bottom: c.bottom+dy, ..c }
+}
+
+priv fn pixel_ratio(c: soret.catalog.Crop, m: soret.catalog.PhotoMeta) -> f32 {
+    if c.turns%2 == 0 { m.height.to_f32()/m.width.to_f32() } else { m.width.to_f32()/m.height.to_f32() }
+}
+
+priv fn center_limit(room: f32, center: f32) -> f32 {
+    if center == 0.0 { 1.0 } else { unit(room/std.f32.abs(center)) }
+}
+
+priv fn constrain_crop(c: soret.catalog.Crop, m: soret.catalog.PhotoMeta) -> soret.catalog.Crop {
+    if c.angle_deg == 0.0 { return c }
+    let ratio = pixel_ratio(c,m)
+    let (sin,cos) = std.f32.sin_cos(std.f32.abs(c.angle_deg)*std.f32.PI/180.0)
+    let w = (c.right-c.left)/2.0
+    let h = (c.bottom-c.top)/2.0
+    // Both the stored box and the rotated sample footprint must fit. Leave
+    // a small margin for integer rounding and interpolation at preview size.
+    let u = std.f32.max(w,cos*w+sin*h*ratio)
+    let v = std.f32.max(h,cos*h+sin*w/ratio)
+    let margin = std.f32.min(0.02,1.5/std.f32.min(400.0,std.num.max(m.width,m.height).to_f32()))
+    let mx = std.f32.max(0.45,0.5-margin*std.f32.max(1.0,ratio))
+    let my = std.f32.max(0.45,0.5-margin*std.f32.max(1.0,1.0/ratio))
+    let k = std.f32.min(1.0,std.f32.min(mx/u,my/v))
+    let stored = crop_space(c,ratio,false)
+    let x = (c.left+c.right-1.0)/2.0
+    let y = (c.top+c.bottom-1.0)/2.0
+    let t = std.f32.min(center_limit(0.5-k*w,x),center_limit(0.5-k*h,y))
+    t = std.f32.min(t,center_limit(mx-k*u,(stored.left+stored.right-1.0)/2.0))
+    t = std.f32.min(t,center_limit(my-k*v,(stored.top+stored.bottom-1.0)/2.0))
+    if k == 1.0 && t == 1.0 { return c }
+    soret.catalog.Crop { left: 0.5+t*x-k*w, right: 0.5+t*x+k*w, top: 0.5+t*y-k*h, bottom: 0.5+t*y+k*h, ..c }
+}

@@ -1,7 +1,7 @@
 Package {
     name: "soret.wasm"
     ffi: Ffi { symbols: [
-        "soret_wasm_version", "soret_prepare_proxy", "soret_develop_proxy_rgba", "soret_develop_rgba"
+        "soret_wasm_version", "soret_auto_proxy", "soret_prepare_proxy", "soret_develop_proxy_rgba", "soret_develop_rgba"
     ] }
     caps: [.Fs, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Clock, .Random, .Scheduler]

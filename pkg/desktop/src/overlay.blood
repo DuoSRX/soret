@@ -1,0 +1,107 @@
+namespace soret.desktop
+
+priv fn shade(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let a = ui.canvas.Pt.new(x,y)
+    let b = ui.canvas.Pt.new(x+w,y)
+    let d = ui.canvas.Pt.new(x,y+h)
+    let e = ui.canvas.Pt.new(x+w,y+h)
+    let ink = hex(0x000000, 0.62)
+    c.tri_solid(a,b,d,ink,0)
+    c.tri_solid(b,e,d,ink,0)
+}
+
+priv fn crop_overlay(mut v: ui.View<Msg>, box: soret.catalog.Crop, size: ui.Size) {
+    let w = size.w
+    let h = size.h
+    v.stack("crop", ui.Box.fixed(w,h).with_style(v.style(ui.Style { clip_children: true }))) { mut v =>
+        v.canvas("mask", size) { mut c, _time =>
+            if box.angle_deg != 0.0 {
+                let center = ui.canvas.Pt.new(w/2.0,h/2.0)
+                let angle = box.angle_deg*std.f32.PI/180.0
+                let corners = [ui.canvas.Pt.new(0.0,0.0),ui.canvas.Pt.new(w,0.0),ui.canvas.Pt.new(w,h),ui.canvas.Pt.new(0.0,h)]
+                for i in 0..4u64 {
+                    let a = corners[i].rotate(center,angle)
+                    let b = corners[(i+1)%4].rotate(center,angle)
+                    let d = ui.canvas.Pt.new(a.x+2.0*(a.x-center.x),a.y+2.0*(a.y-center.y))
+                    let e = ui.canvas.Pt.new(b.x+2.0*(b.x-center.x),b.y+2.0*(b.y-center.y))
+                    c.tri_solid(a,b,d,hex(CANVAS),0)
+                    c.tri_solid(b,e,d,hex(CANVAS),0)
+                }
+            }
+            let x = box.left*w
+            let y = box.top*h
+            let r = box.right*w
+            let b = box.bottom*h
+            shade(mut c, 0.0,0.0,w,y)
+            shade(mut c, 0.0,b,w,h-b)
+            shade(mut c, 0.0,y,x,b-y)
+            shade(mut c, r,y,w-r,b-y)
+            for i in 0..4u64 {
+                let edge = i == 0 || i == 3
+                let stroke = ui.canvas.StrokeStyle { ink: hex(0xffffff, if edge { 1.0 } else { 0.65 }), width: 1.0 }
+                let u = x + (r-x)*i.to_f32()/3.0
+                let t = y + (b-y)*i.to_f32()/3.0
+                c.line(ui.canvas.Pt.new(u,y), ui.canvas.Pt.new(u,b), stroke)
+                c.line(ui.canvas.Pt.new(x,t), ui.canvas.Pt.new(r,t), stroke)
+            }
+            for u in [x,(x+r)*0.5,r] {
+                for t in [y,(y+b)*0.5,b] {
+                    if u != x && u != r && t != y && t != b { continue }
+                    c.line(ui.canvas.Pt.new(u-4.0,t),ui.canvas.Pt.new(u+4.0,t),
+                        ui.canvas.StrokeStyle { width: 9.0, ink: hex(0xffffff) })
+                }
+            }
+        }
+    }
+    v.on_drag { ev =>
+        if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
+        .Some(Msg.CropDrag(ev))
+    }
+}
+
+priv fn split_overlay(mut v: ui.View<Msg>, s: State, size: ui.Size) {
+    let w = size.w*s.divider
+    // Clipping the full-size image keeps both sides registered at every position.
+    if s.split_ready && !s.original.handle.is_none() {
+        let clip = v.style(ui.Style { clip_children: true })
+        v.row("left", ui.Box.fixed(w,size.h).with_style(clip)) { mut v =>
+            v.image("before", size, s.original.handle)
+        }
+    }
+    v.canvas("divider", size) { mut c, _time =>
+        let line = ui.canvas.StrokeStyle { ink: hex(0xffffff), width: 1.5 }
+        c.line(ui.canvas.Pt.new(w,0.0),ui.canvas.Pt.new(w,size.h),line)
+        let pos = ui.canvas.Pt.new(w,size.h/2.0)
+        c.arc(pos, 8.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(CANVAS), width: 15.0 })
+        c.arc(pos, 14.0, 0.0, std.f32.TAU, line)
+        for i in [-3.0f32,3.0] {
+            c.line(ui.canvas.Pt.new(w+i,pos.y-5.0),ui.canvas.Pt.new(w+i,pos.y+5.0),line)
+        }
+    }
+    v.on_drag { ev =>
+        if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
+        .Some(Msg.Wipe(ev.ratio_x()))
+    }
+}
+
+priv fn filmstrip(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
+    let count = std.num.min(s.items.len(), (w/86.0).to_u64())
+    let first = std.num.min(s.items.len()-count, std.num.max(s.selected,count/2)-count/2)
+    v.row("film", ui.Box { h: fixed(74.0), align: .Center, justify: .Center, style: t.panel, gap: 5.0 }) { mut v =>
+        for i in first..first+count {
+            let p = s.items[i]
+            let selected = p.id == s.id()
+            let st = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 4.0, border_w: 1.5,
+                border: .Some(hex(if selected { ACCENT } else { LINE })), hover_border: .Some(hex(TEXT)) })
+            v.row_at("thumb", i, ui.Box.fixed(80.0,60.0).with_align(.Center).with_justify(.Center).with_style(st)) { mut v =>
+                if s.tile(tile_key(p)) is .Some(index) && !s.tiles[index].texture.handle.is_none() {
+                    let tex = s.tiles[index].texture
+                    v.image("photo", fit(tex,74.0,54.0,0.0), tex.handle)
+                } else { v.text("pending", "…", t.note) }
+            }
+            v.on_click(.Select(i,false))
+            v.describe(0,p.filename)
+        }
+    }
+}

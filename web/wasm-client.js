@@ -42,6 +42,11 @@ export class LocalDeveloper {
     });
   }
 
+  async auto(recipe, mode) {
+    if (!await this.ready) return null;
+    return this.#send({ recipe, mode });
+  }
+
   async render(recipe, signal) {
     if (!this.#initialized || signal.aborted) return null;
     return this.#send({ recipe });

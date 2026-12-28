@@ -1,3 +1,4 @@
+import { aspect, centered, clamp, constrainCrop, cropSpace, edges, identity, interpolator, looks, movePoint, pointAt, polar, wheelRGB } from './darkroom.js';
 import { exportPhoto } from './api.js';
 
 // [wire key, label, minimum, maximum, step]. Unspecified ranges are signed.
@@ -18,7 +19,6 @@ const groups = [
     ['top', 'Top', 0, 1, .001], ['right', 'Right', 0, 1, .001], ['bottom', 'Bottom', 0, 1, .001],
   ]],
 ];
-const edges = { left: 0, top: 0, right: 1, bottom: 1 };
 const cropDefaults = { ...edges, turns: 0, angle_deg: 0, flip_h: false, flip_v: false };
 const defaults = defaultRecipe();
 
@@ -41,8 +41,9 @@ export function defaultRecipe() {
   };
 }
 
-function transformCrop(c, tool) {
+export function transformCrop(c, tool) {
   const { left, top, right, bottom } = c;
+  if (tool === 'flip_h' || tool === 'flip_v') c.angle_deg = -c.angle_deg || 0;
   if (tool === 'cw' || tool === 'ccw') {
     // The server turns first, then mirrors. One reflection reverses rotation.
     const mirrored = Boolean(c.flip_h) !== Boolean(c.flip_v);
@@ -57,23 +58,42 @@ function transformCrop(c, tool) {
   } else if (tool === 'reset') Object.assign(c, cropDefaults);
 }
 
-function centeredCrop(meta, turns, ratio) {
-  let source = meta.width / meta.height;
-  // The catalog already reports auto-oriented dimensions.
-  if (turns % 2) source = 1 / source;
-  const w = Math.min(1, ratio / source), h = Math.min(1, source / ratio);
-  return { left: (1 - w) / 2, top: (1 - h) / 2, right: (1 + w) / 2, bottom: (1 + h) / 2 };
+// Custom presets live outside the catalog. Reject damaged or incompatible
+// entries before they can replace a validated recipe or reach the renderer.
+function validPreset(r) {
+  function matches(value, shape) {
+    if (typeof shape === 'number') return Number.isFinite(value);
+    if (typeof shape === 'boolean') return typeof value === 'boolean';
+    if (Array.isArray(shape)) return Array.isArray(value) && value.length !== 1 && value.every((p, i) =>
+      matches(p, { x: 0, y: 0 }) && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1 &&
+      (!i || Math.fround(p.x) > Math.fround(value[i-1].x)));
+    return value && typeof value === 'object' && !Array.isArray(value) &&
+      Object.keys(value).length === Object.keys(shape).length &&
+      Object.keys(shape).every(key => matches(value[key], shape[key]));
+  }
+  if (r?.version !== 1 || !matches(r, defaults)) return false;
+  for (const [section, , specs] of groups) {
+    for (const [key, , min = -100, max = 100] of specs) {
+      if (r[section][key] < min || r[section][key] > max) return false;
+    }
+  }
+  const grade = r.color.grade;
+  return Object.values(r.color.hsl).every(b => Object.values(b).every(v => Math.abs(v) <= 100)) &&
+    [grade.shadows, grade.midtones, grade.highlights].every(w => w.hue_deg >= 0 && w.hue_deg <= 360 &&
+      w.saturation >= 0 && w.saturation <= 100 && Math.abs(w.luminance) <= 100) &&
+    grade.blending >= 0 && grade.blending <= 100 && Math.abs(grade.balance) <= 100;
 }
 
 export class Develop {
   controls = [];
   get dragging() { return Boolean(this.dragPhotoId); }
 
-  constructor(root, { preview, commit, notify, finished }) {
+  constructor(root, { preview, commit, notify, finished, crop, undo, auto }) {
     this.root = root;
     this.preview = preview;
     this.commit = commit;
     this.finished = finished;
+    this.crop = crop;
     root.innerHTML = `
       <div class="develop-header">
         <div class="engine-bar"><span id="engine">Loading…</span>
@@ -83,9 +103,12 @@ export class Develop {
           <canvas id="histogram" width="768" height="216" role="img" aria-label="RGB and luma histogram"></canvas>
           <i id="clip-shadows" title="Shadow clipping"></i><i id="clip-highlights" title="Highlight clipping"></i>
         </div>
-        <div class="recipe-bar"><button id="copy">Copy recipe</button><button id="paste" disabled>Paste</button><button id="reset">Reset all</button></div>
+        <div class="recipe-bar"><button id="undo-edit" title="Undo">↶</button><button id="redo-edit" title="Redo">↷</button><button id="copy">Copy recipe</button><button id="paste" disabled>Paste</button><button id="reset">Reset all</button></div>
       </div>`;
     this.exportControls(notify);
+    this.presets(notify);
+    root.querySelector('#undo-edit').onclick = () => undo(false);
+    root.querySelector('#redo-edit').onclick = () => undo(true);
     root.querySelector('#copy').onclick = () => {
       this.clipboard = structuredClone(this.recipe);
       root.querySelector('#paste').disabled = false;
@@ -108,10 +131,255 @@ export class Develop {
       group.open = true;
       group.innerHTML = `<summary>${title}</summary>`;
       if (section === 'crop') this.transforms(group);
+      if (section === 'tone' || section === 'wb') {
+        const button = document.createElement('button');
+        button.className = 'auto';
+        button.id = 'auto-' + section;
+        button.textContent = section === 'tone' ? 'Auto' : 'Auto WB';
+        button.title = section === 'tone' ? 'Auto Tone (Shift+A)' : 'Auto White Balance';
+        button.onclick = event => { event.preventDefault(); auto(section); };
+        group.querySelector('summary').append(button);
+      }
       for (const spec of sliders) this.slider(group, section, ...spec);
       root.append(group);
+      if (section === 'tone') this.curves();
+      if (section === 'color') { this.mixer(); this.grading(); }
     }
   }
+
+  panel(title, id, html, open = true) {
+    const group = document.createElement('details');
+    group.id = id;
+    group.open = open;
+    group.innerHTML = '<summary>' + title + '</summary>' + html;
+    this.root.append(group);
+    return group;
+  }
+
+  presets(notify) {
+    const group = this.panel('Presets', 'presets', `
+      <div class="preset-row"><select id="preset" aria-label="Preset"></select>
+      <button id="use-preset">Apply</button><button id="delete-preset">Delete</button></div>
+      <form class="preset-row"><input id="preset-name" placeholder="New preset name" required maxlength="64" aria-label="Preset name">
+      <button id="save-preset">Save</button></form>`, false);
+    const select = group.querySelector('select'), remove = group.querySelector('#delete-preset');
+    const storage = 'soret.presets.v1';
+    const builtins = Object.keys(looks);
+    let custom = [];
+    function read() {
+      try {
+        return JSON.parse(localStorage.getItem(storage) || '[]').filter(p =>
+          typeof p?.name === 'string' && validPreset(p.recipe));
+      } catch { notify('Custom presets unavailable'); return custom; }
+    }
+    custom = read();
+    window.addEventListener('storage', e => {
+      if (e.key !== storage && e.key !== null) return;
+      const name = select.value;
+      custom = read();
+      fill(Math.max(0, [...builtins, ...custom.map(p => p.name)].indexOf(name)));
+    });
+    function fill(index) {
+      select.replaceChildren(...[...builtins, ...custom.map(p => p.name)].map(name => new Option(name)));
+      select.selectedIndex = index;
+      remove.disabled = index < builtins.length;
+    }
+    function write(items, index) {
+      try {
+        localStorage.setItem(storage, JSON.stringify(items));
+        custom = items;
+        fill(index);
+      } catch { notify('Could not save presets on this device'); }
+    }
+    fill(0);
+    select.onchange = () => { remove.disabled = select.selectedIndex < builtins.length; };
+    group.querySelector('form').onsubmit = event => {
+      event.preventDefault();
+      const input = group.querySelector('input'), name = input.value.trim();
+      if (!name) return;
+      const items = read().filter(p => p.name !== name);
+      items.push({ name, recipe: structuredClone(this.recipe) });
+      write(items, builtins.length + items.length - 1);
+      input.value = '';
+    };
+    remove.onclick = () => write(read().filter(p => p.name !== select.value), 0);
+    group.querySelector('#use-preset').onclick = () => {
+      const i = select.selectedIndex;
+      const recipe = i < builtins.length ? defaultRecipe() : structuredClone(custom[i - builtins.length].recipe);
+      if (i < builtins.length) looks[builtins[i]](recipe);
+      // A look changes development, leaving framing and external LUT settings alone.
+      recipe.crop = this.recipe.crop;
+      recipe.color.lut_strength = this.recipe.color.lut_strength;
+      this.recipe = recipe;
+      this.save();
+    };
+  }
+
+  tabs(group, names, change) {
+    const tabs = group.querySelector('.segments');
+    names.forEach(name => {
+      const button = document.createElement('button');
+      button.textContent = name;
+      button.dataset.name = name;
+      button.setAttribute('aria-pressed', name === names[0]);
+      button.onclick = () => {
+        this.finishDrag();
+        for (const tab of tabs.children) tab.setAttribute('aria-pressed', tab === button);
+        change(name);
+        this.redraw();
+      };
+      tabs.append(button);
+    });
+  }
+
+  gesture(el, change) {
+    const update = (e, start) => {
+      const rect = el.getBoundingClientRect();
+      const changed = change(clamp((e.clientX - rect.left) / rect.width), clamp((e.clientY - rect.top) / rect.height), start);
+      this.redraw();
+      if (changed === false) return;
+      this.changed = true;
+      this.preview(this.dragPhotoId, this.recipe);
+    };
+    let pointer, origin;
+    el.onpointerdown = e => {
+      if (e.button || this.dragging) return;
+      e.preventDefault();
+      pointer = e.pointerId;
+      origin = e;
+      if (e.isTrusted) el.setPointerCapture(pointer);
+      this.dragPhotoId = this.meta.id;
+      update(e, true);
+    };
+    el.onpointermove = e => {
+      if (pointer !== e.pointerId || !this.dragging) return;
+      if (origin && Math.hypot(e.clientX-origin.clientX, e.clientY-origin.clientY) < 3) return;
+      origin = null;
+      update(e, false);
+    };
+    el.onpointerup = el.onpointercancel = el.onlostpointercapture = e => {
+      if (pointer !== e.pointerId) return;
+      pointer = null;
+      this.finishDrag();
+    };
+  }
+
+  curves() {
+    const group = this.panel('Tone curves', 'curves', `
+      <div class="segments"></div>
+      <canvas id="curve" width="560" height="400" aria-label="Click to add or drag a point. Double-click or right-click to remove."></canvas>
+      <div class="panel-actions"><button id="delete-point">Delete point</button><button id="reset-curve">Reset channel</button></div>`);
+    const canvas = group.querySelector('canvas'), ctx = canvas.getContext('2d');
+    const colors = { master: '#eee', red: '#ff7f75', green: '#67db9c', blue: '#76acff' };
+    let channel = 'master', selected = -1;
+    const points = () => this.recipe.curves[channel];
+    this.clearPoint = () => { selected = -1; };
+    this.tabs(group, Object.keys(colors), name => { channel = name; this.clearPoint(); });
+    this.controls.push(() => {
+      const list = points(), f = interpolator(list);
+      ctx.clearRect(0, 0, 560, 400);
+      ctx.strokeStyle = '#41444b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 1; i < 4; i++) {
+        ctx.moveTo(140*i, 0); ctx.lineTo(140*i, 400);
+        ctx.moveTo(0, 100*i); ctx.lineTo(560, 100*i);
+      }
+      ctx.moveTo(0, 400); ctx.lineTo(560, 0); ctx.stroke();
+      ctx.strokeStyle = colors[channel];
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      for (let i = 0; i <= 560; i++) ctx.lineTo(i, (1 - f(i / 560)) * 400);
+      ctx.stroke();
+      (list.length ? list : identity()).forEach(({ x, y }, i) => {
+        ctx.beginPath();
+        ctx.arc(x * 560, (1 - y) * 400, 9, 0, Math.PI * 2);
+        ctx.fillStyle = selected === i ? '#ff685e' : '#17191d';
+        ctx.fill(); ctx.stroke();
+      });
+      group.querySelector('#delete-point').disabled = !list[selected];
+    });
+    this.gesture(canvas, (x, y, start) => {
+      if (start) {
+        const knots = points().length ? points() : identity();
+        const n = knots.length;
+        selected = pointAt(knots, x, 1 - y);
+        if (knots.length === n) return false;
+        this.recipe.curves[channel] = knots;
+      } else if (!points().length) this.recipe.curves[channel] = identity();
+      movePoint(points(), selected, x, 1 - y);
+    });
+    const remove = () => {
+      if (!points()[selected]) return;
+      points().splice(selected, 1);
+      if (points().length < 2) points().length = 0;
+      selected = -1;
+      this.save();
+    };
+    canvas.ondblclick = canvas.oncontextmenu = e => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      selected = points().findIndex(p => Math.hypot(p.x * rect.width - e.offsetX, (1-p.y) * rect.height - e.offsetY) < 12);
+      remove();
+    };
+    group.querySelector('#delete-point').onclick = remove;
+    group.querySelector('#reset-curve').onclick = () => { points().length = 0; selected = -1; this.save(); };
+  }
+
+  mixer() {
+    const group = this.panel('HSL mixer', 'mixer', `
+      <div class="segments"></div><div class="sliders"></div><button>Reset mixer</button>`);
+    let band = 'red';
+    const names = Object.keys(defaults.color.hsl);
+    this.tabs(group, names, name => { band = name; });
+    group.querySelectorAll('.segments button').forEach((el, i) => {
+      el.style.setProperty('--band', ['#fc665e','#ff9e52','#f5d663','#79c971','#66d6cd','#68a6ff','#ad88f6','#ed7ac9'][i]);
+    });
+    for (const key of ['hue', 'saturation', 'luminance']) {
+      this.slider(group.querySelector('.sliders'), r => r.color.hsl[band], key, key, -100, 100, 1, 'hsl-');
+    }
+    group.querySelector(':scope > button').onclick = () => {
+      this.recipe.color.hsl = defaultRecipe().color.hsl;
+      this.save();
+    };
+  }
+
+  grading() {
+    const group = this.panel('Color grading', 'grading', `
+      <div class="segments"></div><div id="wheel" aria-label="Hue and saturation"><i></i></div>
+      <output id="wheel-values"></output><div class="sliders"></div><button>Reset grading</button>`);
+    let zone = 'shadows';
+    this.tabs(group, ['shadows', 'midtones', 'highlights'], name => { zone = name; });
+    const wheel = group.querySelector('#wheel');
+    const disk = document.createElement('canvas');
+    disk.width = disk.height = 300;
+    const ctx = disk.getContext('2d'), image = ctx.createImageData(300, 300);
+    for (let y = 0; y < 300; y++) for (let x = 0; x < 300; x++) {
+      const u = (x-149.5)/150, v = (y-149.5)/150;
+      if (u*u+v*v <= 1) image.data.set([...wheelRGB(u, v), 255], 4*(300*y+x));
+    }
+    ctx.putImageData(image, 0, 0);
+    wheel.append(disk);
+    const grade = r => r.color.grade;
+    const current = r => grade(r)[zone];
+    this.gesture(wheel, (x, y) => Object.assign(current(this.recipe), polar(2*x - 1, 2*y - 1)));
+    this.controls.push(() => {
+      const { hue_deg, saturation } = current(this.recipe);
+      const angle = hue_deg * Math.PI / 180, dot = wheel.firstElementChild;
+      dot.style.left = (50 + Math.cos(angle) * saturation / 2) + '%';
+      dot.style.top = (50 + Math.sin(angle) * saturation / 2) + '%';
+      group.querySelector('output').value = Math.round(hue_deg) + '°  ·  ' + Math.round(saturation) + '%';
+    });
+    const sliders = group.querySelector('.sliders');
+    this.slider(sliders, current, 'luminance', 'Luminance', -100, 100, 1, 'grade-');
+    this.slider(sliders, grade, 'blending', 'Blending', 0);
+    this.slider(sliders, grade, 'balance', 'Balance');
+    group.querySelector(':scope > button').onclick = () => {
+      this.recipe.color.grade = defaultRecipe().color.grade;
+      this.save();
+    };
+  }
+
 
   exportControls(notify) {
     const dialog = document.querySelector('#export');
@@ -154,7 +422,7 @@ export class Develop {
 
   transforms(group) {
     group.insertAdjacentHTML('beforeend', `
-      <div class="transforms">
+      <button id="develop-crop">Crop &amp; straighten (C)</button><div class="transforms">
         <button data-tool="ccw" title="Rotate 90° counterclockwise">↶ 90°</button>
         <button data-tool="cw" title="Rotate 90° clockwise">↷ 90°</button>
         <button data-tool="flip_h">Flip H</button><button data-tool="flip_v">Flip V</button>
@@ -166,6 +434,7 @@ export class Develop {
         </select>
         <button data-tool="reset">Reset crop</button>
       </div>`);
+    group.querySelector('#develop-crop').onclick = this.crop;
     this.tools = group.querySelector('.transforms');
     this.tools.onclick = event => {
       const tool = event.target.dataset.tool;
@@ -173,27 +442,29 @@ export class Develop {
       transformCrop(this.recipe.crop, tool);
       this.save();
     };
-    const aspect = group.querySelector('select');
-    aspect.onchange = () => {
-      if (!aspect.value) return;
+    const preset = group.querySelector('select');
+    preset.onchange = () => {
+      if (!preset.value) return;
       const crop = this.recipe.crop;
-      Object.assign(crop, aspect.value === 'full' ? edges : centeredCrop(this.meta, crop.turns, +aspect.value));
-      aspect.value = '';
+      Object.assign(crop, preset.value === 'full' ? edges : centered(aspect(this.meta, crop.turns, preset.value)));
+      this.recipe.crop = cropSpace(constrainCrop(crop, this.meta), this.meta);
+      preset.value = '';
       this.save();
     };
   }
 
-  slider(group, section, key, name, min = -100, max = 100, step = 1) {
+  slider(group, section, key, name, min = -100, max = 100, step = 1, prefix = '') {
+    const sectionOf = typeof section === 'function' ? section : r => r[section];
     const row = document.createElement('div');
     row.className = 'slider';
     row.title = 'Double-click to reset ' + name.toLowerCase();
-    row.innerHTML = `<label for="s-${key}">${name}</label>
-      <input id="s-${key}" type="range" min="${min}" max="${max}" step="${step}">
-      <output for="s-${key}"></output>`;
+    row.innerHTML = `<label for="s-${prefix}${key}">${name}</label>
+      <input id="s-${prefix}${key}" type="range" min="${min}" max="${max}" step="${step}">
+      <output for="s-${prefix}${key}"></output>`;
     const input = row.querySelector('input'), output = row.querySelector('output');
-    const neutral = defaults[section][key];
+    const neutral = sectionOf(defaults)[key];
     const redraw = () => {
-      const v = this.recipe[section][key];
+      const v = sectionOf(this.recipe)[key];
       input.value = v;
       const percent = n => (n - min) / (max - min) * 100 + '%';
       input.style.setProperty('--start', percent(Math.min(v, neutral)));
@@ -214,14 +485,25 @@ export class Develop {
       if (key === 'top') value = Math.max(0, Math.min(value, c.bottom - .001));
       if (key === 'right') value = Math.min(1, Math.max(value, c.left + .001));
       if (key === 'bottom') value = Math.min(1, Math.max(value, c.top + .001));
-      this.recipe[section][key] = value;
-      redraw();
+      if (section === 'crop') {
+        const box = key === 'angle_deg' ? (this.angleStart ??= cropSpace(c, this.meta, true)) : c;
+        const changed = { ...box, [key]: value };
+        const overlay = key === 'angle_deg' ? changed : cropSpace(changed, this.meta, true);
+        this.recipe.crop = cropSpace(constrainCrop(overlay, this.meta), this.meta);
+        this.redraw();
+      } else {
+        sectionOf(this.recipe)[key] = value;
+        redraw();
+      }
       this.preview(this.dragPhotoId, this.recipe);
     };
     input.onchange = input.onpointerup = input.onpointercancel = input.onblur = () => this.finishDrag();
     row.ondblclick = event => {
       event.preventDefault();
-      this.recipe[section][key] = neutral;
+      if (section === 'crop') {
+        input.value = neutral;
+        input.oninput();
+      } else sectionOf(this.recipe)[key] = neutral;
       this.save();
     };
     this.controls.push(redraw);
@@ -230,6 +512,7 @@ export class Develop {
 
   bind({ meta, state }) {
     if (this.dragging) return;
+    if (this.meta?.id !== meta.id) this.clearPoint();
     this.meta = meta;
     // Clone the entire saved recipe, including curves, HSL, grade and detail defaults.
     this.recipe = structuredClone(state.recipe);
@@ -254,6 +537,7 @@ export class Develop {
 
   save(preview = true) {
     const id = this.dragPhotoId || this.meta.id;
+    this.angleStart = null;
     this.dragPhotoId = null;
     this.changed = false;
     this.redraw();

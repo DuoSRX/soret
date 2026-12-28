@@ -82,6 +82,7 @@ export const fetchThumb = (id, rev, signal) =>
   request(`${photoPath(id)}/thumb?rev=${rev}`, { signal }, true);
 export const fetchPreview = (id, rev, signal) =>
   request(`${photoPath(id)}/preview?rev=${rev}`, { signal }, true);
+export const autoPhoto = (id, recipe, mode, signal) => post(photoPath(id) + '/auto', { recipe, mode }, signal);
 export const renderDevelop = (id, recipe, signal, max_edge = 1200) =>
   post(photoPath(id) + '/develop', { recipe, max_edge }, signal, true);
 export const exportPhoto = (id, recipe, format, quality, signal) =>

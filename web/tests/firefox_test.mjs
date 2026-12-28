@@ -148,7 +148,7 @@ function instrument() {
   const inspecting = () => until(() => !$('#loupe').hidden && !$('#inspector').classList.contains('waiting'), 'inspector');
   const t = window.test = {
     $, check, until, sleep, key, input, search, stored, ready, saved, inspecting, nativeFetch,
-    sync: [], pages: 0, completed: 0, aborted: 0, facets: 0, posts: [], writes: 0, maxWrites: 0,
+    sync: [], pages: 0, completed: 0, aborted: 0, facets: 0, posts: [], batches: [], writes: 0, maxWrites: 0,
     renders: [], rendering: 0, maxRenders: 0, cancelled: 0, failures: [],
     slow: location.search === '?slow', thumbError: location.search === '?thumb',
   };
@@ -159,18 +159,22 @@ function instrument() {
       super(url, options);
       t.workers.push(this);
       this.recipes = [];
+      const requests = new Map();
+      this.requests = requests;
       const start = performance.now();
       this.addEventListener('message', ({ data }) => {
         if (data.error === 'Wasm unavailable') t.wasmMissing = true;
         else if (data.error) t.failures.push(data.error);
         else if (data.result.histogram) {
+          if (t.capture) t.capture.push({ ...data.result, crop: requests.get(data.token)?.crop });
           const { histogram, width, height } = data.result;
           for (const key of ['r', 'g', 'b', 'luma']) {
             const bins = histogram[key];
             check(bins.length === 256 && bins.reduce((a, b) => a + b, 0) === width * height, 'invalid ' + key + ' bins');
           }
           t.frames.push({ time: performance.now(), clipped: histogram.clipped_highlights });
-        } else this.proxy = t.proxy = { ...data.result, ms: performance.now() - start };
+        } else if (data.result.tone) t.autoResult = data.result;
+        else this.proxy = t.proxy = { ...data.result, ms: performance.now() - start };
       });
     }
     postMessage(message) {
@@ -179,7 +183,7 @@ function instrument() {
         t.startWorker = () => super.postMessage(message);
         return;
       }
-      if (message.recipe) this.recipes.push(message.recipe);
+      if (message.recipe) { this.recipes.push(message.recipe); this.requests.set(message.token, message.recipe); }
       super.postMessage(message);
     }
     terminate() {
@@ -209,6 +213,7 @@ function instrument() {
     return (await res.json()).seq;
   };
   window.fetch = async (path, options = {}) => {
+    if (path.endsWith('/auto')) t.autoCalls = (t.autoCalls || 0) + 1;
     if (path.startsWith('/api/sync?')) {
       check(options.signal instanceof AbortSignal && lastDeadline === 30000, 'missing sync timeout');
       t.sync.push(path);
@@ -250,7 +255,8 @@ function instrument() {
     }
     if (path.includes('/thumb?') && t.thumbError) throw new Error('temporary thumbnail error');
     if (path === '/api/ops') {
-      const [op] = JSON.parse(options.body).ops;
+      t.batches.push(JSON.parse(options.body).ops);
+      const [op] = t.batches.at(-1);
       t.posts.push(op);
       t.maxWrites = Math.max(t.maxWrites, ++t.writes);
       try {
@@ -306,6 +312,17 @@ async function filteredCulling() {
   check(posts.length === 2 && posts.every(op => op.photo_id === id), 'culling switched IDs');
   const { state } = await (await test.nativeFetch('/api/photos/' + id)).json();
   check(state.rating === 4 && state.flag === 'Pick', 'incorrect saved culling state');
+  key('f');
+  await until(() => $('#filmstrip button:nth-child(2)'), 'detached strip');
+  const target = $('#filmstrip button:nth-child(2)');
+  const filename = target.title;
+  target.click();
+  await until(() => $('#viewer-name').textContent === filename, 'detached filmstrip click');
+  key('g');
+  key('e');
+  await inspecting();
+  check(!$('#filmstrip').hidden, 'forgot strip preference');
+  key('f');
   $('#next').click();
   await until(() => $('#original').pathname.split('/')[3] !== id, 'explicit navigation');
   key('g');
@@ -434,6 +451,9 @@ async function develop() {
   check(recipe.version === 1 && recipe.tone.contrast === 0 && recipe.crop.turns === 0 &&
     !recipe.crop.flip_h && recipe.color.vibrance === 12, 'old recipe leaked through reset');
   test.delayWrite = 0;
+  $('#auto-tone').click();
+  await until(() => test.autoCalls > 0 && posts.at(-1).kind.SetRecipe?.[0].color.vibrance !== 12, 'Auto server fallback');
+  await saved();
   key('g');
   return 'M1–M4/L3 mirrored CW pixels, all crop mappings, ' + live + ' frames during drag, ordered edits and immediate reset';
 }
@@ -820,6 +840,372 @@ async function localDevelop() {
     ' ms, zero /develop requests' + exported;
 }
 
+async function geometryPixels() {
+  const { $, until, key, check, search, input, saved, inspecting, nativeFetch } = test;
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 480;
+  const ctx = canvas.getContext('2d'), image = ctx.createImageData(640,480);
+  for (let y = 0; y < 480; y++) for (let x = 0; x < 640; x++) {
+    const border = !x || !y || x === 639 || y === 479;
+    image.data.set(border ? [255,255,255,255] : [12+x/4,10+y/3,15+(x+y)/7,255], (640*y+x)*4);
+  }
+  ctx.putImageData(image, 0, 0);
+  const body = await new Promise(resolve => canvas.toBlob(resolve));
+  const res = await nativeFetch('/api/upload?filename=coordinates.png', {
+    method: 'POST', body, headers: { 'X-Soret-Client': '1' },
+  });
+  check(res.ok, 'gradient upload');
+  search('coordinates.png');
+  await until(() => $('#selection strong').textContent === 'coordinates.png' && !$('#selection').hidden, 'coordinates');
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent.startsWith('WASM'), 'gradient worker');
+  const layer = $('#crop-overlay');
+  const drag = (handle, dx, dy) => {
+    const el = $('[data-handle="' + handle + '"]'), rect = layer.getBoundingClientRect();
+    for (const [type, u, v] of [['pointerdown',0,0],['pointermove',dx,dy],['pointerup',dx,dy]]) {
+      el.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 13, button: 0,
+        clientX: rect.left + layer.clientWidth*u, clientY: rect.top + layer.clientHeight*v }));
+    }
+  };
+  const frame = async (action, match) => {
+    test.capture = [];
+    test.holdWrite = true;
+    action();
+    for (let n = 0; n < 130 && !test.capture.some(f => match(f)); n++) await test.sleep(20);
+    check(test.capture.some(f => match(f)), 'Missing ' + match + ' from ' + JSON.stringify(test.capture.map(f => [f.width, f.height, f.crop])) + ' errors ' + test.failures);
+    const f = test.capture.find(f => match(f));
+    test.capture = null;
+    test.holdWrite = false;
+    return f;
+  };
+  for (const angle of [4.5,10,30]) {
+    key('c');
+    $('#crop-reset').click();
+    await until(() => layer.clientWidth > 0 && $('#live-preview').width === 640, 'frame size');
+    // Starting from the whole frame, a clamped sample would streak the
+    // white border into the developed crop. Allow for JPEG ringing.
+    await frame(() => input('#straighten', angle), f => f.crop.angle_deg === angle && f.width === 640);
+    const fitted = await frame(() => key('Enter'), f => f.width < 640 && f.crop.angle_deg === angle);
+    for (let p = 0; p < fitted.rgba.length; p += 4) {
+      check(Math.min(fitted.rgba[p], fitted.rgba[p+1], fitted.rgba[p+2]) < 205, 'smeared border ' + angle);
+    }
+    await saved();
+    key('c');
+    $('#crop-reset').click();
+    await until(() => layer.clientWidth > 0 && $('#live-preview').width === 640, 'reset frame');
+    drag('nw', .30, .175);
+    drag('se', -.30, -.475);
+    const full = await frame(() => input('#straighten', angle), f => f.crop.angle_deg === angle && f.width === 640);
+    const box = $('#crop-box').style;
+    const left = Math.round(6.4 * parseFloat(box.left)), top = Math.round(4.8 * parseFloat(box.top));
+    check(Math.abs(left-192) < 3 && Math.abs(top-84) < 3, 'off-center coordinates ' + left + ' ' + top);
+    const before = test.posts.length;
+    for (const k of ['ArrowLeft','ArrowRight','Backspace','Delete']) key(k);
+    check(test.posts.length === before && !layer.hidden, 'draft lost or photo trashed');
+    const after = await frame(() => key('Enter'), f => f.width < 400 && f.crop.angle_deg === angle);
+    await saved();
+    let worst = 0, total = 0;
+    for (let y = 0; y < after.height; y++) for (let x = 0; x < after.width; x++) for (let ch = 0; ch < 3; ch++) {
+      const delta = Math.abs(after.rgba[4*(y*after.width+x)+ch]-full.rgba[4*((y+top)*640+x+left)+ch]);
+      worst = Math.max(worst, delta);
+      total += delta;
+    }
+    check(worst <= 5 && total/(3*after.width*after.height) < .65, 'overlay mismatch ' + angle + '° ' + worst);
+    key('c');
+    check(Math.abs(6.4 * parseFloat(box.left)-left) < 1 && Math.abs(4.8 * parseFloat(box.top)-top) < 1, 'reopen shifted');
+    key('Escape');
+    for (const tool of ['flip_h','flip_v']) {
+      const flip = await frame(() => $('[data-tool="' + tool + '"]').click(), f => f.crop[tool] && f.crop.angle_deg === -angle);
+      for (let y = 0; y < after.height; y++) for (let x = 0; x < after.width; x++) {
+        const u = tool === 'flip_h' ? after.width-x-1 : x, v = tool === 'flip_v' ? after.height-y-1 : y;
+        for (let ch = 0; ch < 3; ch++) check(Math.abs(after.rgba[4*(y*after.width+x)+ch] -
+          flip.rgba[4*(v*after.width+u)+ch]) <= 1, 'wrong flip at ' + angle);
+      }
+      $('[data-tool="' + tool + '"]').click();
+      await saved();
+    }
+  }
+  key('g');
+  return 'Wasm rendered pixels and both flips at 4.5°, 10° and 30°, draft protection and crop re-entry';
+}
+
+async function gradingPixels() {
+  const { $, key, check, until, nativeFetch, search, inspecting, saved } = test;
+  const chart = document.createElement('canvas'), ctx = chart.getContext('2d');
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, chart.width, chart.height);
+  const body = await new Promise(resolve => chart.toBlob(resolve));
+  check((await nativeFetch('/api/upload?filename=neutral.png', {
+    method: 'POST', body, headers: { 'X-Soret-Client': '1' },
+  })).ok, 'upload neutral');
+  search('neutral.png');
+  await until(() => $('#selection strong').textContent === 'neutral.png' && !$('#selection').hidden, 'gray target');
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent.startsWith('WASM'), 'gray worker');
+  $('#grading [data-name="midtones"]').click();
+  const hue = values => {
+    const [r,g,b] = [...values].slice(0,3).map(v => v/255).map(v => v <= .04045 ? v/12.92 : ((v+.055)/1.055)**2.4);
+    const l = Math.cbrt(.41222147*r+.53633254*g+.05144599*b);
+    const m = Math.cbrt(.21190350*r+.68069955*g+.10739696*b);
+    const s = Math.cbrt(.08830246*r+.28171884*g+.62997870*b);
+    return Math.atan2(.02590404*l+.78277177*m-.80867577*s, 1.97799850*l-2.42859221*m+.45059371*s)*180/Math.PI;
+  };
+  const disk = $('#wheel'), rect = disk.getBoundingClientRect();
+  const bitmap = $('#wheel canvas').getContext('2d');
+  for (let step = 0; step < 12; step++) {
+    const x = .65*Math.cos(step*Math.PI/6), y = .65*Math.sin(step*Math.PI/6);
+    const u = (x+1)/2, v = (y+1)/2;
+    const painted = hue(bitmap.getImageData(u*300, v*300, 1, 1).data);
+    test.capture = [];
+    test.holdWrite = true;
+    for (const type of ['pointerdown','pointerup']) disk.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, pointerId: 3, button: 0, clientX: rect.left + rect.width*u, clientY: rect.top + rect.height*v,
+    }));
+    await until(() => test.capture.length, 'graded pixels');
+    const rendered = hue(test.capture.at(-1).rgba.subarray(0,3));
+    const d = Math.abs(painted-rendered);
+    check(Math.min(d,360-d) < 3.5, 'wheel ' + painted + ' vs ' + rendered);
+    test.holdWrite = false;
+    await saved();
+  }
+  test.capture = null;
+  key('g');
+  return 'Wasm gray tint agrees with painted OKLCH at 12 hues';
+}
+
+async function rangeAndMembership() {
+  const { $, until, key, check, search, saved, sleep } = test;
+  search('frame-0');
+  await until(() => $('#photo-0 .tile-name')?.textContent && $('#count').textContent === (99998).toLocaleString(), 'range catalog');
+  $('#photo-0').click();
+  const grid = $('#grid');
+  const cols = [...grid.querySelectorAll('.tile')].filter(el =>
+    el.getBoundingClientRect().top === $('.tile').getBoundingClientRect().top).length;
+  grid.scrollTop = Math.floor(620 / cols) * ($('.tile').offsetHeight + 9);
+  await until(() => $('#photo-620 .tile-name')?.textContent && !$('#photo-620').classList.contains('pending'), 'far tile');
+  $('#photo-620').dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true }));
+  await until(() => $('#batch-actions').textContent.includes('621 selected'), 'unloaded pages selected');
+  key('p');
+  await saved();
+  const ids = new Set(test.batches.at(-1).map(op => op.photo_id));
+  check(ids.size === 621, 'partial range');
+  search('frame-0 flag:pick');
+  await until(() => $('#photo-1 .tile-name')?.textContent && !$('#photo-1').classList.contains('pending'), 'pick filter');
+  $('#photo-0').click();
+  $('#photo-1').dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true }));
+  key('u');
+  await saved();
+  const removed = test.batches.at(-1);
+  check(removed.length === 2 && $('#batch-actions').hidden, 'stale marks');
+  await sleep(350);
+  const n = test.posts.length;
+  key('4');
+  await saved();
+  check(test.posts.slice(n).every(op => removed.every(p => p.photo_id !== op.photo_id)), 'mutated hidden photos');
+  return '621-photo range across unloaded pages and filtered selection pruning';
+}
+
+async function darkroom() {
+  const { $, check, until, key, input, search, saved, inspecting } = test;
+  const chord = (key, shiftKey = false) => document.dispatchEvent(
+    new KeyboardEvent('keydown', { key, shiftKey, ctrlKey: true, bubbles: true, cancelable: true }));
+  const drag = (selector, x, y, dx, dy) => {
+    const target = $(selector), rect = target.getBoundingClientRect();
+    const emit = (type, u, v) => target.dispatchEvent(new PointerEvent(type, {
+      pointerId: 11, button: 0, bubbles: true, cancelable: true,
+      clientX: rect.left + x * rect.width + u, clientY: rect.top + y * rect.height + v,
+    }));
+    emit('pointerdown', 0, 0);
+    emit('pointermove', dx, dy);
+    emit('pointerup', dx, dy);
+  };
+  search('local.png');
+  await until(() => $('#selection strong').textContent === 'local.png' && !$('#selection').hidden, 'darkroom target');
+  key('d');
+  await inspecting();
+  $('#reset').click();
+  await saved();
+  const prior = test.posts.length;
+  $('#s-contrast').closest('.slider').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await saved();
+  check(test.posts.length === prior, 'neutral slider created an edit');
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'A', shiftKey: true, bubbles: true }));
+  await until(() => test.posts.length > prior, 'Shift+A');
+  await saved();
+  const ev = $('#s-exposure_ev').value;
+  check(test.autoResult && ev !== '0' && !test.autoCalls && test.posts.length === prior+1, 'local Auto Tone');
+  chord('z');
+  await saved();
+  check($('#s-exposure_ev').value === '0', 'single-step Undo Auto');
+  chord('z', true);
+  await saved();
+  check($('#s-exposure_ev').value === ev, 'redo Auto');
+  input('#s-temp', 55, true);
+  await saved();
+  $('#auto-wb').click();
+  await until(() => $('#s-temp').value !== '55', 'Auto WB');
+  await saved();
+  check(!test.autoCalls && $('#s-exposure_ev').value === ev, 'Auto WB changed exposure or posted to server');
+  $('#reset').click();
+  await saved();
+  key('c');
+  await until(() => !$('#crop-overlay').hidden && $('#crop-overlay').clientWidth > 10, 'crop overlay');
+  check(document.querySelectorAll('#crop-box i').length === 8, 'eight crop handles');
+  $('#aspect [data-ratio="1"]').click();
+  const box = () => $('#crop-box').getBoundingClientRect();
+  const initial = box();
+  drag('[data-handle="se"]', .5, .5, -30, -30);
+  check(box().width < initial.width && Math.abs(box().width - box().height) < 2, 'locked crop shape');
+  const left = box().left;
+  drag('#crop-box', .5, .5, 12, 0);
+  check(box().left > left, 'move crop');
+  input('#straighten', 7.5);
+  key('Enter');
+  await saved();
+  check($('#crop-overlay').hidden && $('#s-angle_deg').value === '7.5', 'crop apply');
+  key('c');
+  $('#crop-reset').click();
+  $('[data-crop-tool="cw"]').click();
+  $('[data-crop-tool="flip_h"]').click();
+  check($('[data-crop-tool="flip_h"]').getAttribute('aria-pressed') === 'true', 'draft flip');
+  key('Escape');
+  check(!$('#loupe').hidden && $('#s-angle_deg').value === '7.5', 'cancel crop reset');
+  chord('z');
+  await saved();
+  check($('#s-angle_deg').value === '0', 'undo crop');
+  chord('z', true);
+  await saved();
+  check($('#s-angle_deg').value === '7.5', 'redo crop');
+  $('#curves [data-name="red"]').click();
+  drag('#curve', .4, .5, 10, -24);
+  $('#mixer [data-name="aqua"]').click();
+  input('#s-hsl-hue', 40, true);
+  input('#s-hsl-luminance', -15, true);
+  $('#grading [data-name="midtones"]').click();
+  drag('#wheel', .5, .5, 44, 22);
+  input('#s-grade-luminance', 20, true);
+  input('#s-balance', -25, true);
+  await saved();
+  const target = test.posts.at(-1).photo_id;
+  const current = async () => (await (await test.nativeFetch('/api/photos/' + target)).json()).state.recipe;
+  const r = await current();
+  check(r.curves.red.length === 3 && r.curves.red[1].y > .5 && r.color.hsl.aqua.hue === 40 &&
+    r.color.hsl.aqua.luminance === -15 && r.color.grade.midtones.saturation > 50 &&
+    r.color.grade.midtones.luminance === 20 && r.color.grade.balance === -25, 'advanced controls');
+  const knot = r.curves.red[1], count = test.posts.length;
+  drag('#curve', knot.x + .01, 1-knot.y, 1, 1);
+  await saved();
+  check(test.posts.length === count, 'selecting a point moved it');
+  const curve = $('#curve'), rect = curve.getBoundingClientRect();
+  for (const type of ['dblclick','contextmenu']) {
+    curve.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true,
+      clientX: rect.left + knot.x * rect.width, clientY: rect.top + (1-knot.y) * rect.height }));
+    await saved();
+    check((await current()).curves.red.length === 2, type + ' removal');
+    chord('z');
+    await saved();
+  }
+  drag('#curve', knot.x, 1-knot.y, 0, 0);
+  $('#delete-point').click();
+  await saved();
+  check((await current()).curves.red.length === 2, 'delete curve knot');
+  $('#presets').open = true;
+  const shared = [{ name: 'Another window', recipe: r }];
+  localStorage.setItem('soret.presets.v1', JSON.stringify(shared));
+  $('#preset-name').value = 'Daily test';
+  $('#save-preset').click();
+  const select = $('#preset');
+  check(select.options.length === 8 && select.options[6].text === 'Another window', 'lost another tab preset');
+  localStorage.setItem('soret.presets.v1', JSON.stringify(JSON.parse(localStorage['soret.presets.v1']).slice(1)));
+  window.dispatchEvent(new StorageEvent('storage', { key: 'soret.presets.v1' }));
+  check(select.options.length === 7 && localStorage.getItem('soret.presets.v1').includes('Daily test'), 'custom preset saved');
+  select.selectedIndex = 0;
+  $('#use-preset').click();
+  await saved();
+  check($('#s-contrast').value === '16' && $('#s-angle_deg').value === '7.5', 'look preserved crop');
+  select.selectedIndex = 6;
+  select.dispatchEvent(new Event('change'));
+  $('#use-preset').click();
+  $('#delete-preset').click();
+  await saved();
+  check(select.options.length === 6 && (await current()).color.hsl.aqua.hue === 40, 'restore/delete preset');
+  key('|');
+  await until(() => !$('#split-image').hidden && $('#split-image').width > 0, 'wipe neutral frame');
+  const old = $('#wipe').style.left;
+  drag('#wipe', .5, .5, 38, 0);
+  check($('#wipe').style.left !== old && $('#split-image').style.clipPath, 'drag wipe');
+  input('#s-angle_deg', 8);
+  check(!$('#split-image').hidden && $('#split-image').width > 0, 'split flickered during drag');
+  input('#s-angle_deg', 7.5, true);
+  await saved();
+  key('|');
+  chord('c', true);
+  key('g');
+  search('frame-00000');
+  await until(() => $('#photo-3 .tile-name')?.textContent && $('#count').textContent === '8', 'batch grid');
+  key('e');
+  await inspecting();
+  key('f');
+  await until(() => $('#filmstrip img')?.naturalWidth, 'strip thumbnail');
+  const name = $('#viewer-name').textContent;
+  $('#filmstrip button:nth-child(2)').click();
+  await until(() => $('#viewer-name').textContent !== name, 'filmstrip navigation');
+  key('g');
+  $('#photo-0').click();
+  const click = (i, mods) => $('#photo-' + i).dispatchEvent(new MouseEvent('click', { bubbles: true, ...mods }));
+  click(3, { shiftKey: true });
+  click(1, { ctrlKey: true });
+  const selected = () => document.querySelectorAll('.tile[aria-selected=true]').length;
+  await until(() => selected() === 3, 'shift range and ctrl toggle');
+  key('p');
+  await saved();
+  check(test.batches.at(-1).length === 3 && test.batches.at(-1).every(op => op.kind.SetFlag[0] === 'Pick'), 'batch pick');
+  key('4');
+  await saved();
+  key('8');
+  await saved();
+  chord('v', true);
+  await until(() => test.batches.at(-1).some(op => op.kind.SetRecipe), 'batch recipe');
+  await saved();
+  check(test.batches.at(-1).length === 3, 'one paste submission');
+  for (const kind of ['AddTag', 'AddToAlbum']) {
+    $('#batch-actions').click();
+    $('#batch select').value = kind;
+    $('#batch input').value = 'Night sky';
+    $('#batch form').requestSubmit();
+    await saved();
+    check(test.batches.at(-1).length === 3 && test.batches.at(-1).every(op => op.kind[kind][0] === 'Night sky'), kind);
+  }
+  chord('a');
+  await until(() => selected() === 8, 'select all loaded');
+  key('Escape');
+  await until(() => selected() === 1, 'clear multi-selection');
+  chord('a');
+  $('#batch-actions').click();
+  $('#batch-trash').click();
+  await saved();
+  check(test.batches.at(-1).length === 8 && test.batches.at(-1).every(op => op.kind.SetDeleted[0]), 'batch trash');
+  search('deleted:only frame-00000');
+  await until(() => $('#count').textContent === '8' && $('#photo-3 .tile-name')?.textContent, 'batch trash view');
+  const noDelete = test.posts.length;
+  key('Delete');
+  chord('a');
+  key('Delete');
+  check(test.posts.length === noDelete, 'Delete restored trash');
+  $('#batch-actions').click();
+  $('#batch-trash').click();
+  await saved();
+  check(test.batches.at(-1).length === 8 && test.batches.at(-1).every(op => !op.kind.SetDeleted[0]), 'batch restore');
+  search('frame-00000 tag:"Night sky" album:"Night sky" stars:4 color:green flag:pick');
+  await until(() => $('#count').textContent === '3', 'saved batch metadata and restored selection');
+  check(!test.failures.length, test.failures);
+  return 'Phase 3A crop, history, curves, HSL, grading, presets, split, filmstrip and batch actions';
+}
+
+
 try {
   await seed();
   const { navigate, run } = await launch();
@@ -850,6 +1236,10 @@ try {
   assert.ok((await upload('local.png', png(99))).ok);
   await navigate('?sdr');
   await run(localDevelop);
+  await run(darkroom);
+  await run(geometryPixels);
+  await run(gradingPixels);
+  await run(rangeAndMembership);
   if (process.env.SORET_RAWS_DIR) {
     const name = 'DSC01459.ARW';
     const raw = await upload(name, await readFile(join(process.env.SORET_RAWS_DIR, name)));

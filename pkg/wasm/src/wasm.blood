@@ -49,11 +49,8 @@ pub fn soret_prepare_proxy(source_bytes: [u8], max_edge: u32, mut out_proxy: [u8
     let src = decode(source_bytes) ?? return -1
     let hdr = source_bytes.starts_with(b"HSP1")
     let space = if hdr { 2u8 } else { 1u8 }
-    let result = heme.develop.process(src, heme.develop.Recipe {}, heme.develop.RenderOptions {
-        max_edge, output_space: if hdr { .LinearDisplayP3 } else { .LinearSrgb },
-        output_format: .F32, compute_histogram: false,
-    }) ?? return -1
-    let m = result.image.meta
+    let image = soret.ingest.linear_proxy(src,hdr,max_edge) ?? return -1
+    let m = image.meta
     let n = 16 + m.total_bytes()
     let json = "{\"width\":${m.width},\"height\":${m.height},\"space\":$space,\"hdr\":$hdr}"
     if !ready(n, json, mut out_proxy, mut out_meta_json) { return -2 }
@@ -61,7 +58,7 @@ pub fn soret_prepare_proxy(source_bytes: [u8], max_edge: u32, mut out_proxy: [u8
     std.bytes.store_u32_le_slice(mut out_proxy, 4, m.width)
     std.bytes.store_u32_le_slice(mut out_proxy, 8, m.height)
     std.bytes.store_u32_le_slice(mut out_proxy, 12, space.to_u32())
-    let tile = result.image.tile
+    let tile = image.tile
     for y in 0..m.height.to_u64() {
         for x in 0..m.row_elems() {
             let bits = std.f32.to_bits(tile.f32_data[y * tile.stride_elems + x])
@@ -71,7 +68,7 @@ pub fn soret_prepare_proxy(source_bytes: [u8], max_edge: u32, mut out_proxy: [u8
     n.to_i32()
 }
 
-priv fn proxy(bytes: [u8]) -> heme.core.RasterImage fails { heme.core.HemeError } {
+priv fn proxy_size(bytes: [u8]) -> (u32,u32,heme.core.ColorSpace) fails { heme.core.HemeError } {
     if bytes.len() < 16 || !bytes.starts_with(b"SPRX") { fail .InvalidParameter { detail: "invalid proxy header" } }
     let w = bytes.load_u32_le(4)
     let h = bytes.load_u32_le(8)
@@ -81,7 +78,30 @@ priv fn proxy(bytes: [u8]) -> heme.core.RasterImage fails { heme.core.HemeError 
         _ => fail .InvalidParameter { detail: "invalid proxy space" },
     }
     let pixels = w.to_u64() * h.to_u64()
-    if pixels > MAX_PIXELS || bytes.len() != 16 + pixels * 12 { fail .InvalidParameter { detail: "invalid proxy size" } }
+    if pixels == 0 || pixels > MAX_PIXELS || bytes.len() != 16 + pixels * 12 { fail .InvalidParameter { detail: "invalid proxy size" } }
+    (w,h,space)
+}
+
+@export("soret_auto_proxy")
+pub fn soret_auto_proxy(proxy_bytes: [u8], recipe_json: [u8], mode: u32, mut out_json: [u8]) -> i32 {
+    if mode != 1 && mode != 2 { return -1 }
+    let (w,h,space) = proxy_size(proxy_bytes) ?? return -1
+    let base = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    base.validate() ?? return -1
+    let result = soret.ingest.auto_packed(proxy_bytes[16..],w,h,space,base,mode == 2)
+    let json = std.json.encode(result)
+    if out_json.len() <= json.len() {
+        if out_json.len() >= 4 { std.bytes.store_u32_le_slice(mut out_json,0,(json.len()+1).to_u32()) }
+        return -2
+    }
+    let _ = std.slice.copy_bytes(mut out_json[..json.len()],json)
+    out_json[json.len()] = 0
+    json.len().to_i32()
+}
+
+priv fn proxy(bytes: [u8]) -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let (w,h,space) = proxy_size(bytes)?
+    let pixels = w.to_u64()*h.to_u64()
     let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(w, h, .F32, space, .Rgb)?)?
     for i in 0..pixels * 3 { image.tile.f32_data[i] = std.f32.from_bits(bytes.load_u32_le(16 + 4 * i)) }
     move image

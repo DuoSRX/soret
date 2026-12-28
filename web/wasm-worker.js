@@ -80,9 +80,28 @@ async function prepare(url) {
   return data;
 }
 
-self.onmessage = async ({ data: { token, url, recipe } }) => {
+function auto(recipe, mode) {
+  const bytes = utf8.encode(JSON.stringify(recipe));
+  const src = allocate(bytes.length);
   try {
-    const result = url ? await prepare(url)
+    new Uint8Array(wasm.memory.buffer, ...src).set(bytes);
+    let capacity = bytes.length + 4096;
+    for (let i = 0; i < 2; i++) {
+      const out = allocate(capacity);
+      try {
+        const n = wasm.soret_auto_proxy(...proxy, ...src, mode === 'tone' ? 1 : 2, ...out);
+        if (n === -2) { capacity = new DataView(wasm.memory.buffer).getUint32(out[0], true); continue; }
+        if (n <= 0 || n > capacity) throw new Error('Auto failed');
+        return JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, out[0], n)));
+      } finally { wasm.blood_free(...out); }
+    }
+    throw new Error('Auto output too large');
+  } finally { wasm.blood_free(...src); }
+}
+
+self.onmessage = async ({ data: { token, url, recipe, mode } }) => {
+  try {
+    const result = url ? await prepare(url) : mode ? auto(recipe, mode)
       : call(wasm.soret_develop_proxy_rgba, utf8.encode(JSON.stringify(recipe)), pixels * 4, false);
     self.postMessage({ token, result }, result.rgba ? [result.rgba.buffer] : []);
   } catch (error) {

@@ -81,60 +81,69 @@ priv fn compare_thumbs(img: heme.core.RasterImage) needs { std.tasks.Tasks, std.
     }
 }
 
-test "real Sony A7R IV RAW ingest, preview orientation and exposure" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.SystemStdio } {
-        let temp = std.r#test.TempDir.new_in("/tmp", "soret-sony")?
-        defer temp.close_quiet()
-        let dir = temp.path()
-        let log = soret.catalog.SyncLog.open(dir)?
-        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(dir.clone()), soret.catalog.Database(move log) } {
-            let names = ["DSC01459", "DSC05610", "DSC06767", "DSC07311"]
-            let isos = [100u32, 5000, 6400, 100]
-            let apertures = [8.0f64, 6.3, 2.8, 4.0]
-            let focal = [70.0f64, 600.0, 40.0, 52.0]
-            let exposure = [400u32, 400, 30, 400]
-            let lenses = ["E 70-180mm F2.8 A056", "FE 200-600mm F5.6-6.3 G OSS", "E 28-75mm F2.8-2.8", "E 28-75mm F2.8-2.8"]
-            let dates = ["2020:08:16 20:14:15", "2021:07:09 11:10:26", "2024:12:28 17:28:25", "2025:04:05 17:36:09"]
-            for i in 0..4u64 {
-                let path = "/Users/xavier/Desktop/raws/${names[i]}.ARW"
-                if !std.sys.Fs.exists(path)? { continue }
-                let start = std.perf.now_ns()
-                let report = ingest_file(path)
-                let ns = std.perf.now_ns() - start
-                std.sys.Stdio.eprintln("${names[i]} ingest $ns ns: ${std.json.encode(report)}")
-                assert report.added == 1
-                let r = soret.catalog.Library.photo(report.photo_ids[0])?
-                assert r.meta.lens == lenses[i] && r.meta.captured_at == .Some(dates[i].clone())
-                assert r.meta.f_number == .Some(apertures[i]) && r.meta.focal_length_mm == .Some(focal[i])
-                assert r.meta.exposure_num == .Some(1) && r.meta.exposure_den == .Some(exposure[i])
-                assert r.meta.make == "SONY" && r.meta.model == "ILCE-7RM4" && r.meta.iso == .Some(isos[i])
-                assert r.meta.phash != 0 && r.meta.dhash != 0 && r.meta.thumbhash_b64 != ""
-                assert r.meta.is_raw
-                let smart = soret.catalog.BlobStore.get(r.meta.smart_preview_key ?? "")?
-                assert smart.view_of().starts_with(b"HSP1") && r.meta.smart_preview_size == .Some(smart.len())
-                std.sys.Stdio.eprintln("${names[i]} HSP1 ${smart.len()} bytes")
-                let proxy = heme.develop.decode_smart_preview_with_limit(smart, MAX_PREVIEW_PIXELS)?
-                assert std.num.max(proxy.meta.width, proxy.meta.height) == 2048
-                assert (proxy.meta.height > proxy.meta.width) == (r.meta.height > r.meta.width)
-                if i == 1 || i == 3 {
-                    assert r.meta.orientation == 8 && r.meta.height == 9504 && r.meta.width == 6336
-                } else {
-                    assert r.meta.orientation == 1 && r.meta.height == 6336 && r.meta.width == 9504
-                }
-                let data = soret.catalog.BlobStore.get(r.meta.preview_key)?
-                let preview = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {})?
-                let thumb = heme.codecs.decode_image_parallel(soret.catalog.BlobStore.get(r.meta.thumb_key)?, heme.codecs.DecodeOptions {})?
-                assert std.num.max(thumb.image.meta.width, thumb.image.meta.height) == 400
-                assert std.num.max(preview.image.meta.width, preview.image.meta.height) <= 2048
-                assert (r.meta.height > r.meta.width) == (preview.image.meta.height > preview.image.meta.width)
-                assert (r.meta.height > r.meta.width) == (thumb.image.meta.height > thumb.image.meta.width)
-                let recipe = soret.catalog.Recipe {}
-                recipe.tone.exposure_ev = 1.5f32
-                let developed = render_developed_preview(smart, recipe, 2048)?
-                let changed = heme.codecs.decode_image_parallel(developed, heme.codecs.DecodeOptions {})?
-                assert changed.image.tile.u8_data != preview.image.tile.u8_data
-                compare_thumbs(scaled(move preview.image, 400)?)?
+test "real Sony A7R IV RAW ingest, preview orientation, exposure and Auto on sunset and owl" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { check_raw_pair(0)? }
+}
+
+test "real Sony A7R IV RAW ingest, preview orientation, exposure and Auto on night and Shiba" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { check_raw_pair(2)? }
+}
+
+priv fn check_raw_pair(first: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
+    fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+    let temp = std.r#test.TempDir.new_in("/tmp", "soret-sony")?
+    defer temp.close_quiet()
+    let dir = temp.path()
+    let log = soret.catalog.SyncLog.open(dir)?
+    provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(dir.clone()), soret.catalog.Database(move log) } {
+        let names = ["DSC01459", "DSC05610", "DSC06767", "DSC07311"]
+        let isos = [100u32, 5000, 6400, 100]
+        let apertures = [8.0f64, 6.3, 2.8, 4.0]
+        let focal = [70.0f64, 600.0, 40.0, 52.0]
+        let exposure = [400u32, 400, 30, 400]
+        let lenses = ["E 70-180mm F2.8 A056", "FE 200-600mm F5.6-6.3 G OSS", "E 28-75mm F2.8-2.8", "E 28-75mm F2.8-2.8"]
+        let dates = ["2020:08:16 20:14:15", "2021:07:09 11:10:26", "2024:12:28 17:28:25", "2025:04:05 17:36:09"]
+        for i in first..first+2 {
+            let path = "/Users/xavier/Desktop/raws/${names[i]}.ARW"
+            if !std.sys.Fs.exists(path)? { continue }
+            let start = std.perf.now_ns()
+            let report = ingest_file(path)
+            let ns = std.perf.now_ns() - start
+            std.sys.Stdio.eprintln("${names[i]} ingest $ns ns: ${std.json.encode(report)}")
+            assert report.added == 1
+            let r = soret.catalog.Library.photo(report.photo_ids[0])?
+            assert r.meta.lens == lenses[i] && r.meta.captured_at == .Some(dates[i].clone())
+            assert r.meta.f_number == .Some(apertures[i]) && r.meta.focal_length_mm == .Some(focal[i])
+            assert r.meta.exposure_num == .Some(1) && r.meta.exposure_den == .Some(exposure[i])
+            assert r.meta.make == "SONY" && r.meta.model == "ILCE-7RM4" && r.meta.iso == .Some(isos[i])
+            assert r.meta.phash != 0 && r.meta.dhash != 0 && r.meta.thumbhash_b64 != ""
+            assert r.meta.is_raw
+            let smart = soret.catalog.BlobStore.get(r.meta.smart_preview_key ?? "")?
+            assert smart.view_of().starts_with(b"HSP1") && r.meta.smart_preview_size == .Some(smart.len())
+            std.sys.Stdio.eprintln("${names[i]} HSP1 ${smart.len()} bytes")
+            let proxy = heme.develop.decode_smart_preview_with_limit(smart, MAX_PREVIEW_PIXELS)?
+            check_auto_raw(names[i],proxy)?
+            assert std.num.max(proxy.meta.width, proxy.meta.height) == 2048
+            assert (proxy.meta.height > proxy.meta.width) == (r.meta.height > r.meta.width)
+            if i == 1 || i == 3 {
+                assert r.meta.orientation == 8 && r.meta.height == 9504 && r.meta.width == 6336
+            } else {
+                assert r.meta.orientation == 1 && r.meta.height == 6336 && r.meta.width == 9504
             }
+            let data = soret.catalog.BlobStore.get(r.meta.preview_key)?
+            let preview = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {})?
+            let thumb = heme.codecs.decode_image_parallel(soret.catalog.BlobStore.get(r.meta.thumb_key)?, heme.codecs.DecodeOptions {})?
+            assert std.num.max(thumb.image.meta.width, thumb.image.meta.height) == 400
+            assert std.num.max(preview.image.meta.width, preview.image.meta.height) <= 2048
+            assert (r.meta.height > r.meta.width) == (preview.image.meta.height > preview.image.meta.width)
+            assert (r.meta.height > r.meta.width) == (thumb.image.meta.height > thumb.image.meta.width)
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 1.5f32
+            let developed = render_developed_preview(smart, recipe, 2048)?
+            let changed = heme.codecs.decode_image_parallel(developed, heme.codecs.DecodeOptions {})?
+            assert changed.image.tile.u8_data != preview.image.tile.u8_data
+            compare_thumbs(scaled(move preview.image, 400)?)?
         }
     }
 }

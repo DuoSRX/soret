@@ -1,4 +1,5 @@
-import { fetchFacets, fetchSync, importFolder, subscribeEvents, uploadFile } from './api.js';
+import { fetchPhoto, fetchFacets, fetchSync, importFolder, subscribeEvents, uploadFile } from './api.js';
+import { History } from './darkroom.js';
 import { defaultRecipe } from './develop.js';
 import { kindOf, Outbox } from './outbox.js';
 import { PhotoGrid } from './grid.js';
@@ -6,6 +7,7 @@ import { culling, Loupe } from './loupe.js';
 
 const $ = selector => document.querySelector(selector);
 const fmt = n => n.toLocaleString();
+const history = new History();
 const state = { q: '', sort: 'date_desc', cursor: 0, head: 0, epoch: null, connected: false };
 const search = $('#search'), dialog = $('#import');
 let outbox, searchTimer, firstSnapshot;
@@ -49,7 +51,7 @@ function overlay(target, id = target.id) {
 
 const gridCulling = culling($('#selection .culling'), edit);
 const grid = new PhotoGrid($('#grid'), {
-  selection, count, overlay, open: () => open('info'),
+  selection, count, overlay, pending: id => outbox?.pending(id).length, open: () => open('info'),
   stats: (mounted, urls, max) => {
     const text = `Mounted tiles: ${mounted}  |  ObjectURLs: ${urls}/${max}`;
     if ($('#memory').textContent !== text) $('#memory').textContent = text;
@@ -60,7 +62,10 @@ const grid = new PhotoGrid($('#grid'), {
   },
 });
 const loupe = new Loupe({
-  edit, trash, back, move, notify, error, overlay,
+  edit, undo, trash, back, move, notify, error, overlay,
+  current: () => grid.selectedId,
+  choose: (index, id) => { if (grid.at(index)?.id === id) grid.select(index, grid.at(index)); },
+  nearby: () => Array.from({ length: 11 }, (_, i) => [grid.index + i - 5, grid.at(grid.index + i - 5)]).filter(([, p]) => p),
   savingRecipe: id => outbox.pending(id).some(op => kindOf(op).endsWith('Recipe')),
   search: query => runSearch(query),
   revision: (id, { recipe_rev, rating, flag, color_label, deleted }) => {
@@ -91,6 +96,8 @@ function count(total, seq) {
 }
 
 function selection(photo) {
+  $('#batch-actions').hidden = !grid.marked.size;
+  $('#batch-actions').textContent = fmt(grid.marked.size) + ' selected ▾';
   $('#selection').hidden = !photo;
   if (loupe.open) loupe.show(photo, grid.index, grid.total, grid.detached);
   if (!photo) return;
@@ -100,7 +107,7 @@ function selection(photo) {
   gridCulling(photo.id, photo);
 }
 
-function move(step) { grid.move(step); }
+function move(step) { if (!loupe.crop) grid.move(step); }
 
 function open(tab) {
   if (!grid.selected) return;
@@ -160,7 +167,7 @@ function runSearch(query) {
 function filter(term) {
   if (state.q === term) return runSearch('');
   const key = term.split(':')[0];
-  const tokens = state.q.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  const tokens = state.q.match(/(?:[^\s"]+|"(?:\\.|[^"\\])*")+/g) || [];
   const current = tokens.includes(term);
   const rest = tokens.filter(token => !token.toLowerCase().startsWith(key + ':'));
   if (!current) rest.push(term);
@@ -228,7 +235,7 @@ function facetList(title, key, icon) {
     }
     let previous = hint;
     for (const { name, count } of visible) {
-      const term = key + ':"' + name + '"';
+      const term = key + ':' + JSON.stringify(name);
       let button = buttons.get(name);
       if (!button) {
         button = facetButton(name, icon, count, false, () => filter(term));
@@ -319,15 +326,120 @@ async function facets() {
   }
 }
 
+function targets(id = grid.selectedId) {
+  if (!loupe.open) {
+    if (grid.rangeRequest) return [];
+    if (grid.marked.size) return [...grid.marked];
+    if (grid.detached || grid.invalid.has(id)) return [];
+  }
+  return id ? [id] : [];
+}
+
 function edit(id, name, value) {
   if (!id || !state.epoch) return;
-  outbox.add(id, name, value);
-  if (summaryFields[name]) grid.patch(id, { [summaryFields[name]]: value });
-  if (loupe.record?.meta.id === id) {
+  if (name.endsWith('Recipe') && loupe.record?.meta.id === id) {
+    const next = name === 'ResetRecipe' ? defaultRecipe() : value;
+    if (JSON.stringify(loupe.record.state.recipe) === JSON.stringify(next)) return;
+    history.remember(id, loupe.record.state.recipe);
+  }
+  editMany(targets(id), name, value);
+}
+
+function editMany(ids, name, value) {
+  if (!ids.length || !state.epoch) return;
+  outbox.addMany(ids, name, value);
+  grid.membershipChanged(ids, name);
+  if (summaryFields[name]) grid.patchMany(new Set(ids), { [summaryFields[name]]: value });
+  if (loupe.record && ids.includes(loupe.id)) {
     apply(loupe.record.state, name, value);
     loupe.update();
   }
 }
+
+async function recipeFor(id) {
+  if (loupe.record?.meta.id === id) return loupe.record.state.recipe;
+  const pending = outbox.pending(id).findLast(op => kindOf(op).endsWith('Recipe'));
+  if (pending) return pending.kind.SetRecipe?.[0] ?? defaultRecipe();
+  const record = await fetchPhoto(id);
+  overlay(record.state, id);
+  return record.state.recipe;
+}
+
+async function undo(redo) {
+  if (loupe.crop || loupe.develop.dragging) return;
+  const id = loupe.open ? loupe.id : grid.selectedId, box = outbox;
+  if (!id) return;
+  try {
+    const current = await recipeFor(id);
+    if (box !== outbox) return;
+    const recipe = history.step(id, current, redo);
+    if (!recipe) return notify(redo ? 'Nothing to redo' : 'Nothing to undo');
+    if (loupe.id === id) loupe.develop.preview(id, recipe, true);
+    editMany([id], 'SetRecipe', recipe);
+  } catch (reason) { error(reason); }
+}
+
+async function copyRecipe() {
+  const id = loupe.open ? loupe.id : grid.selectedId;
+  if (!id) return;
+  if (loupe.record) return $('#copy').click();
+  try {
+    loupe.develop.clipboard = structuredClone(await recipeFor(id));
+    $('#paste').disabled = false;
+    notify('Recipe copied');
+  } catch (reason) { error(reason); }
+}
+
+let pasting = false;
+async function pasteRecipe() {
+  const recipe = loupe.develop.clipboard;
+  if (!recipe) return notify('Copy a recipe first');
+  if (loupe.record) return $('#paste').click();
+  if (pasting) return;
+  const ids = targets(), box = outbox;
+  pasting = true;
+  try {
+    // Fetch previous recipes only for edited photos. Limit concurrent reads even
+    // when all cached pages are selected.
+    const previous = new Map(), selection = new Set(ids), neutral = defaultRecipe();
+    for (const { items } of grid.pages.values()) {
+      for (const p of items) {
+        if (selection.has(p.id) && !p.recipe_rev && !history.entries.has(p.id) && !outbox.pending(p.id).length) {
+          previous.set(p.id, neutral);
+        }
+      }
+    }
+    const missing = ids.filter(id => !previous.has(id));
+    for (let i = 0; i < missing.length; i += 6) {
+      await Promise.all(missing.slice(i, i + 6).map(async id => previous.set(id, await recipeFor(id))));
+      if (box !== outbox) return;
+    }
+    for (const id of ids) history.remember(id, previous.get(id));
+    editMany(ids, 'SetRecipe', recipe);
+    notify('Recipe pasted to ' + fmt(ids.length));
+  } catch (reason) { error(reason); }
+  finally { pasting = false; }
+}
+
+const batch = $('#batch');
+$('#batch-actions').onclick = () => {
+  $('#batch-title').textContent = fmt(grid.marked.size) + ' selected';
+  $('#batch-trash').textContent = isTrash() ? 'Restore' : 'Trash';
+  $('#batch-paste').disabled = !loupe.develop.clipboard;
+  batch.showModal();
+};
+batch.querySelector('form').onsubmit = e => {
+  e.preventDefault();
+  const input = batch.querySelector('input');
+  if (!input.value.trim()) return;
+  editMany(targets(), batch.querySelector('select').value, input.value.trim());
+  input.value = '';
+  batch.close();
+};
+$('#batch-paste').onclick = () => { batch.close(); pasteRecipe(); };
+$('#batch-trash').onclick = () => { batch.close(); trash(grid.selectedId, !isTrash()); };
+function isTrash() { return /(?:^|\s)deleted:(?:true|only)(?:\s|$)/i.test(state.q); }
+
 
 function writeStatus(box) {
   $('#status').textContent = box.failed.size ? 'Unsaved edits' : box.queues.size ? 'Saving…' : '';
@@ -345,16 +457,19 @@ function settled(op, result) {
 }
 
 function trash(id, deleted = true) {
-  if (!id) return;
+  if (!id || loupe.crop) return;
   const known = loupe.record?.meta.id === id ? loupe.record.state.deleted : grid.selected?.deleted;
   if (deleted && (known ?? /(?:^|\s)deleted:(?:true|only)(?:\s|$)/i.test(state.q))) return;
-  edit(id, 'SetDeleted', deleted);
+  const ids = targets(id);
+  editMany(ids, 'SetDeleted', deleted);
+  if (!loupe.open && grid.marked.size) grid.clearMarks();
   notify(deleted ? 'Photo moved to trash' : 'Photo restored',
-    () => edit(id, 'SetDeleted', !deleted), 'Undo');
+    () => editMany(ids, 'SetDeleted', !deleted), 'Undo');
 }
 
 let dirty = new Set(), dirtyThrough = 0, reorder = false, refreshTimer, facetTimer;
 function invalidate(id, kind, seq = Infinity) {
+  grid.membershipChanged([id], kind);
   dirtyThrough = Math.max(dirtyThrough, seq);
   if (kind === 'SetDeleted' || kind === 'UpsertPhoto' || state.q ||
       (kind === 'SetRating' && state.sort === 'rating_desc')) reorder = true;
@@ -411,6 +526,7 @@ function reset() {
   streamOpen = state.connected = retryWrites = false;
   connection();
   outbox.close();
+  history.clear();
   back();
   state.epoch = firstSnapshot = null;
   clearTimeout(refreshTimer);
@@ -558,7 +674,7 @@ document.addEventListener('drop', event => {
 });
 
 document.addEventListener('keydown', event => {
-  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+  if (event.defaultPrevented || event.altKey || event.isComposing) return;
   const key = event.key.toLowerCase();
   const target = event.target instanceof Element ? event.target : document.activeElement;
   if (document.querySelector('dialog[open]')) return; // Native dialog Escape and focus trapping.
@@ -566,6 +682,25 @@ document.addEventListener('keydown', event => {
     if (key.startsWith('arrow') || ['home', 'end', 'pageup', 'pagedown'].includes(key)) return;
   } else if (target.matches('input, textarea, select, [contenteditable]')) {
     if (key === 'escape') { event.preventDefault(); target.blur(); }
+    return;
+  }
+  if (loupe.crop && (key === 'enter' || key === 'escape')) {
+    event.preventDefault();
+    loupe.endCrop(key === 'enter');
+    return;
+  }
+  if (loupe.crop && (key.startsWith('arrow') || ['delete','backspace','g','/'].includes(key))) {
+    event.preventDefault();
+    return;
+  }
+  if (event.metaKey || event.ctrlKey) {
+    const shortcut = key === 'a' && !loupe.open ? () => grid.markAll()
+      : key === 'z' || key === 'y' ? () => undo(event.shiftKey || key === 'y')
+      : event.shiftKey && key === 'c' ? copyRecipe : event.shiftKey && key === 'v' ? pasteRecipe : null;
+    if (shortcut && state.epoch) {
+      event.preventDefault();
+      if (!loupe.crop && !event.repeat) shortcut();
+    }
     return;
   }
   if (target.closest('button,a,summary') && ['enter', ' '].includes(key)) return;
@@ -576,8 +711,12 @@ document.addEventListener('keydown', event => {
     arrowdown: () => move(loupe.open ? 1 : grid.columns),
     p: () => edit(id, 'SetFlag', 'Pick'), x: () => edit(id, 'SetFlag', 'Reject'), u: () => edit(id, 'SetFlag', 'None'),
     e: () => open('info'), enter: () => open('info'), ' ': () => open('info'), d: () => open('develop'),
-    g: back, escape: () => { if (small.matches) sidebar(false); back(); },
-    '\\': () => { if (loupe.open) loupe.compare(); },
+    a: () => { if (event.shiftKey && loupe.open) loupe.auto('tone'); },
+    g: back, escape: () => { if (small.matches) sidebar(false); if (loupe.open) back(); else grid.clearMarks(); },
+    c: () => { if (!loupe.open) open('develop'); if (loupe.open) loupe.toggleCrop(); },
+    f: () => { if (loupe.open) loupe.toggleFilm(); },
+    '|': () => { if (loupe.open) loupe.toggleSplit(); },
+    '\\': () => { if (loupe.open) event.shiftKey ? loupe.toggleSplit() : loupe.compare(); },
     '/': () => { back(); search.focus(); search.select(); },
     '?': () => $('#shortcuts').showModal(),
     delete: () => trash(id), backspace: () => trash(id),

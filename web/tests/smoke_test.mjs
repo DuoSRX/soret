@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as api from '../api.js';
+import { aspect, centered, dragCrop, edges, History, interpolator, looks, movePoint, pointAt, polar } from '../darkroom.js';
 import { defaultRecipe } from '../develop.js';
 import { catalog, png } from './fixture.mjs';
 
@@ -17,7 +18,7 @@ globalThis.fetch = async (path, options) => {
 };
 
 async function assets() {
-  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/thumbhash.js', '/wasm-client.js', '/wasm-worker.js', '/histogram.js'];
+  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/darkroom.js', '/thumbhash.js', '/wasm-client.js', '/wasm-worker.js', '/histogram.js'];
   const loaded = new Set();
   async function check(path) {
     if (loaded.has(path)) return;
@@ -45,7 +46,7 @@ async function assets() {
   await check('/');
   await check('/wasm-worker.js');
   assert.deepEqual([...loaded].sort(), required.sort());
-  console.log('PASS static assets: 12 HTTP 200, MIME types and module graph');
+  console.log('PASS static assets: 13 HTTP 200, MIME types and module graph');
 }
 
 async function jpeg(blob) {
@@ -85,6 +86,94 @@ async function events() {
   return { next, close: () => reader.cancel() };
 }
 
+// Compare the real Wasm ABI with the fallback using identical HSP/JPEG data.
+async function verifyAuto(page) {
+  const e = (await WebAssembly.instantiate(await (await fetch('/soret.wasm')).arrayBuffer())).instance.exports;
+  e.__wasm_call_ctors?.();
+  const alloc = n => [e.blood_alloc(n, 16) >>> 0, n];
+  const bytes = pair => new Uint8Array(e.memory.buffer, ...pair);
+  const proxy = alloc(16 + 1200 * 1200 * 12), out = alloc(65536);
+  for (const { id, filename } of page.items) {
+    const buffer = new Uint8Array(await (await fetch(api.photoPath(id) + '/smart-preview')).arrayBuffer());
+    const input = alloc(buffer.length);
+    bytes(input).set(buffer);
+    const n = e.soret_prepare_proxy(...input, 1200, ...proxy, ...out);
+    e.blood_free(...input);
+    assert.ok(n > 0);
+    let recipe = defaultRecipe();
+    for (const pass of [0, 1]) {
+      if (pass) Object.assign(recipe.crop, { turns: 1, flip_v: true, angle_deg: 10, left: .2, right: .7, top: .2, bottom: .8 });
+      for (const mode of ['tone','wb']) {
+        const data = new TextEncoder().encode(JSON.stringify(recipe));
+        const json = alloc(data.length);
+        bytes(json).set(data);
+        // Report initialization separately from steady-state metering. Keep
+        // wall-clock time diagnostic so CPU contention cannot fail the test.
+        const times = [];
+        let result;
+        for (let i = 0; i < (pass ? 1 : 6); i++) {
+          const start = performance.now();
+          const length = e.soret_auto_proxy(proxy[0], n, ...json, mode === 'tone' ? 1 : 2, ...out);
+          times.push(performance.now() - start);
+          assert.ok(length > 0);
+          const next = JSON.parse(new TextDecoder().decode(bytes(out).subarray(0, length)));
+          if (i) assert.deepEqual(next, result);
+          result = next;
+        }
+        e.blood_free(...json);
+        assert.deepEqual(result, (await api.autoPhoto(id, recipe, mode)).recipe, filename + ' Auto ' + mode);
+        recipe = result;
+        if (!pass) console.log('PASS Auto', filename, mode, JSON.stringify(recipe[mode]), 'vibrance', recipe.color.vibrance,
+          'first', times[0].toFixed(2), 'ms, warm median', times.slice(1).sort((a,b) => a-b)[2].toFixed(2), 'ms');
+      }
+    }
+    assert.equal((await api.fetchPhoto(id)).state.recipe_rev, 0);
+  }
+  e.blood_free(...proxy);
+  e.blood_free(...out);
+}
+
+async function outboxRegression() {
+  const { Outbox } = await import('../outbox.js');
+  const previous = globalThis.fetch, sizes = [], done = [];
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    setItem(k, v) { this[k] = v; }, removeItem(k) { delete this[k]; }, getItem(k) { return this[k]; },
+  } });
+  let poisoned = true;
+  globalThis.fetch = async (url, { body }) => {
+    sizes.push(Buffer.byteLength(body));
+    const { ops } = JSON.parse(body);
+    if (ops.some(op => op.photo_id === 'bad') && poisoned) {
+      if (ops.length === 1) poisoned = false;
+      return new Response(null, { status: 413 });
+    }
+    return Response.json({ results: ops.map(({ op_id }) => ({ op_id, status: 'applied' })) });
+  };
+  const box = new Outbox('large', { status() {}, settled: (op, result) => done.push([op.photo_id, result.status]) });
+  try {
+    const recipe = defaultRecipe();
+    for (const name of Object.keys(recipe.curves)) {
+      recipe.curves[name] = Array.from({ length: 120 }, (_, i) => ({ x: i/119, y: (i/119)**2 }));
+    }
+    const ids = Array.from({ length: 425 }, (_, i) => 'é'.repeat(30) + i);
+    box.addMany(ids, 'SetRecipe', recipe);
+    box.addMany(['bad','good'], 'SetRating', 4);
+    box.add('bad','SetRating', 3);
+    for (let i = 0; box.queues.size && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(box.queues.size, 0);
+    assert.equal(done.length, ids.length + 3);
+    assert.deepEqual(done.filter(([id]) => id === 'bad'), [['bad','rejected'],['bad','applied']]);
+    assert.ok(sizes.every(n => n <= 2 * 1024 ** 2) && sizes.reduce((sum, n) => sum + n, 0) > 8 * 1024 ** 2);
+    console.log('PASS large UTF-8 curve paste and isolated 413 rejection');
+  } finally {
+    box.close();
+    globalThis.fetch = previous;
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
+    else delete globalThis.localStorage;
+  }
+}
+
 async function exercise() {
   await assets();
   const raws = rawDir ? (await readdir(rawDir)).filter(name => /\.arw$/i.test(name)) : [];
@@ -118,6 +207,7 @@ async function exercise() {
   assert.deepEqual(Buffer.from(await original.arrayBuffer()), png(184));
   console.log('PASS binary upload, filename encoding and original download');
 
+  await verifyAuto(page);
   const { id } = page.items[0];
   const record = await api.fetchPhoto(id);
   assert.ok(!('source_path' in record.meta));
@@ -134,6 +224,12 @@ async function exercise() {
   recipe.curves.master = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
   recipe.color.hsl.red.saturation = 5;
   recipe.color.grade.balance = 15;
+  recipe.color.lut_strength = .375;
+  recipe.color.grade.midtones = { hue_deg: 230, saturation: 27, luminance: -6 };
+  recipe.detail.sharpen_radius = 2.5;
+  recipe.detail.sharpen_masking = 65;
+  recipe.denoise.luma_detail = 85;
+  recipe.crop.angle_deg = -3.5;
   recipe.detail.clarity = 12;
   recipe.denoise.luma = 7;
   recipe.crop.left = .125;
@@ -235,7 +331,57 @@ async function exercise() {
   console.log('PASS SSE reconnect and 501 operations drained in pages of 500 and 1');
 }
 
+function darkroom() {
+  const meta = { width: 6480, height: 4320 };
+  for (const turn of [0, 1, 2, 3]) {
+    for (const name of ['', 'original', 1, 3/2, 2/3, 4/3, 4/5, 16/9]) {
+      const ratio = aspect(meta, turn, name);
+      const box = ratio ? centered(ratio) : edges;
+      for (const handle of ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw', 'move']) {
+        for (const [dx, dy] of [[-2, 2], [2, -2], [.2, .1], [-.5, -.3]]) {
+          const { left, right, top, bottom } = dragCrop(box, handle, dx, dy, ratio);
+          assert.ok(left >= 0 && top >= 0 && right <= 1 && bottom <= 1);
+          assert.ok(right-left > .00999 && bottom-top > .00999);
+          if (ratio) assert.ok(Math.abs((right-left) / (bottom-top) - ratio) < 1e-6);
+        }
+      }
+    }
+  }
+  const points = [];
+  const i = pointAt(points, .25, .9);
+  pointAt(points, .75, .1);
+  const f = interpolator(points);
+  assert.equal(f(.25), .9);
+  assert.equal(f(.75), .1);
+  for (let j = 26; j <= 75; j++) assert.ok(f(j/100) <= f((j-1)/100));
+  movePoint(points, i, 1, 2);
+  assert.ok(points[i].x < points[i+1].x && points[i].y === 1);
+  assert.deepEqual(polar(0, -2), { hue_deg: 270, saturation: 100 });
+  const history = new History();
+  const r = defaultRecipe();
+  r.color.lut_strength = .25;
+  for (const look of Object.values(looks)) {
+    history.remember('a', r);
+    look(r);
+    assert.equal(r.color.lut_strength, .25);
+  }
+  history.remember('b', defaultRecipe());
+  const old = history.step('a', r, false);
+  assert.notDeepEqual(old, r);
+  assert.deepEqual(history.step('a', old, true), r);
+  assert.deepEqual(history.step('b', r, false), defaultRecipe());
+  for (let i = 0; i < 5000; i++) history.remember(i, r);
+  assert.ok(history.count <= 4096);
+  assert.deepEqual(history.step(2000, defaultRecipe(), false), r);
+  history.clear();
+  assert.equal(history.count, 0);
+  console.log('PASS crop locks and bounds, curve limiter, wheel, presets and per-photo history');
+}
+
+
 try {
+  darkroom();
+  await outboxRegression();
   await start();
   await exercise();
 } finally {

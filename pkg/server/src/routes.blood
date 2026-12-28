@@ -17,6 +17,7 @@ priv const STATIC: u32 = 14
 priv const FACETS: u32 = 15
 priv const SMART_PREVIEW: u32 = 16
 priv const EXPORT: u32 = 17
+priv const AUTO: u32 = 18
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -81,6 +82,7 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/preview", PREVIEW, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/smart-preview", SMART_PREVIEW, read)?
+        b.add_with_plan(.Post, "/api/photos/{id}/auto", AUTO, json)?
         b.add_with_plan(.Post, "/api/photos/{id}/export", EXPORT, json)?
         b.add_with_plan(.Get, "/api/photos/{id}/original", ORIGINAL, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/sidecar", SIDECAR, read)?
@@ -109,6 +111,13 @@ priv struct FolderInput { path: str, recursive: bool = false }
 
 @derive(std.Json)
 priv struct Batch { ops: Vec<soret.catalog.SyncOp> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AutoInput { recipe: soret.catalog.Recipe, mode: str }
+
+@derive(std.Json)
+priv struct AutoOutput { recipe: soret.catalog.Recipe }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -228,6 +237,24 @@ priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
         return http.Response.bytes(200, move data).with_content_type(mime)
             .with_header("Content-Disposition", "attachment; filename*=UTF-8''$name").with_header("Cache-Control", "no-store")
     }
+    if route == AUTO {
+        let input = std.json.decode_bytes<AutoInput>(req.body_bytes())?
+        input.recipe.validate()?
+        if input.mode != "tone" && input.mode != "wb" { fail bad("expected tone or wb") }
+        let smart = Previews.smart(record.meta)?
+        let hdr = smart is .Some
+        let src = if smart is .Some(hsp) {
+            hsp.decoded ?? heme.develop.decode_smart_preview_with_limit(hsp.bytes, soret.ingest.MAX_PREVIEW_PIXELS)?
+        } else {
+            let bytes = soret.catalog.BlobStore.get(record.meta.preview_key)?
+            let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })?
+            move decoded.image
+        }
+        let proxy = soret.ingest.linear_proxy(src,hdr)?
+        let recipe = if input.mode == "tone" { soret.ingest.auto_tone(proxy,input.recipe) }
+            else { soret.ingest.auto_wb(proxy,input.recipe) }
+        return http.Response.json(200, AutoOutput { recipe: move recipe }).with_header("Cache-Control", "no-store")
+    }
     if route == DEVELOP {
         let input = std.json.decode_bytes<DevelopInput>(req.body_bytes())?
         input.recipe.validate()?
@@ -276,7 +303,7 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
         let page = soret.catalog.Library.search(params.lookup("q") ?? "", params.lookup("sort") ?? "date_desc", offset, limit)?
         return http.Response.json(200, page)
     }
-    if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT { return handle_photo(req, params)? }
+    if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT || route == AUTO { return handle_photo(req, params)? }
     if route == SYNC {
         let seq = number(params, "since", 0)?
         let limit = std.num.min(1000u64, number(params, "limit", 500)?)
@@ -286,6 +313,10 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
     }
     if route == OPS {
         let root = std.json.Cursor.new(req.body_bytes())
+        // Close the race between an offline client's sync probe and POST.
+        if root.opt_str("epoch")? is .Some(epoch) && epoch != "" && soret.catalog.Library.since(0,1,.None).epoch != epoch {
+            return http.Response.error_json(409,"catalog_changed","Catalog epoch changed")
+        }
         let arr = root.field("ops")?
         let valid_ops: Vec<soret.catalog.SyncOp> = []
         let slots: Vec<Option<soret.catalog.OpResult>> = []

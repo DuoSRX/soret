@@ -123,6 +123,9 @@ export class PhotoGrid {
   scale = 1;
   padding = 0;
   selected = null;
+  marked = new Set();
+  invalid = new Set();
+  anchor = 0;
 
   constructor(root, callbacks) {
     this.root = root;
@@ -144,7 +147,9 @@ export class PhotoGrid {
       const tile = e.target.closest('.tile');
       if (!tile) return;
       const index = +tile.dataset.index;
-      this.select(index, this.tiles.get(index)?.photo);
+      const photo = this.tiles.get(index)?.photo;
+      if (photo && (e.shiftKey || e.ctrlKey || e.metaKey)) this.mark(index, photo, e.shiftKey);
+      else this.select(index, photo);
       root.focus({ preventScroll: true });
     });
     root.addEventListener('dblclick', e => {
@@ -192,10 +197,14 @@ export class PhotoGrid {
   }
 
   search(q, sort) {
+    this.cancelRange();
+    this.invalid.clear();
     this.cancelPages();
     this.pages.clear();
     this.q = q;
     this.sort = sort;
+    this.marked.clear();
+    this.anchor = 0;
     this.selected = null;
     this.index = this.total = 0;
     this.seq = -1;
@@ -254,12 +263,19 @@ export class PhotoGrid {
       .then(data => {
         if (signal.aborted) return;
         this.pages.delete(page);
-        for (const p of data.items) this.events.overlay(p);
+        for (const p of data.items) {
+          this.events.overlay(p);
+          if (!this.events.pending?.(p.id) && data.seq >= this.seq) this.invalid.delete(p.id);
+        }
         data.stale = data.seq < request.dirtyThrough;
         this.pages.set(page, data);
         if (data.seq >= this.seq) {
           this.seq = data.seq;
           this.total = data.total;
+          if (this.marked.size && !data.stale && !data.offset && data.items.length === data.total) {
+            const present = new Set(data.items.map(p => p.id));
+            for (const id of this.marked) if (!present.has(id)) this.marked.delete(id);
+          }
           this.height();
           this.events.count(data.total, data.seq);
         }
@@ -296,15 +312,16 @@ export class PhotoGrid {
       });
   }
 
-  patch(id, fields) {
+  patch(id, fields) { this.patchMany(new Set([id]), fields); }
+
+  patchMany(ids, fields) {
     for (const { items } of this.pages.values()) {
-      const photo = items.find(p => p.id === id);
-      if (photo) Object.assign(photo, fields);
+      for (const photo of items) if (ids.has(photo.id)) Object.assign(photo, fields);
     }
     for (const tile of this.tiles.values()) {
-      if (tile.photo?.id === id) tile.bind(tile.photo, this.cache);
+      if (ids.has(tile.photo?.id)) tile.bind(tile.photo, this.cache);
     }
-    if (this.selectedId === id) {
+    if (ids.has(this.selectedId)) {
       Object.assign(this.selected, fields);
       this.events.selection(this.selected);
     }
@@ -316,7 +333,95 @@ export class PhotoGrid {
     this.select(this.index + step - (this.detached && step > 0 ? 1 : 0));
   }
 
-  select(index, photo) {
+  cancelRange() {
+    this.rangeRequest?.abort();
+    this.rangeRequest = null;
+  }
+
+  // A detached photo may remain open in Loupe, but cannot be a grid target.
+  // Invalidate only marks whose membership this edit can change. A fresh
+  // server page can confirm that a photo still matches a compound query.
+  membershipChanged(ids, kind) {
+    const key = { SetFlag: 'flag', SetRating: 'stars|rating', SetColorLabel: 'color' }[kind];
+    const metadata = this.q && ['UpsertPhoto', 'RemoveTag', 'RemoveFromAlbum'].includes(kind);
+    if (!metadata && kind !== 'SetDeleted' && (!key || !new RegExp('(?:^|\\s)(?:' + key + '):', 'i').test(this.q))) return;
+    this.cancelRange();
+    let changed = false;
+    for (const id of ids) {
+      const removed = this.marked.delete(id);
+      if (removed) changed = true;
+      if (removed || id === this.selectedId || this.events.pending?.(id) ||
+          [...this.pages.values()].some(page => page.items.some(p => p.id === id))) this.invalid.add(id);
+    }
+    if (changed) {
+      this.events.selection(this.selected);
+      this.schedule();
+    }
+  }
+
+  clearMarks() {
+    this.cancelRange();
+    this.marked.clear();
+    this.anchor = this.index;
+    this.events.selection(this.selected);
+    this.schedule();
+  }
+
+  async mark(index, photo, range) {
+    this.cancelRange();
+    if (range) {
+      const start = Math.min(this.anchor, index), end = Math.max(this.anchor, index);
+      const ids = new Set(), request = this.rangeRequest = new AbortController();
+      try {
+        // Keep only IDs for intermediate pages, even beyond the page cache.
+        for (let page = pageOf(start); page <= pageOf(end); page++) {
+          let data = this.pages.get(page);
+          // A range within one displayed page has a complete ID snapshot.
+          // Keep it synchronous so an immediate Ctrl-click toggles that range.
+          if (!data || (data.stale && pageOf(start) !== pageOf(end))) data = await fetchPhotos({
+            q: this.q, sort: this.sort, offset: page * PAGE, limit: PAGE,
+          }, request.signal);
+          if (request.signal.aborted) return;
+          for (let i = Math.max(data.offset, start); i <= Math.min(end, data.offset+PAGE-1); i++) {
+            const p = data.items[i-data.offset];
+            if (!p || (i === index && p.id !== photo.id) || ids.has(p.id)) {
+              throw new Error('The results changed. Select the range again.');
+            }
+            ids.add(p.id);
+          }
+        }
+        this.marked = ids;
+        for (const id of this.invalid) this.marked.delete(id);
+      } catch (error) {
+        if (!request.signal.aborted) this.events.error(error, () => this.mark(index, photo, true));
+        return;
+      } finally { if (this.rangeRequest === request) this.rangeRequest = null; }
+    } else {
+      this.anchor = index;
+      if (!this.marked.size && this.selectedId && !this.detached && !this.invalid.has(this.selectedId)) this.marked.add(this.selectedId);
+      if (this.marked.delete(photo.id)) {
+        for (const { items, offset } of this.pages.values()) {
+          const i = items.findIndex(p => this.marked.has(p.id));
+          if (i >= 0) return this.select(offset + i, items[i], true);
+        }
+        return this.clearMarks();
+      }
+      if (!this.invalid.has(photo.id)) this.marked.add(photo.id);
+    }
+    this.select(index, photo, true);
+  }
+
+  markAll() {
+    this.cancelRange();
+    this.marked.clear();
+    for (const { items } of this.pages.values()) for (const p of items) if (!this.invalid.has(p.id)) this.marked.add(p.id);
+    this.events.selection(this.selected);
+    this.schedule();
+  }
+
+  select(index, photo, retain = false) {
+    this.cancelRange();
+    if (!retain) { this.marked.clear(); this.anchor = Math.max(0, Math.min(index, this.total - 1)); }
     if (!this.total) return;
     this.index = Math.max(0, Math.min(index, this.total - 1));
     this.selected = photo || this.at(this.index);
@@ -376,7 +481,7 @@ export class PhotoGrid {
       el.style.height = this.rowHeight - GAP + 'px';
       const photo = this.at(index);
       const selected = index === this.index && photo?.id === this.selectedId;
-      el.setAttribute('aria-selected', String(selected));
+      el.setAttribute('aria-selected', String(this.marked.size ? this.marked.has(photo?.id) : selected));
       el.setAttribute('aria-posinset', index + 1);
       el.setAttribute('aria-setsize', this.total);
       if (selected) this.root.setAttribute('aria-activedescendant', el.id);

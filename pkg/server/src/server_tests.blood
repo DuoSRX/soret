@@ -43,6 +43,16 @@ test "HTTP catalog, photos, render, cache validators, sidecars, sync, edits, imp
             let fallback = get("$path/smart-preview")
             assert fallback.header("X-Soret-Preview-Kind") == .Some("jpeg") && fallback.body == before.body
             assert fallback.header("Cache-Control") == .Some("private, no-cache")
+            for mode in ["tone","wb"] {
+                let auto = post("$path/auto","{\"mode\":\"$mode\",\"recipe\":{\"detail\":{\"clarity\":10}}}")
+                assert auto.status == 200
+                let recipe = auto.json<AutoOutput>()?.recipe
+                recipe.validate()?
+                assert recipe.detail.clarity == 10.0
+            }
+            assert post("$path/auto","{\"mode\":\"foo\",\"recipe\":{}}").status == 400
+            assert post("$path/auto","{\"mode\":\"wb\",\"recipe\":{\"version\":2}}").status == 400
+            assert post("/api/ops","{\"epoch\":\"previous\",\"ops\":[]}").status == 409
             let export = post("$path/export", "{\"format\":\"png\",\"recipe\":{\"crop\":{\"turns\":1}}}")
             assert export.status == 200 && export.content_type() == .Some("image/png")
             assert export.header("Content-Disposition") == .Some("attachment; filename*=UTF-8''one%20image.png")

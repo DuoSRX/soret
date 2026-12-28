@@ -415,3 +415,15 @@ test "derivative sizes can return to a previous value without duplicating log op
         assert replay.seq() == 3 && replay.photo(meta.id)?.meta == meta
     }
 }
+
+test "quoted facets escape double quotes and backslashes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let name = "5\" print"
+        let album = "Proofs\\5\" print"
+        let _ = log.append([operation("a",1,.UpsertPhoto(example(1).meta)),
+            operation("b",2,.AddTag(name.clone())),operation("c",3,.AddToAlbum(album.clone()))])?
+        assert log.search("tag:${std.json.encode(name)} album:${std.json.encode(album)}")?.total == 1
+        assert log.search("tag:\"5 print\"")?.total == 0
+    }
+}

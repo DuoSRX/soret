@@ -19,14 +19,14 @@ The API has no authentication. Keep it on loopback or behind access controls. Fo
 
 - Every request needs a `Host` matching the configured IPv4 address and port. For the default binding, use `127.0.0.1:8090`, `localhost:8090` or `[::1]:8090`. Port 80 may be omitted when configured. A wildcard bind does not authorize arbitrary Host values.
 - For `POST`, `PUT`, `PATCH` and `DELETE`, an optional `Origin` must be `http://` or `https://` followed by the same Host value. The server rejects `Origin: null` and `Sec-Fetch-Site: cross-site`. Non-browser clients can omit both headers.
-- Send `Content-Type: application/json` to `POST /api/ops`, `POST /api/import/folder`, `POST /api/photos/{id}/develop` and `POST /api/photos/{id}/export`. A charset parameter is allowed.
+- Send `Content-Type: application/json` to `POST /api/ops`, `POST /api/import/folder`, `POST /api/photos/{id}/auto`, `POST /api/photos/{id}/develop` and `POST /api/photos/{id}/export`. A charset parameter is allowed.
 - Send `X-Soret-Client: 1` to `POST /api/upload`. The body is the original binary file, without multipart framing. The content type is optional.
 
 The request gate responds with HTTP 403 if these checks fail. The maximum body size is 256 MiB for uploads and 8 MiB for JSON. A request can take up to 30 minutes, with at most two minutes between incoming chunks once reading starts. The worker pool admits up to 64 requests in flight. On HTTP 503, honor `Retry-After: 1`.
 
 ## Open a grid
 
-`GET /api/photos?q=raw%3Atrue+stars%3A%3E%3D3&sort=date_desc&offset=0&limit=100` returns summary items and counts over all matches. The page limit is capped at 1,000. Quote search values containing spaces, as in `album:"Big Sky"`. Empty filters such as `tag:` are ignored while typing.
+`GET /api/photos?q=raw%3Atrue+stars%3A%3E%3D3&sort=date_desc&offset=0&limit=100` returns summary items and counts over all matches. The page limit is capped at 1,000. Quote search values containing spaces, as in `album:"Big Sky"`. Escape a double quote inside a name with a backslash, as in `tag:"5\" print"`. Empty filters such as `tag:` are ignored while typing.
 
 - The default grid hides deleted photos. Use `deleted:true` or `deleted:only` for the trash and `deleted:all` for both sets.
 - Calendar prefixes and inclusive ranges accept years, months or days. Try `date:2024`, `date:2024-05..2024-06` or `date:>=2024-05-03 date:<2024-06-01`.
@@ -57,6 +57,8 @@ When sensor decoding succeeds, Sony ARW ingest durably writes `smart/<aa>/<bb>/<
 
 The ETag includes the source kind and CRC32. Responses default to `Cache-Control: private, no-cache` and support conditional requests. Only HSP1 requests with a matching `?v=<crc>` are immutable for one year. Use the eight lowercase hexadecimal digits at the end of the ETag.
 
+Send `{"recipe":{},"mode":"tone"}` or `{"recipe":{},"mode":"wb"}` to `POST /api/photos/{id}/auto`. The server meters the framed smart preview and returns the adjusted recipe in `{"recipe": ...}` without saving it. Supply the current recipe to retain other settings. The Web worker and Desktop use the same meter locally.
+
 Send `{"recipe":{"version":1,"tone":{"exposure_ev":1.5}},"max_edge":1200}` to `POST /api/photos/{id}/develop` to render a temporary JPEG. Omitted fields take defaults, including version 1. Unknown recipe fields and unsupported versions are rejected. Start with the saved recipe to preserve other edits. The `heme-develop-v1` renderer prefers HSP1 for previews and edited thumbnails. It applies recipe v1 including curves, HSL, grading, denoise, sharpening, clarity, dehaze and geometry, then produces sRGB JPEG. The catalog retains LUT strength. A Cube asset is required for that control to affect pixels.
 
 ### Full-resolution export
@@ -71,7 +73,7 @@ For large images Soret combines Heme-encoded cells into an AVIF grid or Heme-enc
 
 ### Save a recipe
 
-Persist edits with `POST /api/ops`. Replace the example ID with the ID from the upload. Blood encodes single-argument enum variants with the positional key `"0"`.
+Persist edits with `POST /api/ops`. Include the catalog `epoch` alongside `ops` to reject an outdated batch with HTTP 409 before applying any edits. Replace the example ID with the ID from the upload. Blood encodes single-argument enum variants with the positional key `"0"`.
 
 ```json
 {

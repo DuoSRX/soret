@@ -19,13 +19,15 @@ pub fn Backoff.clear(mut b: Backoff, mut notice: str) {
 }
 
 priv enum Job {
+    Auto(soret.catalog.PhotoRecord, bool),
     ReleasePixels,
     Browse(Query, Cursor, bool),
     Open(str),
     Push(Vec<soret.catalog.SyncOp>),
     Thumbs(Vec<soret.catalog.PhotoSummary>),
-    Render(soret.catalog.PhotoRecord, Mode, Viewport),
-    Export(soret.catalog.PhotoRecord),
+    Render(soret.catalog.PhotoRecord, Mode, Viewport, bool),
+    Export(soret.catalog.PhotoRecord, Output),
+    PreparePaste(PasteRequest, Vec<str>),
 }
 
 priv struct Work { generation: u64, epoch: str, job: Job }
@@ -34,13 +36,16 @@ priv enum Done {
     Page(Cursor, Option<soret.catalog.Page>),
     Record(soret.catalog.PhotoRecord),
     Committed(str),
+    Adjusted(str, bool, soret.catalog.Recipe, soret.catalog.Recipe),
+    EpochChanged(str),
     Released,
     Tiles(Vec<(str, Option<Pixels>)>, u64, str),
     Picture(str, Mode, Picture),
     Saved(str),
+    Prepared(PasteRequest, Vec<Snapshot>),
 }
 
-priv enum Retry { None, Browse(bool), Open(str), Render(str, Mode) }
+priv enum Retry { None, Paste(PasteRequest, Vec<str>), Browse(bool), Open(str), Render(str, Mode) }
 
 priv struct Result {
     retry: Retry = .None,
@@ -48,14 +53,31 @@ priv struct Result {
     value: std.Result<Done, soret.catalog.Error>,
 }
 
-priv fn export_jpeg(r: soret.catalog.PhotoRecord, epoch: str) -> str
-    needs { Catalog, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { soret.catalog.Error, Transient } {
+priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> str
+    needs { Catalog, std.tasks.Tasks, std.sys.Fs } fails { soret.catalog.Error, Transient } {
+    if FORMATS[opts.format] == "webp" {
+        soret.ingest.check_webp_dimensions(r.meta.width,r.meta.height,r.state.recipe.crop,opts.edge)?
+    }
     let bytes = Catalog.asset(soret.catalog.summary(r), .Original, epoch)?
-    let (jpeg, _) = soret.ingest.export_full_resolution(bytes, r.state.recipe, "jpeg", 92, 0)
-        ?? fail bad("Could not develop full-resolution JPEG")
-    let short = r.meta.id.get_view(0, 12) ?? fail bad("Invalid content ID")
-    let path = "soret-$short-${std.sys.Clock.now()}.jpg"
-    std.sys.Fs.write_atomic(path, jpeg) ?? fail bad("Cannot save $path")
+    let (data, _) = try {
+        soret.ingest.export_full_resolution(bytes,r.state.recipe,FORMATS[opts.format],opts.quality,opts.edge)?
+    } catch {
+        heme.core.HemeError.InvalidParameter { detail } => fail bad(move detail),
+        soret.catalog.Error.InvalidParameter { detail } => fail bad(move detail),
+        soret.catalog.Error.MissingPhoto => fail soret.catalog.Error.MissingPhoto,
+        soret.catalog.Error.CorruptLog { line } => fail soret.catalog.Error.CorruptLog { line },
+        err => fail bad("Export failed: ${std.text.show(err)}"),
+    }
+    std.sys.Fs.make_dir_all(opts.dir) ?? fail bad("Cannot create ${opts.dir}")
+    let name = export_name(r.meta.filename, opts.format)
+    let parts = name.rsplit_once(".") ?? fail bad("Invalid filename")
+    let path = "${opts.dir}/$name"
+    let n = 1u64
+    while std.sys.Fs.exists(path) ?? fail bad("Cannot check $path") {
+        n += 1
+        path = "${opts.dir}/${parts.before} ($n).${parts.after}"
+    }
+    std.sys.Fs.write_atomic(path, data) ?? fail bad("Cannot save $path")
     move path
 }
 
@@ -97,7 +119,25 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             slot.select(id)
             .Record(Catalog.photo(id)?)
         },
-        .Push(ops) => .Committed(acknowledgement(ops, Catalog.push(ops)?)?),
+        .Push(ops) => {
+            if work.epoch != "" {
+                let head = Catalog.delta(Cursor {})?
+                if head.epoch != work.epoch { return .EpochChanged(move head.epoch) }
+            }
+            .Committed(acknowledgement(ops,Catalog.push(ops,work.epoch)?)?)
+        },
+        .Auto(r,wb) => {
+            slot.load_preview(soret.catalog.summary(r),work.epoch)?
+            if slot.auto_proxy is .None {
+                let .Some(src) = slot.preview else { fail bad("No smart preview") }
+                let proxy = soret.ingest.linear_proxy(src,slot.hdr) ?? fail bad("Cannot prepare preview")
+                slot.auto_proxy = .Some(move proxy)
+            }
+            let .Some(image) = slot.auto_proxy else { fail bad("No linear preview") }
+            let base = r.state.recipe
+            let recipe = if wb { soret.ingest.auto_wb(image,base) } else { soret.ingest.auto_tone(image,base) }
+            .Adjusted(r.meta.id.clone(),wb,base.clone(),move recipe)
+        },
         .Thumbs(items) => {
             let start = std.sys.Clock.now()
             let tiles: Vec<(str, Option<Pixels>)> = []
@@ -115,12 +155,20 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             }
             .Tiles(move tiles, std.sys.Clock.now() - start, move retry)
         },
-        .Render(r, mode, v) => {
+        .Render(r, mode, v, split) => {
             slot.load(soret.catalog.summary(r), mode, work.epoch)?
-            let pic = slot.render(mode, v, r.state.recipe) ?? fail bad("Could not render ${r.meta.filename}")
+            let pic = slot.render(mode, v, r.state.recipe, split) ?? fail bad("Could not render ${r.meta.filename}")
             .Picture(r.meta.id.clone(), mode, move pic)
         },
-        .Export(r) => .Saved(export_jpeg(r, work.epoch)?),
+        .Export(r, opts) => .Saved(export_image(r, work.epoch, opts)?),
+        .PreparePaste(req, missing) => {
+            let previous: Vec<Snapshot> = []
+            for id in missing {
+                let r = Catalog.photo(id)?
+                previous.push(Snapshot { id: id.clone(), recipe: move r.state.recipe })
+            }
+            .Prepared(req.clone(), move previous)
+        },
     }
 }
 
@@ -132,9 +180,10 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Resu
     } catch {
         Transient { detail } => {
             let retry: Retry = match work.job {
+                .PreparePaste(req,ids) => Retry.Paste(req.clone(),ids.clone()),
                 .Browse(_, _, reload) => Retry.Browse(reload),
                 .Open(id) => .Open(id.clone()),
-                .Render(r, mode, _) => .Render(r.meta.id.clone(), mode),
+                .Render(r, mode, _, _) => .Render(r.meta.id.clone(), mode),
                 _ => .None,
             }
             Result { generation, retry: move retry, value: .Err(bad(move detail)) }
@@ -159,7 +208,7 @@ pub fn State.tile(s: State, key: str) -> Option<u64> {
 }
 
 pub fn State.visible(s: State, key: str) -> bool {
-    if s.mode != .Grid { return false }
+    if s.mode != .Grid && !s.film { return false }
     for item in s.items { if tile_key(item) == key { return true } }
     false
 }
@@ -202,6 +251,19 @@ pub fn State.stamp_edits(mut s: State, ms: u64) {
     }
 }
 
+priv fn pending_batch(mut s: State, ms: u64) -> Vec<soret.catalog.SyncOp> {
+    s.sending = 0
+    s.stamp_edits(ms)
+    let size = 0u64
+    for op in s.edits {
+        let bytes = std.json.encode(op).len()+1
+        if size != 0 && size+bytes > 2097152 { break }
+        size += bytes
+        s.sending += 1
+    }
+    s.edits.slice(0,s.sending)
+}
+
 priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     if s.release_pixels {
         s.release_pixels = false
@@ -217,14 +279,13 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     // A stale browse must not defeat the debounce or preempt a drag frame.
     if render && recipe && (s.dragging || ms < s.save_at) {
         s.render = false
-        return .Some(.Render(s.record.clone(), s.mode, s.viewport))
+        return .Some(.Render(s.render_record(), s.mode, s.viewport, s.split))
     }
-    if !s.edits.is_empty() && ms >= s.push_retry.after && (!recipe || !s.dragging && ms >= s.save_at) {
-        s.stamp_edits(ms)
-        s.sending = s.edits.len()
-        return .Some(.Push(s.edits.clone()))
-    }
-    if s.reload && s.edits.is_empty() && ms >= s.browse_retry.after {
+    let verified = s.server == "" || s.cursor.epoch != "" && s.cursor.epoch == s.outbox_epoch
+    let ready = !s.edits.is_empty() && verified && ms >= s.push_retry.after && (!recipe || !s.dragging && ms >= s.save_at)
+    let retrying = s.push_retry.message != ""
+    if ready && !retrying { return .Some(.Push(pending_batch(mut s,ms))) }
+    if s.reload && (s.edits.is_empty() || !verified || retrying || s.navigating) && ms >= s.browse_retry.after {
         s.reload = false
         s.sync = false
         let q = Query { text: s.query.clone(), sort: SORTS[s.sort].clone(), offset: s.offset, limit: s.capacity() }
@@ -234,19 +295,27 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         s.open = false
         return .Some(.Open(s.id()))
     }
+    if !s.navigating && s.record.meta.id != "" && std.mem.replace(mut s.auto,.None) is .Some(wb) {
+        return .Some(.Auto(s.record.clone(),wb))
+    }
     if render {
         s.render = false
-        return .Some(.Render(s.record.clone(), s.mode, s.viewport))
+        return .Some(.Render(s.render_record(), s.mode, s.viewport, s.split))
     }
-    if std.mem.replace(mut s.export, .None) is .Some(record) { return .Some(.Export(move record)) }
-    if s.sync && !s.reload && !s.navigating && s.edits.is_empty() && ms >= s.browse_retry.after {
+    if std.mem.replace(mut s.export, .None) is .Some((record, opts)) { return .Some(.Export(move record, move opts)) }
+    if ms >= s.paste_retry.after && std.mem.replace(mut s.paste_request, .None) is .Some((req, ids)) {
+        s.preparing_paste = true
+        return .Some(.PreparePaste(move req, move ids))
+    }
+    if ready { return .Some(.Push(pending_batch(mut s,ms))) }
+    if s.sync && !s.reload && !s.navigating && (s.edits.is_empty() || retrying) && ms >= s.browse_retry.after {
         s.sync = false
         s.keep_id = true
         s.target = s.selected
         let q = Query { text: s.query.clone(), sort: SORTS[s.sort].clone(), offset: s.offset, limit: s.capacity() }
         return .Some(.Browse(move q, s.cursor.clone(), false))
     }
-    if s.mode == .Grid && !s.navigating && ms >= s.thumb_retry.after {
+    if (s.mode == .Grid || s.film) && !s.navigating && ms >= s.thumb_retry.after {
         let missing: Vec<soret.catalog.PhotoSummary> = []
         for item in s.items {
             if s.tile(tile_key(item)) is .None { missing.push(item.clone()) }
@@ -267,6 +336,7 @@ pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
 pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
     needs { ui.WindowHost } {
     s.busy = false
+    s.preparing_paste = false
     let current = result.generation == s.generation
     let value = match move result.value {
         .Err(err) => {
@@ -280,6 +350,11 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
                 s.sending = 0
             } else {
                 match result.retry {
+                    .Paste(req,ids) => {
+                        s.paste_request = .Some((req.clone(),ids.clone()))
+                        detail = "Paste queued. Retrying when online. $detail"
+                        s.paste_retry.wait(ms,detail)
+                    },
                     .Browse(force) => {
                         if force { s.reload = true } else { s.sync = true }
                         if !current { return }
@@ -307,11 +382,20 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
         .Released => {},
         .Page(at, page) => {
             s.browse_retry.clear(mut s.notice)
-            if !current || !s.edits.is_empty() {
+            if !current {
                 s.reload = true
                 return
             }
+            s.verify_epoch(at.epoch)
             if at.epoch != s.cursor.epoch {
+                if s.cursor.epoch != "" {
+                    s.paste_request = .None
+                    s.record = blank()
+                    s.past.clear()
+                    s.future.clear()
+                    s.marked.clear()
+                    s.cropping = false
+                }
                 for t in s.tiles { win.release_image(t.texture.handle) }
                 s.tiles.clear()
                 s.shown = ""
@@ -322,13 +406,29 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
         .Record(r) => {
             if r.meta.id != s.id() || s.navigating { return }
             s.open_retry.clear(mut s.notice)
-            if !s.edits.is_empty() && s.record.meta.id != "" { return }
+            for op in s.edits {
+                if op.photo_id == r.meta.id { overlay_op(mut r.state, op.kind) }
+            }
             if s.record.state.recipe != r.state.recipe || s.record.meta.smart_preview_key != r.meta.smart_preview_key || s.shown != r.meta.id {
                 s.stale()
             }
             s.record = move r
+            if s.crop_on_open { s.crop_on_open = false; s.start_crop() }
+        },
+        .EpochChanged(epoch) => {
+            s.verify_epoch(epoch)
+            s.navigating = true
+            s.reload = true
+        },
+        .Adjusted(id,wb,base,recipe) => {
+            if s.id() != id || s.navigating || s.cropping || s.dragging || s.record.state.recipe != base { return }
+            if recipe != base { s.edit(.SetRecipe(move recipe)) }
+            else if wb && base.wb.temp == 0.0 && base.wb.tint == 0.0 {
+                s.notice = "No neutral reference found for Auto WB"
+            }
         },
         .Committed(message) => {
+            s.outbox_dirty = true
             s.edits = s.edits.slice(s.sending, s.edits.len())
             s.sending = 0
             s.push_retry.clear(mut s.notice)
@@ -358,7 +458,7 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
                 s.tiles.push(Tile { key: move key, texture: move texture })
             }
             if retry == "" { s.thumb_retry.clear(mut s.notice) }
-            else if s.mode == .Grid {
+            else if s.mode == .Grid || s.film {
                 s.thumb_retry.wait(ms, retry)
                 s.notice = move retry
             }
@@ -377,14 +477,18 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
             s.shown = move id
             s.area = pic.area
             if current && s.mode == .Pixels {
-                s.viewport.x = pic.area.x
-                s.viewport.y = pic.area.y
+                s.viewport.x = s.area.x
+                s.viewport.y = s.area.y
             }
+            s.split_ready = pic.split
             s.engine = move pic.engine
             s.elapsed = pic.elapsed
             if pic.original is .Some(p) {
                 if !upload(mut win, mut s.original, move p) {
                     s.before = false
+                    s.split_ready = false
+                    win.release_image(s.original.handle)
+                    s.original = Texture {}
                     s.notice = "Could not upload comparison"
                     s.render_retry.wait(ms, s.notice)
                     s.render = true
@@ -394,6 +498,7 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
                 s.original = Texture {}
             }
         },
+        .Prepared(req, previous) => { s.paste_retry.clear(mut s.notice); s.finish_paste(req, previous) },
         .Saved(path) => s.notice = "Saved $path",
     }
 }

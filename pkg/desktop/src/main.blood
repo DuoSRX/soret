@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1] [--headless-render OUT.png]"
+priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|crop|split|grade] [--export-dir DIR] [--headless-render OUT.png]"
 
 priv struct Config {
     server: str = "",
@@ -9,6 +9,10 @@ priv struct Config {
     positional: bool = false,
     cache: str = "",
     out: str = "",
+    export_dir: str = "",
+    crop: bool = false,
+    split: bool = false,
+    grade: bool = false,
     mode: Mode = .Grid,
 }
 
@@ -35,14 +39,21 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             "--data" => c.data = value.clone(),
             "--import" => c.input = value.clone(),
             "--cache" => c.cache = value.clone(),
+            "--export-dir" => c.export_dir = value.clone(),
             "--headless-render" => c.out = value.clone(),
-            "--view" => c.mode = match value {
-                "grid" => .Grid, "loupe" => .Loupe, "loupe1to1" => .Pixels,
-                _ => fail bad("Unknown view $value"),
+            "--view" => {
+                c.crop = value == "crop"
+                c.split = value == "split"
+                c.grade = value == "grade"
+                c.mode = match value {
+                    "grid" => .Grid, "loupe" | "crop" | "split" | "grade" => .Loupe, "loupe1to1" => .Pixels,
+                    _ => fail bad("Unknown view $value"),
+                }
             },
             _ => fail bad("Unknown option $key"),
         }
     }
+    if c.export_dir == "" { c.export_dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/Pictures/Soret Exports" }
     if c.cache == "" { c.cache = "${std.sys.Env.var_non_empty("HOME") ?? "."}/.cache/soret-desktop" }
     if c.server != "" {
         if c.data != "" || c.input != "" || path != "" { fail bad("Choose a server or a local catalog") }
@@ -83,7 +94,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
             let ms = now_ms()
             while events.try_recv() is .Ok(connected) {
                 s.live = connected
-                if connected { s.sync = true }
+                if connected { s.sync = true; s.push_retry.after = 0 }
                 changed = true
             }
             if runner.window(ui.app.MAIN) is .Some(info) {
@@ -96,6 +107,10 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                     }
                     if changed || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut win) }
                 }
+            }
+            if !s.dragging && (try s.checkpoint(ms)) is .Err(err) {
+                s.notice = "Cannot save pending changes to ${err.path}"
+                changed = true
             }
             if s.take_work(ms) is .Some(work) {
                 let _ = jobs.try_send(move work)
@@ -114,34 +129,66 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
     std.sync.Channel.release(move events)
 }
 
+priv fn flush(mut s: State, ms: u64) -> str needs {
+    Catalog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks,
+} fails { soret.catalog.Error, Transient } {
+    if s.edits.is_empty() { return "" }
+    s.stamp_edits(ms)
+    let fresh = std.tasks.CancelSource.new()
+    defer fresh.close()
+    if s.server != "" {
+        let reply = fetch("${s.server}/api/sync?since=0&limit=1",fresh.token(),.Flush)?
+        let head = std.json.decode_bytes<soret.catalog.Delta>(reply.data) ?? fail bad("Cannot verify catalog epoch")
+        s.verify_epoch(head.epoch)
+        if s.edits.is_empty() { return s.notice.clone() }
+    }
+    let message = ""
+    s.sending = 0
+    while !s.edits.is_empty() {
+        let ops = pending_batch(mut s,ms)
+        let reply = if s.server == "" { Catalog.push(ops,"")? }
+            else { post_ops(s.server,ops,fresh.token(),.Flush,s.outbox_epoch)? }
+        let detail = acknowledgement(ops,reply)?
+        if detail != "" { message = move detail }
+        s.edits = s.edits.slice(s.sending,s.edits.len())
+        s.sending = 0
+        s.outbox_dirty = true
+    }
+    move message
+}
+
 priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
     ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
-    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio,
+    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
     let s = State { server: c.server.clone(), mode: c.mode, client: "desktop-${std.text.to_hex(token)}" }
+    s.home = std.sys.Env.var_non_empty("HOME") ?? ""
+    s.fields[5] = c.export_dir.clone()
+    s.split = c.split
+    if c.grade { s.panel = 3 }
+    s.crop_on_open = c.crop
     if c.out != "" { return headless(mut s, c.out, stop.token())? }
+    s.restore(c.cache)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     drive(mut s, stop, mut runner)
-    // A close can race the final worker acknowledgement. Replay with exactly
-    // the original op IDs, so this also safely handles an already-accepted edit.
-    if !s.edits.is_empty() {
-        s.stamp_edits(now_ms())
-        let fresh = std.tasks.CancelSource.new()
-        defer fresh.close()
-        let reply = if c.server == "" { Catalog.push(s.edits)? }
-            else { post_ops(c.server, s.edits, fresh.token(), .Flush)? }
-        let message = acknowledgement(s.edits, reply)?
-        if message != "" { fail bad(move message) }
+    // A failed local save must never prevent the last network attempt.
+    // If either request fails, checkpoint the original IDs before reporting it.
+    let message = try {
+        flush(mut s,now_ms())?
+    } catch {
+        err => { s.checkpoint(now_ms())?; fail err },
     }
+    s.checkpoint(now_ms())?
+    if message != "" { fail bad(move message) }
     if runner.open_error_count() != 0 { fail bad("Could not open a window") }
     0
 }
 
 priv fn launch(move c: Config) -> u8 needs {
     ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
-    std.sys.Random, std.sys.Stdio,
+    std.sys.Random, std.sys.Stdio, std.sys.Env,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let stop = std.tasks.CancelSource.new()
     defer stop.close()

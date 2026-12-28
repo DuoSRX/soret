@@ -23,7 +23,7 @@ priv enum Asset { Thumb, Smart, Original }
 priv shareable service Catalog {
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, Transient }
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, Transient }
-    fn push(ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, Transient }
+    fn push(ops: [soret.catalog.SyncOp], epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error, Transient }
     fn delta(at: Cursor) -> soret.catalog.Delta fails { soret.catalog.Error, Transient }
     fn asset(item: soret.catalog.PhotoSummary, kind: Asset, epoch: str) -> Vec<u8> fails { soret.catalog.Error, Transient }
 }
@@ -53,7 +53,7 @@ priv layer Local: Catalog needs { soret.catalog.Library, soret.catalog.BlobStore
         soret.catalog.Library.photo(id)?
     }
 
-    fn push(ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error } {
+    fn push(ops: [soret.catalog.SyncOp], _epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error } {
         soret.catalog.Library.apply(ops) ?? fail bad("Could not commit edits to the catalog")
     }
 
@@ -122,9 +122,10 @@ priv fn fetch(url: str, stop: std.tasks.CancelToken, kind: Transfer = .Normal, b
         let status = stream.status()
         let data = stream.read_all_bytes_with_cancel(stop) ?? fail Transient { detail: "Incomplete server response" }
         // An all-rejected operation batch is a terminal acknowledgement, even on 400.
-        if !stream.is_ok() && !(status == 400 && (kind == .Push || kind == .Flush)) {
+        let permanent = status >= 400 && status < 500 && status != 408 && status != 429 && status != 409
+        if !stream.is_ok() && !(permanent && (kind == .Push || kind == .Flush)) {
             let detail = http_detail(status, data)
-            if status >= 500 || status == 408 || status == 429 { fail Transient { detail: move detail } }
+            if status >= 500 || status == 408 || status == 429 || status == 409 { fail Transient { detail: move detail } }
             fail bad(move detail)
         }
         Reply { data: move data, tag: stream.header("ETag") ?? "", status }
@@ -137,11 +138,20 @@ priv fn json<T: std.Json>(url: str, stop: std.tasks.CancelToken) -> T
     std.json.decode_bytes<T>(reply.data) ?? fail bad("Invalid catalog response")
 }
 
-priv fn post_ops(base: str, ops: [soret.catalog.SyncOp], stop: std.tasks.CancelToken, kind: Transfer) -> soret.catalog.Applied
+priv fn post_ops(base: str, ops: [soret.catalog.SyncOp], stop: std.tasks.CancelToken, kind: Transfer, epoch: str = "") -> soret.catalog.Applied
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
-    let reply = fetch("$base/api/ops", stop, kind, "{\"ops\":${std.json.encode(ops.to_vec())}}")?
-    std.json.decode_bytes<soret.catalog.Applied>(reply.data)
-        ?? fail bad(if reply.status == 400 { http_detail(reply.status, reply.data) } else { "Invalid operation acknowledgement" })
+    let body = "{\"epoch\":${std.json.encode(epoch)},\"ops\":${std.json.encode(ops.to_vec())}}"
+    let reply = fetch("$base/api/ops", stop, kind, body)?
+    if (try std.json.decode_bytes<soret.catalog.Applied>(reply.data)) is .Ok(batch) { return move batch }
+    if reply.status >= 400 {
+        let detail = http_detail(reply.status,reply.data)
+        let results: Vec<soret.catalog.OpResult> = []
+        for op in ops {
+            results.push(soret.catalog.OpResult { op_id: op.op_id.clone(), status: "rejected", error: .Some(detail.clone()) })
+        }
+        return soret.catalog.Applied { results: move results, seq: 0, applied: [] }
+    }
+    fail Transient { detail: "Invalid operation acknowledgement" }
 }
 
 // Evict only our content-addressed files, even if --cache names an existing folder.
@@ -232,8 +242,8 @@ priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource):
         move r
     }
 
-    fn push(ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, Transient } {
-        post_ops(base, ops, stop.token(), .Push)?
+    fn push(ops: [soret.catalog.SyncOp], epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error, Transient } {
+        post_ops(base, ops, stop.token(), .Push, epoch)?
     }
 
     fn delta(at: Cursor) -> soret.catalog.Delta fails { soret.catalog.Error, Transient } {

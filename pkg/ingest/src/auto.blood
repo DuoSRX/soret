@@ -1,0 +1,209 @@
+namespace soret.ingest
+
+// All three clients meter the same linear-light reduction of HSP1 (or JPEG).
+// Keep this preparation separate so an interactive worker can reuse its proxy.
+pub fn linear_proxy(src: heme.core.RasterImage, hdr: bool, edge: u32 = 1200) -> heme.core.RasterImage
+    fails { heme.core.HemeError } {
+    let result = heme.develop.process(src, heme.develop.Recipe {}, heme.develop.RenderOptions {
+        max_edge: edge, output_space: if hdr { .LinearDisplayP3 } else { .LinearSrgb },
+        output_format: .F32, compute_histogram: false,
+    })?
+    move result.image
+}
+
+priv struct Meter {
+    y: Vec<u32> = Vec.filled<u32>(2048,0),
+    light: Vec<u32> = Vec.filled<u32>(2048,0),
+    chroma: Vec<u32> = Vec.filled<u32>(2048,0),
+    count: u32 = 0,
+    hdr: u32 = 0,
+    red: f64 = 0.0,
+    blue: f64 = 0.0,
+    green: f64 = 0.0,
+    weight: f64 = 0.0,
+}
+
+// Fast cube root for nonnegative bounded LMS samples. Two Halley steps
+// suffice at single precision and give Wasm the same arithmetic as native.
+@inline
+priv fn cube_root(x: f32) -> f32 {
+    if x < 1.0e-15f32 { return 0.0 }
+    let v = std.f32.from_bits(std.f32.to_bits(x)/3 + 709921077u32)
+    for _ in 0..2u64 {
+        let q = v*v*v
+        v *= (q+2.0*x)/(2.0*q+x)
+    }
+    v
+}
+
+@inline
+priv fn bin(v: f32) -> u64 { std.f32.clamp(v+0.5,0.0,2047.0).to_u64() }
+
+@inline
+priv fn measure(mut stats: Meter, r: f32, g: f32, b: f32, wb: bool) {
+    let y = std.f32.max(0.0,0.212639*r + 0.715169*g + 0.072192*b)
+    let peak = std.f32.max(r,std.f32.max(g,b))
+    stats.count += 1
+    if wb {
+        // A soft neutral mask prevents large areas of sky, foliage, sunset
+        // or coloured light from dominating a handful of believable grays.
+        if y < 0.012 || peak >= 0.98 { return }
+        let spread = (peak-std.f32.min(r,std.f32.min(g,b)))/peak
+        if spread > 0.48 { return }
+        let neutral = 1.0f32-spread/0.48
+        let weight = (neutral*neutral*std.f32.sqrt(y)).to_f64()
+        stats.red += weight*(r/y).to_f64()
+        stats.green += weight*(g/y).to_f64()
+        stats.blue += weight*(b/y).to_f64()
+        stats.weight += weight
+        return
+    }
+    if y > 1.0 { stats.hdr += 1 }
+    let l = cube_root(0.41222147*r + 0.53633254*g + 0.05144599*b)
+    let m = cube_root(0.21190350*r + 0.68069955*g + 0.10739696*b)
+    let s = cube_root(0.08830246*r + 0.28171884*g + 0.62997870*b)
+    let light = 0.21045426*l + 0.79361779*m - 0.00407205*s
+    let a = 1.97799850*l - 2.42859221*m + 0.45059371*s
+    let t = 0.02590404*l + 0.78277177*m - 0.80867577*s
+    stats.y[bin(std.f32.sqrt(y)*768.0)] += 1
+    stats.light[bin(light*1024.0)] += 1
+    stats.chroma[bin(std.f32.sqrt(a*a+t*t)*4096.0)] += 1
+}
+
+// Sample the centres of a regular grid in output space. Apply the same
+// inverse transform and rounded crop edges as heme.develop.geometry.
+@overflow(wrap)
+priv fn meter(width: u32, height: u32, stride: u64, p3: bool, data: [f32], packed: [u8],
+    c: soret.catalog.Crop, wb: bool) -> Meter {
+    let stats = Meter {}
+    let odd = c.turns%2 == 1
+    let w = if odd { height } else { width }
+    let h = if odd { width } else { height }
+    let left = std.f32.min(w.to_f32()-1.0,std.f32.round(c.left*w.to_f32()))
+    let top = std.f32.min(h.to_f32()-1.0,std.f32.round(c.top*h.to_f32()))
+    let cw = crop_extent(c.left,c.right,w).to_f32()
+    let ch = crop_extent(c.top,c.bottom,h).to_f32()
+    let scale = std.f32.min(1.0, 240.0/std.f32.max(cw,ch))
+    let nx = std.f32.max(1.0,std.f32.round(cw*scale)).to_u64()
+    let ny = std.f32.max(1.0,std.f32.round(ch*scale)).to_u64()
+    let (sin,cos) = std.f32.sin_cos(c.angle_deg*std.f32.PI/180.0)
+    for j in 0..ny {
+        let dy = ((j.to_f32()+0.5)/ny.to_f32()-0.5)*ch
+        for i in 0..nx {
+            let dx = ((i.to_f32()+0.5)/nx.to_f32()-0.5)*cw
+            let u = left+cw*0.5+cos*dx+sin*dy
+            let v = top+ch*0.5-sin*dx+cos*dy
+            if u < 0.0 || u >= w.to_f32() || v < 0.0 || v >= h.to_f32() { continue }
+            let x = u.to_u64()
+            let y = v.to_u64()
+            if c.flip_h { x = w.to_u64()-1-x }
+            if c.flip_v { y = h.to_u64()-1-y }
+            let (sx,sy) = match c.turns {
+                1 => (y,height.to_u64()-1-x),
+                2 => (width.to_u64()-1-x,height.to_u64()-1-y),
+                3 => (width.to_u64()-1-y,x),
+                _ => (x,y),
+            }
+            let k = sy*stride + 3*sx
+            let (r,g,b) = if packed.is_empty() { (data[k],data[k+1],data[k+2]) }
+                else { (std.f32.from_bits(packed.load_u32_le(4*k)),std.f32.from_bits(packed.load_u32_le(4*k+4)),
+                    std.f32.from_bits(packed.load_u32_le(4*k+8))) }
+            if !(std.f32.abs(r) <= 65536.0 && std.f32.abs(g) <= 65536.0 && std.f32.abs(b) <= 65536.0) { continue }
+            if p3 {
+                measure(mut stats,1.22494*r-0.22494*g,1.042057*g-0.042057*r,1.098274*b-0.078636*g-0.019638*r,wb)
+            } else { measure(mut stats,r,g,b,wb) }
+        }
+    }
+    move stats
+}
+
+priv fn percentiles(hist: [u32], count: u32, divisor: f32, square: bool) -> [f32; 9] {
+    let ranks = [5u32,20,50,100,500,900,950,980,995]
+    let values = [0.0f32; 9]
+    let n = 0u32
+    let i = 0u64
+    for j in 0..hist.len() {
+        n += hist[j]
+        while i < 9 && n*1000 >= count*ranks[i] {
+            let v = j.to_f32()/divisor
+            values[i] = if square { v*v } else { v }
+            i += 1
+        }
+        if i == 9 { break }
+    }
+    values
+}
+
+priv fn ramp(v: f32) -> f32 { std.f32.clamp(v,0.0,1.0) }
+priv fn dial(v: f32, low: f32, high: f32) -> f32 {
+    let n = std.f32.round(std.f32.clamp(v,low,high))
+    if n == 0.0 { 0.0 } else { n }
+}
+
+priv fn adjusted(stats: Meter, base: soret.catalog.Recipe, wb: bool) -> soret.catalog.Recipe {
+    let r = base.clone()
+    if stats.count == 0 { return move r }
+    if wb {
+        if stats.weight < 0.000001 { return move r }
+        let confidence = ramp((stats.weight/stats.count.to_f64()).to_f32()/0.075)
+        let warmth = std.f64.log2(stats.blue/stats.red).to_f32()
+        let tint = std.f64.log2(stats.green/std.f64.sqrt(stats.red*stats.blue)).to_f32()
+        r.wb.temp = dial(confidence*warmth*43.0,-60.0,60.0)
+        r.wb.tint = dial(confidence*tint*88.0,-40.0,40.0)
+        return move r
+    }
+    let y = percentiles(stats.y,stats.count,768.0,true)
+    let light = percentiles(stats.light,stats.count,1024.0,false)
+    let chroma = percentiles(stats.chroma,stats.count,4096.0,false)
+    let hdr = stats.hdr.to_f32()/stats.count.to_f32()
+    let span = light[7]-light[1]
+    // Meter midtones and the bright tail together. Protect low-key scenes
+    // where a dark median coexists with illuminated subjects or point lights.
+    let night = ramp((0.36-light[4])/0.22)*ramp((light[8]-light[4]-0.22)/0.34)
+    let mid = std.f32.log2(0.16/std.f32.max(0.004,y[4]))
+    let high = std.f32.log2(0.8/std.f32.max(0.01,y[7]))
+    let ev = std.f32.clamp(0.37*mid + 0.25*high,-1.5,1.5)
+    if ev > 0.0 { ev *= 1.0-0.90*night }
+    r.tone.exposure_ev = dial(ev*20.0,-30.0,30.0)/20.0
+    let gain = std.f32.exp2(r.tone.exposure_ev)
+    let recovery = ramp((y[8]*gain-0.7)/1.4)
+    let shadows = ramp((0.4-light[3])/0.35)*ramp((span-0.24)/0.45)
+    r.tone.highlights = dial(-17.0*ramp((y[6]*gain-0.34)/0.4)-45.0*recovery-30.0*ramp(hdr*12.0)-12.0*ramp((y[8]*gain-0.9)/0.3),-80.0,0.0)
+    r.tone.shadows = dial((8.0+30.0*shadows)*(1.0-0.65*night),0.0,40.0)
+    r.tone.whites = dial((0.95-y[8]*gain)*30.0+10.0*recovery,-18.0,22.0)
+    r.tone.blacks = dial(2.0-112.0*light[0],-22.0,3.0)
+    r.tone.contrast = dial((0.65-span)*32.0,-10.0,17.0)
+    r.color.vibrance = dial(20.0*ramp((0.135-chroma[5])/0.1)*ramp((0.09-chroma[4])/0.05)*ramp((0.15-chroma[7])/0.05),0.0,20.0)
+    // Leave vivid scenes alone when the chroma mask admits only a trace of boost.
+    if r.color.vibrance < 4.0 { r.color.vibrance = 0.0 }
+    r.color.saturation = 0.0
+    move r
+}
+
+priv fn auto_image(src: heme.core.RasterImage, base: soret.catalog.Recipe, wb: bool) -> soret.catalog.Recipe {
+    let m = src.meta
+    if m.format != .F32 || !(m.color_space is .LinearDisplayP3 | .LinearSrgb) || m.layout != .Rgb {
+        let linear = linear_proxy(src,false) ?? return base.clone()
+        return auto_image(linear,base,wb)
+    }
+    let stats = meter(m.width,m.height,src.tile.stride_elems,m.color_space == .LinearDisplayP3,
+        src.tile.f32_data, b"",base.crop,wb)
+    adjusted(stats,base,wb)
+}
+
+pub fn auto_tone(src: heme.core.RasterImage, base: soret.catalog.Recipe) -> soret.catalog.Recipe {
+    auto_image(src,base,false)
+}
+
+pub fn auto_wb(src: heme.core.RasterImage, base: soret.catalog.Recipe) -> soret.catalog.Recipe {
+    auto_image(src,base,true)
+}
+
+// Avoid unpacking millions of unsampled floats on the Wasm hot path.
+pub fn auto_packed(data: [u8], w: u32, h: u32, space: heme.core.ColorSpace, base: soret.catalog.Recipe, wb: bool) -> soret.catalog.Recipe {
+    let pixels = w.to_u64()*h.to_u64()
+    if pixels == 0 || pixels > MAX_PREVIEW_PIXELS || data.len() != 12*pixels { return base.clone() }
+    let empty: Vec<f32> = []
+    let stats = meter(w,h,3*w.to_u64(),space == .LinearDisplayP3,empty,data,base.crop,wb)
+    adjusted(stats,base,wb)
+}

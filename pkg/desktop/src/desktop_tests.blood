@@ -90,7 +90,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                             photo_id: item.id.clone(), kind: kinds[i].clone(),
                         })
                     }
-                    let applied = Catalog.push(ops)?
+                    let applied = Catalog.push(ops,at.epoch)?
                     assert applied.applied.len() == 3
                     assert events.recv_timeout(3000000000) is .Ok(true)
                     assert pull(mut at)? && at.seq == 4 && !pull(mut at)?
@@ -105,7 +105,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                             photo_id: item.id.clone(), kind: extra[i].clone(),
                         })
                     }
-                    assert Catalog.push(batch)?.applied.len() == 3
+                    assert Catalog.push(batch,at.epoch)?.applied.len() == 3
                     assert events.recv_timeout(3000000000) is .Ok(true)
                     assert pull(mut at)? && at.seq == 7
                     let after = Catalog.photo(item.id)?
@@ -113,6 +113,40 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     assert Catalog.page(Query {})?.total == 0 && Catalog.page(Query { text: "deleted:only" })?.total == 1
                     at.epoch = "old"
                     assert pull(mut at)? && at.epoch != "old" && at.seq == 7
+                    // Lose a real server acknowledgement, restart, then replay
+                    // the exact JSON operation alongside a previously unsent edit.
+                    let offline = State { cursor: at.clone(), server: url.clone(), client: "quit", record: after.clone(), items: page.items.clone() }
+                    offline.restore(cache)
+                    offline.apply(.Membership(false, true, "Blue hour"))
+                    offline.apply(.Membership(true, true, "Winter series"))
+                    offline.checkpoint(now_ms())?
+                    assert Catalog.push(offline.edits.view_of()[0..1],at.epoch)?.applied.len() == 1
+                    let restart = State { server: url.clone(), client: "restart" }
+                    restart.restore(cache)
+                    assert restart.edits == offline.edits
+                    let probe = restart.take_work(now_ms()) ?? fail bad("Missing epoch probe")
+                    assert probe.job is .Browse
+                    restart.settle(mut win,run_job(mut slot,probe,stop.token()),now_ms())
+                    let resumed = restart.take_work(now_ms()) ?? fail bad("Outbox not scheduled")
+                    assert resumed.job is .Push
+                    restart.settle(mut win, run_job(mut slot, resumed, stop.token()), now_ms())
+                    restart.checkpoint(now_ms())?
+                    assert restart.edits.is_empty() && restart.notice == ""
+                    assert pull(mut at)? && at.seq == 9
+                    assert Catalog.page(Query { text: "deleted:only tag:\"Blue hour\" album:\"Winter series\"" })?.total == 1
+                    let final = State { server: url.clone() }
+                    final.restore(cache)
+                    assert final.edits.is_empty()
+                    // A failed disk write cannot prevent a final network flush.
+                    let closing = State { cursor: at.clone(), server: url.clone(), client: "closing",
+                        record: after.clone(), items: page.items.clone(), cache: "$root/blocked" }
+                    closing.apply(.Rate(2))
+                    assert (try closing.checkpoint(now_ms())) is .Err
+                    assert flush(mut closing,now_ms())? == "" && closing.edits.is_empty()
+                    assert Catalog.photo(item.id)?.state.rating == 2
+                    closing.cache = cache.clone()
+                    closing.checkpoint(now_ms())?
+                    assert read_pending(outbox_file(cache,url))?.edits.is_empty()
                 }
             }
         })?
@@ -365,14 +399,30 @@ test "local catalog, raster zoom, export and repeat folder opening preserve edit
             assert slot.full is .None && slot.sensor is .None && slot.preview is .None
             let edited = r.clone()
             edited.state.recipe.crop.turns = 1
-            let file = export_jpeg(edited, "")?
+            let wide = edited.clone()
+            wide.meta.width = 20000
+            let rejected = try { export_image(wide, "", Output { dir: "exports",format: 2 })? } catch {
+                soret.catalog.Error.InvalidParameter { detail } => move detail,
+                _ => fail bad("Expected WebP dimension error"),
+            }
+            assert rejected.contains("16383")
+            let file = export_image(edited, "", Output { dir: "exports" })?
             let out = heme.codecs.decode_jpeg(std.sys.Fs.read(file)?, heme.codecs.DecodeOptions {})?
-            assert out.image.meta.width == 48 && out.image.meta.height == 80
+            assert file == "exports/source.jpg" && out.image.meta.width == 48 && out.image.meta.height == 80
+            assert export_image(edited, "", Output { dir: "exports" })? == "exports/source (2).jpg"
+            for i in 1..FORMATS.len() {
+                let opts = Output { dir: "out", format: i, quality: 85, edge: 40 }
+                let saved = export_image(edited, "", opts)?
+                assert saved == "out/source.${FORMATS[i]}"
+                let data = std.sys.Fs.read(saved)?
+                let decoded = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {})?
+                assert decoded.image.meta.width == 24 && decoded.image.meta.height == 40
+            }
             let s = State { client: "session", items: page.items.clone(), record: r.clone(), reload: false }
             s.edit(.SetColorLabel(.Blue))
             s.edit(.SetDeleted(true))
             s.stamp_edits(now_ms())
-            assert Catalog.push(s.edits)?.applied.len() == 2
+            assert Catalog.push(s.edits,"")?.applied.len() == 2
             assert soret.ingest.ingest_folder("photos", true, soret.ingest.Options { restore_deleted: false }).skipped == 1
             assert Catalog.page(Query {})?.total == 0
             let trash = Catalog.page(Query { text: "deleted:only" })?
@@ -623,7 +673,7 @@ test "1:1 reuses the linear tile and neutral comparison, omits dehaze and frees 
 
 // One real HTTP failure per job. This also exercises transport classification
 // and JSON notices without relying on external servers or wall-clock sleeps.
-priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work) -> Result
+priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work, permanent: bool = false) -> Result
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Catalog } fails { std.sys.IoError } {
     scope {
         let task = fork {
@@ -635,7 +685,11 @@ priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work
         defer std.sys.Net.close_quiet(move conn)
         let request_bytes = std.bytes.Bytes.new()
         let _ = std.sys.Net.recv(conn, mut request_bytes)?
-        std.sys.Net.send(conn, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"detail\":\"busy\"}")?
+        if permanent {
+            std.sys.Net.send(conn, b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        } else {
+            std.sys.Net.send(conn, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"detail\":\"busy\"}")?
+        }
         return std.tasks.Task.join_ok(move task)
     }
 }
@@ -651,6 +705,13 @@ test "HTTP 503 re-arms browse, sync, open and render and never poisons a thumbna
             provide { Remote(url.clone(), root.clone(), stop) } {
                 let win = ui.Window.headless(.Dark)
                 let r = fixture(std.enc.hex_32(std.hash.blake3("image")))
+                let denied = State { items: [soret.catalog.summary(r)], record: r.clone(), total: 1, reload: false }
+                denied.apply(.Rate(4))
+                let push = denied.take_work(1) ?? fail bad("Missing push")
+                assert push.job is .Push
+                denied.settle(mut win,unavailable(listener,stop.token(),push,true)?,2)
+                assert denied.edits.is_empty() && denied.notice.contains("413")
+                assert denied.take_work(3) is .Some(w) && w.job is .Browse
                 for i in 0..5u64 {
                     let s = State { items: [soret.catalog.summary(r)], record: r.clone(), total: 1,
                         reload: i == 0, sync: i == 1, open: i == 2, render: i == 3,

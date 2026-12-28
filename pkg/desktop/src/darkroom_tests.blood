@@ -1,0 +1,664 @@
+namespace soret.desktop
+
+priv fn gesture(x: f32, y: f32, dx: f32, dy: f32, start: bool) -> ui.DragEvent {
+    ui.DragEvent { kind: if start { .Start } else { .Move },
+        rect: ui.Rect.new(0.0, 0.0, 800.0, 600.0), start_x: x, start_y: y,
+        x: x+dx, y: y+dy, dx, dy }
+}
+
+test "crop drafts retain transforms, aspect, bounds and minimum dimensions for every handle" {
+    let s = sample_state()
+    s.record.state.recipe.crop = soret.catalog.Crop { turns: 1, flip_h: true, left: 0.25, bottom: 0.8, angle_deg: 12.0 }
+    let old = s.record.state.recipe.clone()
+    s.switch_mode(.Pixels)
+    s.key(.Char { ch: 99 })
+    assert s.cropping && s.release_pixels && s.mode == .Loupe
+    let preview = s.render_record().state.recipe.crop
+    assert preview.left == 0.0 && preview.bottom == 1.0 && preview.turns == 1 && preview.flip_h && preview.angle_deg == 12.0
+    for i in 0..ASPECTS.len() {
+        for x in [0.0f32,0.5,1.0] {
+            for y in [0.0f32,0.5,1.0] {
+                for delta in [-1000.0f32, 65.0, 1000.0] {
+                    s.apply(.ResetCrop)
+                    s.apply(.Aspect(i))
+                    let c = s.draft.box
+                    let u = (c.left+x*(c.right-c.left))*800.0
+                    let v = (c.top+y*(c.bottom-c.top))*600.0
+                    s.apply(.CropDrag(gesture(u,v,0.0,0.0,true)))
+                    s.apply(.CropDrag(gesture(u,v,delta,-delta,false)))
+                    let result = s.draft.box
+                    let w = result.right-result.left
+                    let h = result.bottom-result.top
+                    let r = soret.catalog.Recipe { crop: result }
+                    r.validate()?
+                    assert w >= 0.0099 && h >= 0.0099
+                    if i != 0 { assert std.f32.abs(w/h-s.draft.ratio) < 0.001 }
+                }
+            }
+        }
+    }
+    s.key(.Escape)
+    assert s.record.state.recipe == old && s.edits.is_empty() && !s.cropping
+    s.apply(.Crop)
+    s.apply(.Aspect(2))
+    s.apply(.Slide(.Angle, 72.0))
+    s.apply(.Blur)
+    assert s.render_record().state.recipe.crop.angle_deg == 45.0 && s.edits.is_empty()
+    s.key(.Enter)
+    assert !s.cropping && s.edits.len() == 1 && s.record.state.recipe.crop.angle_deg == 45.0
+    s.undo(false)
+    assert s.record.state.recipe == old
+    s.undo(true)
+    assert s.record.state.recipe.crop.angle_deg == 45.0
+}
+
+test "curve edits stay ordered, smooth and valid on all channels with no singletons" {
+    let s = sample_state()
+    for channel in 0..4u64 {
+        s.apply(.Channel(channel))
+        s.apply(.Curve(gesture(320.0,350.0,0.0,0.0,true)))
+        s.apply(.Curve(gesture(320.0,350.0,999.0,-999.0,false)))
+        s.apply(.Blur)
+        let p = points(s.record.state.recipe.curves, channel)
+        assert p.len() == 3 && p[1].x < 1.0 && p[1].y == 1.0
+        let f = curve_samples(p)
+        for i in 1..f.len() { assert f[i] >= f[i-1] && f[i] <= 1.0 }
+        s.record.state.recipe.validate()?
+        s.apply(.DeletePoint)
+        assert points(s.record.state.recipe.curves, channel).len() == 2
+        s.apply(.Curve(gesture(0.0,600.0,0.0,0.0,true)))
+        s.apply(.Blur)
+        s.apply(.DeletePoint)
+        assert points(s.record.state.recipe.curves, channel).is_empty()
+        s.record.state.recipe.validate()?
+    }
+    let p = identity_points()
+    let _ = add_point(mut p, 0.25, 0.9)
+    let _ = add_point(mut p, 0.75, 0.1)
+    let f = curve_samples(p)
+    assert f[48] == 0.9 && f[144] == 0.1
+    for i in 49..145u64 { assert f[i] <= f[i-1] }
+}
+
+test "all HSL bands, wheels, detail and reset actions preserve v1 LUT strength" {
+    let s = sample_state()
+    s.record.state.recipe.color.lut_strength = 0.4
+    for i in 0..8u64 {
+        s.apply(.Set(.Hue(i), -125.0))
+        s.apply(.Set(.Sat(i), 33.0))
+        s.apply(.Set(.Light(i), i.to_f32()))
+        let b = band(s.record.state.recipe.color.hsl, i)
+        assert b.hue == -100.0 && b.saturation == 33.0 && b.luminance == i.to_f32()
+    }
+    for i in 0..3u64 {
+        s.apply(.Zone(i))
+        s.apply(.Set(.GradeLight(i), -52.0))
+        s.apply(.Wheel(0.0,-1.0))
+        s.apply(.Blur)
+        let w = wheel(s.record.state.recipe.color.grade, i)
+        assert w.hue_deg == 270.0 && w.saturation == 100.0 && w.luminance == -52.0
+    }
+    s.apply(.Set(.Balance, -200.0))
+    s.apply(.Set(.Blending, 200.0))
+    s.apply(.Set(.Radius, 0.0))
+    s.apply(.Set(.Masking, 48.0))
+    s.apply(.Set(.LumaDetail, 88.0))
+    let recipe = s.record.state.recipe.clone()
+    recipe.validate()?
+    assert recipe.color.grade.balance == -100.0 && recipe.color.grade.blending == 100.0
+    assert recipe.detail.sharpen_radius == 0.5 && recipe.detail.sharpen_masking == 48.0 && recipe.denoise.luma_detail == 88.0
+    s.apply(.ResetHsl)
+    s.apply(.ResetGrade)
+    assert s.record.state.recipe.color == soret.catalog.Color { lut_strength: 0.4 }
+    s.apply(.Undo(false))
+    s.apply(.Undo(false))
+    assert s.record.state.recipe == recipe
+}
+
+test "recipe history coalesces drags per photo, supports redo and clears only the edited branch" {
+    let s = sample_state()
+    for i in 1..40u64 { s.apply(.Slide(.Contrast,i.to_f32())) }
+    s.apply(.Blur)
+    s.apply(.Copy)
+    assert s.past.len() == 1
+    s.apply(.Reset)
+    s.undo(false)
+    assert s.record.state.recipe.tone.contrast == 39.0
+    s.select(1)
+    s.record = fixture("b")
+    s.apply(.Paste)
+    assert s.record.state.recipe.tone.contrast == 39.0
+    s.undo(false)
+    assert s.record.state.recipe.is_default()
+    s.apply(.Set(.Exposure, 2.0))
+    s.undo(true)
+    assert s.record.state.recipe.tone.exposure_ev == 2.0
+    s.select(0)
+    s.record = fixture("a")
+    s.record.state.recipe.tone.contrast = 39.0
+    s.undo(true)
+    assert s.record.state.recipe.is_default()
+}
+
+test "grid ranges and toggles submit a single batch with membership, culling, paste and trash" {
+    let s = sample_state()
+    s.apply(.Mark(2,true))
+    assert s.marked.len() == 3
+    s.apply(.Mark(1,false))
+    assert s.marked.len() == 2 && !s.marked.contains("b")
+    s.apply(.Flag(.Pick))
+    assert s.items[0].flag == .Pick && s.items[1].flag == .None && s.items[2].flag == .Pick
+    assert next_job(mut s, 50) is .Some(.Push(ops)) && ops.len() == 2
+    s = sample_state()
+    s.apply(.MarkAll)
+    s.apply(.Membership(false,true,"  Blue hour  "))
+    s.apply(.Membership(true,true,"Trip"))
+    assert s.record.state.tags.contains("Blue hour") && s.record.state.albums.contains("Trip")
+    s.apply(.Rate(5))
+    s.apply(.Color(.Blue))
+    s.clipboard = .Some(look(1))
+    s.apply(.Paste)
+    assert s.past.len() == 3 && s.record.state.recipe == look(1)
+    s.apply(.Delete)
+    assert s.marked.is_empty() && s.edits.len() == 18
+    for i in 0..3u64 {
+        assert s.items[i].rating == 5 && s.items[i].color_label == .Blue
+        assert s.edits[i+12].kind == .SetRecipe(look(1)) && s.edits[i+15].kind == .SetDeleted(true)
+    }
+    s.apply(.MarkAll)
+    s.apply(.Delete)
+    assert s.edits[20].kind == .SetDeleted(false)
+    s.apply(.Membership(false,false,"Blue hour"))
+    s.apply(.Membership(true,false,"Trip"))
+    assert s.record.state.tags.is_empty() && s.record.state.albums.is_empty()
+    s.apply(.MarkAll)
+    s.key(.Escape)
+    assert s.marked.is_empty()
+}
+
+test "persistent remote outbox replays original operations and only removes acknowledged prefixes" {
+    provide { std.sys.MemFs(), ui.WindowHost } {
+        let s = sample_state()
+        s.server = "http://server-one"
+        s.cursor.epoch = "same"
+        s.restore("cache")
+        s.apply(.Rate(4))
+        s.apply(.Flag(.Pick))
+        s.checkpoint(123)?
+        let expected = s.edits.clone()
+        let other = State { server: "http://server-two" }
+        other.restore("cache")
+        assert other.edits.is_empty()
+        let restarted = State { server: s.server.clone(), client: "new" }
+        restarted.restore("cache")
+        assert restarted.edits == expected && restarted.stamp == 124
+        let win = ui.Window.headless(.Dark)
+        assert restarted.take_work(199) is .Some(w) && w.job is .Browse
+        restarted.settle(mut win,Result { generation: 0, value: .Ok(.Page(Cursor { epoch: "same" },.None)) },199)
+        assert restarted.take_work(200) is .Some(w) && w.job is .Push(ops) && ops == expected
+        restarted.settle(mut win, Result { generation: 0, value: .Err(bad("offline")) }, 210)
+        assert restarted.take_work(900) is .Some(w) && w.job is .Push(ops) && ops == expected
+        restarted.enqueue("c", .SetColorLabel(.Green))
+        restarted.checkpoint(901)?
+        restarted.settle(mut win, Result { generation: 0, value: .Ok(.Committed("")) }, 905)
+        restarted.checkpoint(906)?
+        let again = State { server: s.server.clone() }
+        again.restore("cache")
+        assert again.edits.len() == 1 && again.edits[0].op_id == "new-1" && again.edits[0].timestamp_ms == 901
+        assert again.take_work(909) is .Some(w) && w.job is .Browse
+        again.settle(mut win,Result { generation: 0, value: .Ok(.Page(Cursor { epoch: "same" },.None)) },909)
+        assert again.take_work(910) is .Some(w) && w.job is .Push
+        again.settle(mut win, Result { generation: 0, value: .Ok(.Committed("")) }, 915)
+        again.checkpoint(916)?
+        again.restore("cache")
+        assert again.edits.is_empty()
+    }
+}
+
+test "six built-in looks and durable custom presets preserve geometry and external LUT" {
+    provide { std.sys.MemFs() } {
+        let s = sample_state()
+        s.restore("cache")
+        s.record.state.recipe.color.lut_strength = 0.38
+        s.record.state.recipe.crop.turns = 3
+        for i in 0..LOOKS.len() {
+            s.apply(.Preset(i))
+            let r = s.record.state.recipe
+            r.validate()?
+            assert !r.is_default() && r.crop.turns == 3 && r.color.lut_strength == 0.38
+        }
+        s.apply(.Field(2,"Saved"))
+        s.apply(.SavePreset)
+        s.checkpoint(100)?
+        let b = sample_state()
+        b.restore("cache")
+        assert b.presets == s.presets && b.presets.len() == 1
+        b.apply(.Preset(6))
+        assert b.record.state.recipe == look(5)
+        b.apply(.DeletePreset(0))
+        b.checkpoint(200)?
+        s.restore("cache")
+        assert s.presets.is_empty()
+    }
+}
+
+test "export options reject invalid input and sanitize server filenames" {
+    let fields = ["", "", "", "100", "1920", "out"]
+    for i in 0..FORMATS.len() {
+        let opts = output(fields, i)?
+        assert opts.format == i && opts.edge == 1920 && opts.quality == 100
+    }
+    assert export_name("../dir/sunset.raw.ARW", 0) == "sunset.raw.jpg"
+    assert export_name("D:\\Pictures\\file.ARW", 3) == "file.avif"
+    assert export_name(".hidden", 4) == "Photo.jxl"
+    fields[3] = "0"
+    assert (try output(fields,0)) is .Err
+    fields[3] = "92"
+    fields[4] = "-1"
+    assert (try output(fields,0)) is .Err
+    fields[4] = ""
+    assert output(fields,0)?.edge == 0
+}
+
+priv fn panel_rect(scene: ui.Scene<Msg>, names: [str]) -> ui.Rect {
+    let id = ui.Id.root()
+    for name in names { id = id.child(name) }
+    scene.rect_of(id) ?? ui.Rect.zero()
+}
+
+priv fn pointer_drag(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell,
+    x: f32, y: f32, dx: f32, dy: f32) {
+    route(mut scene, mut s, mut shell, .Down { x, y })
+    route(mut scene, mut s, mut shell, .Move { x: x+dx, y: y+dy })
+    route(mut scene, mut s, mut shell, .Up { x: x+dx, y: y+dy })
+}
+
+test "native scene routes curve, wheel, crop, wipe, filmstrip and modified shortcuts" {
+    let scene = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let s = sample_state()
+    s.mode = .Loupe
+    s.shown = "a"
+    let slot = ui.ExternalSlot.new(1) ?? fail bad("Expected an external slot")
+    s.developed = Texture { handle: ui.ImageId.external(slot), w: 640, h: 480 }
+    s.panel = 1
+    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    let plot = panel_rect(scene, ["root","body","rack","panel1","curve"])
+    assert plot.w == 284.0 && plot.h == 204.0
+    pointer_drag(mut scene, mut s, mut shell, plot.x+140.0, plot.y+120.0, 15.0, -36.0)
+    assert s.record.state.recipe.curves.master.len() == 3 && !s.dragging
+    assert s.record.state.recipe.curves.master[1].y > 0.55 && s.past.len() == 1
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 122 }, mods: ui.Mods { cmd: true } })
+    assert s.record.state.recipe.curves.master.is_empty()
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 90 }, mods: ui.Mods { cmd: true, shift: true } })
+    assert s.record.state.recipe.curves.master.len() == 3
+    s.panel = 3
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    let disk = panel_rect(scene, ["root","body","rack","panel3","disk","wheel"])
+    assert disk.w == 180.0
+    pointer_drag(mut scene, mut s, mut shell, disk.x+90.0, disk.y+90.0, 64.0, 20.0)
+    assert s.record.state.recipe.color.grade.shadows.saturation > 60.0 && !s.dragging
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 99 } })
+    let image = panel_rect(scene, ["root","body","center","loupe","art","frame","crop"])
+    assert image.w > 500.0 && s.cropping
+    pointer_drag(mut scene, mut s, mut shell, image.x+3.0,image.y+3.0, 140.0,100.0)
+    assert s.draft.box.left > 0.1 && s.draft.box.top > 0.1
+    route(mut scene, mut s, mut shell, .Key { key: .Enter })
+    assert !s.cropping && s.record.state.recipe.crop.left > 0.1
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 92 }, mods: ui.Mods { shift: true } })
+    assert s.split
+    pointer_drag(mut scene, mut s, mut shell, image.x+image.w/2.0,image.y+image.h/2.0, 105.0,0.0)
+    assert s.divider > 0.6
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 102 } })
+    assert s.film && s.visible(tile_key(s.items[1]))
+    assert panel_rect(scene, ["root","body","center","film"]).h == 74.0
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 99 }, mods: ui.Mods { ctrl: true, shift: true } })
+    assert s.clipboard is .Some
+    route(mut scene, mut s, mut shell, .Key { key: .Escape })
+    route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 97 }, mods: ui.Mods { cmd: true } })
+    assert s.mode == .Grid && s.marked.len() == 3
+}
+
+test "two remote windows retain each other's pending edits in the same cache" {
+    provide { std.sys.MemFs() } {
+        let a = State { client: "a", server: "http://same" }
+        let b = State { client: "b", server: "http://same" }
+        a.restore("cache")
+        b.restore("cache")
+        a.cursor.epoch = "same"
+        b.cursor.epoch = "same"
+        a.enqueue("one", .SetRating(3))
+        b.enqueue("two", .SetFlag(.Pick))
+        a.checkpoint(100)?
+        b.checkpoint(200)?
+        let c = State { server: "http://same" }
+        c.restore("cache")
+        assert c.edits.len() == 2 && c.edits[0] == a.edits[0] && c.edits[1] == b.edits[0]
+        a.edits.clear()
+        a.outbox_dirty = true
+        a.checkpoint(300)?
+        c.restore("cache")
+        assert c.edits == b.edits
+    }
+}
+
+test "changed catalog quarantines pending edits before overlay or push" {
+    provide { std.sys.MemFs(), ui.WindowHost } {
+        let s = sample_state()
+        s.server = "http://same"
+        s.cursor.epoch = "first"
+        s.restore("cache")
+        s.apply(.Rate(5))
+        s.checkpoint(100)?
+        let path = outbox_file("cache",s.server)
+        let again = State { server: s.server.clone() }
+        again.restore("cache")
+        assert again.take_work(101) is .Some(w) && w.job is .Browse
+        let win = ui.Window.headless(.Dark)
+        let page = sample_page(["a"],1)
+        again.settle(mut win,Result { generation: 0, value: .Ok(.Page(Cursor { epoch: "second" },.Some(move page))) },105)
+        assert again.edits.is_empty() && again.notice.contains("quarantined") && again.items[0].rating == 0
+        again.checkpoint(110)?
+        assert !std.sys.Fs.exists(path)? && read_pending("$path.stale-110")?.edits == s.edits
+        assert again.take_work(120) is .Some(w) && w.job is .Open
+    }
+}
+
+test "corrupt startup files are isolated and invalid presets skipped individually" {
+    provide { std.sys.MemFs() } {
+        let s = State { server: "http://one" }
+        std.sys.Fs.make_dir_all("cache")?
+        let file = "cache/presets.json"
+        let path = outbox_file("cache",s.server)
+        std.sys.Fs.write_atomic(file,b"[{\"name\":\"truncated\"")?
+        s.restore("cache")
+        assert s.notice != "" && s.presets.is_empty() && std.sys.Fs.exists("$file.corrupt")?
+        let list: Vec<Preset> = [Preset { name: "valid",recipe: look(1) },
+            Preset { name: "bad",recipe: soret.catalog.Recipe { tone: soret.catalog.Tone { contrast: 101.0 } } }]
+        std.sys.Fs.write_atomic(file,std.json.encode(list))?
+        s.restore("cache")
+        assert s.presets.len() == 1 && s.presets[0].name == "valid" && s.notice.contains("invalid")
+        for bad_json in ["","{"] {
+            std.sys.Fs.write_atomic(path,bad_json)?
+            s.restore("cache")
+            assert s.notice.contains("outbox") && !std.sys.Fs.exists(path)? && s.edits.is_empty()
+        }
+        assert std.sys.Fs.exists("$path.corrupt")?
+    }
+}
+
+test "preset saves merge concurrent additions and deletions" {
+    provide { std.sys.MemFs() } {
+        let a = sample_state()
+        let b = sample_state()
+        a.restore("cache")
+        b.restore("cache")
+        a.apply(.Field(2,"Alice"))
+        a.apply(.SavePreset)
+        a.checkpoint(1)?
+        b.apply(.Field(2,"Bob"))
+        b.apply(.SavePreset)
+        b.checkpoint(2)?
+        assert b.presets.len() == 2
+        a.apply(.DeletePreset(0))
+        a.checkpoint(3)?
+        b.restore("cache")
+        assert b.presets.len() == 1 && b.presets[0].name == "Bob"
+    }
+}
+
+test "offline paste retries without starving browse and preserves off-page targets" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.total = 40
+        s.apply(.MarkAll)
+        s.apply(.Scroll(70.0))
+        s.browse(sample_page(["c","d","e"],40))
+        s.switch_mode(.Loupe)
+        s.switch_mode(.Grid)
+        assert s.marked.len() == 3 && s.marked.contains("a")
+        s.clipboard = .Some(look(1))
+        s.apply(.Paste)
+        s.reload = false
+        s.open = false
+        let w = s.take_work(100) ?? fail bad("Missing paste job")
+        let .PreparePaste(req,ids) = w.job else { fail bad("Expected paste") }
+        assert ids.len() == 2
+        s.settle(mut win,Result { generation: 0, retry: .Paste(req.clone(),ids.clone()),value: .Err(bad("Offline")) },110)
+        assert s.paste_request is .Some && s.notice.contains("queued")
+        s.apply(.Rate(4))
+        assert s.take_work(115) is .Some(job) && job.job is .Push
+        s.settle(mut win,Result { generation: 0,value: .Err(bad("Offline")) },120)
+        s.reload = true
+        assert s.take_work(125) is .Some(job) && job.job is .Browse
+        let page = sample_page(["a","b","c"],40)
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Page(Cursor {},.Some(move page))) },130)
+        assert s.items[0].rating == 4 && s.items[2].rating == 4
+        assert s.take_work(135) is .Some(job) && job.job is .Open
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Record(fixture(s.id()))) },140)
+        assert s.record.state.rating == 4
+        assert s.take_work(361) is .Some(job) && job.job is .PreparePaste
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Prepared(req.clone(),[])) },365)
+        assert s.edits.len() == 6 && s.record.state.recipe == look(1)
+        s.apply(.Search("flag:pick"))
+        assert s.marked.is_empty()
+    }
+}
+
+test "crop navigation guard, persistent split, curve delete and export folder" {
+    let s = sample_state()
+    s.apply(.Crop)
+    s.apply(.Set(.Angle,10.0))
+    let draft = s.draft.box
+    for k in [ui.KeyIn.Right,.Left,.Delete,.Backspace] { s.key(k) }
+    assert s.cropping && s.id() == "a" && s.edits.is_empty() && s.draft.box == draft
+    s.apply(.ApplyCrop)
+    s.apply(.Split)
+    s.key(.Char { ch: 122 })
+    assert s.split && !s.split_ready
+    s.key(.Char { ch: 122 })
+    assert s.split && s.mode == .Loupe
+    s.panel = 1
+    for k in [ui.KeyIn.Delete,.Backspace] {
+        s.apply(.Curve(gesture(300.0,200.0,0.0,0.0,true)))
+        s.apply(.Blur)
+        s.key(k)
+        assert s.record.state.recipe.curves.master.len() == 2 && !s.record.state.deleted
+    }
+    assert expand_home("~/Photos","/Users/test") == "/Users/test/Photos"
+    assert expand_home("relative/~/Photos","/Users/test") == "relative/~/Photos"
+}
+
+priv fn difference(a: u8, b: u8) -> f32 { std.f32.abs(a.to_f32()-b.to_f32()) }
+
+test "straightened overlay and Apply sample the same source pixels and flips mirror the output" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(640,480)?)?
+        let border = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(640,480)?)?
+        for y in 0..480u64 {
+            for x in 0..640u64 {
+                let i = (y*640+x)*3
+                if x == 0 || x == 639 || y == 0 || y == 479 { border.tile.u8_data[i] = 255 }
+                img.tile.u8_data[i] = (12+x/3).to_u8()
+                img.tile.u8_data[i+1] = (10+y/2).to_u8()
+                img.tile.u8_data[i+2] = (15+(x+y)/5).to_u8()
+            }
+        }
+        for angle in [4.5f32,10.0,30.0,-10.0] {
+            let s = sample_state()
+            s.start_crop()
+            s.apply(.Set(.Angle,angle))
+            let bound = s.draft.box
+            let stored = crop_space(bound,0.75,false)
+            let (sin,cos) = std.f32.sin_cos(angle*std.f32.PI/180.0)
+            let rx = (stored.right-stored.left)*320.0
+            let ry = (stored.bottom-stored.top)*240.0
+            assert rx*cos+ry*std.f32.abs(sin) < 319.0 && ry*cos+rx*std.f32.abs(sin) < 239.0
+            // Any clamped edge sample would paint a red streak.
+            let bounded = develop(border,soret.catalog.Recipe { crop: stored },0)?
+            for i in 0..bounded.rgba.len()/4 { assert bounded.rgba[4*i] == 0 }
+            // Panning a straightened 1:1 tile must match the same region of
+            // the full render, including the corners where a tile needs padding.
+            let slot = Slot { full: .Some(img.clone()) }
+            for c in [stored,transform(stored,.Horizontal),transform(stored,.Cw)] {
+                let zoom = soret.catalog.Recipe { crop: c }
+                let reference = develop(img,zoom,0)?
+                for pos in [0i64,9999] {
+                    let frame = slot.render(.Pixels,Viewport { w: 123,h: 83,x: pos,y: pos },zoom,true)?
+                    assert frame.split && frame.developed.w == 123 && frame.developed.h == 83
+                    for j in 0..83u64 {
+                        for k in 0..123u64 {
+                            let off = (frame.area.y.to_u64()+j)*reference.w.to_u64()+frame.area.x.to_u64()+k
+                            for ch in 0..3u64 {
+                                assert difference(frame.developed.rgba[4*(j*123+k)+ch],reference.rgba[4*off+ch]) <= 2.0
+                            }
+                        }
+                    }
+                }
+            }
+            s.draft.box = soret.catalog.Crop { angle_deg: angle, left: 0.30, right: 0.70, top: 0.175, bottom: 0.525 }
+            let full = develop(img,s.render_record().state.recipe,0)?
+            s.end_crop(true)
+            let r = s.record.state.recipe.clone()
+            r.validate()?
+            let after = develop(img,r,0)?
+            assert after.w == 256 && after.h == 168
+            let horizontal = r.clone()
+            horizontal.crop = transform(r.crop,.Horizontal)
+            let vertical = r.clone()
+            vertical.crop = transform(r.crop,.Vertical)
+            let a = develop(img,horizontal,0)?
+            let b = develop(img,vertical,0)?
+            for y in 0..168u64 {
+                for x in 0..256u64 {
+                    for ch in 0..3u64 {
+                        let px = after.rgba[(y*256+x)*4+ch]
+                        assert difference(px,full.rgba[((y+84)*640+x+192)*4+ch]) <= 2.0
+                        assert difference(px,a.rgba[(y*256+255-x)*4+ch]) <= 1.0
+                        assert difference(px,b.rgba[((167-y)*256+x)*4+ch]) <= 1.0
+                    }
+                }
+            }
+            s.start_crop()
+            assert std.f32.abs(s.draft.box.top-0.175) < 0.00001
+            s.end_crop(true)
+            assert s.past.len() == 1
+        }
+    }
+}
+
+test "OKLCH wheel follows rendered gray tint within three degrees" {
+    provide { std.tasks.PoolTasks } {
+        let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(12,12)?)?
+        for i in 0..img.tile.u8_data.len() { img.tile.u8_data[i] = 128 }
+        for i in 0..12u64 {
+            let hue = i.to_f32()*30.0
+            let r = soret.catalog.Recipe {}
+            r.color.grade.midtones = soret.catalog.GradeWheel { hue_deg: hue, saturation: 65.0 }
+            let px = develop(img,r,0)?
+            let rgb = [px.rgba[0].to_f32()/255.0,px.rgba[1].to_f32()/255.0,px.rgba[2].to_f32()/255.0]
+            let actual = heme.ops.oklab_to_oklch(heme.ops.srgb_to_oklab(rgb))[2]
+            let painted = heme.ops.oklab_to_oklch(heme.ops.srgb_to_oklab(wheel_rgb(hue,0.65)))[2]
+            let d = std.f32.abs(actual-painted)
+            assert std.f32.min(d,360.0-d) < 3.0
+        }
+    }
+}
+
+test "native double click removes a knot and Shift A queues Auto Tone" {
+    let scene = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let s = sample_state()
+    s.mode = .Loupe
+    s.panel = 1
+    s.record.state.recipe.curves.master = identity_points()
+    let _ = add_point(mut s.record.state.recipe.curves.master,0.5,0.5)
+    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    let plot = panel_rect(scene, ["root","body","rack","panel1","curve"])
+    for _ in 0..2u64 {
+        route(mut scene,mut s,mut shell,.Down { x: plot.x+142.0, y: plot.y+102.0 })
+        route(mut scene,mut s,mut shell,.Up { x: plot.x+142.0, y: plot.y+102.0 })
+    }
+    assert s.record.state.recipe.curves.master.len() == 2 && s.past.len() == 1
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 65 }, mods: ui.Mods { shift: true } })
+    assert s.auto == .Some(false)
+}
+
+test "worker Auto Tone and WB are undoable, redoable and sent as recipes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(100,60,.F32,.LinearSrgb,.Rgb)?)?
+            for k in 0..6000u64 {
+                img.tile.f32_data[3*k] = 0.12
+                img.tile.f32_data[3*k+1] = 0.11
+                img.tile.f32_data[3*k+2] = 0.09
+            }
+            let slot = Slot { id: "a", preview: .Some(move img) }
+            let s = sample_state()
+            for wb in [false,true] {
+                let base = s.record.state.recipe.clone()
+                s.apply(.Auto(wb))
+                if wb {
+                    let previous = s.take_work(10) ?? fail bad("Missing previous frame")
+                    assert previous.job is .Render
+                    s.settle(mut win,run_job(mut slot,previous,stop.token()),10)
+                }
+                let job = s.take_work(10) ?? fail bad("Missing auto")
+                assert job.job is .Auto
+                s.settle(mut win,run_job(mut slot,job,stop.token()),11)
+                let adjusted = s.record.state.recipe.clone()
+                assert adjusted != base && s.render && s.edits.len() == 1 && s.edits[0].kind == .SetRecipe(adjusted.clone())
+                assert s.past.len() == (if wb { 2u64 } else { 1u64 })
+                s.undo(false)
+                assert s.record.state.recipe == base
+                s.undo(true)
+                assert s.record.state.recipe == adjusted
+            }
+        }
+    }
+}
+
+test "same-photo refresh preserves queued Auto, no-op edits skip undo, and 1:1 Auto keeps pixels" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let s = sample_state()
+            s.apply(.Reset)
+            assert s.past.is_empty() && s.edits.is_empty()
+            s.apply(.Auto(false))
+            assert s.auto == .Some(false)
+            s.select(0)
+            assert s.auto == .Some(false)
+            s.select(1)
+            assert s.auto is .None
+
+            let preview = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(40,40,.F32,.LinearSrgb,.Rgb)?)?
+            let full = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(80,80,.F32,.LinearSrgb,.Rgb)?)?
+            for k in 0..1600u64 {
+                preview.tile.f32_data[3*k] = 0.45
+                preview.tile.f32_data[3*k+1] = 0.10
+                preview.tile.f32_data[3*k+2] = 0.02
+            }
+            let slot = Slot { id: "a", preview: .Some(move preview), full: .Some(move full) }
+            let win = ui.Window.headless(.Dark)
+            let s2 = sample_state()
+            s2.mode = .Pixels
+            s2.apply(.Auto(true))
+            let job = s2.take_work(10) ?? fail bad("Missing Auto WB")
+            assert job.job is .Auto
+            s2.settle(mut win,run_job(mut slot,job,stop.token()),11)
+            assert slot.full is .Some
+            assert s2.notice.contains("No neutral reference")
+        }
+    }
+}

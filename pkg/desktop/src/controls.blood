@@ -5,6 +5,7 @@ priv enum Transform { Cw, Ccw, Horizontal, Vertical }
 
 priv fn transform(c: soret.catalog.Crop, tool: Transform) -> soret.catalog.Crop {
     let out = c
+    if (tool is .Horizontal | .Vertical) && c.angle_deg != 0.0 { out.angle_deg = -c.angle_deg }
     match tool {
         .Cw | .Ccw => {
             // Turns precede reflections in the developer. Exactly one mirror
@@ -33,24 +34,27 @@ priv fn transform(c: soret.catalog.Crop, tool: Transform) -> soret.catalog.Crop 
 @derive(Copy, Eq)
 pub enum Param {
     Temp, Tint, Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance, Saturation,
-    Clarity, Dehaze, Sharpen, Luma, Chroma, Vignette,
+    Clarity, Dehaze, Sharpen, Luma, Chroma, Vignette, Radius, Masking, LumaDetail,
+    Hue(u64), Sat(u64), Light(u64), GradeLight(u64), Balance, Blending, Angle,
 }
 
-priv const PARAMS: [Param; 16] = [
+priv const PARAMS: [Param; 19] = [
     .Temp, .Tint, .Exposure, .Contrast, .Highlights, .Shadows, .Whites, .Blacks, .Vibrance,
-    .Saturation, .Clarity, .Dehaze, .Sharpen, .Luma, .Chroma, .Vignette,
+    .Saturation, .Clarity, .Dehaze, .Sharpen, .Radius, .Masking, .Luma, .LumaDetail, .Chroma, .Vignette,
 ]
 
-priv const LABELS: [str; 16] = [
+priv const LABELS: [str; 19] = [
     "Temp", "Tint", "Exposure EV", "Contrast", "Highlights", "Shadows", "Whites", "Blacks", "Vibrance",
-    "Saturation", "Clarity", "Dehaze", "Sharpen", "Luma NR", "Chroma NR", "Vignette",
+    "Saturation", "Clarity", "Dehaze", "Sharpen", "Radius", "Masking", "Luma NR", "Luma Detail", "Chroma NR", "Vignette",
 ]
 
 pub fn Param.bounds(p: Param) -> (f32, f32) {
     match p {
         .Exposure => (-5.0, 5.0),
         .Sharpen => (0.0, 150.0),
-        .Luma | .Chroma => (0.0, 100.0),
+        .Radius => (0.5, 3.0),
+        .Angle => (-45.0, 45.0),
+        .Luma | .Chroma | .LumaDetail | .Masking | .Blending => (0.0, 100.0),
         _ => (-100.0, 100.0),
     }
 }
@@ -64,15 +68,24 @@ pub fn Param.value(p: Param, r: soret.catalog.Recipe) -> f32 {
         .Vibrance => r.color.vibrance, .Saturation => r.color.saturation,
         .Clarity => r.detail.clarity, .Dehaze => r.detail.dehaze,
         .Sharpen => r.detail.sharpen_amount, .Vignette => r.detail.vignette,
+        .Radius => r.detail.sharpen_radius, .Masking => r.detail.sharpen_masking,
+        .LumaDetail => r.denoise.luma_detail, .Angle => r.crop.angle_deg,
+        .Hue(i) => band(r.color.hsl, i).hue, .Sat(i) => band(r.color.hsl, i).saturation,
+        .Light(i) => band(r.color.hsl, i).luminance, .GradeLight(i) => wheel(r.color.grade, i).luminance,
+        .Balance => r.color.grade.balance, .Blending => r.color.grade.blending,
         .Luma => r.denoise.luma, .Chroma => r.denoise.chroma,
     }
+}
+
+pub fn Param.step(p: Param) -> f32 {
+    match p { .Exposure => 0.05, .Angle | .Radius => 0.1, _ => 1.0 }
 }
 
 priv fn set_param(p: Param, mut r: soret.catalog.Recipe, raw: f32) {
     if !std.f32.is_finite(raw) { return }
     let (lo, hi) = p.bounds()
     let clamped = std.f32.clamp(raw, lo, hi)
-    let v = if p == .Exposure { std.f32.round(clamped * 20.0) / 20.0 } else { std.f32.round(clamped) }
+    let v = std.f32.round(clamped / p.step()) * p.step()
     match p {
         .Temp => r.wb.temp = v, .Tint => r.wb.tint = v,
         .Exposure => r.tone.exposure_ev = v, .Contrast => r.tone.contrast = v,
@@ -81,6 +94,19 @@ priv fn set_param(p: Param, mut r: soret.catalog.Recipe, raw: f32) {
         .Vibrance => r.color.vibrance = v, .Saturation => r.color.saturation = v,
         .Clarity => r.detail.clarity = v, .Dehaze => r.detail.dehaze = v,
         .Sharpen => r.detail.sharpen_amount = v, .Vignette => r.detail.vignette = v,
+        .Radius => r.detail.sharpen_radius = v, .Masking => r.detail.sharpen_masking = v,
+        .LumaDetail => r.denoise.luma_detail = v, .Angle => r.crop.angle_deg = v,
+        .Hue(i) | .Sat(i) | .Light(i) => {
+            let b = band(r.color.hsl, i)
+            if p is .Hue { b.hue = v } else if p is .Sat { b.saturation = v } else { b.luminance = v }
+            set_band(mut r.color.hsl, i, b)
+        },
+        .GradeLight(i) => {
+            let w = wheel(r.color.grade, i)
+            w.luminance = v
+            set_wheel(mut r.color.grade, i, w)
+        },
+        .Balance => r.color.grade.balance = v, .Blending => r.color.grade.blending = v,
         .Luma => r.denoise.luma = v, .Chroma => r.denoise.chroma = v,
     }
 }
@@ -92,8 +118,14 @@ priv const FILTERS: [str; 6] = ["", "flag:pick", "flag:reject", "raw:true", "sta
 priv const FILTER_NAMES: [str; 6] = ["All Photos", "Picks", "Rejects", "RAW Only", "4★ +", "Trash"]
 
 priv enum Msg {
-    Mode(Mode), ToggleRail, Search(str), Sort, Select(u64, bool), Move(i64), Scroll(f32),
+    Auto(bool), Mode(Mode), ToggleRail, Search(str), Sort, Select(u64, bool), Move(i64), Scroll(f32),
     Key(ui.KeyIn), Drag(bool, f32, f32), Compare, Blur, Slide(Param, f32), Set(Param, f32), Geometry(Transform),
+    Mark(u64, bool), MarkAll, Undo(bool), Copy, Paste, Split, Wipe(f32), Film,
+    Crop, CancelCrop, ApplyCrop, ResetCrop, Aspect(u64), CropDrag(ui.DragEvent),
+    Channel(u64), Curve(ui.DragEvent), DeletePoint, ResetCurve, Band(u64), ResetHsl,
+    Zone(u64), Wheel(f32, f32), ResetGrade,
+    Panel(u64), Field(u64, str), Membership(bool, bool, str), Preset(u64), SavePreset, DeletePreset(u64),
+    Format(u64),
     Rate(u8), Flag(soret.catalog.Flag), Color(soret.catalog.ColorLabel), Delete, Reset, Export,
 }
 
@@ -101,6 +133,7 @@ priv fn shortcut(key: ui.KeyIn, mode: Mode, cols: u64) -> Option<Msg> {
     match key {
         .Enter => .Some(.Mode(.Loupe)),
         .Escape => .Some(.Mode(.Grid)),
+        .Backspace | .Delete => .Some(.Delete),
         .Left => .Some(.Move(-1)),
         .Right => .Some(.Move(1)),
         .Up => .Some(.Move(if mode == .Grid { -cols.to_i64() } else { -1 })),
@@ -112,7 +145,8 @@ priv fn shortcut(key: ui.KeyIn, mode: Mode, cols: u64) -> Option<Msg> {
                 112 => .Some(.Flag(.Pick)), 120 => .Some(.Flag(.Reject)), 117 => .Some(.Flag(.None)),
                 101 | 100 => .Some(.Mode(.Loupe)), 103 => .Some(.Mode(.Grid)),
                 122 => .Some(.Mode(if mode == .Pixels { .Loupe } else { .Pixels })),
-                92 => .Some(.Compare),
+                92 => .Some(.Compare), 124 => .Some(.Split),
+                99 => .Some(.Crop), 102 => .Some(.Film),
                 _ => .None,
             }
         },

@@ -1,0 +1,337 @@
+namespace soret.desktop
+
+priv const LOOKS: [str; 6] = ["Natural Punch", "Warm Film", "Cool Matte", "High-Contrast B&W", "Portrait Soft", "Landscape Clarity"]
+priv const FORMATS: [str; 5] = ["jpeg", "png", "webp", "avif", "jxl"]
+
+@derive(std.Json, Eq)
+priv struct Preset { name: str, recipe: soret.catalog.Recipe }
+
+priv struct Output {
+    format: u64 = 0,
+    quality: u8 = 92,
+    edge: u32 = 0,
+    dir: str,
+}
+
+priv struct Snapshot { id: str, recipe: soret.catalog.Recipe }
+priv struct PasteRequest { ids: Vec<str>, recipe: soret.catalog.Recipe }
+
+priv fn look(i: u64) -> soret.catalog.Recipe {
+    let r = soret.catalog.Recipe {}
+    match i {
+        0 => { r.tone.contrast = 16.0; r.color.vibrance = 20.0; r.detail.clarity = 10.0 },
+        1 => {
+            r.wb.temp = 15.0
+            r.tone.highlights = -24.0
+            r.tone.blacks = 12.0
+            r.color.saturation = -10.0
+            r.color.grade.highlights = soret.catalog.GradeWheel { hue_deg: 42.0, saturation: 14.0 }
+        },
+        2 => {
+            r.wb.temp = -12.0
+            r.tone.contrast = -10.0
+            r.color.saturation = -12.0
+            r.curves.master = [soret.catalog.CurvePoint { x: 0.0, y: 0.08 },
+                soret.catalog.CurvePoint { x: 0.55, y: 0.55 }, soret.catalog.CurvePoint { x: 1.0, y: 0.96 }]
+        },
+        3 => { r.color.saturation = -100.0; r.tone.contrast = 36.0; r.tone.blacks = -18.0 },
+        4 => {
+            r.detail.clarity = -18.0
+            r.tone.shadows = 20.0
+            r.wb.temp = 6.0
+            r.color.hsl.orange.luminance = 10.0
+        },
+        _ => { r.detail.clarity = 25.0; r.detail.dehaze = 12.0; r.color.vibrance = 28.0; r.tone.highlights = -30.0 },
+    }
+    move r
+}
+
+priv fn output(fields: [str; 6], format: u64) -> Output fails { soret.catalog.Error } {
+    let quality = std.num.parse_u64(fields[3]) ?? fail bad("Quality must be 1–100")
+    let edge = if fields[4] == "" { 0u64 } else { std.num.parse_u64(fields[4]) ?? fail bad("Enter a pixel count") }
+    if quality < 1 || quality > 100 { fail bad("Quality must be 1–100") }
+    if edge > 4294967295 { fail bad("Max edge is too large") }
+    if fields[5].trim() == "" { fail bad("Choose an output folder") }
+    Output { format, quality: quality.to_u8(), edge: edge.to_u32(), dir: fields[5].clone() }
+}
+
+priv fn expand_home(dir: str, home: str) -> str {
+    if home != "" && (try dir.strip_prefix("~/")) is .Ok(rest) { return "$home/$rest" }
+    dir.clone()
+}
+
+priv fn export_name(name: str, format: u64) -> str {
+    let safe = name.replace("\\", "/")
+    let file = if (try safe.rsplit_once("/")) is .Ok(p) { p.after.clone() } else { safe.clone() }
+    let stem = if (try file.rsplit_once(".")) is .Ok(p) { p.before.clone() } else { file.clone() }
+    let clean = ""
+    for ch: u32 in stem.chars() {
+        if ch >= 32 && ch != 58 && ch != 127 { clean.push_scalar(ch) }
+        if clean.len() >= 200 { break }
+    }
+    if clean.trim() == "" || clean.starts_with(".") { clean = "Photo" }
+    let ext = if format == 0 { "jpg" } else { FORMATS[format].clone() }
+    "$clean.$ext"
+}
+
+priv fn bounded_push(mut entries: Vec<Snapshot>, move snap: Snapshot) {
+    if entries.len() >= 1024 { let _ = entries.remove(0) ?? return }
+    entries.push(move snap)
+}
+
+pub fn State.remember(mut s: State, id: str, previous: soret.catalog.Recipe) {
+    s.future.retain { item => item.id != id }
+    bounded_push(mut s.past, Snapshot { id: id.clone(), recipe: previous.clone() })
+}
+
+priv fn pop_for(mut entries: Vec<Snapshot>, id: str) -> Option<Snapshot> {
+    let n = entries.len()
+    while n > 0 {
+        n -= 1
+        if entries[n].id == id { return .Some(entries.remove(n) ?? return .None) }
+    }
+    .None
+}
+
+pub fn State.undo(mut s: State, redo: bool) {
+    let id = s.id()
+    if s.dragging || s.cropping || id == "" || s.record.meta.id != id || s.navigating { return }
+    let prev = if redo { pop_for(mut s.future, id) } else { pop_for(mut s.past, id) }
+    let .Some(item) = prev else { s.notice = if redo { "Nothing to redo" } else { "Nothing to undo" }; return }
+    let current = Snapshot { id: id.clone(), recipe: s.record.state.recipe.clone() }
+    if redo { bounded_push(mut s.past, move current) } else { bounded_push(mut s.future, move current) }
+    s.center()
+    s.enqueue(id, .SetRecipe(move item.recipe))
+}
+
+pub fn State.mark(mut s: State, index: u64, range: bool) {
+    let i = index
+    if s.navigating || i >= s.items.len() { return }
+    if range {
+        s.marked.clear()
+        let anchor = pin(s.items, s.anchor, s.selected)
+        s.anchor = s.items[anchor].id.clone()
+        for k in std.num.min(i,anchor)..std.num.max(i,anchor)+1 { s.marked.push(s.items[k].id.clone()) }
+    } else {
+        if s.marked.is_empty() { s.marked.push(s.id()) }
+        let id = s.items[i].id.clone()
+        if s.marked.contains(id) {
+            s.marked.retain { x => x != id }
+            if !s.marked.is_empty() { i = pin(s.items, s.marked[0], i) }
+        } else { s.marked.push(move id) }
+        s.anchor = s.items[i].id.clone()
+    }
+    s.select(i)
+}
+
+pub fn State.targets(s: State) -> Vec<str> {
+    if s.mode == .Grid && !s.marked.is_empty() { return s.marked.clone() }
+    [s.id()]
+}
+
+pub fn State.batch(mut s: State, move kind: soret.catalog.SyncOpKind) {
+    if s.navigating || s.id() == "" { return }
+    for id in s.targets() { s.enqueue(id, kind.clone()) }
+    if kind is .SetDeleted { s.marked.clear() }
+}
+
+pub fn State.paste(mut s: State) {
+    if s.navigating || s.id() == "" || s.paste_request is .Some || s.preparing_paste { return }
+    let .Some(recipe) = s.clipboard else { s.notice = "Copy a recipe first"; return }
+    let ids = s.targets()
+    if ids.len() == 1 && s.record.meta.id == ids[0] {
+        s.edit(.SetRecipe(recipe.clone()))
+        return
+    }
+    // Off-page targets also need a read to preserve undo history.
+    let missing: Vec<str> = []
+    for id in ids {
+        if !s.items.any({ p => p.id == id && p.recipe_rev == 0 }) { missing.push(id.clone()) }
+    }
+    let request = PasteRequest { ids: move ids, recipe: recipe.clone() }
+    if missing.is_empty() { s.finish_paste(request, []) }
+    else { s.paste_request = .Some((move request, move missing)) }
+}
+
+pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapshot]) {
+    for id in request.ids {
+        let old = soret.catalog.Recipe {}
+        for item in previous { if item.id == id { old = item.recipe.clone() } }
+        for op in s.edits {
+            if op.photo_id != id { continue }
+            if op.kind is .SetRecipe(r) { old = r.clone() }
+            if op.kind is .ResetRecipe { old = soret.catalog.Recipe {} }
+        }
+        if id == s.record.meta.id { old = s.record.state.recipe.clone() }
+        s.remember(id, old)
+        s.enqueue(id, .SetRecipe(request.recipe.clone()))
+    }
+    s.notice = "Pasted recipe to ${request.ids.len()} photos"
+}
+
+priv fn overlay_op(mut state: soret.catalog.PhotoState, kind: soret.catalog.SyncOpKind) {
+    match kind {
+        .SetRating(n) => state.rating = n,
+        .SetColorLabel(c) => state.color_label = c,
+        .SetFlag(f) => state.flag = f,
+        .SetDeleted(d) => state.deleted = d,
+        .AddTag(name) => chip_change(mut state.tags, name, true),
+        .RemoveTag(name) => chip_change(mut state.tags, name, false),
+        .AddToAlbum(name) => chip_change(mut state.albums, name, true),
+        .RemoveFromAlbum(name) => chip_change(mut state.albums, name, false),
+        .SetRecipe(r) => state.recipe = r.clone(),
+        .ResetRecipe => state.recipe = soret.catalog.Recipe {},
+        .UpsertPhoto(_) => {},
+    }
+}
+
+priv fn chip_change(mut list: Vec<str>, value: str, add: bool) {
+    if !add { list.retain { x => x != value } }
+    else if !list.contains(value) { list.push(value.clone()); list.sort() }
+}
+
+priv fn outbox_file(cache: str, base: str) -> str {
+    "$cache/outbox-${std.enc.hex_32(std.hash.blake3(base))}.json"
+}
+
+@derive(std.Json)
+priv struct Pending {
+    epoch: str,
+    edits: Vec<soret.catalog.SyncOp>,
+}
+
+priv fn read_pending(path: str) -> Pending needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    if (try std.json.decode_bytes<Pending>(bytes)) is .Ok(pending) {
+        for op in pending.edits {
+            if op.op_id == "" || op.photo_id == "" { fail std.sys.io(.Invalid,path) }
+            if op.kind is .SetRecipe(r) && (try r.validate()) is .Err { fail std.sys.io(.Invalid,path) }
+        }
+        return move pending
+    }
+    // The legacy array has no trustworthy epoch. Preserve it for recovery.
+    let edits = std.json.decode_bytes<Vec<soret.catalog.SyncOp>>(bytes) ?? fail std.sys.io(.Invalid,path)
+    Pending { epoch: "", edits: move edits }
+}
+
+priv fn read_presets(path: str, mut notice: str) -> Vec<Preset> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let arr = std.json.Cursor.new(bytes)
+    let presets: Vec<Preset> = []
+    while (arr.next_elem() ?? fail std.sys.io(.Invalid,path)) is .Some(elem) {
+        if (try elem.decode<Preset>()) is .Ok(p) && p.name.trim() != "" && (try p.recipe.validate()) is .Ok {
+            presets.push(move p)
+        } else { notice = "Skipped an invalid custom preset" }
+    }
+    if !arr.at_end() { fail std.sys.io(.Invalid,path) }
+    move presets
+}
+
+priv fn quarantine(path: str, suffix: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dst = "$path.$suffix"
+    let n = 0u64
+    while std.sys.Fs.exists(dst)? {
+        n += 1
+        dst = "$path.$n.$suffix"
+    }
+    std.sys.Fs.rename(path,dst)?
+}
+
+priv fn State.load_file(mut s: State, path: str, presets: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let lock = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if presets {
+        if (try read_presets(path,mut s.notice)) is .Ok(items) {
+            s.presets = move items
+            return
+        }
+    } else if (try read_pending(path)) is .Ok(pending) {
+        s.outbox_epoch = move pending.epoch
+        s.edits = move pending.edits
+        for op in s.edits {
+            s.stamp = std.num.max(s.stamp, op.timestamp_ms)
+            s.persisted.insert(op.op_id.clone())
+        }
+        return
+    }
+    quarantine(path,"corrupt")?
+    s.notice = if presets { "Damaged presets moved to presets.json.corrupt" } else { "Damaged outbox moved to a .corrupt file" }
+}
+
+pub fn State.restore(mut s: State, cache: str) needs { std.sys.Fs } {
+    s.cache = cache.clone()
+    s.presets.clear()
+    s.persisted = Set.new<str>()
+    if (try s.load_file("$cache/presets.json",true)) is .Err { s.notice = "Could not read or isolate presets.json" }
+    if s.server == "" { return }
+    s.edits.clear()
+    if (try s.load_file(outbox_file(cache,s.server),false)) is .Err { s.notice = "Could not read or isolate the server outbox" }
+    if !s.edits.is_empty() { s.reload = true }
+}
+
+// Never overlay or send an old catalog's operations in a new epoch. Move
+// the file under the same lock as checkpoint, before replacing it.
+pub fn State.verify_epoch(mut s: State, actual: str) {
+    if !s.edits.is_empty() && s.server != "" && s.outbox_epoch != actual {
+        s.stale_pending = .Some(Pending { epoch: s.outbox_epoch.clone(), edits: std.mem.replace(mut s.edits,[]) })
+        s.persisted = Set.new<str>()
+        s.outbox_dirty = true
+        s.sending = 0
+        s.notice = "Catalog changed. Stale offline edits quarantined and not sent."
+    }
+    s.outbox_epoch = actual.clone()
+}
+
+pub fn State.checkpoint(mut s: State, ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.outbox_dirty && s.server != "" {
+        s.stamp_edits(ms)
+        std.sys.Fs.make_dir_all(s.cache)?
+        let path = outbox_file(s.cache, s.server)
+        let lock = std.sys.Fs.lock_path(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let pending: Vec<soret.catalog.SyncOp> = []
+        if s.stale_pending is .Some(stale) {
+            let suffix = "stale-$ms"
+            if std.sys.Fs.exists(path)? && read_pending(path)?.epoch == stale.epoch {
+                quarantine(path,suffix)?
+            } else {
+                std.sys.Fs.write_atomic("$path.$suffix",std.json.encode(stale))?
+            }
+            s.stale_pending = .None
+        }
+        if std.sys.Fs.exists(path)? {
+            let disk = read_pending(path)?
+            if !disk.edits.is_empty() && disk.epoch != s.outbox_epoch {
+                // A different window already switched catalogs. Do not
+                // overwrite its pending operations.
+                if s.edits.is_empty() { s.outbox_dirty = false; return }
+                fail std.sys.io(.Invalid,path)
+            }
+            for op in move disk.edits {
+                if !s.persisted.contains(op.op_id) { pending.push(move op) }
+            }
+        }
+        for op in s.edits { pending.push(op.clone()) }
+        if !pending.is_empty() || std.sys.Fs.exists(path)? {
+            let file = Pending { epoch: s.outbox_epoch.clone(), edits: move pending }
+            std.sys.Fs.write_atomic(path,std.json.encode(file))?
+        }
+        s.persisted = Set.new<str>()
+        for op in s.edits { s.persisted.insert(op.op_id.clone()) }
+        s.outbox_dirty = false
+    }
+    if !s.preset_changes.is_empty() {
+        std.sys.Fs.make_dir_all(s.cache)?
+        let path = "${s.cache}/presets.json"
+        let lock = std.sys.Fs.lock_path(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let merged: Vec<Preset> = []
+        if std.sys.Fs.exists(path)? { merged = read_presets(path,mut s.notice)? }
+        merged.retain { p => !s.preset_changes.contains(p.name) }
+        for p in s.presets { if s.preset_changes.contains(p.name) { merged.push(p.clone()) } }
+        std.sys.Fs.write_atomic(path,std.json.encode(merged))?
+        s.presets = move merged
+        s.preset_changes = Set.new<str>()
+    }
+}

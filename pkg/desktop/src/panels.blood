@@ -1,0 +1,253 @@
+namespace soret.desktop
+
+priv fn select_button(mut v: ui.View<Msg>, label: str, active: bool, move msg: Msg, t: Theme) {
+    v.button_box(label, label, .Fill, fixed(27.0), if active { t.on } else { t.button }, move msg)
+}
+
+priv fn field(mut v: ui.View<Msg>, s: State, i: u64, hint: str, move submit: Msg) {
+    let style = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 5.0, color: .Some(hex(TEXT)),
+        pad: ui.Insets.xy(7.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.field("field$i", hint, s.fields[i], ui.FieldSpec { h: fixed(28.0), style }) { move text => Msg.Field(i, move text) }
+    v.on_key(.Enter, ui.Mods {}, move submit)
+    v.on_key(.Escape, ui.Mods {}, .Blur)
+}
+
+priv fn geometry(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let c = if s.cropping { s.draft.box } else { s.record.state.recipe.crop }
+    v.row("tools", ui.Box { gap: 4.0 }) { mut v =>
+        select_button(mut v, "↶ 90°", false, .Geometry(.Ccw), t)
+        select_button(mut v, "↷ 90°", false, .Geometry(.Cw), t)
+        select_button(mut v, "Flip H", c.flip_h, .Geometry(.Horizontal), t)
+        select_button(mut v, "Flip V", c.flip_v, .Geometry(.Vertical), t)
+    }
+}
+
+priv fn crop_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.col("crop-panel", ui.Box { pad: ui.Insets.xy(18.0, 18.0), gap: 12.0 }) { mut v =>
+        v.text("head", "Crop & Straighten", t.title)
+        v.text("aspect", "ASPECT RATIO", t.caption)
+        for j in 0..2u64 {
+            v.row_at("ratios", j, ui.Box { gap: 4.0 }) { mut v =>
+                for i in j*4..j*4+4 {
+                    select_button(mut v, ASPECTS[i], s.draft.aspect == i, .Aspect(i), t)
+                }
+            }
+        }
+        let recipe = soret.catalog.Recipe { crop: s.draft.box }
+        slider(mut v, .Angle, "Straighten", recipe, t)
+        geometry(mut v, s, t)
+        rule(mut v, "line", t)
+        v.row("accept", ui.Box { gap: 5.0 }) { mut v =>
+            select_button(mut v, "Reset Crop", false, .ResetCrop, t)
+            select_button(mut v, "Cancel", false, .CancelCrop, t)
+        }
+        v.button_box("apply", "Apply", .Fill, fixed(32.0), t.primary, .ApplyCrop)
+        v.text("help", "Enter to apply    ·    Esc to cancel", t.note)
+    }
+}
+
+priv fn curve_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let labels = ["Master", "Red", "Green", "Blue"]
+    let colors = [TEXT, CORAL, GREEN, 0x72a9ff]
+    v.text("head", "Tone Curves", t.title)
+    v.row("channels", ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..4u64 { select_button(mut v, labels[i], s.channel == i, .Channel(i), t) }
+    }
+    let p = points(s.record.state.recipe.curves, s.channel)
+    if p.is_empty() { p = identity_points() }
+    let samples = curve_samples(p)
+    let color = colors[s.channel]
+    v.stack("curve", ui.Box.fixed(284.0, 204.0).with_style(fill(mut v, CANVAS, 5.0))) { mut v =>
+        v.canvas("line", ui.Size { w: 284.0, h: 204.0 }) { mut c, _time =>
+            let guide = ui.canvas.StrokeStyle { ink: hex(0x41454e) }
+            for i in 1..4u64 {
+                let x = 71.0f32*i.to_f32()
+                let y = 51.0f32*i.to_f32()
+                c.line(ui.canvas.Pt.new(x,0.0), ui.canvas.Pt.new(x,204.0), guide)
+                c.line(ui.canvas.Pt.new(0.0,y), ui.canvas.Pt.new(284.0,y), guide)
+            }
+            c.line(ui.canvas.Pt.new(0.0,204.0), ui.canvas.Pt.new(284.0,0.0), guide)
+            let live = ui.canvas.StrokeStyle { ink: hex(color), width: 1.8 }
+            let prev = ui.canvas.Pt.new(0.0,204.0*(1.0-samples[0]))
+            for i in 1..193u64 {
+                let point = ui.canvas.Pt.new(i.to_f32()*284.0/192.0, 204.0*(1.0-samples[i]))
+                c.line(prev, point, live)
+                prev = point
+            }
+        }
+        // Keep knots on a separate canvas from the 199 guide and curve strokes.
+        let active = s.point
+        v.canvas("knots", ui.Size { w: 284.0, h: 204.0 }) { mut c, _time =>
+            for i in 0..std.num.min(p.len(),128u64) {
+                let center = ui.canvas.Pt.new(p[i].x*284.0,(1.0-p[i].y)*204.0)
+                c.arc(center, 3.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(CANVAS), width: 6.0 })
+                c.arc(center, 3.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle {
+                    ink: hex(if active == .Some(i) { GOLD } else { color }), width: 2.5 })
+            }
+        }
+    }
+    v.on_drag { ev =>
+        if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
+        .Some(Msg.Curve(ev))
+    }
+    v.on_input { move ev =>
+        if ev.kind is .Down { button: .Left, clicks } && clicks >= 2 { return .Send(Msg.DeletePoint) }
+        .Pass
+    }
+    v.text("hint", "Drag to adjust. Double-click to remove.", t.note)
+    v.row("actions", ui.Box { gap: 5.0 }) { mut v =>
+        select_button(mut v, "Delete point", false, .DeletePoint, t)
+        select_button(mut v, "Reset channel", false, .ResetCurve, t)
+    }
+}
+
+priv fn mixer_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let labels = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]
+    let colors = [CORAL, 0xff9e52, GOLD, GREEN, 0x66d6cd, 0x68a6ff, 0xad88f6, 0xed7ac9]
+    v.text("head", "HSL Mixer", t.title)
+    for j in 0..2u64 {
+        v.row_at("bands", j, ui.Box { gap: 4.0 }) { mut v =>
+            for i in j*4..j*4+4 {
+                v.col_at("swatch", i, ui.Box { gap: 2.0 }) { mut v =>
+                    select_button(mut v, labels[i], s.band_index == i, .Band(i), t)
+                    v.rect("line", ui.Box { h: fixed(2.0), style: fill(mut v, colors[i]) })
+                }
+            }
+        }
+    }
+    let r = s.record.state.recipe
+    slider(mut v, .Hue(s.band_index), "Hue", r, t)
+    slider(mut v, .Sat(s.band_index), "Saturation", r, t)
+    slider(mut v, .Light(s.band_index), "Luminance", r, t)
+    select_button(mut v, "Reset mixer", false, .ResetHsl, t)
+}
+
+priv fn wheel_rgb(hue: f32, radius: f32) -> [f32; 3] {
+    let lo = 0.0f32
+    let hi = 0.14f32*radius
+    let rgb = [0.0f32; 3]
+    for i in 0..10u64 {
+        let chroma = if i == 0 { hi } else { (lo+hi)*0.5 }
+        rgb = heme.ops.oklab_to_srgb(heme.ops.oklch_to_oklab([0.72f32,chroma,hue]))
+        if rgb[0] >= 0.0 && rgb[0] <= 1.0 && rgb[1] >= 0.0 && rgb[1] <= 1.0 && rgb[2] >= 0.0 && rgb[2] <= 1.0 {
+            if i == 0 { break }
+            lo = chroma
+        } else { hi = chroma }
+    }
+    rgb
+}
+
+priv fn wheel_color(i: u64, radius: f32) -> ui.Color {
+    let p = wheel_rgb(i.to_f32()*360.0/64.0,radius)
+    ui.Color.srgb((unit(p[0])*255.0+0.5).to_u8(),(unit(p[1])*255.0+0.5).to_u8(),(unit(p[2])*255.0+0.5).to_u8(),1.0)
+}
+
+priv fn grade_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let zones = ["Shadows", "Midtones", "Highlights"]
+    v.text("head", "Color Grading", t.title)
+    v.row("zones", ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..3u64 { select_button(mut v, zones[i], s.zone == i, .Zone(i), t) }
+    }
+    let r = s.record.state.recipe
+    let w = wheel(r.color.grade, s.zone)
+    v.row("disk", ui.Box { justify: .Center }) { mut v =>
+        v.stack("wheel", ui.Box.fixed(180.0,180.0)) { mut v =>
+            // Each static canvas holds at most 128 triangles.
+            for quadrant in 0..4u64 {
+                v.canvas_static("hue$quadrant", ui.Size { w: 180.0, h: 180.0 }) { mut c =>
+                    let center = ui.canvas.Pt.new(90.0,90.0)
+                    for i in quadrant*16..quadrant*16+16 {
+                        let t0 = i.to_f32()*std.f32.TAU/64.0
+                        let t1 = (i+1).to_f32()*std.f32.TAU/64.0
+                        let a = center
+                        let b = center
+                        let ca = wheel_color(i,0.0)
+                        let cb = ca
+                        for j in 1..5u64 {
+                            let radius = j.to_f32()/4.0
+                            let rim = ui.canvas.Pt.new(90.0+90.0*radius,90.0)
+                            let d = rim.rotate(center,t0)
+                            let e = rim.rotate(center,t1)
+                            let cd = wheel_color(i,radius)
+                            let ce = wheel_color(i+1,radius)
+                            c.tri(a,d,e,ca,cd,ce,0)
+                            if j > 1 { c.tri(a,e,b,ca,ce,cb,0) }
+                            a = d
+                            b = e
+                            ca = cd
+                            cb = ce
+                        }
+                    }
+                }
+            }
+            v.canvas("pointer", ui.Size { w: 180.0, h: 180.0 }) { mut c, _time =>
+                let angle = w.hue_deg*std.f32.PI/180.0
+                let pos = ui.canvas.Pt.new(90.0+0.9*w.saturation*std.f32.cos(angle), 90.0+0.9*w.saturation*std.f32.sin(angle))
+                c.arc(pos, 5.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(CANVAS), width: 4.0 })
+                c.arc(pos, 5.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(0xffffff), width: 2.0 })
+            }
+        }
+        v.on_drag { ev =>
+            if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
+            .Some(Msg.Wheel(2.0*ev.ratio_x()-1.0, 2.0*ev.ratio_y()-1.0))
+        }
+    }
+    v.text("values", "Hue  ${std.f32.round(w.hue_deg).to_u32()}°      Saturation  ${std.f32.round(w.saturation).to_u32()}%", t.note)
+    slider(mut v, .GradeLight(s.zone), "Luminance", r, t)
+    slider(mut v, .Blending, "Blending", r, t)
+    slider(mut v, .Balance, "Balance", r, t)
+    select_button(mut v, "Reset grading", false, .ResetGrade, t)
+}
+
+priv fn presets_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.text("head", "Presets", t.title)
+    for i in 0..LOOKS.len() { select_button(mut v, LOOKS[i], false, .Preset(i), t) }
+    rule(mut v, "line", t)
+    v.text("custom", "MY PRESETS", t.caption)
+    v.row("name", ui.Box { gap: 5.0 }) { mut v =>
+        field(mut v, s, 2, "New preset name", .SavePreset)
+        v.button_box("save", "Save", fixed(60.0), fixed(28.0), t.primary, .SavePreset)
+    }
+    for i in 0..s.presets.len() {
+        v.row_at("preset", i, ui.Box { gap: 5.0 }) { mut v =>
+            v.button_box("use", s.presets[i].name, .Fill, fixed(27.0), t.button, .Preset(i+LOOKS.len()))
+            v.button_box("remove", "Delete", fixed(60.0), fixed(27.0), t.button, .DeletePreset(i))
+        }
+    }
+}
+
+priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    for i in 0..2u64 {
+        let album = i == 1
+        let list = if album { s.record.state.albums } else { s.record.state.tags }
+        v.col_at("membership", i, ui.Box { gap: 7.0 }) { mut v =>
+            v.text("head", if album { "Albums" } else { "Tags" }, t.title)
+            v.row("name", ui.Box { gap: 5.0 }) { mut v =>
+                let add = Msg.Membership(album, true, s.fields[i].clone())
+                field(mut v, s, i, if album { "Add to album" } else { "Add tag" }, add.clone())
+                v.button_box("add", "Add", fixed(60.0), fixed(28.0), t.primary, move add)
+            }
+            for k in 0..list.len() {
+                v.button_box("chip$k", "${list[k]}   ×", .Hug, fixed(26.0), t.button, .Membership(album, false, list[k].clone()))
+            }
+        }
+        rule(mut v, "line$i", t)
+    }
+    v.text("help", "Click a name to remove it from this photo.", t.note)
+}
+
+priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.text("head", "Export Original with Edits", t.title)
+    v.row("formats", ui.Box { gap: 4.0 }) { mut v =>
+        let labels = ["JPEG", "PNG", "WebP", "AVIF", "JXL"]
+        for i in 0..5u64 { select_button(mut v, labels[i], s.format == i, .Format(i), t) }
+    }
+    v.text("quality", "Quality  ·  1–100", t.note)
+    field(mut v, s, 3, "92", .Blur)
+    v.text("edge", "Maximum edge in pixels  ·  Blank for full size", t.note)
+    field(mut v, s, 4, "Full resolution", .Blur)
+    v.text("dir", "Output directory", t.note)
+    field(mut v, s, 5, "Folder path", .Blur)
+    v.text_box("file", export_name(s.record.meta.filename, s.format), .Fill, fixed(20.0), t.body)
+    v.text("metadata", "Source EXIF is retained, including location.", t.note)
+}

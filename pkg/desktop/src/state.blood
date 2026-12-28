@@ -54,7 +54,40 @@ pub struct State {
     stamp: u64 = 0,
     mode: Mode = .Grid,
     rail: bool = true,
+    auto: Option<bool> = .None,
+    split_ready: bool = false,
     before: bool = false,
+    split: bool = false,
+    divider: f32 = 0.5,
+    film: bool = false,
+    cropping: bool = false,
+    crop_on_open: bool = false,
+    draft: CropDraft = CropDraft {},
+    marked: Vec<str> = [],
+    anchor: str = "",
+    panel: u64 = 0,
+    channel: u64 = 0,
+    band_index: u64 = 0,
+    zone: u64 = 0,
+    point: Option<u64> = .None,
+    drag_recorded: bool = false,
+    past: Vec<Snapshot> = [],
+    future: Vec<Snapshot> = [],
+    clipboard: Option<soret.catalog.Recipe> = .None,
+    paste_request: Option<(PasteRequest, Vec<str>)> = .None,
+    presets: Vec<Preset> = [],
+    cache: str = "",
+    outbox_dirty: bool = false,
+    persisted: Set<str> = Set.new<str>(),
+    preset_changes: Set<str> = Set.new<str>(),
+    home: str = "",
+    outbox_epoch: str = "",
+    stale_pending: Option<Pending> = .None,
+    preparing_paste: bool = false,
+    paste_retry: Backoff = Backoff {},
+    format: u64 = 0,
+    // Tag, album, preset name, quality, maximum edge and destination.
+    fields: [str; 6] = ["", "", "", "92", "", ""],
     numerals: u8 = ui.FACE_SEMIBOLD,
     bounds: Layout = layout(WINDOW_W, WINDOW_H, 2.0, true),
     viewport: Viewport = Viewport {},
@@ -92,7 +125,7 @@ pub struct State {
     dragging: bool = false,
     generation: u64 = 0,
     edits: Vec<soret.catalog.SyncOp> = [],
-    export: Option<soret.catalog.PhotoRecord> = .None,
+    export: Option<(soret.catalog.PhotoRecord, Output)> = .None,
     sending: u64 = 0,
     push_retry: Backoff = Backoff {},
     browse_retry: Backoff = Backoff {},
@@ -106,6 +139,11 @@ pub struct State {
 pub fn State.id(s: State) -> str {
     if s.pinned != "" { return s.pinned.clone() }
     if s.selected < s.items.len() { s.items[s.selected].id.clone() } else { "" }
+}
+
+pub fn State.in_trash(s: State) -> bool {
+    if s.record.meta.id != "" { return s.record.state.deleted }
+    s.query == "deleted:only" || s.query == "deleted:true"
 }
 
 pub fn State.capacity(s: State) -> u64 { s.bounds.rows * s.bounds.cols }
@@ -133,11 +171,15 @@ pub fn State.refresh(mut s: State, keep_id: bool, target: u64) {
     s.generation += 1
 }
 
+pub fn State.image_height(s: State, h: f32) -> f32 {
+    if s.mode != .Grid && s.film { h - 74.0 } else { h }
+}
+
 pub fn State.resize(mut s: State, info: ui.WindowInfo) {
     let old = s.capacity()
     s.bounds = layout(info.w, info.h, info.scale, s.rail)
     let w = std.f32.round(s.bounds.w * info.scale).to_u32()
-    let h = std.f32.round(s.bounds.h * info.scale).to_u32()
+    let h = std.f32.round(s.image_height(s.bounds.h) * info.scale).to_u32()
     if w == s.viewport.w && h == s.viewport.h { return }
     s.viewport.w = w
     s.viewport.h = h
@@ -155,6 +197,12 @@ pub fn State.select(mut s: State, i: u64) {
     s.selected = i
     s.open = true
     if s.record.meta.id == s.id() { return }
+    s.auto = .None
+    if s.record.meta.id != "" { s.crop_on_open = false }
+    s.cropping = false
+    s.dragging = false
+    s.drag_recorded = false
+    s.point = .None
     s.open_retry.clear(mut s.notice)
     s.render_retry.clear(mut s.notice)
     s.record = blank()
@@ -172,6 +220,7 @@ pub fn State.browse(mut s: State, move page: soret.catalog.Page) {
     s.total = page.total
     s.facets = move page.facets
     s.items = move page.items
+    for op in s.edits { s.overlay_summary(op.photo_id,op.kind) }
     let i = pin(s.items, id, s.target)
     if s.items.is_empty() && s.offset > 0 {
         s.offset = if s.total == 0 { 0 } else { (s.total - 1) / s.capacity() * s.capacity() }
@@ -196,7 +245,7 @@ pub fn State.browse(mut s: State, move page: soret.catalog.Page) {
 }
 
 pub fn State.navigate(mut s: State, delta: i64) {
-    if s.total == 0 { return }
+    if s.total == 0 || s.cropping { return }
     let index = if s.navigating { s.target } else { s.selected }
     let pos = std.num.clamp((s.offset + index).to_i64() + delta, 0i64, s.total.to_i64() - 1).to_u64()
     if !s.navigating && pos >= s.offset && pos < s.offset + s.items.len() {
@@ -222,47 +271,92 @@ pub fn State.pan(mut s: State, x: i64, y: i64) {
 // Capture the ID at edit time. A delayed commit can never follow selection
 // into the next photo. Only coalesce slider samples that haven't been sent.
 pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind) {
-    if s.navigating { return }
     let id = s.id()
-    if id == "" { return }
+    if s.navigating || id == "" { return }
+    if kind is .SetRecipe | .ResetRecipe {
+        if s.record.meta.id != id { return }
+        let next = if kind is .SetRecipe(r) { r } else { soret.catalog.Recipe {} }
+        if next == s.record.state.recipe { return }
+        if !s.dragging || !s.drag_recorded {
+            s.remember(id, s.record.state.recipe)
+            s.drag_recorded = s.dragging
+        }
+    }
+    s.enqueue(id, move kind)
+}
+
+priv fn State.overlay_summary(mut s: State, id: str, kind: soret.catalog.SyncOpKind) {
+    for i in 0..s.items.len() {
+        if s.items[i].id != id { continue }
+        match kind {
+            .SetRating(n) => s.items[i].rating = n,
+            .SetColorLabel(c) => s.items[i].color_label = c,
+            .SetFlag(f) => s.items[i].flag = f,
+            _ => {},
+        }
+    }
+}
+
+pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind) {
+    if s.edits.is_empty() { s.outbox_epoch = s.cursor.epoch.clone() }
     let loaded = s.record.meta.id == id
-    let i = s.selected
-    match kind {
-        .SetRating(n) => {
-            if s.pinned == "" { s.items[i].rating = n }
-            if loaded { s.record.state.rating = n }
-        },
-        .SetColorLabel(c) => {
-            if s.pinned == "" { s.items[i].color_label = c }
-            if loaded { s.record.state.color_label = c }
-        },
-        .SetFlag(f) => {
-            if s.pinned == "" { s.items[i].flag = f }
-            if loaded { s.record.state.flag = f }
-        },
-        .SetDeleted(d) => { if loaded { s.record.state.deleted = d } },
-        .SetRecipe(_) | .ResetRecipe => {
-            if !loaded { return }
-            s.record.state.recipe = if kind is .SetRecipe(r) { r.clone() } else { soret.catalog.Recipe {} }
+    s.overlay_summary(id,kind)
+    if loaded {
+        overlay_op(mut s.record.state, kind)
+        if kind is .SetRecipe | .ResetRecipe {
             s.before = false
             s.stale()
             if !s.edits.is_empty() {
-                let prev = s.edits[s.edits.len() - 1]
+                let prev = s.edits[s.edits.len()-1]
                 if prev.photo_id == id && prev.timestamp_ms == 0 && prev.kind is .SetRecipe {
-                    s.edits.truncate(s.edits.len() - 1)
+                    s.edits.truncate(s.edits.len()-1)
                 }
             }
-        },
-        _ => return,
+        }
+        s.stamp = std.num.max(s.stamp, s.record.state.updated_at_ms)
     }
-    // Retain the timestamp floor even if selection changes before the send.
-    if loaded { s.stamp = std.num.max(s.stamp, s.record.state.updated_at_ms) }
     s.serial += 1
     s.edits.push(soret.catalog.SyncOp {
         op_id: "${s.client}-${s.serial}", client_id: s.client.clone(), timestamp_ms: 0,
-        photo_id: move id, kind: move kind,
+        photo_id: id.clone(), kind: move kind,
     })
+    s.outbox_dirty = true
     s.notice = ""
+}
+
+pub fn State.render_record(s: State) -> soret.catalog.PhotoRecord {
+    let r = s.record.clone()
+    if s.cropping {
+        let c = s.draft.box
+        r.state.recipe.crop = soret.catalog.Crop { turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v, angle_deg: c.angle_deg }
+    }
+    move r
+}
+
+pub fn State.start_crop(mut s: State) {
+    if s.navigating || s.id() == "" { return }
+    if s.record.meta.id == "" { s.crop_on_open = true; s.open = true; return }
+    s.switch_mode(.Loupe)
+    let stored = s.record.state.recipe.crop
+    let initial = crop_space(stored,pixel_ratio(stored,s.record.meta),true)
+    s.draft = CropDraft { box: constrain_crop(initial,s.record.meta), initial }
+    s.before = false
+    s.split = false
+    s.cropping = true
+    s.center()
+}
+
+pub fn State.end_crop(mut s: State, save: bool) {
+    if !s.cropping { return }
+    s.cropping = false
+    s.dragging = false
+    s.drag_recorded = false
+    s.center()
+    if save && s.draft.box != s.draft.initial {
+        let r = s.record.state.recipe.clone()
+        r.crop = crop_space(s.draft.box,pixel_ratio(s.draft.box,s.record.meta),false)
+        s.edit(.SetRecipe(move r))
+    }
 }
 
 pub fn State.switch_mode(mut s: State, mode: Mode) {
@@ -271,6 +365,9 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
         s.release_pixels = true
         s.area = Region {}
     }
+    s.cropping = false
+    s.crop_on_open = false
+    s.split_ready = false
     s.mode = mode
     s.render_retry.clear(mut s.notice)
     if mode == .Grid && s.pinned != "" {
@@ -285,6 +382,13 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
 }
 
 pub fn State.key(mut s: State, key: ui.KeyIn) {
+    if s.cropping && key == .Enter { s.end_crop(true); return }
+    if s.cropping && key == .Escape { s.end_crop(false); return }
+    if !s.cropping && s.panel == 1 && s.point is .Some && (key is .Delete | .Backspace) {
+        s.apply(.DeletePoint)
+        return
+    }
+    if s.mode == .Grid && key == .Escape { s.marked.clear(); s.anchor = ""; return }
     if s.mode == .Pixels {
         let x = if s.viewport.x < 0 { s.area.x } else { s.viewport.x }
         let y = if s.viewport.y < 0 { s.area.y } else { s.viewport.y }
@@ -300,8 +404,17 @@ pub fn State.key(mut s: State, key: ui.KeyIn) {
 }
 
 pub fn State.apply(mut s: State, move msg: Msg) {
+    if s.cropping && (msg is .Mode | .Move | .Scroll | .Search | .Sort | .Select | .Delete | .Mark | .Reset | .Auto) { return }
+    let reset_hsl = msg is .ResetHsl
+    let reset_grade = msg is .ResetGrade
+    let delete_point = msg is .DeletePoint
     match move msg {
         .Key(k) => s.key(k),
+        .Auto(wb) => {
+            if s.navigating || s.record.meta.id == "" || s.dragging { return }
+            if s.mode == .Grid { s.switch_mode(.Loupe) }
+            s.auto = .Some(wb)
+        },
         .Mode(m) => s.switch_mode(m),
         .ToggleRail => s.rail = !s.rail,
         .Sort => {
@@ -311,13 +424,16 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.refresh(true, 0)
         },
         .Search(text) => {
+            s.marked.clear()
+            s.anchor = ""
             s.query = move text
             s.offset = 0
             s.notice = ""
             s.refresh(false, 0)
         },
         .Select(i, twice) => {
-            if s.navigating { return }
+            if s.navigating || i >= s.items.len() { return }
+            if s.mode == .Grid && (!s.marked.contains(s.items[i].id) || s.marked.len() < 2) { s.marked.clear(); s.anchor = "" }
             s.select(i)
             if twice { s.switch_mode(.Loupe) }
         },
@@ -347,12 +463,16 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.dragging = true
             s.apply(.Set(p, v))
         },
-        .Blur => s.dragging = false,
-        .Compare => s.before = !s.before,
-        .Rate(n) => s.edit(.SetRating(n)),
-        .Color(c) => s.edit(.SetColorLabel(c)),
-        .Flag(f) => s.edit(.SetFlag(f)),
-        .Delete => { if s.record.meta.id != "" { s.edit(.SetDeleted(!s.record.state.deleted)) } },
+        .Blur => { s.dragging = false; s.drag_recorded = false },
+        .Compare => if !s.cropping {
+            if s.split { s.stale() }
+            s.split = false
+            s.before = !s.before
+        },
+        .Rate(n) => s.batch(.SetRating(n)),
+        .Color(c) => s.batch(.SetColorLabel(c)),
+        .Flag(f) => s.batch(.SetFlag(f)),
+        .Delete => s.batch(.SetDeleted(!s.in_trash())),
         .Reset => {
             if s.navigating { return }
             s.center()
@@ -362,6 +482,14 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             if s.navigating { return }
             let r = s.record.state.recipe.clone()
             set_param(p, mut r, v)
+            if p == .Angle && s.cropping {
+                if s.draft.angle_start is .None { s.draft.angle_start = .Some(s.draft.box) }
+                let box = s.draft.angle_start ?? s.draft.box
+                box.angle_deg = r.crop.angle_deg
+                s.draft.box = constrain_crop(box,s.record.meta)
+                s.stale()
+                return
+            }
             if r != s.record.state.recipe {
                 if s.mode == .Grid { s.switch_mode(.Loupe) }
                 s.edit(.SetRecipe(move r))
@@ -370,20 +498,132 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Geometry(tool) => {
             if s.navigating { return }
             let r = s.record.state.recipe.clone()
+            if s.cropping {
+                s.draft.angle_start = .None
+                s.draft.box = transform(s.draft.box, tool)
+                s.draft.aspect = 0
+                s.draft.ratio = 0.0
+                s.stale()
+                return
+            }
             r.crop = transform(r.crop, tool)
             s.center()
             s.edit(.SetRecipe(move r))
         },
-        .Export => {
-            if s.record.meta.id != "" {
-                s.export = .Some(s.record.clone())
-                s.notice = "Exporting full-resolution JPEG…"
+        .Mark(i, range) => s.mark(i, range),
+        .MarkAll => {
+            if s.mode != .Grid || s.navigating { return }
+            s.marked.clear()
+            for p in s.items { s.marked.push(p.id.clone()) }
+        },
+        .Undo(redo) => s.undo(redo),
+        .Copy => {
+            if s.record.meta.id == "" { return }
+            s.clipboard = .Some(s.record.state.recipe.clone())
+            s.notice = "Recipe copied"
+        },
+        .Paste => if !s.cropping { s.paste() },
+        .Split => if !s.cropping && s.mode != .Grid { s.before = false; s.split = !s.split; s.stale() },
+        .Wipe(x) => s.divider = std.f32.clamp(x, 0.02, 0.98),
+        .Film => if s.mode != .Grid { s.film = !s.film; s.stale() },
+        .Crop => if s.cropping { s.end_crop(true) } else { s.start_crop() },
+        .CancelCrop => s.end_crop(false),
+        .ApplyCrop => s.end_crop(true),
+        .ResetCrop => { s.draft = CropDraft { initial: s.draft.initial }; s.stale() },
+        .Aspect(i) => {
+            s.draft.angle_start = .None
+            lock_aspect(mut s.draft, i, s.record.meta.width, s.record.meta.height)
+            s.draft.box = constrain_crop(s.draft.box,s.record.meta)
+        },
+        .CropDrag(ev) => {
+            s.draft.angle_start = .None
+            drag_crop(mut s.draft,ev)
+            s.draft.box = constrain_crop(s.draft.box,s.record.meta)
+        },
+        .Panel(i) => s.panel = i,
+        .Channel(i) => { s.channel = i; s.point = .None },
+        .Band(i) => s.band_index = i,
+        .Zone(i) => s.zone = i,
+        .Curve(ev) => {
+            if s.navigating || s.record.meta.id == "" { return }
+            let r = s.record.state.recipe.clone()
+            let p = points(r.curves, s.channel)
+            let x = ev.ratio_x()
+            let y = 1.0f32 - ev.ratio_y()
+            if ev.kind == .Start {
+                let n = p.len()
+                s.point = .Some(add_point(mut p, x, y))
+                if n == p.len() { return }
             }
+            let i = s.point ?? return
+            move_point(mut p, i, x, y)
+            set_points(mut r.curves, s.channel, move p)
+            s.dragging = true
+            if s.mode == .Grid { s.switch_mode(.Loupe) }
+            if r != s.record.state.recipe { s.edit(.SetRecipe(move r)) }
+        },
+        .Wheel(x, y) => {
+            if s.navigating || s.record.meta.id == "" { return }
+            let r = s.record.state.recipe.clone()
+            let w = polar(x, y, wheel(r.color.grade, s.zone).luminance)
+            set_wheel(mut r.color.grade, s.zone, w)
+            s.dragging = true
+            if s.mode == .Grid { s.switch_mode(.Loupe) }
+            if r != s.record.state.recipe { s.edit(.SetRecipe(move r)) }
+        },
+        .ResetCurve | .DeletePoint | .ResetHsl | .ResetGrade => {
+            let r = s.record.state.recipe.clone()
+            if delete_point && s.point is .None { return }
+            if reset_hsl { r.color.hsl = soret.catalog.Hsl {} }
+            else if reset_grade { r.color.grade = soret.catalog.ColorGrade {} }
+            else {
+                let p = points(r.curves, s.channel)
+                if delete_point && s.point is .Some(i) { let _ = p.remove(i) ?? return }
+                if !delete_point || p.len() < 2 { p.clear() }
+                s.point = .None
+                set_points(mut r.curves, s.channel, move p)
+            }
+            if r != s.record.state.recipe { s.edit(.SetRecipe(move r)) }
+        },
+        .Field(i, text) => s.fields[i] = move text,
+        .Membership(album, add, text) => {
+            let name = text.trim()
+            if name == "" || s.navigating { return }
+            if album {
+                if add { s.batch(.AddToAlbum(name.clone())); s.fields[1] = "" }
+                else { s.edit(.RemoveFromAlbum(name.clone())) }
+            } else if add { s.batch(.AddTag(name.clone())); s.fields[0] = "" }
+            else { s.edit(.RemoveTag(name.clone())) }
+        },
+        .Preset(i) => {
+            if s.record.meta.id == "" || s.navigating { return }
+            let r = if i < LOOKS.len() { look(i) } else { s.presets[i-LOOKS.len()].recipe.clone() }
+            r.crop = s.record.state.recipe.crop
+            r.color.lut_strength = s.record.state.recipe.color.lut_strength
+            if s.mode == .Grid { s.switch_mode(.Loupe) }
+            s.edit(.SetRecipe(move r))
+        },
+        .SavePreset => {
+            let name = s.fields[2].trim()
+            if name == "" || s.record.meta.id == "" { return }
+            s.presets.retain { p => p.name != name }
+            s.presets.push(Preset { name: name.clone(), recipe: s.record.state.recipe.clone() })
+            s.preset_changes.insert(name.clone())
+            s.fields[2] = ""
+        },
+        .DeletePreset(i) => { let p = s.presets.remove(i) ?? return; let _ = s.preset_changes.insert(move p.name) },
+        .Format(i) => s.format = i,
+        .Export => {
+            if s.record.meta.id == "" { return }
+            let opts = output(s.fields, s.format) ?? { s.notice = "Check export folder, quality (1–100) and pixel count"; return }
+            opts.dir = expand_home(opts.dir,s.home)
+            s.export = .Some((s.record.clone(), move opts))
+            s.notice = "Exporting ${FORMATS[s.format]}…"
         },
     }
 }
 
 pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    if msg is .Blur { cmds.focus(ui.Id.none()) }
+    if msg is .Blur | .Membership | .SavePreset { cmds.focus(ui.Id.none()) }
     s.apply(move msg)
 }

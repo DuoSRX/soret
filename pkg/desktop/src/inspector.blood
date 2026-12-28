@@ -80,7 +80,7 @@ priv fn culling(mut v: ui.View<Msg>, s: State, t: Theme) {
             for i in 0..3u64 {
                 v.button_box(labels[i], labels[i], .Fill, fixed(25.0), if flag == flags[i] { t.on } else { t.button }, .Flag(flags[i]))
             }
-            v.button_box("trash", if state.deleted { "Restore" } else { "Trash" }, .Fill, fixed(25.0), t.button, .Delete)
+            v.button_box("trash", if s.in_trash() { "Restore" } else { "Trash" }, .Fill, fixed(25.0), t.button, .Delete)
         }
     }
 }
@@ -89,8 +89,9 @@ priv fn slider(mut v: ui.View<Msg>, p: Param, label: str, recipe: soret.catalog.
     let (lo, hi) = p.bounds()
     let value = p.value(recipe)
     let x = std.f32.round(144.0 * (value - lo) / (hi - lo))
-    let zero = std.f32.round(-144.0 * lo / (hi - lo))
-    let step = if p == .Exposure { 0.05f32 } else { 1.0f32 }
+    let neutral = p.value(soret.catalog.Recipe {})
+    let zero = std.f32.round(144.0 * (neutral - lo) / (hi - lo))
+    let step = p.step()
     v.row(label, ui.Box { h: fixed(23.0), align: .Center }) { mut v =>
         v.text_box("label", label, fixed(83.0), .Hug, t.body)
         v.stack("control", ui.Box.fixed(154.0, 23.0)) { mut v =>
@@ -104,12 +105,12 @@ priv fn slider(mut v: ui.View<Msg>, p: Param, label: str, recipe: soret.catalog.
             }
             v.on_key(.Left, ui.Mods {}, .Set(p, value - step))
             v.on_key(.Right, ui.Mods {}, .Set(p, value + step))
-            v.on_key(.Backspace, ui.Mods {}, .Set(p, 0.0))
+            v.on_key(.Backspace, ui.Mods {}, .Set(p, neutral))
             v.stack("track", ui.Box.fill()) { mut v =>
                 v.decorative()
                 let track = fill(mut v, 0x414652, 1.0)
                 let live = fill(mut v, ACCENT, 1.0)
-                let knob = v.style(ui.Style { bg: .Some(hex(if value == 0.0 { 0xbec5ce } else { TEXT })),
+                let knob = v.style(ui.Style { bg: .Some(hex(if value == neutral { 0xbec5ce } else { TEXT })),
                     corners: .Circle, focus_for: id })
                 v.col("base", at(5.0, 10.5)) { mut v => v.rect("line", ui.Box.fixed(144.0, 2.0).with_style(track)) }
                 if x != zero {
@@ -120,46 +121,80 @@ priv fn slider(mut v: ui.View<Msg>, p: Param, label: str, recipe: soret.catalog.
                 v.col("handle", at(x, 6.5)) { mut v => v.rect("thumb", ui.Box.fixed(10.0, 10.0).with_style(knob)) }
             }
         }
-        let text = std.text.fmt_f64_fixed(value.to_f64(), if p == .Exposure { 2 } else { 0 })
-        v.text_box("readout", text, .Fill, .Hug, t.value)
-        v.on_click(.Set(p, 0.0))
+        let text = std.text.fmt_f64_fixed(value.to_f64(), if p == .Exposure { 2 } else if step < 1.0 { 1 } else { 0 })
+        v.text_box("readout", if p == .Angle { "$text°" } else { text }, .Fill, .Hug, t.value)
+        v.on_click(.Set(p, neutral))
     }
 }
 
 priv fn module(mut v: ui.View<Msg>, title: str, start: u64, end: u64, s: State, t: Theme) {
     v.col(title, ui.Box { gap: 0.0 }) { mut v =>
         rule(mut v, "line", t)
-        v.row("head", ui.Box { h: fixed(26.0), align: .Center }) { mut v => v.text("title", title, t.title) }
+        v.row("head", ui.Box { h: fixed(26.0), align: .Center }) { mut v =>
+            v.text("title", title, t.title)
+            if start == 0 || start == 2 {
+                v.space()
+                v.button_box("auto", if start == 0 { "Auto WB" } else { "Auto" }, fixed(74.0), fixed(22.0), t.button, .Auto(start == 0))
+            }
+        }
         for i in start..end { slider(mut v, PARAMS[i], LABELS[i], s.record.state.recipe, t) }
     }
 }
 
 priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.col("rack", ui.Box { w: fixed(RACK_W), h: .Fill, style: t.panel }) { mut v =>
-        v.scroll("controls", ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+        if s.cropping { crop_panel(mut v, s, t); return }
+        v.col("panels", ui.Box { pad: ui.Insets.xy(18.0, 10.0), gap: 5.0 }) { mut v =>
+            let names = ["Basic", "Curves", "HSL", "Grade", "Presets", "Tags & Albums"]
+            for row in 0..2u64 {
+                v.row_at("row", row, ui.Box { gap: 4.0 }) { mut v =>
+                    let end = if row == 0 { 4u64 } else { 6u64 }
+                    for i in row*4..end { select_button(mut v, names[i], s.panel == i, .Panel(i), t) }
+                }
+            }
+        }
+        v.scroll(if s.panel == 0 { "controls" } else { "panel${s.panel}" }, ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
             if s.mode == .Grid && s.selected < s.items.len() && s.tile(tile_key(s.items[s.selected])) is .Some(i) {
                 histogram(mut v, s.tiles[i].texture.hist, t)
             } else if s.before && !s.original.handle.is_none() { histogram(mut v, s.original.hist, t) }
             else { histogram(mut v, s.developed.hist, t) }
             culling(mut v, s, t)
-            module(mut v, "White Balance", 0, 2, s, t)
-            module(mut v, "Tone", 2, 8, s, t)
-            module(mut v, "Color", 8, 10, s, t)
-            module(mut v, "Detail & Denoise", 10, 16, s, t)
-            rule(mut v, "geometry-line", t)
-            v.text("geometry", "Geometry", t.title)
-            v.row("tools", ui.Box { gap: 4.0 }) { mut v =>
-                let c = s.record.state.recipe.crop
-                v.button_box("ccw", "↶ 90°", .Fill, fixed(26.0), t.button, .Geometry(.Ccw))
-                v.button_box("cw", "↷ 90°", .Fill, fixed(26.0), t.button, .Geometry(.Cw))
-                v.button_box("flip-h", "Flip H", .Fill, fixed(26.0), if c.flip_h { t.on } else { t.button }, .Geometry(.Horizontal))
-                v.button_box("flip-v", "Flip V", .Fill, fixed(26.0), if c.flip_v { t.on } else { t.button }, .Geometry(.Vertical))
+            if !s.marked.is_empty() { v.text("selected", "${s.marked.len()} selected", ink(mut v, CORAL, 12.0)) }
+            rule(mut v, "section", t)
+            match s.panel {
+                0 => {
+                    v.row("geometry", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("label", "Geometry", t.title)
+                        v.space()
+                        v.button_box("crop", "Crop   C", fixed(90.0), fixed(26.0), t.button, .Crop)
+                    }
+                    geometry(mut v, s, t)
+                    module(mut v, "White Balance", 0, 2, s, t)
+                    module(mut v, "Tone", 2, 8, s, t)
+                    module(mut v, "Color", 8, 10, s, t)
+                    module(mut v, "Detail & Denoise", 10, 19, s, t)
+                },
+                1 => curve_panel(mut v, s, t),
+                2 => mixer_panel(mut v, s, t),
+                3 => grade_panel(mut v, s, t),
+                4 => presets_panel(mut v, s, t),
+                5 => membership_panel(mut v, s, t),
+                _ => export_panel(mut v, s, t),
             }
         }
         rule(mut v, "actions-line", t)
-        v.row("actions", ui.Box { gap: 8.0, pad: ui.Insets.xy(18.0, 13.0) }) { mut v =>
-            v.button_box("reset", "Reset Recipe", fixed(111.0), fixed(32.0), t.button, .Reset)
-            v.button_box("export", "Export JPEG", .Fill, fixed(32.0), t.primary, .Export)
+        v.col("actions", ui.Box { gap: 6.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+            v.row("history", ui.Box { gap: 5.0 }) { mut v =>
+                select_button(mut v, "Undo", false, .Undo(false), t)
+                select_button(mut v, "Redo", false, .Undo(true), t)
+                select_button(mut v, "Reset Recipe", false, .Reset, t)
+            }
+            v.row("clipboard", ui.Box { gap: 5.0 }) { mut v =>
+                v.button_box("copy", "Copy Recipe", .Fill, fixed(32.0), t.button, .Copy)
+                v.button_box("paste", "Paste Recipe", .Fill, fixed(32.0), t.button, .Paste)
+                v.button_box("export", if s.panel == 6 { "Export" } else { "Export…" }, fixed(100.0), fixed(32.0), t.primary,
+                    if s.panel == 6 { Msg.Export } else { Msg.Panel(6) })
+            }
         }
     }
 }
