@@ -1,0 +1,59 @@
+namespace soret.server
+
+priv struct Entry { key: str, data: Vec<u8> }
+priv struct Cache {
+    entries: Vec<Entry> = [],
+    bytes: u64 = 0,
+}
+
+priv const RENDER_VERSION: str = "shim-v1"
+priv const CACHE_BYTES: u64 = 33554432
+priv const CACHE_SLOTS: u64 = 64
+
+priv fn cache_get(mut cache: Cache, key: str) -> Option<Vec<u8>> {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key != key { continue }
+        let entry = cache.entries.remove(i) ?? return .None
+        let data = entry.data.clone()
+        cache.entries.insert(0, move entry) ?? return .None
+        return .Some(move data)
+    }
+    .None
+}
+
+priv fn cache_put(mut cache: Cache, key: str, data: [u8]) {
+    if data.len() > CACHE_BYTES { return }
+    for entry in cache.entries {
+        if entry.key == key { return }
+    }
+    while cache.entries.len() >= CACHE_SLOTS || cache.bytes + data.len() > CACHE_BYTES {
+        let evicted = cache.entries.pop() ?? return
+        cache.bytes -= evicted.data.len()
+    }
+    cache.entries.insert(0, Entry { key: key.clone(), data: data.to_vec() }) ?? return
+    cache.bytes += data.len()
+}
+
+priv fn close_cache(move cache: std.sync.Mutex<Cache>) { let _ = std.sync.Mutex.into_inner(move cache) }
+
+priv shareable service Previews {
+    fn get(record: soret.catalog.PhotoRecord, edge: u32) -> Vec<u8>
+        fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError }
+}
+
+priv layer CachedPreviews: Previews needs { soret.catalog.BlobStore, std.tasks.Tasks } {
+    let cache: std.sync.Mutex<Cache> = std.sync.Mutex.new(Cache {})
+    defer close_cache(move cache)
+
+    fn get(record: soret.catalog.PhotoRecord, edge: u32) -> Vec<u8>
+        fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+        let key = "${record.meta.id}-${record.state.recipe_rev}-$edge-$RENDER_VERSION"
+        let hit = cache.with { mut c => cache_get(mut c, key) }
+        if hit is .Some { return hit.unwrap_or([]) }
+        let base = soret.catalog.BlobStore.get(record.meta.preview_key)?
+        if record.state.recipe.is_default() && edge >= 2048 { return move base }
+        let bytes = soret.ingest.render_developed_preview(base, record.state.recipe, edge)?
+        cache.with { mut c => cache_put(mut c, key, bytes) }
+        move bytes
+    }
+}

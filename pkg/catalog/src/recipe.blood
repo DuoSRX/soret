@@ -1,0 +1,192 @@
+namespace soret.catalog
+
+// Wire-compatible mirror of heme.develop.recipe. Keep this package std-only.
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WhiteBalance {
+    pub temp: f32 = 0.0f32,
+    pub tint: f32 = 0.0f32,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Tone {
+    pub exposure_ev: f32 = 0.0f32,
+    pub contrast: f32 = 0.0f32,
+    pub highlights: f32 = 0.0f32,
+    pub shadows: f32 = 0.0f32,
+    pub whites: f32 = 0.0f32,
+    pub blacks: f32 = 0.0f32,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CurvePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Curves {
+    pub master: Vec<CurvePoint> = [],
+    pub red: Vec<CurvePoint> = [],
+    pub green: Vec<CurvePoint> = [],
+    pub blue: Vec<CurvePoint> = [],
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HslBand {
+    pub hue: f32 = 0.0f32,
+    pub saturation: f32 = 0.0f32,
+    pub luminance: f32 = 0.0f32,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Hsl {
+    pub red: HslBand = HslBand {},
+    pub orange: HslBand = HslBand {},
+    pub yellow: HslBand = HslBand {},
+    pub green: HslBand = HslBand {},
+    pub aqua: HslBand = HslBand {},
+    pub blue: HslBand = HslBand {},
+    pub purple: HslBand = HslBand {},
+    pub magenta: HslBand = HslBand {},
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct GradeWheel {
+    pub hue_deg: f32 = 0.0f32,
+    pub saturation: f32 = 0.0f32,
+    pub luminance: f32 = 0.0f32,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ColorGrade {
+    pub shadows: GradeWheel = GradeWheel {},
+    pub midtones: GradeWheel = GradeWheel {},
+    pub highlights: GradeWheel = GradeWheel {},
+    pub balance: f32 = 0.0f32,
+    pub blending: f32 = 50.0f32,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Color {
+    pub vibrance: f32 = 0.0f32,
+    pub saturation: f32 = 0.0f32,
+    pub hsl: Hsl = Hsl {},
+    pub grade: ColorGrade = ColorGrade {},
+    pub lut_strength: f32 = 1.0f32,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Denoise {
+    pub chroma: f32 = 0.0f32,
+    pub luma: f32 = 0.0f32,
+    pub luma_detail: f32 = 50.0f32,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Detail {
+    pub clarity: f32 = 0.0f32,
+    pub dehaze: f32 = 0.0f32,
+    pub sharpen_amount: f32 = 0.0f32,
+    pub sharpen_radius: f32 = 1.0f32,
+    pub sharpen_masking: f32 = 0.0f32,
+    pub vignette: f32 = 0.0f32,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Crop {
+    pub left: f32 = 0.0f32,
+    pub top: f32 = 0.0f32,
+    pub right: f32 = 1.0f32,
+    pub bottom: f32 = 1.0f32,
+    pub angle_deg: f32 = 0.0f32,
+    pub turns: u8 = 0u8,
+    pub flip_h: bool = false,
+    pub flip_v: bool = false,
+}
+
+/// All edits are relative to the source. The external Cube is a render resource.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Recipe {
+    pub version: u32 = 1u32,
+    pub wb: WhiteBalance = WhiteBalance {},
+    pub tone: Tone = Tone {},
+    pub curves: Curves = Curves {},
+    pub color: Color = Color {},
+    pub denoise: Denoise = Denoise {},
+    pub detail: Detail = Detail {},
+    pub crop: Crop = Crop {},
+}
+
+priv fn within(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
+
+priv fn sliders(values: [f32]) fails { Error } {
+    for v in values {
+        if !within(v, -100.0f32, 100.0f32) {
+            fail .InvalidParameter { detail: "signed adjustment outside [-100,100]" }
+        }
+    }
+}
+
+priv fn check_points(points: [CurvePoint]) fails { Error } {
+    let last = -1.0f32
+    for p in points {
+        if !within(p.x, 0.0f32, 1.0f32) || !within(p.y, 0.0f32, 1.0f32) || p.x <= last {
+            fail .InvalidParameter { detail: "curve needs unit coordinates and strictly increasing x" }
+        }
+        last = p.x
+    }
+    if points.len() == 1 { fail .InvalidParameter { detail: "curve needs at least two points" } }
+}
+
+priv fn bands(h: Hsl) -> [HslBand; 8] {
+    [h.red, h.orange, h.yellow, h.green, h.aqua, h.blue, h.purple, h.magenta]
+}
+
+pub fn Recipe.validate(r: Recipe) fails { Error } {
+    if r.version != 1u32 { fail .InvalidParameter { detail: "unsupported recipe version" } }
+    let c = r.crop
+    if !(c.left >= 0.0f32 && c.left < c.right && c.right <= 1.0f32
+        && c.top >= 0.0f32 && c.top < c.bottom && c.bottom <= 1.0f32)
+        || !within(c.angle_deg, -45.0f32, 45.0f32) || c.turns > 3 {
+        fail .InvalidParameter { detail: "invalid crop or rotation" }
+    }
+    let d = r.detail
+    let t = r.tone
+    let g = r.color.grade
+    if !within(t.exposure_ev, -5.0f32, 5.0f32) || !within(r.color.lut_strength, 0.0f32, 1.0f32)
+        || !within(d.sharpen_radius, 0.5f32, 3.0f32) || !within(d.sharpen_amount, 0.0f32, 150.0f32) {
+        fail .InvalidParameter { detail: "invalid exposure, LUT intensity or sharpening" }
+    }
+    sliders([r.wb.temp, r.wb.tint, t.contrast, t.highlights, t.shadows, t.whites, t.blacks,
+        r.color.vibrance, r.color.saturation, g.balance, d.clarity, d.dehaze, d.vignette])?
+    for v in [r.denoise.chroma, r.denoise.luma, r.denoise.luma_detail, d.sharpen_masking, g.blending] {
+        if !within(v, 0.0f32, 100.0f32) { fail .InvalidParameter { detail: "strength outside [0,100]" } }
+    }
+    for b in bands(r.color.hsl) { sliders([b.hue, b.saturation, b.luminance])? }
+    for w in [g.shadows, g.midtones, g.highlights] {
+        if !within(w.hue_deg, 0.0f32, 360.0f32) || !within(w.saturation, 0.0f32, 100.0f32)
+            || !within(w.luminance, -100.0f32, 100.0f32) {
+            fail .InvalidParameter { detail: "invalid color grading wheel" }
+        }
+    }
+    check_points(r.curves.master)?
+    check_points(r.curves.red)?
+    check_points(r.curves.green)?
+    check_points(r.curves.blue)?
+}
+
+pub fn Recipe.is_default(r: Recipe) -> bool { r == Recipe {} }

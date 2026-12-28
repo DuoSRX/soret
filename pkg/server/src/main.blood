@@ -1,0 +1,133 @@
+namespace soret.server
+
+priv const USAGE: str = "soret-server [--data DIR] [--web DIR] [--host 127.0.0.1] [--port 8090] [--import DIR] [--help]"
+
+priv struct Config {
+    data: str = "./soret-data",
+    web: str = "",
+    host: u32 = http.LOOPBACK,
+    port: u16 = 8090,
+    folder: str = "",
+}
+
+priv fn address(host: str) -> u32 fails { soret.catalog.Error } {
+    if host == "localhost" { return http.LOOPBACK }
+    let parts = host.split(".")
+    if parts.len() != 4 { fail bad("expected IPv4 address") }
+    let addr = 0u32
+    for part in parts {
+        let n = std.num.parse_u64(part) ?? fail bad("invalid IPv4 address")
+        if n > 255 { fail bad("invalid IPv4 address") }
+        addr = addr * 256 + n.to_u32()
+    }
+    addr
+}
+
+priv fn options(args: [str]) -> Config fails { soret.catalog.Error } {
+    let config = Config {}
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if i + 1 >= args.len() || args[i + 1] == "" { fail bad("missing value for $key") }
+        let value = args[i + 1]
+        match key {
+            "--data" => config.data = value.clone(),
+            "--web" => config.web = value.clone(),
+            "--host" => config.host = address(value)?,
+            "--port" => {
+                let port = std.num.parse_u64(value) ?? fail bad("invalid port")
+                if port == 0 || port > 65535 { fail bad("port outside [1,65535]") }
+                config.port = port.to_u16()
+            },
+            "--import" => config.folder = value.clone(),
+            _ => fail bad("unknown option $key"),
+        }
+        i += 2
+    }
+    move config
+}
+
+priv const MAX_IN_FLIGHT: u64 = 64
+
+priv fn worker_config() -> http.WorkerConfig needs { std.tasks.Tasks } {
+    http.WorkerConfig {
+        workers: std.num.min(4u64, http.WorkerPool.max_workers()),
+        offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) },
+        max_response_bytes: 536870912,
+    }
+}
+
+priv fn serve_options(host: u32) -> http.ServeOptions {
+    // idle_ms is a hard deadline for the whole request, even during a read.
+    http.ServeOptions {
+        addr: host, config: http.Config { max_body: MAX_BODY, idle_ms: 1800000, read_progress_ms: 120000 },
+    }
+}
+
+priv fn serve(move config: Config) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+} fails { soret.catalog.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(config.data)?
+    let lock = std.sys.Fs.try_lock_path("${config.data}/sync.ndjson")? ?? fail bad("data directory already open")
+    defer std.sys.Fs.Lock.release(move lock)
+    let initial = soret.catalog.SyncLog.open(config.data)?
+    if config.web != "" {
+        config.web = std.sys.Fs.resolve(config.web)?
+        if std.sys.Fs.stat(config.web)?.kind != .Dir { fail bad("expected a directory for --web") }
+    }
+    let key = std.crypto.SipKey.random() ?? fail bad("could not initialize event hub")
+    let pool = http.WorkerPool.new(worker_config()) ?? fail bad("HTTP worker limit exceeded")
+    defer pool.release()
+    provide {
+        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), http.Ticker.None,
+        http.PipeLane.None, http.WorkerLane.FromPool(pool),
+        Broadcast, soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
+        CachedPreviews, Handlers(move config.web), Workers, Routes(config.host, config.port),
+    } {
+        if config.folder != "" {
+            let report = soret.ingest.ingest_folder(config.folder, true)
+            std.sys.Stdio.eprintln(std.json.encode(report))
+        }
+        scope {
+            let workers = fork { pool.run() }
+            defer std.tasks.Task.join_ok(move workers)
+            defer pool.close()
+            try {
+                http.serve_exchange(config.port, serve_options(config.host))?
+            } catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                err => fail bad(std.text.show(err)),
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+    } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0u8
+        }
+        try {
+            serve(options(args)?)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("soret-server: ${std.text.show(kind)} $path")
+                1u8
+            },
+            soret.catalog.Error.InvalidParameter { detail } => {
+                std.sys.Stdio.eprintln("soret-server: $detail\n$USAGE")
+                2u8
+            },
+            err => {
+                std.sys.Stdio.eprintln("soret-server: ${std.text.show(err)}")
+                1u8
+            },
+        }
+    }
+}

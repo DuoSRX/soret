@@ -1,0 +1,144 @@
+namespace soret.catalog
+
+@derive(std.Json)
+pub struct Delta {
+    pub epoch: str,
+    pub reset_required: bool,
+    pub seq: u64,
+    pub ops: Vec<SyncOp>,
+    pub has_more: bool,
+}
+
+@derive(std.Json)
+pub struct OpResult {
+    pub op_id: str,
+    pub status: str,
+    pub seq: Option<u64> = .None,
+    pub error: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Applied {
+    pub results: Vec<OpResult>,
+    pub seq: u64,
+    pub applied: Vec<SyncOp>,
+}
+
+pub shareable service Changes default Quiet {
+    fn notify(seq: u64)
+}
+
+pub layer Quiet: Changes {
+    fn notify(_seq: u64) {}
+}
+
+pub shareable service Library {
+    fn stats() -> (u64, u64)
+    fn contains(id: str) -> bool
+    fn photo(id: str) -> PhotoRecord fails { Error }
+    fn search(q: str, sort: str, offset: u64, limit: u64) -> Page fails { Error }
+    fn facets(q: str) -> Facets fails { Error }
+    fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta
+    fn apply(ops: [SyncOp]) -> Applied fails { Error, std.sys.IoError }
+    fn restore(id: str) -> bool fails { Error, std.sys.IoError }
+    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8]) -> bool fails { Error, std.sys.IoError }
+}
+
+// Serialize only log operations. Blob reads, decoding, rendering, JSON
+// response encoding and notifications all happen outside this mutex.
+pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.Clock, Changes, BlobStore } {
+    let count: u64 = SyncLog.count(initial)
+    let head: u64 = SyncLog.seq(initial)
+    let photo_count: std.sync.Atomic<u64> = std.sync.Atomic.new(count)
+    let head_seq: std.sync.Atomic<u64> = std.sync.Atomic.new(head)
+    // Serialize publication and rollback separately from catalog queries.
+    let publishing: std.sync.Mutex<()> = std.sync.Mutex.new(())
+    defer close_gate(move publishing)
+    let db: std.sync.Mutex<SyncLog> = std.sync.Mutex.new(move initial)
+    defer close_db(move db)
+
+    fn stats() -> (u64, u64) {
+        (photo_count.load(.Acquire), head_seq.load(.Acquire))
+    }
+
+    fn contains(id: str) -> bool { db.with { mut log => log.contains(id) } }
+
+    fn photo(id: str) -> PhotoRecord fails { Error } {
+        db.with({ mut log => log.photo(id)? })
+    }
+
+    fn search(q: str, sort: str, offset: u64, limit: u64) -> Page fails { Error } {
+        db.with({ mut log => log.search(q, sort, offset, limit)? })
+    }
+
+    fn facets(q: str) -> Facets fails { Error } {
+        db.with({ mut log => log.index.search(q, "", 0, 0, log.seq(), true)?.facets })
+    }
+
+    fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta {
+        db.with { mut log =>
+            let reset = seq > log.seq() || (epoch is .Some(id) && id != log.epoch)
+            let ops = if reset { [] } else { log.since(seq, limit) }
+            let more = log.seq() - std.num.min(log.seq(), seq) > ops.len()
+            Delta { epoch: log.epoch.clone(), reset_required: reset, seq: log.seq(), ops: move ops, has_more: !reset && more }
+        }
+    }
+
+    fn apply(ops: [SyncOp]) -> Applied fails { Error, std.sys.IoError } {
+        let result = db.with({ mut log =>
+            let result = commit(mut log, ops, true, now_ms() + MAX_SKEW_MS)?
+            head_seq.store(log.seq(), .Release)
+            move result
+        })
+        if !result.applied.is_empty() { Changes.notify(result.seq) }
+        move result
+    }
+
+    fn restore(id: str) -> bool fails { Error, std.sys.IoError } {
+        let seq = db.with({ mut log =>
+            if !restore_deleted(mut log, id)? { return 0u64 }
+            head_seq.store(log.seq(), .Release)
+            log.seq()
+        })
+        if seq == 0 { return false }
+        Changes.notify(seq)
+        true
+    }
+
+    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8]) -> bool fails { Error, std.sys.IoError } {
+        let seq = publishing.with({ mut _gate =>
+            let fresh = !db.with({ mut log => log.contains(meta.id) })
+            // Cleanup is safe only for blobs created by this publication.
+            let created: Vec<str> = []
+            if fresh {
+                for key in [meta.original_key.clone(), meta.preview_key.clone(), meta.thumb_key.clone()] {
+                    if !BlobStore.exists(key)? { created.push(key.clone()) }
+                }
+            }
+            try {
+                BlobStore.put_durable(meta.original_key, original)?
+                BlobStore.put(meta.preview_key, preview)?
+                BlobStore.put(meta.thumb_key, thumb)?
+                db.with({ mut log =>
+                    if !record_ingest(mut log, meta)? { return 0u64 }
+                    photo_count.store(log.count(), .Release)
+                    head_seq.store(log.seq(), .Release)
+                    log.seq()
+                })
+            } catch {
+                err => {
+                    if !db.with({ mut log => log.is_poisoned() }) {
+                        for key in created { BlobStore.delete(key) ?? () }
+                    }
+                    fail err
+                },
+            }
+        })
+        if seq == 0 { return false }
+        Changes.notify(seq)
+        true
+    }
+}
+
+priv fn close_gate(move gate: std.sync.Mutex<()>) { let _ = std.sync.Mutex.into_inner(move gate) }
+priv fn close_db(move db: std.sync.Mutex<SyncLog>) { let _ = std.sync.Mutex.into_inner(move db) }

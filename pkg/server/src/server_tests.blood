@@ -1,0 +1,452 @@
+namespace soret.server
+
+priv fn sample() -> Vec<u8> fails { heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(48, 32)?)?
+    for i in 0..image.tile.u8_data.len() { image.tile.u8_data[i] = (i % 155).to_u8() }
+    heme.codecs.encode_jpeg(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+}
+
+priv fn get(path: str) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(http.TestReq.get(path).host("localhost:8090"))
+}
+
+priv fn post(path: str, text: str) -> http.TestRes needs { http.Exchange } {
+    http.call_exchange(http.TestReq.post(path).host("localhost:8090").body_json(text))
+}
+
+test "HTTP catalog, photos, render, cache validators, sidecars, sync, edits, import" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let health = get("/health")
+            assert health.status == 200 && health.body_text()?.contains("\"photos\":0")
+            let bytes = sample()?
+            let upload = http.call_exchange(http.TestReq.post("/api/upload?filename=one%20image.jpg").host("localhost:8090").header("X-Soret-Client", "1").body_bytes(bytes))
+            assert upload.status == 200
+            let r = upload.json<soret.catalog.PhotoRecord>()?
+            assert r.meta.filename == "one image.jpg" && r.meta.id == std.enc.hex_32(std.hash.blake3(bytes))
+            let path = "/api/photos/${r.meta.id}"
+            assert get(path).json<soret.catalog.PhotoRecord>()? == r
+            let list = get("/api/photos?offset=0&limit=1&sort=name_asc&q=one+raw%3Afalse").json<soret.catalog.Page>()?
+            assert list.total == 1 && list.seq == 1 && list.items[0].id == r.meta.id
+            assert get("/api/photos?offset=100").json<soret.catalog.Page>()?.items.is_empty()
+            let thumb = get("$path/thumb")
+            assert thumb.header("Cache-Control") == .Some("private, no-cache")
+            let thumb_v0 = get("$path/thumb?rev=0")
+            assert thumb_v0.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            let original = get("$path/original")
+            assert original.body == bytes && original.has_header("Content-Disposition")
+            let before = get("$path/preview")
+            for variant in ["thumb", "preview", "original"] {
+                let url = "$path/$variant"
+                let reply = get(url)
+                assert reply.status == 200 && reply.content_type() == .Some("image/jpeg")
+                let tag = (reply.header("ETag") ?? "").to_owned()
+                assert tag != ""
+                let cached = http.call_exchange(http.TestReq.get(url).host("localhost:8090").header("If-None-Match", tag))
+                assert cached.status == 304 && cached.body.is_empty()
+            }
+            assert get("$path/sidecar?format=xmp").body_text()?.contains("<soret:Recipe>")
+            assert get("$path/sidecar?format=json").json<soret.catalog.PhotoRecord>()? == r
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 1.5f32
+            let developed = http.call_exchange(http.TestReq.post("$path/develop").host("localhost:8090").json(DevelopInput { recipe: recipe.clone(), max_edge: 24 }))
+            assert developed.status == 200 && developed.body != before.body
+            assert heme.codecs.decode_jpeg(developed.body, heme.codecs.DecodeOptions {})?.image.meta.width == 24
+            assert get(path).json<soret.catalog.PhotoRecord>()?.state.recipe_rev == 0
+            let op = soret.catalog.SyncOp { client_id: "phone", op_id: "a", photo_id: r.meta.id.clone(),
+                timestamp_ms: 30, kind: .SetRating(4) }
+            let edit = op.clone()
+            edit.kind = .SetRecipe(recipe.clone())
+            edit.op_id = "b"
+            let batch = Batch { ops: [op.clone(), edit.clone()] }
+            let accepted = post("/api/ops", std.json.encode(batch)).json<soret.catalog.Applied>()?
+            assert accepted.seq == 3 && accepted.applied.len() == 2
+            assert post("/api/ops", std.json.encode(batch)).json<soret.catalog.Applied>()?.applied.is_empty()
+            let page = get("/api/sync?since=1&limit=1").json<soret.catalog.Delta>()?
+            assert page.seq == 3 && page.ops[0].kind == .SetRating(4) && page.has_more
+            let after = get("$path/preview")
+            assert after.body != before.body && after.header("ETag") != before.header("ETag")
+            assert get("$path/preview").body == after.body
+            assert get("/api/photos?q=stars%3A4").json<soret.catalog.Page>()?.total == 1
+            std.sys.Fs.make_dir_all("import")?
+            std.sys.Fs.write("import/other.jpg", bytes)?
+            let report = post("/api/import/folder", "{\"path\":\"import\",\"recursive\":true}").json<soret.catalog.IngestReport>()?
+            assert report.skipped == 1 && report.failed == 0
+            assert get("/health").body_text()?.contains("\"seq\":3")
+            assert get("/api/photos/no-such-id").status == 404
+            assert get("/api/photos?q=rating:6").status == 400
+            assert get("/api/photos?limit=oops").status == 400
+            assert get("$path/sidecar?format=invalid").status == 400
+            assert post("/api/ops", "{").status == 400
+            op.kind = .SetRating(9)
+            op.op_id = "bad"
+            assert post("/api/ops", std.json.encode(Batch { ops: [move op] })).status == 400
+            assert http.call_exchange(http.TestReq.post("/api/upload?filename=bad.jpg").host("localhost:8090").header("X-Soret-Client", "1").body_text("x")).status == 422
+            assert get("/health").body_text()?.contains("\"seq\":3")
+        }
+    }
+}
+
+test "HTTP static files, escaped traversal and symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = temp.join("public")?
+        let log = soret.catalog.SyncLog.open(temp.path())?
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.write("$root/index.html", b"hello")?
+        std.sys.Fs.write("$root/app.css", b"body{}")?
+        std.sys.Fs.write(temp.join("secret")?, b"private")?
+        std.sys.Fs.symlink(temp.path(), "$root/outside")?
+        std.sys.Fs.symlink(temp.join("secret")?, "$root/link")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore(temp.path()),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(move root), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            assert get("/").body == b"hello"
+            assert get("/app.css").content_type() == .Some("text/css; charset=utf-8")
+            for url in ["/../secret", "/%2e%2e/secret", "/%2E.%2Fsecret", "/outside/secret", "/link", "/absent"] {
+                let r = get(url)
+                assert r.status >= 400 && r.body != b"private"
+            }
+        }
+    }
+}
+
+test "SSE connected, sync after commit and no double delivery on retry" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let key = std.crypto.SipKey.from_bytes([1u8; 16])
+        provide {
+            http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log),
+        } {
+            let conn = http.ConnId { slot: 1, gen: 1 }
+            let stream = connect(conn)
+            assert stream is .Sse && http.SseHub.subscriber_count(TOPIC) == 1
+            let initial = http.SseHub.drain_pending()
+            assert initial.len() == 1 && initial[0].frame == event("connected", 0)
+            let data = sample()?
+            assert soret.ingest.ingest_bytes(data, "x.jpg").added == 1
+            assert soret.ingest.ingest_bytes(data, "x.jpg").skipped == 1
+            let pending = http.SseHub.drain_pending()
+            assert pending.len() == 1 && pending[0].frame == event("sync", 1)
+            let frame = pending[0].frame
+            let wire = http.format_sse_event(.Some(frame.event.clone()), .Some(frame.id.clone()), frame.data, .None)
+            assert wire.contains("sync") && wire.contains("{\"seq\":1}") && wire.ends_with("\n\n")
+            http.SseHub.unsubscribe_all(conn)
+            assert http.SseHub.subscriber_count(TOPIC) == 0
+        }
+    }
+}
+
+test "preview LRU promotes hits and evicts old revisions" {
+    let cache = Cache {}
+    for i in 0..CACHE_SLOTS { cache_put(mut cache, "$i", b"bytes") }
+    assert cache_get(mut cache, "0") is .Some
+    cache_put(mut cache, "new", b"more")
+    assert cache_get(mut cache, "0") is .Some && cache_get(mut cache, "1") is .None && cache.entries.len() == CACHE_SLOTS
+}
+
+test "CLI defaults and IPv4 validation" {
+    let config = options(["--data", "db", "--import", "in", "--web", "ui", "--host", "127.0.0.1", "--port", "3000"])?
+    assert config.data == "db" && config.folder == "in" && config.web == "ui" && config.port == 3000
+    assert config.host == http.LOOPBACK && Config {}.port == 8090
+    assert (try address("255.2.3.256")) is .Err
+    assert (try options(["--port", "0"])) is .Err
+}
+
+test "request gate rejects foreign hosts, cross-site writes and simple forms before dispatch" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            for host in ["localhost:8090", "LOCALHOST:8090", "127.0.0.1:8090", "[::1]:8090"] {
+                assert http.call_exchange(http.TestReq.get("/health").host(host)).status == 200
+            }
+            for host in ["localhost:8091", "127.0.0.1", "evil.test:8090", "localhost.evil.test:8090"] {
+                for path in ["/health", "/api/events", "/api/photos", "/api/sync"] {
+                    assert http.call_exchange(http.TestReq.get(path).host(host)).status == 403
+                }
+                assert http.call_exchange(http.TestReq.post("/api/ops").host(host).body_json("{}")).status == 403
+            }
+            let host = "localhost:8090"
+            for path in ["/api/ops", "/api/import/folder", "/api/photos/unknown/develop"] {
+                let req = http.TestReq.post(path).host(host)
+                assert http.call_exchange(req.body_text("{}")).status == 403
+                assert http.call_exchange(http.TestReq.post(path).host(host).header("Content-Type", "application/x-www-form-urlencoded")).status == 403
+                assert http.call_exchange(http.TestReq.post(path).host(host).header("Origin", "null").body_json("{}")).status == 403
+                assert http.call_exchange(http.TestReq.post(path).host(host).header("Origin", "http://evil.test:8090").body_json("{}")).status == 403
+                assert http.call_exchange(http.TestReq.post(path).host(host).header("Sec-Fetch-Site", "cross-site").body_json("{}")).status == 403
+            }
+            for method in [http.Method.Post, .Put, .Patch, .Delete] {
+                let req = http.TestReq.new(method, "/api/ops").host(host).header("Origin", "http://evil.test").body_json("{}")
+                assert http.call_exchange(req).status == 403
+            }
+            let payload = "{\"ops\":[]}"
+            for prefix in ["http", "https"] {
+                let req = http.TestReq.post("/api/ops").host(host).header("Origin", "$prefix://$host")
+                    .header("Content-Type", "Application/JSON; charset=utf-8").body_bytes(payload)
+                assert http.call_exchange(req).status == 200
+            }
+            let ambiguous = http.TestReq.post("/api/ops").host(host).header("Origin", "http://$host")
+                .header("origin", "https://evil.test").body_json(payload)
+            assert http.call_exchange(ambiguous).status == 403
+            let bytes = sample()?
+            assert http.call_exchange(http.TestReq.post("/api/upload").host(host).body_bytes(bytes)).status == 403
+            let forged = http.TestReq.post("/api/upload").host(host).header("Origin", "http://evil.test")
+                .header("X-Soret-Client", "1").body_bytes(bytes)
+            assert http.call_exchange(forged).status == 403
+            assert soret.catalog.Library.stats() == (0u64, 0u64)
+            assert allowed_host("192.168.1.8:8800", address("192.168.1.8")?, 8800)
+            assert !allowed_host("localhost:8800", address("192.168.1.8")?, 8800)
+        }
+    }
+}
+
+priv fn edit_op(id: str, name: str, ms: u64, move kind: soret.catalog.SyncOpKind) -> soret.catalog.SyncOp {
+    soret.catalog.SyncOp {
+        photo_id: id.clone(), op_id: name.clone(), client_id: "phone", timestamp_ms: ms, kind: move kind,
+    }
+}
+
+test "HTTP batch outcomes, skew, strict recipe contract and sync reset detection" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let id = soret.ingest.ingest_bytes(sample()?, "one.jpg").photo_ids[0]
+            let path = "/api/photos/$id"
+            let fake = std.enc.hex_32(std.hash.blake3("missing"))
+            let future = edit_op(id, "future", std.u64.MAX, .SetRating(0))
+            let bad = post("/api/ops", std.json.encode(Batch { ops: [future.clone()] }))
+            assert bad.status == 400
+            let rejection = bad.json<soret.catalog.Applied>()?.results[0]
+            assert rejection.status == "rejected" && rejection.error is .Some && rejection.seq is .None
+            let batch = Batch { ops: [
+                edit_op(id, "a", 20, .SetRating(5)), edit_op(fake, "b", 10, .SetFlag(.Pick)),
+                edit_op(id, "c", 10, .SetRating(2)), edit_op(id, "a", 20, .SetRating(5)), future.clone(),
+            ] }
+            let res = post("/api/ops", std.json.encode(batch))
+            assert res.status == 200
+            let reply = res.json<soret.catalog.Applied>()?
+            assert reply.seq == 3 && reply.applied.len() == 2 && reply.results.len() == 5
+            assert reply.results[0].status == "applied" && reply.results[0].seq == .Some(2)
+            assert reply.results[1].status == "rejected" && reply.results[1].error == .Some("unknown photo")
+            assert reply.results[2].status == "superseded" && reply.results[2].seq == .Some(3)
+            assert reply.results[3].status == "duplicate" && reply.results[3].seq is .None
+            assert reply.results[4].status == "rejected" && reply.results[4].op_id == "future"
+            assert get(path).json<soret.catalog.PhotoRecord>()?.state.rating == 5
+            for raw in ["{\"version\":2}", "{\"tone\":{\"exposure\":1}}", "{\"color\":{\"grade\":{\"hl\":2}}}"] {
+                assert post("$path/develop", "{\"recipe\":$raw}").status == 400
+                let op = "{\"op_id\":\"test\",\"photo_id\":\"$id\",\"client_id\":\"test\",\"timestamp_ms\":1,\"kind\":{\"SetRecipe\":{\"0\":$raw}}}"
+                assert post("/api/ops", "{\"ops\":[$op]}").status == 400
+            }
+            let page = get("/api/sync?limit=0").json<soret.catalog.Delta>()?
+            assert page.epoch != "" && !page.reset_required && page.has_more && page.ops.len() == 1
+            let last = get("/api/sync?since=2&limit=0&epoch=${page.epoch}").json<soret.catalog.Delta>()?
+            assert !last.has_more && !last.reset_required && last.ops.len() == 1 && last.seq == 3
+            for query in ["since=4", "since=0&epoch=wrong"] {
+                let reset = get("/api/sync?$query").json<soret.catalog.Delta>()?
+                assert reset.reset_required && !reset.has_more && reset.ops.is_empty()
+            }
+        }
+    }
+}
+
+test "HTTP full facets and public photo, sidecar, upload and sync omit local paths" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let bytes = sample()?
+            std.sys.Fs.create_dir("private")?
+            std.sys.Fs.write("private/photo.jpg", bytes)?
+            let id = soret.ingest.ingest_file("private/photo.jpg").photo_ids[0]
+            for path in ["/api/photos", "/api/photos/$id", "/api/photos/$id/sidecar", "/api/sync"] {
+                let body = get(path).body_text()?
+                assert !body.contains("source_path") && !body.contains("private/")
+            }
+            let req = http.TestReq.post("/api/upload").host("localhost:8090").header("X-Soret-Client", "1").body_bytes(bytes)
+            assert !http.call_exchange(req).body_text()?.contains("source_path")
+            let ops: Vec<soret.catalog.SyncOp> = []
+            for i in 0..24u64 {
+                ops.push(edit_op(id, "t$i", i, .AddTag("Tag $i")))
+                ops.push(edit_op(id, "a$i", i, .AddToAlbum("Album $i")))
+            }
+            assert post("/api/ops", std.json.encode(Batch { ops: move ops })).status == 200
+            let full = get("/api/facets").json<soret.catalog.Facets>()?
+            assert full.total == 1 && full.tags.len() == 24 && full.albums.len() == 24
+            assert full.flags.none == 1 && full.ratings[0] == 1
+            assert get("/api/photos").json<soret.catalog.Page>()?.facets.tags.len() == 20
+            assert get("/api/facets?q=stars:4..").json<soret.catalog.Facets>()?.total == 0
+        }
+    }
+}
+
+test "developed 400px thumbnail uses revision and renderer cache keys" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(640, 480)?)?
+            for i in 0..image.tile.u8_data.len() { image.tile.u8_data[i] = (i % 155).to_u8() }
+            let bytes = heme.codecs.encode_jpeg(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            let id = soret.ingest.ingest_bytes(bytes, "one.jpg").photo_ids[0]
+            let url = "/api/photos/$id/thumb"
+            let before = get("$url?rev=0")
+            assert before.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 1.5f32
+            let _ = soret.catalog.Library.apply([edit_op(id, "edit", 2, .SetRecipe(recipe.clone()))])?
+            let after = get("$url?rev=1")
+            let tag = "\"$id-thumb-1-shim-v1\""
+            assert after.status == 200 && after.body != before.body && after.header("ETag") == .Some(tag)
+            let decoded = heme.codecs.decode_jpeg(after.body, heme.codecs.DecodeOptions {})?
+            assert decoded.image.meta.width == 400 && decoded.image.meta.height == 300
+            let preview_tag = "\"$id-preview-1-2048-shim-v1\""
+            assert get("/api/photos/$id/preview").header("ETag") == .Some(preview_tag)
+            assert get(url).header("Cache-Control") == .Some("private, no-cache")
+            assert get("$url?rev=0").header("Cache-Control") == .Some("private, no-cache")
+            assert http.call_exchange(http.TestReq.get(url).host("localhost:8090").header("If-None-Match", tag)).status == 304
+            let _ = soret.catalog.Library.apply([edit_op(id, "stale", 1, .ResetRecipe)])?
+            soret.catalog.BlobStore.delete(soret.catalog.Library.photo(id)?.meta.preview_key)?
+            assert get(url).body == after.body
+            let _ = soret.catalog.Library.apply([edit_op(id, "reset", 3, .ResetRecipe)])?
+            assert get("$url?rev=2").body == before.body
+        }
+    }
+}
+
+priv fn hold_tiles(gate: http.OffloadGate, remaining: u64) -> bool {
+    if remaining == 0 { return gate.in_flight() == 40 }
+    let permit = gate.try_acquire() ?? return false
+    defer permit.release()
+    hold_tiles(gate, remaining - 1)
+}
+
+test "worker admission supports forty concurrent tiles and tolerates slow active uploads" {
+    provide { std.tasks.PoolTasks } {
+        let cfg = worker_config()
+        assert cfg.workers == std.num.min(4u64, http.WorkerPool.max_workers())
+        let gate = http.OffloadGate.new(cfg.offload)
+        defer gate.release()
+        assert hold_tiles(gate, 40) && gate.in_flight() == 0
+        let busy = http.Overloaded { in_flight: MAX_IN_FLIGHT, max_in_flight: MAX_IN_FLIGHT,
+            retry_after_secs: gate.retry_after_secs() }.to_response()
+        assert busy.status == 503 && busy.header("Retry-After") == .Some("1")
+        let config = serve_options(http.LOOPBACK).config
+        assert config.idle_ms >= 900000 && config.read_progress_ms >= 60000 && config.max_body >= 62914560
+    }
+}
+
+priv fn seeded_log(id: str) -> soret.catalog.SyncLog
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { soret.catalog.Error, std.sys.IoError } {
+    let log = soret.catalog.SyncLog.open("db")?
+    let meta = soret.catalog.PhotoMeta {
+        id: id.clone(), filename: "one.jpg", width: 20, height: 10, original_key: "original/one.jpg",
+        thumb_key: "thumbs/one.jpg", preview_key: "previews/one.jpg",
+    }
+    let _ = log.append([edit_op(id, "seed", 1, .UpsertPhoto(move meta))])?
+    move log
+}
+
+priv layer FailedRollback: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..1])?
+        fail std.sys.io(.Invalid, "partial write")
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "failed rollback")
+    }
+    ..
+}
+
+test "poisoned log returns HTTP 500 and never appends past a failed rollback" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let id = std.enc.hex_32(std.hash.blake3("id"))
+        let log = seeded_log(id)?
+        let prior = std.sys.Fs.stat("db/sync.ndjson")?.len
+        provide {
+            FailedRollback, http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let body = std.json.encode(Batch { ops: [edit_op(id, "one", 10, .SetRating(5))] })
+            assert post("/api/ops", body).status == 500
+            assert post("/api/ops", body).status == 500
+            assert std.sys.Fs.stat("db/sync.ndjson")?.len == prior + 1
+            assert soret.catalog.Library.stats() == (1u64, 1u64)
+        }
+    }
+}
+
+priv fn wait_flag(flag: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    while !flag.load(.Acquire) {
+        if std.sys.Clock.now() - start > 3000000000 { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+priv layer PausedFlush(started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        started.store(true, .Release)
+        if !wait_flag(resume) { fail std.sys.io(.TimedOut, "reader waited for catalog lock") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn check_readers(id: str, move log: soret.catalog.SyncLog,
+    started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+    let key = std.crypto.SipKey.from_bytes([1u8; 16])
+    provide {
+        PausedFlush(started, resume), http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), Broadcast,
+        soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), CachedPreviews,
+        Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+    } {
+        scope {
+            let writer = fork {
+                let result: Option<soret.catalog.Applied> = try soret.catalog.Library.apply([edit_op(id, "edit", 3, .SetRating(4))])
+                result is .Some
+            }
+            let waiting = wait_flag(started)
+            let health = get("/health")
+            let conn = http.ConnId { slot: 1, gen: 1 }
+            let stream = connect(conn)
+            let initial = http.SseHub.drain_pending()
+            resume.store(true, .Release)
+            let committed = std.tasks.Task.join_ok(move writer)
+            assert waiting && committed && stream is .Sse
+            assert health.body_text()?.contains("\"photos\":1,\"seq\":1")
+            assert initial.len() == 1 && initial[0].frame == event("connected", 1)
+            assert soret.catalog.Library.stats() == (1u64, 2u64)
+            http.SseHub.unsubscribe_all(conn)
+        }
+    }
+}
+
+test "health and SSE connect see last committed stats while a writer holds the catalog mutex" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let id = std.enc.hex_32(std.hash.blake3("id"))
+        let log = seeded_log(id)?
+        let started = std.sync.Atomic.new(false)
+        let resume = std.sync.Atomic.new(false)
+        check_readers(id, move log, started, resume)?
+    }
+}

@@ -1,0 +1,80 @@
+namespace soret.catalog
+
+pub shareable service BlobStore {
+    fn put(key: str, bytes: [u8]) fails { std.sys.IoError, Error }
+    fn put_durable(key: str, bytes: [u8]) fails { std.sys.IoError, Error }
+    fn size(key: str) -> Option<u64> fails { std.sys.IoError, Error }
+    fn get(key: str) -> Vec<u8> fails { std.sys.IoError, Error }
+    fn exists(key: str) -> bool fails { std.sys.IoError, Error }
+    fn delete(key: str) fails { std.sys.IoError, Error }
+}
+
+pub fn valid_key(key: str) -> bool {
+    if key == "" || key.contains("..") || key.contains("\\") || key.contains("\x00") { return false }
+    for part in key.split("/") {
+        if part == "" || part == "." { return false }
+    }
+    true
+}
+
+pub fn valid_id(id: str) -> bool { id.len() == 64 && std.enc.is_lower_hex(id) }
+
+pub fn blob_key(bucket: str, id: str, ext: str) -> str fails { Error } {
+    if !valid_id(id) || !valid_key(bucket) || !valid_key(ext) || bucket.contains("/") || ext.contains("/") {
+        fail .InvalidParameter { detail: "invalid blob key" }
+    }
+    let aa = id.get_view(0, 2) ?? fail .InvalidParameter { detail: "invalid shard" }
+    let bb = id.get_view(2, 4) ?? fail .InvalidParameter { detail: "invalid shard" }
+    "$bucket/$aa/$bb/$id.$ext"
+}
+
+priv fn local_path(root: str, key: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !valid_key(key) { fail .InvalidParameter { detail: "invalid blob path" } }
+    let path = root.clone()
+    for part in key.split("/") {
+        path.push("/$part")
+        if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == .Symlink {
+            fail .InvalidParameter { detail: "symlink in blob path" }
+        }
+    }
+    path
+}
+
+priv fn write_path(root: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let path = local_path(root, key)?
+    let parent = path.rsplit_once("/") ?? fail .InvalidParameter { detail: "invalid blob directory" }
+    std.sys.Fs.make_dir_all(parent.before)?
+    move path
+}
+
+pub layer LocalBlobStore(move root: str): BlobStore needs { std.sys.Fs } {
+    fn put(key: str, bytes: [u8]) fails { std.sys.IoError, Error } {
+        let path = write_path(root, key)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    }
+
+    fn put_durable(key: str, bytes: [u8]) fails { std.sys.IoError, Error } {
+        let path = write_path(root, key)?
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+    }
+
+    fn size(key: str) -> Option<u64> fails { std.sys.IoError, Error } {
+        let path = local_path(root, key)?
+        if !std.sys.Fs.exists(path)? { return .None }
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != .File { fail .InvalidParameter { detail: "expected regular blob" } }
+        .Some(st.len)
+    }
+
+    fn get(key: str) -> Vec<u8> fails { std.sys.IoError, Error } {
+        std.sys.Fs.read(local_path(root, key)?)?
+    }
+
+    fn exists(key: str) -> bool fails { std.sys.IoError, Error } {
+        std.sys.Fs.exists(local_path(root, key)?)?
+    }
+
+    fn delete(key: str) fails { std.sys.IoError, Error } {
+        std.sys.Fs.remove(local_path(root, key)?)?
+    }
+}

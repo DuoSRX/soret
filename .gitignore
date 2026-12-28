@@ -1,0 +1,5 @@
+.blood/
+soret-server
+*.db
+.DS_Store
+/soret-data/

@@ -1,0 +1,9 @@
+Package {
+    name: "soret.catalog"
+    caps: [.Fs, .Clock, .Random, .Scheduler]
+    test_caps: [.Stdio, .Fs, .Clock, .Random, .Scheduler]
+    deps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

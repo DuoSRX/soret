@@ -1,0 +1,286 @@
+namespace soret.ingest
+
+@derive(Copy)
+pub struct Options {
+    pub max_bytes: u64 = 268435456,
+}
+
+priv fn rejected(mut report: soret.catalog.IngestReport, name: str, why: str) {
+    report.failed += 1
+    report.errors.push("$name: $why")
+}
+
+priv fn ratio(value: Option<(u32, u32)>) -> Option<f64> {
+    let .Some(pair) = value else { return .None }
+    if pair.1 == 0 { return .None }
+    .Some(pair.0.to_f64() / pair.1.to_f64())
+}
+
+priv fn set_exif(mut meta: soret.catalog.PhotoMeta, info: heme.raw.Metadata) {
+    meta.make = info.make.clone()
+    meta.model = info.model.clone()
+    meta.lens = info.lens.clone()
+    meta.iso = info.iso
+    meta.captured_at = info.date_time_original.clone()
+    meta.f_number = ratio(info.f_number)
+    meta.focal_length_mm = ratio(info.focal_length)
+    if info.exposure_time is .Some(exp) {
+        meta.exposure_num = .Some(exp.0)
+        meta.exposure_den = .Some(exp.1)
+    }
+    meta.orientation = info.orientation.to_tag().to_u8()
+    if info.orientation.swaps_axes() {
+        let w = meta.width
+        meta.width = meta.height
+        meta.height = w
+    }
+}
+
+priv fn merge_exif(mut info: heme.raw.Metadata, doc: heme.codecs.ExifDocument) {
+    if doc.get_tag(.Ifd0, 0x0112) is .Some { info.orientation = doc.orientation() }
+    if doc.camera_make() is .Some(make) { info.make = make.clone() }
+    if doc.model() is .Some(model) { info.model = model.clone() }
+    if doc.get_ascii(.ExifIFD, 0xa434) is .Some(lens) { info.lens = lens.clone() }
+    if doc.iso() is .Some(iso) { info.iso = .Some(iso.to_u32()) }
+    if doc.date_time_original() is .Some(date) { info.date_time_original = .Some(date.clone()) }
+    if doc.exposure_time() is .Some(t) { info.exposure_time = .Some(t) }
+    if doc.f_number() is .Some(f) { info.f_number = .Some(f) }
+    if doc.focal_length() is .Some(mm) { info.focal_length = .Some(mm) }
+}
+
+priv fn standard_exif(decoded: heme.codecs.DecodedImage) -> heme.raw.Metadata {
+    let info = heme.raw.Metadata { orientation: decoded.image.meta.orientation }
+    if (try heme.codecs.parse_exif(decoded.metadata.exif)) is .Ok(doc) { merge_exif(mut info, doc) }
+    move info
+}
+
+priv fn dng_image(bytes: [u8], mut meta: soret.catalog.PhotoMeta) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { soret.catalog.Error } {
+    let jpeg = heme.raw.extract_preview_jpeg(bytes) ?? fail soret.catalog.Error.InvalidParameter {
+        detail: "DNG has no embedded JPEG preview",
+    }
+    let decoded = heme.codecs.decode_image_parallel(jpeg, heme.codecs.DecodeOptions {}) ?? fail soret.catalog.Error.InvalidParameter {
+        detail: "DNG embedded JPEG preview is corrupt",
+    }
+    let info = standard_exif(decoded)
+    if (try heme.codecs.parse_exif(bytes)) is .Ok(doc) { merge_exif(mut info, doc) }
+    meta.width = decoded.image.meta.width
+    meta.height = decoded.image.meta.height
+    set_exif(mut meta, info)
+    decoded.image.meta.orientation = info.orientation
+    move decoded.image
+}
+
+priv fn raw_image(bytes: [u8], orientation: heme.core.ExifOrientation) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if heme.raw.extract_preview_jpeg(bytes) is .Some(jpeg) {
+        // Sony's embedded JPEG can lack APP1. Both decoders return stored
+        // pixels, so replace the tag and apply the sensor orientation once.
+        if (try heme.codecs.decode_image_parallel(jpeg, heme.codecs.DecodeOptions {})) is .Ok(decoded) {
+            if std.num.max(decoded.image.meta.width, decoded.image.meta.height) >= 320 {
+                let image = decoded.image
+                image.meta.orientation = orientation
+                return move image
+            }
+        }
+    }
+    let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {})?
+    let image = heme.raw.render_parallel(frame, heme.raw.RenderOptions {
+        demosaic: .HalfSize, output_space: .Srgb, output_format: .U8, auto_orient: false,
+    })?
+    image.meta.orientation = orientation
+    move image
+}
+
+priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    if heme.raw.sniff_brand(bytes) is .Some(brand) {
+        meta.is_raw = true
+        meta.mime = if brand == .SonyArw { "image/x-sony-arw" } else { "image/x-adobe-dng" }
+        let ext = if brand == .SonyArw { "arw" } else { "dng" }
+        meta.original_key = soret.catalog.blob_key("originals", meta.id, ext)?
+        if brand == .Dng { return dng_image(bytes, mut meta)? }
+        let p = heme.raw.probe(bytes, heme.raw.DecodeOptions {})?
+        meta.width = p.crop_rect.w
+        meta.height = p.crop_rect.h
+        set_exif(mut meta, p.info)
+        return raw_image(bytes, p.info.orientation)?
+    }
+    let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
+    meta.mime = decoded.format.mime_type()
+    meta.original_key = soret.catalog.blob_key("originals", meta.id, decoded.format.extension())?
+    meta.width = decoded.image.meta.width
+    meta.height = decoded.image.meta.height
+    let info = standard_exif(decoded)
+    set_exif(mut meta, info)
+    decoded.image.meta.orientation = info.orientation
+    move decoded.image
+}
+
+priv fn fit(mut pipe: heme.core.Pipeline, root: heme.core.NodeId, edge: u32)
+    -> heme.core.NodeId fails { heme.core.HemeError } {
+    let m = pipe.meta_of(root)?
+    let long = std.num.max(m.width, m.height).to_u64()
+    if long <= edge.to_u64() { return root }
+    let w = std.num.max(1u64, (m.width.to_u64() * edge.to_u64() + long / 2) / long)
+    let h = std.num.max(1u64, (m.height.to_u64() * edge.to_u64() + long / 2) / long)
+    heme.ops.resize_linear(mut pipe, root, w.to_u32(), h.to_u32(), .Lanczos2)?
+}
+
+priv fn render(pipe: heme.core.Pipeline, root: heme.core.NodeId) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let (out, _) = heme.core.render_full(heme.ops.FullBackend.new(), pipe, root, heme.core.RenderConfig.tiles(256, 64))?
+    move out
+}
+
+priv fn scaled(move image: heme.core.RasterImage, edge: u32) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let pipe = heme.core.Pipeline.new()
+    let root = pipe.add_raster(move image)?
+    root = heme.ops.add_auto_orient(mut pipe, root)?
+    root = pipe.add_convert_color(root, .Srgb)?
+    root = fit(mut pipe, root, edge)?
+    root = pipe.add_cast(root, .U8)?
+    root = heme.ops.add_flatten(mut pipe, root, [255u8, 255, 255])?
+    render(pipe, root)?
+}
+
+priv fn jpeg_bytes(image: heme.core.RasterImage, quality: u8) -> Vec<u8>
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    heme.codecs.encode_jpeg_parallel(image, heme.codecs.ImageMetadata.empty(),
+        heme.codecs.EncodeOptions { quality, strip_metadata: true })?
+}
+
+priv fn intact(key: str, expected: u64) -> bool
+    needs { soret.catalog.BlobStore } fails { std.sys.IoError, soret.catalog.Error } {
+    let size = soret.catalog.BlobStore.size(key)? ?? return false
+    // Earlier catalog entries do not have derivative lengths.
+    size > 0 && (expected == 0 || size == expected)
+}
+
+priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str) -> bool
+    needs { std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore }
+    fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+    if soret.catalog.Library.contains(id) {
+        let old = soret.catalog.Library.photo(id)?
+        if old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
+            && intact(old.meta.thumb_key, old.meta.thumb_size)? && intact(old.meta.preview_key, old.meta.preview_size)? {
+            if !old.state.deleted { return false }
+            return soret.catalog.Library.restore(id)?
+        }
+    }
+    let meta = soret.catalog.PhotoMeta {
+        id: id.clone(), filename: filename.clone(), source_path: path.clone(), width: 0, height: 0,
+        ingested_at_ms: std.sys.Clock.wall().ns.to_u64() / 1000000, byte_size: bytes.len(),
+        thumb_key: soret.catalog.blob_key("thumbs", id, "jpg")?,
+        preview_key: soret.catalog.blob_key("previews", id, "jpg")?,
+    }
+    let preview = scaled(source(bytes, mut meta)?, 2048)?
+    let encoded = jpeg_bytes(preview, 88)?
+    let thumb = scaled(move preview, 400)?
+    meta.phash = heme.ops.compute_phash(thumb)?
+    meta.dhash = heme.ops.compute_dhash(thumb)?
+    meta.thumbhash_b64 = heme.ops.encode_base64(heme.ops.encode_thumbhash(thumb)?)
+    let small = jpeg_bytes(thumb, 82)?
+    meta.thumb_size = small.len()
+    meta.preview_size = encoded.len()
+    soret.catalog.Library.ingest(meta, bytes, encoded, small)?
+}
+
+priv fn add_bytes(mut report: soret.catalog.IngestReport, bytes: [u8], filename: str, path: Option<str>)
+    needs { std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    let id = std.enc.hex_32(std.hash.blake3(bytes))
+    try {
+        if store_photo(bytes, filename, path, id)? { report.added += 1 } else { report.skipped += 1 }
+        report.photo_ids.push(move id)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            report.storage_errors += 1
+            rejected(mut report, filename, "storage error (${std.text.show(kind)})")
+        },
+        soret.catalog.Error.InvalidParameter { detail } => rejected(mut report, filename, detail),
+        soret.catalog.Error.MissingPhoto | soret.catalog.Error.CorruptLog { .. } => rejected(mut report, filename, "catalog error"),
+        err => rejected(mut report, filename, std.text.show(err)),
+    }
+}
+
+pub fn ingest_bytes(bytes: [u8], filename: str) -> soret.catalog.IngestReport
+    needs { std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    let report = soret.catalog.IngestReport {}
+    add_bytes(mut report, bytes, filename, .None)
+    move report
+}
+
+priv fn image_header(data: [u8]) -> bool {
+    // A movie and an image can both start with ftyp. Only inspect the major
+    // brand and the compatible brands inside that box, never the version.
+    if data.len() >= 16 && data[4..8] == b"ftyp" {
+        let end = std.num.min(data.load_u32_be(0).to_u64(), data.len())
+        let p = 8u64
+        while p + 4 <= end {
+            let brand = data[p..p + 4]
+            if p != 12 && (brand == b"avif" || brand == b"avis" || brand == b"mif1"
+                || brand == b"heic" || brand == b"heix" || brand == b"hevc" || brand == b"hevx") { return true }
+            p += 4
+        }
+        return false
+    }
+    let fmt = heme.codecs.sniff_format(data) ?? return false
+    match fmt {
+        .Jpeg | .Png | .Webp | .Gif | .Bmp | .Qoi | .Tiff | .Raw | .Jxl | .Avif | .Heic | .Psd | .Ico | .Svg => true,
+        _ => false,
+    }
+}
+
+priv fn read_candidate(path: str, options: Options) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if st.kind != .File || st.len > options.max_bytes || st.len == 0 { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let actual = std.sys.Fs.stat_fd(fd)?
+    if actual.kind != .File || actual.len > options.max_bytes { return .None }
+    let header = std.sys.Fs.read_exact_at(fd, 0, std.num.min(actual.len, 4096u64))?
+    if !image_header(header) { return .None }
+    .Some(std.sys.Fs.read_regular_bounded_fd(fd, options.max_bytes)?)
+}
+
+priv fn add_file(mut report: soret.catalog.IngestReport, path: str, options: Options)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    let filename = (path.rsplit_once("/") ?? std.text.Pair { before: "", after: path.clone() }).after
+    try {
+        if read_candidate(path, options)? is .Some(bytes) {
+            add_bytes(mut report, bytes.view_of(), filename, .Some(path.clone()))
+        } else { report.ignored += 1 }
+    } catch {
+        std.sys.IoError { kind, .. } => rejected(mut report, path, std.text.show(kind)),
+    }
+}
+
+pub fn ingest_file(path: str, options: Options = Options {}) -> soret.catalog.IngestReport
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    let report = soret.catalog.IngestReport {}
+    add_file(mut report, path, options)
+    move report
+}
+
+pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}) -> soret.catalog.IngestReport
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    let report = soret.catalog.IngestReport {}
+    let dirs: Vec<str> = [dir.clone()]
+    while !dirs.is_empty() {
+        let path = dirs.pop() ?? break
+        try {
+            for entry in std.sys.Fs.list(path)? {
+                if entry.name.starts_with(".") { continue }
+                let file = "$path/${entry.name}"
+                if entry.kind == .Dir && recursive { dirs.push(move file) }
+                else if entry.kind == .File { add_file(mut report, file, options) }
+                else if entry.kind != .Dir { report.ignored += 1 }
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => rejected(mut report, path, std.text.show(kind)),
+        }
+    }
+    move report
+}

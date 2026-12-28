@@ -1,0 +1,352 @@
+namespace soret.catalog
+
+priv fn example(i: u64) -> PhotoRecord {
+    let id = std.enc.hex_32(std.hash.blake3("$i"))
+    PhotoRecord { meta: PhotoMeta {
+        id, filename: "DSC$i.ARW", width: 800, height: 600, make: "SONY", model: "ILCE-7RM4",
+        lens: "FE 50mm", f_number: .Some(2.8), focal_length_mm: .Some(50.0),
+        iso: .Some(100 + i.to_u32()), phash: i, captured_at: .Some("2024:05:0$i 16:00:00"),
+        thumb_key: "thumbs/sample.jpg", preview_key: "previews/sample.jpg", original_key: "originals/sample.arw",
+        is_raw: true, ingested_at_ms: i,
+    }, state: PhotoState { rating: (i % 6).to_u8(), flag: .Pick, color_label: .Blue, tags: ["ÉtÉ"], albums: ["Big Sky"] } }
+}
+
+priv fn operation(id: str, ms: u64, move kind: SyncOpKind) -> SyncOp {
+    SyncOp { op_id: id.clone(), timestamp_ms: ms, client_id: "c$id", photo_id: example(1).meta.id, kind: move kind }
+}
+
+test "recipe defaults, JSON roundtrip and bounds" {
+    let r = Recipe {}
+    assert r.is_default()
+    assert std.json.decode<Recipe>("{}")? == r
+    r.validate()?
+    r.tone.exposure_ev = 5.0f32
+    r.curves.master = [CurvePoint { x: 0.0f32, y: 0.0f32 }, CurvePoint { x: 1.0f32, y: 1.0f32 }]
+    r.validate()?
+    assert !r.is_default() && std.json.decode<Recipe>(std.json.encode(r))? == r
+    r.curves.master[1].x = 0.0f32
+    assert (try r.validate()) is .Err
+}
+
+test "LWW per group and membership, dedup, pagination, torn UTF-8 replay" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let first = operation("a", 1, .UpsertPhoto(example(1).meta))
+        let batch: Vec<SyncOp> = [
+            first.clone(), operation("b", 4, .SetRating(2)), operation("z", 4, .SetRating(4)),
+            operation("c", 5, .RemoveTag("A")), operation("d", 3, .AddTag("A")),
+            operation("e", 3, .AddTag("B")), operation("f", 1, .AddToAlbum("Trip")),
+            operation("g", 7, .SetFlag(.Pick)), operation("h", 6, .SetColorLabel(.Blue)),
+            operation("i", 7, .ResetRecipe), operation("j", 2, .SetRecipe(Recipe { wb: WhiteBalance { temp: 20.0f32 } })),
+        ]
+        assert log.append(batch)?.len() == batch.len()
+        assert log.append(batch)?.is_empty()
+        let expected = log.photo(first.photo_id)?
+        assert expected.state.rating == 4 && expected.state.updated_by == "ci"
+        assert expected.state.tags == ["B"] && expected.state.albums == ["Trip"]
+        assert expected.state.recipe_rev == 0 && expected.state.recipe.is_default()
+        assert log.since(1, 2)[1].seq == 3 && log.since(std.u64.MAX, 1).is_empty()
+        let other = SyncLog.open("other")?
+        let _ = other.append([first.clone()])?
+        for i in 1..batch.len() { let _ = other.append([batch[batch.len() - i].clone()])? }
+        let reordered = other.photo(first.photo_id)?
+        assert reordered.state.recipe_rev == 2
+        reordered.state.recipe_rev = 0
+        assert reordered == expected
+        persist(mut log, b"{\xF0\x9F")?
+        let replay = SyncLog.open("db")?
+        assert replay.photo(first.photo_id)? == expected
+        let _ = replay.append([operation("x", 10, .SetDeleted(true))])?
+        assert SyncLog.open("db")?.search("")?.total == 0
+    }
+}
+
+test "invalid batch and corrupt committed record rejected" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let batch = [operation("a", 1, .UpsertPhoto(example(1).meta)), operation("b", 2, .SetRating(6))]
+        let accepted = log.append(batch) ?? []
+        assert accepted.is_empty() && log.seq() == 0
+        persist(mut log, b"{}\n")?
+        let corrupt = try {
+            let _ = SyncLog.open("db")?
+            false
+        } catch {
+            Error.CorruptLog { line } => line == 1,
+            err => fail err,
+        }
+        assert corrupt
+    }
+}
+
+test "sidecars roundtrip and XML escape tags" {
+    let r = example(4)
+    r.state.tags = ["rock & <roll>"]
+    r.state.albums = ["Blue & Green"]
+    assert std.json.decode<PhotoRecord>(export_sidecar_json(r))? == r
+    let xmp = export_sidecar_xmp(r)
+    assert xmp.contains("<xmp:Rating>4") && xmp.contains("rock &amp; &lt;roll&gt;")
+    assert xmp.contains("<soret:Flag>Pick</soret:Flag>") && xmp.contains("<soret:Albums><rdf:Bag><rdf:li>Blue &amp; Green")
+    assert xmp.contains("<soret:Recipe>") && xmp.contains("<xmp:Label>Blue")
+}
+
+test "local blob confinement, sharding, atomic replacement and delete" {
+    provide { std.sys.MemFs(), LocalBlobStore("root") } {
+        let key = blob_key("thumbs", example(1).meta.id, "jpg")?
+        assert key.split("/").len() == 4
+        BlobStore.put(key, b"one")?
+        BlobStore.put(key, b"two")?
+        assert BlobStore.get(key)? == b"two" && BlobStore.exists(key)?
+        BlobStore.delete(key)?
+        assert !BlobStore.exists(key)?
+        for bad in ["../a", "/root", "a\\b", "x..y", "a//b", "a\x00b"] { assert !valid_key(bad) }
+    }
+}
+
+test "structured AND queries, quoted values, facets, offsets, sort and similarity" {
+    let idx = SearchIndex.new()
+    for i in 1..6u64 { idx.upsert(example(i))? }
+    let page = idx.search("SoNy ILCE make:sony camera:7rm4 model:ilce lens:50mm raw:true color:blue flag:pick tag:été album:\"big sky\" date:2024-05-02..2024-05-04 focal:>=50mm aperture:f/2.8 iso:>100 stars:2..4", "name_asc", 1, 1)?
+    assert page.total == 3 && page.items[0].rating == 3
+    assert page.facets.flags.pick == 3 && page.facets.ratings[2] == 1
+    assert page.facets.cameras[0].count == 3 && page.facets.tags[0].name == "ÉtÉ"
+    assert idx.search("f:<3 focal:40..60mm iso:<=103 rating:>=2 date:2024")?.total == 2
+    assert idx.search("similar:0000000000000003")?.items[0].rating == 3
+    assert idx.search("similar:${example(1).meta.id}")?.items[0].rating == 1
+    for sort in ["rating_desc", "iso_desc", "date_desc", "ingested_desc"] {
+        assert idx.search("", sort)?.items[0].rating == 5
+    }
+    assert idx.search("", "date_asc")?.items[0].rating == 1
+    assert idx.search("raw:false")?.total == 0
+    assert idx.search("date:2024:05:01")?.total == 1
+    let deleted = example(2)
+    deleted.state.deleted = true
+    idx.upsert(deleted)?
+    assert idx.search("raw:false raw:true")?.total == 0
+    assert idx.search("")?.total == 4
+}
+
+test "50k search and facet latency" {
+    provide { std.sys.SystemStdio } {
+        let idx = SearchIndex.new()
+        let r = example(1)
+        for i in 0..50000u64 {
+            r.meta.id = std.enc.hex_32(std.hash.blake3("$i"))
+            r.meta.filename = "DSC$i.ARW"
+            r.meta.captured_at = .Some("2024:05:${10 + (i * 13) % 21} 16:00:${10 + i % 50}")
+            r.meta.iso = .Some((100 + (i % 10) * 100).to_u32())
+            r.state.rating = (i % 6).to_u8()
+            idx.upsert(r)?
+        }
+        let start = std.perf.now_ns()
+        let result = idx.search("camera:sony iso:>=500 rating:>=4 raw:true tag:été", "date_desc", 50, 100)?
+        let ns = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln("50k search + facets: $ns ns (${result.total} matches)")
+        assert result.total > 9900 && result.items.len() == 100
+        assert ns < 100000000
+    }
+}
+
+test "album tombstones, per-field winners and undelete survive reopen" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("data")?
+        let upsert = operation("first", 1, .UpsertPhoto(example(1).meta))
+        let batch: Vec<SyncOp> = [
+            upsert.clone(), operation("r", 9, .RemoveFromAlbum("Travel")),
+            operation("a", 8, .AddToAlbum("Travel")), operation("b", 8, .AddToAlbum("Home")),
+            operation("c", 3, .SetFlag(.Reject)), operation("d", 2, .SetFlag(.Pick)),
+            operation("e", 6, .SetDeleted(true)), operation("f", 7, .SetDeleted(false)),
+            operation("g", 12, .SetRecipe(Recipe { color: Color { vibrance: 10.0f32 } })),
+            operation("h", 13, .ResetRecipe), operation("h", 13, .ResetRecipe),
+        ]
+        assert log.append(batch)?.len() == 10
+        let restored = SyncLog.open("data")?
+        let state = restored.photo(upsert.photo_id)?.state
+        assert state.albums == ["Home"] && state.flag == .Reject && !state.deleted
+        assert state.recipe_rev == 2 && state.recipe.is_default()
+        assert restored.search("album:home flag:reject")?.total == 1
+    }
+}
+
+test "strict recipe version and nested keys" {
+    let r = std.json.decode<Recipe>("{\"tone\":{\"exposure_ev\":1}}")?
+    assert r.version == 1 && r.tone.exposure_ev == 1.0f32
+    r.version = 2
+    assert (try r.validate()) is .Err
+    for bad in ["{\"tone\":{\"exposure\":1}}", "{\"curves\":{\"red\":[{\"x\":0,\"y\":1,\"z\":2}]}}",
+        "{\"color\":{\"hsl\":{\"orange\":{\"sat\":1}}}}", "{\"bogus\":1}"] {
+        assert (try std.json.decode<Recipe>(bad)) is .Err
+    }
+}
+
+test "date prefixes and comparisons include full days and exclude missing dates" {
+    let idx = SearchIndex.new()
+    for i in 1..6u64 { idx.upsert(example(i))? }
+    let june = example(6)
+    june.meta.captured_at = .Some("2024:06:30 23:59:59")
+    idx.upsert(june)?
+    let unknown = example(7)
+    unknown.meta.captured_at = .None
+    idx.upsert(unknown)?
+    assert idx.search("date:2024")?.total == 6
+    assert idx.search("date:>=2024-05-03 date:<2024-06-01")?.total == 3
+    assert idx.search("date:2024-05..2024-06")?.total == 6
+    assert idx.search("date:>2024-05-03 date:<=2024-05-04")?.total == 1
+    assert idx.search("iso:100.. iso:..105 stars:4.. focal:50mm.. aperture:..2.8")?.total == 2
+    assert idx.search("focal:200..")?.total == 0
+    assert idx.search("tag: foo:")?.total == 7
+    assert idx.search("sony tag:")?.total == 7
+}
+
+test "similarity cutoff, explicit distance, invalid sort and deletion scopes" {
+    let idx = SearchIndex.new()
+    let left = example(1)
+    let right = example(2)
+    right.meta.phash = left.meta.phash ^ 0x1ffff
+    idx.upsert(left)?
+    idx.upsert(right)?
+    let term = "similar:${left.meta.id}"
+    assert idx.search(term)?.total == 1
+    assert idx.search("$term:17")?.total == 2
+    assert (try idx.search(term, "bogus")) is .Err
+    assert (try idx.search("$term:65")) is .Err
+    right.state.deleted = true
+    idx.upsert(right)?
+    assert idx.search("deleted:true")?.items[0].id == right.meta.id
+    assert idx.search("deleted:only")?.total == 1 && idx.search("deleted:all")?.total == 2
+    assert idx.search("")?.items[0].id == left.meta.id && idx.search("deleted:false")?.total == 1
+}
+
+test "uncapped facets include all categories while grid stays capped" {
+    let idx = SearchIndex.new()
+    for i in 1..26u64 {
+        let row = example(i)
+        row.meta.model = "Camera $i"
+        row.meta.lens = "Lens $i"
+        row.state.tags = ["tag-$i"]
+        row.state.albums = ["album-$i"]
+        idx.upsert(row)?
+    }
+    let grid = idx.search("")?.facets
+    assert grid.cameras.len() == 20 && grid.tags.len() == 20
+    let full = idx.search("", "", 0, 0, 0, true)?.facets
+    assert full.tags.len() == 25 && full.albums.len() == 25
+    assert full.cameras.len() == 25 && full.lenses.len() == 25
+    assert full.flags.pick == 25 && full.ratings[1] == 5
+}
+
+test "stable epochs, independent ingest payloads, clock bounds and atomic snapshots" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let epoch = log.epoch.clone()
+        let meta = example(1).meta
+        let alt = meta.clone()
+        alt.filename = "different.jpg"
+        let same = example(1).meta
+        same.source_path = .Some("local-only")
+        assert ingest_id(meta) == ingest_id(same) && ingest_id(alt) != ingest_id(meta)
+        assert record_ingest(mut log, meta)?
+        let first = log.since(0, 0)[0]
+        assert first.op_id == ingest_id(meta)
+        let other = SyncLog.open("other")?
+        assert record_ingest(mut other, alt)?
+        let second = other.since(0, 1)[0]
+        let _ = log.append([second.clone()])?
+        let _ = other.append([first.clone()])?
+        assert log.photo(meta.id)? == other.photo(meta.id)?
+        assert log.append([operation("ok", 300000, .SetRating(4))])?.len() == 1
+        for ms in [300001u64, std.u64.MAX] {
+            let result: Option<Vec<SyncOp>> = try log.append([operation("bad", ms, .SetRating(0))])
+            assert result is .None
+        }
+        let replay = SyncLog.open("db")?
+        assert replay.epoch == epoch && replay.seq() == 3
+        provide { LocalBlobStore("db"), Quiet, Database(move replay) } {
+            assert Library.stats() == (1u64, 3u64)
+            let recipe = Recipe { tone: Tone { contrast: 1.0f32 } }
+            let result = Library.apply([
+                operation("a", 20, .SetRecipe(recipe.clone())), operation("b", 19, .ResetRecipe),
+                operation("a", 20, .SetRecipe(recipe.clone())), operation("c", 21, .SetRecipe(recipe.clone())),
+                operation("bad", std.u64.MAX, .SetRating(0)),
+            ])?
+            assert result.results[0].status == "applied" && result.results[0].seq == .Some(4)
+            assert result.results[1].status == "superseded" && result.results[1].seq == .Some(5)
+            assert result.results[2].status == "duplicate" && result.results[2].seq is .None
+            assert result.results[3].status == "applied" && result.results[4].status == "rejected"
+            assert result.results[4].error is .Some && result.results[4].seq is .None
+            assert Library.stats() == (1u64, 6u64) && Library.photo(meta.id)?.state.recipe_rev == 1
+            assert Library.since(7, 0, .Some(epoch.clone())).reset_required
+            assert Library.since(2, 0, .Some(other.epoch.clone())).reset_required
+            assert Library.since(5, 0, .Some(epoch.clone())).ops.len() == 1
+        }
+        std.sys.Fs.remove("db/sync.ndjson")?
+        assert SyncLog.open("db")?.epoch != epoch
+    }
+}
+
+priv layer TornWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..1])?
+        fail std.sys.io(.Invalid, "partial append")
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "rollback failed")
+    }
+    ..
+}
+
+test "failed truncate poisons the writer until torn-tail recovery" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let op = operation("first", 1, .UpsertPhoto(example(1).meta))
+        provide { TornWrite } {
+            let result: Option<Vec<SyncOp>> = try log.append([op.clone()])
+            assert result is .None
+        }
+        assert log.poisoned && log.seq() == 0
+        let retry: Option<Vec<SyncOp>> = try log.append([op.clone()])
+        assert retry is .None && std.sys.Fs.stat("db/sync.ndjson")?.len == 1
+        let recovered = SyncLog.open("db")?
+        assert recovered.append([op.clone()])?.len() == 1
+    }
+}
+
+priv layer StableOnly: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !(how is .Stable) { fail std.sys.io(.Invalid, "unstable flush") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "durable blobs report sizes and stable log appends replay" {
+    provide { std.sys.MemFs(), StableOnly, std.sys.Clock.Fixed, std.sys.Random.Live, LocalBlobStore("db") } {
+        let log = SyncLog.open("db")?
+        let key = "originals/one"
+        assert BlobStore.size(key)? is .None
+        BlobStore.put_durable(key, b"original")?
+        assert BlobStore.size(key)? == .Some(8)
+        assert record_ingest(mut log, example(1).meta)?
+        assert SyncLog.open("db")?.seq() == 1
+    }
+}
+
+priv layer NoFlush: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "flush refused")
+    }
+    ..
+}
+
+test "originals and catalog entries are not published when a stable flush fails" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        provide { NoFlush, LocalBlobStore("db") } {
+            let saved: Option<()> = try BlobStore.put_durable("originals/one", b"original")
+            assert saved is .None && !BlobStore.exists("originals/one")?
+            let result: Option<bool> = try record_ingest(mut log, example(1).meta)
+            assert result is .None && log.seq() == 0 && log.count() == 0
+        }
+        assert SyncLog.open("db")?.seq() == 0
+    }
+}

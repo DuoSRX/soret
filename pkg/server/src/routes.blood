@@ -1,0 +1,313 @@
+namespace soret.server
+
+priv const HEALTH: u32 = 1
+priv const PHOTOS: u32 = 2
+priv const PHOTO: u32 = 3
+priv const THUMB: u32 = 4
+priv const PREVIEW: u32 = 5
+priv const ORIGINAL: u32 = 6
+priv const SIDECAR: u32 = 7
+priv const DEVELOP: u32 = 8
+priv const SYNC: u32 = 9
+priv const OPS: u32 = 10
+priv const FOLDER: u32 = 11
+priv const UPLOAD: u32 = 12
+priv const EVENTS: u32 = 13
+priv const STATIC: u32 = 14
+priv const FACETS: u32 = 15
+priv const MAX_BODY: u64 = 268435456
+
+priv shareable service Api {
+    fn reply(req: http.Request) -> http.Response
+}
+
+priv layer Workers: http.WorkerHandler needs { Api } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(Api.reply(req))
+    }
+}
+
+priv fn allowed_host(host: str, addr: u32, port: u16) -> bool {
+    let suffix = ":$port"
+    let name = host.strip_suffix(suffix) ?? if port == 80 { host.clone() } else { return false }
+    if (addr == http.LOOPBACK || addr == 0u32) && (name == "localhost" || name == "[::1]" || name == "127.0.0.1") {
+        return true
+    }
+    name == "${addr >> 24}.${(addr >> 16) & 255}.${(addr >> 8) & 255}.${addr & 255}"
+}
+
+// Reject ambiguous duplicate security headers as well as conflicting absolute
+// request targets. The HTTP parser already enforces well-formed header lines.
+priv fn trusted_request(req: http.Request, addr: u32, port: u16) -> bool {
+    let host = (req.header("Host") ?? return false).lower()
+    if !allowed_host(host, addr, port) { return false }
+    let modifying = match req.method() { .Post | .Put | .Delete | .Patch => true, _ => false }
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let raw = std.text.from_utf8_slice(req.rx.view_of()[start..start + span.len.to_u64()]) ?? return false
+    let seen = 0u8
+    for line in raw.split("\r\n") {
+        let pair = line.splitn(":", 2)
+        if pair.len() != 2 { continue }
+        let bit: u8 = match pair[0].lower() {
+            "host" => 1, "origin" => 2, "sec-fetch-site" => 4, "content-type" => 8, "x-soret-client" => 16,
+            _ => continue,
+        }
+        if (seen & bit) != 0 { return false }
+        seen |= bit
+        let value = pair[1].trim().lower()
+        if bit == 1 && value != host { return false }
+        if !modifying { continue }
+        if bit == 2 && value != "http://$host" && value != "https://$host" { return false }
+        if bit == 4 && value == "cross-site" { return false }
+    }
+    if (seen & 1) == 0 { return false }
+    if !modifying { return true }
+    if req.route_id() == UPLOAD { return req.header("X-Soret-Client") == .Some("1") }
+    let mime = req.header("Content-Type") ?? return false
+    mime.splitn(";", 2)[0].trim().eq_ignore_ascii_case("application/json")
+}
+
+priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub, soret.catalog.Library } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let read = http.BodyPlan.Worker { max_bytes: .Some(0) }
+        let json = http.BodyPlan.Worker { max_bytes: .Some(8388608) }
+        b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
+        b.add_with_plan(.Get, "/api/facets", FACETS, read)?
+        b.add_with_plan(.Get, "/api/photos", PHOTOS, read)?
+        b.add_with_plan(.Get, "/api/photos/{id}", PHOTO, read)?
+        b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
+        b.add_with_plan(.Get, "/api/photos/{id}/preview", PREVIEW, read)?
+        b.add_with_plan(.Get, "/api/photos/{id}/original", ORIGINAL, read)?
+        b.add_with_plan(.Get, "/api/photos/{id}/sidecar", SIDECAR, read)?
+        b.add_with_plan(.Post, "/api/photos/{id}/develop", DEVELOP, json)?
+        b.add_with_plan(.Get, "/api/sync", SYNC, read)?
+        b.add_with_plan(.Post, "/api/ops", OPS, json)?
+        b.add_with_plan(.Post, "/api/import/folder", FOLDER, json)?
+        b.add_with_plan(.Post, "/api/upload", UPLOAD, .Worker { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(.Get, "/api/events", EVENTS, .Discard)?
+        b.add_with_plan(.Get, "/*path", STATIC, read)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !trusted_request(req, addr, port) { return .Reply(http.Response.status_json(403)) }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() == EVENTS && req.method() == .Get { return connect(meta.conn_id) }
+        .Reply(Api.reply(req))
+    }
+}
+
+@derive(std.Json)
+priv struct FolderInput { path: str, recursive: bool = false }
+
+@derive(std.Json)
+priv struct Batch { ops: Vec<soret.catalog.SyncOp> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DevelopInput { recipe: soret.catalog.Recipe, max_edge: u32 = 1200 }
+
+priv fn bad(detail: str) -> soret.catalog.Error { .InvalidParameter { detail: detail.clone() } }
+
+priv fn query(req: http.Request) -> Map<str, str> fails { soret.catalog.Error } {
+    let out = Map.new<str, str>()
+    let raw = std.text.from_utf8_slice(req.query()) ?? fail bad("invalid query")
+    let pairs = http.parse_query_pairs(raw) ?? fail bad("invalid query encoding")
+    for pair in pairs { out.insert(pair.0.clone(), pair.1.clone()) }
+    move out
+}
+
+priv fn number(params: Map<str, str>, key: str, fallback: u64) -> u64 fails { soret.catalog.Error } {
+    let v = params.lookup(key) ?? return fallback
+    std.num.parse_u64(v) ?? fail bad("invalid $key")
+}
+
+priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u32, explicit_rev: Option<u64>) -> http.Response
+    needs { soret.catalog.BlobStore, Previews }
+    fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
+    let route = req.route_id()
+    let rev = r.state.recipe_rev
+    let developed = !r.state.recipe.is_default()
+    let tag = if route == PREVIEW { "\"${r.meta.id}-preview-$rev-$edge-$RENDER_VERSION\"" }
+        else if route == THUMB { "\"${r.meta.id}-thumb-$rev-$RENDER_VERSION\"" }
+        else { "\"${r.meta.id}-$route\"" }
+    let immutable = route == THUMB && rev == 0 && explicit_rev == .Some(0u64)
+    let policy = if immutable { "public, max-age=31536000, immutable" } else { "private, no-cache" }
+    match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone())) {
+        .NotModified => return http.Response.empty(304).with_header("ETag", tag).with_header("Cache-Control", policy),
+        .PreconditionFailed => return http.Response.empty(412),
+        .Proceed => {},
+    }
+    let res = if route == ORIGINAL {
+        let name = ""
+        std.url.encode_component(mut name, r.meta.filename)
+        http.Response.bytes(200, soret.catalog.BlobStore.get(r.meta.original_key)?)
+            .with_content_type(r.meta.mime).with_header("Content-Disposition", "attachment; filename*=UTF-8''$name")
+    } else if route == THUMB && !developed {
+        let mime = if r.meta.thumb_key.ends_with(".webp") { "image/webp" } else { "image/jpeg" }
+        http.Response.bytes(200, soret.catalog.BlobStore.get(r.meta.thumb_key)?).with_content_type(mime)
+    } else {
+        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge })?).with_content_type("image/jpeg")
+    }
+    res.with_header("ETag", tag).with_header("Cache-Control", policy)
+}
+
+priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
+    needs { soret.catalog.Library, soret.catalog.BlobStore, Previews, std.tasks.Tasks }
+    fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
+    let id = req.param(0) ?? fail bad("missing photo id")
+    let record = soret.catalog.Library.photo(id)?
+    let route = req.route_id()
+    record.meta.source_path = .None
+    if route == PHOTO { return http.Response.json(200, record) }
+    if route == SIDECAR {
+        let format = params.lookup("format") ?? "json"
+        if format == "xmp" {
+            return http.Response.text(200, soret.catalog.export_sidecar_xmp(record)).with_content_type("application/rdf+xml")
+        }
+        if format != "json" { fail bad("unknown sidecar format") }
+        return http.Response.text(200, soret.catalog.export_sidecar_json(record)).with_content_type("application/json")
+    }
+    if route == DEVELOP {
+        let input = std.json.decode_bytes<DevelopInput>(req.body_bytes())?
+        input.recipe.validate()?
+        let bytes = soret.catalog.BlobStore.get(record.meta.preview_key)?
+        let rendered = soret.ingest.render_developed_preview(bytes, input.recipe, input.max_edge)?
+        return http.Response.bytes(200, move rendered).with_content_type("image/jpeg").with_header("Cache-Control", "no-store")
+    }
+    let edge = number(params, "max_edge", 2048)?
+    if edge == 0 || edge > 2048 { fail bad("invalid preview size") }
+    let explicit_rev: Option<u64> = if params.lookup("rev") is .Some(_) {
+        .Some(number(params, "rev", 0)?)
+    } else {
+        .None
+    }
+    representation(req, record, edge.to_u32(), explicit_rev)?
+}
+
+priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
+    for i in 0..ops.len() {
+        if ops[i].kind is .UpsertPhoto(meta) {
+            let safe = meta.clone()
+            safe.source_path = .None
+            ops[i].kind = .UpsertPhoto(move safe)
+        }
+    }
+}
+
+priv fn dispatch(req: http.Request, web: str) -> http.Response
+    needs { soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
+    let route = req.route_id()
+    if route == STATIC {
+        if web == "" { return http.Response.status_json(404) }
+        let path = std.text.from_utf8_slice(req.path()) ?? fail bad("invalid path")
+        if path.starts_with("/api/") { return http.Response.status_json(404) }
+        return http.serve_file(std.path.OsPath.from_str(web), path, req, http.FileOptions { symlinks: .Forbid })
+    }
+    if route == HEALTH {
+        let (count, seq) = soret.catalog.Library.stats()
+        return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"soret\",\"version\":\"${soret.catalog.version()}\",\"photos\":$count,\"seq\":$seq}").with_content_type("application/json")
+    }
+    let params = query(req)?
+    if route == FACETS { return http.Response.json(200, soret.catalog.Library.facets(params.lookup("q") ?? "")?) }
+    if route == PHOTOS {
+        let offset = number(params, "offset", 0)?
+        let limit = std.num.min(1000u64, number(params, "limit", 100)?)
+        let page = soret.catalog.Library.search(params.lookup("q") ?? "", params.lookup("sort") ?? "date_desc", offset, limit)?
+        return http.Response.json(200, page)
+    }
+    if route >= PHOTO && route <= DEVELOP { return handle_photo(req, params)? }
+    if route == SYNC {
+        let seq = number(params, "since", 0)?
+        let limit = std.num.min(1000u64, number(params, "limit", 500)?)
+        let page = soret.catalog.Library.since(seq, limit, params.lookup("epoch"))
+        public_ops(mut page.ops)
+        return http.Response.json(200, page)
+    }
+    if route == OPS {
+        let root = std.json.Cursor.new(req.body_bytes())
+        let arr = root.field("ops")?
+        let valid_ops: Vec<soret.catalog.SyncOp> = []
+        let slots: Vec<Option<soret.catalog.OpResult>> = []
+        while arr.next_elem()? is .Some(elem) {
+            match try elem.decode<soret.catalog.SyncOp>() {
+                .Ok(op) => {
+                    valid_ops.push(move op)
+                    slots.push(.None)
+                },
+                .Err(err) => {
+                    let op_id = (elem.opt_str("op_id") ?? .None) ?? ""
+                    slots.push(.Some(soret.catalog.OpResult {
+                        op_id,
+                        status: "rejected",
+                        seq: .None,
+                        error: .Some(err.format()),
+                    }))
+                },
+            }
+        }
+        let batch = if valid_ops.is_empty() {
+            let (_, seq) = soret.catalog.Library.stats()
+            soret.catalog.Applied { results: [], seq, applied: [] }
+        } else {
+            soret.catalog.Library.apply(valid_ops)?
+        }
+        let merged: Vec<soret.catalog.OpResult> = []
+        let ok_i = 0u64
+        for slot in slots {
+            match slot {
+                .Some(res) => merged.push(res.clone()),
+                .None => {
+                    merged.push(batch.results[ok_i].clone())
+                    ok_i += 1
+                },
+            }
+        }
+        batch.results = move merged
+        public_ops(mut batch.applied)
+        let invalid = !batch.results.is_empty() && batch.results.all { result => result.status == "rejected" }
+        return http.Response.json(if invalid { 400 } else { 200 }, batch)
+    }
+    if route == FOLDER {
+        let input = std.json.decode_bytes<FolderInput>(req.body_bytes())?
+        let report = soret.ingest.ingest_folder(input.path, input.recursive)
+        return http.Response.json(if report.storage_errors > 0 { 500 } else { 200 }, report)
+    }
+    if route == UPLOAD {
+        let name = params.lookup("filename") ?? "upload"
+        if !soret.catalog.valid_key(name) || name.contains("/") { fail bad("expected filename") }
+        let report = soret.ingest.ingest_bytes(req.body_bytes(), name)
+        if report.storage_errors > 0 { return http.Response.status_json(500) }
+        if report.failed != 0 { return http.Response.error_json(422, "invalid_image", report.errors[0]) }
+        let record = soret.catalog.Library.photo(report.photo_ids[0])?
+        record.meta.source_path = .None
+        return http.Response.json(200, record)
+    }
+    http.Response.status_json(404)
+}
+
+priv layer Handlers(move web: str): Api needs {
+    soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+} {
+    fn reply(req: http.Request) -> http.Response {
+        try {
+            dispatch(req, web)?
+        } catch {
+            soret.catalog.Error.MissingPhoto => http.Response.status_json(404),
+            soret.catalog.Error.InvalidParameter { detail } => http.Response.error_json(400, "invalid_parameter", detail),
+            soret.catalog.Error.CorruptLog { .. } => http.Response.status_json(500),
+            std.sys.IoError { kind, .. } => match kind {
+                .NotFound | .NotDir | .IsDir => http.Response.status_json(404),
+                .Denied => http.Response.status_json(403),
+                _ => http.Response.status_json(500),
+            },
+            std.json.Bad { .. } => http.Response.error_json(400, "invalid_json", "invalid JSON body"),
+            heme.core.HemeError.InvalidParameter { detail } => http.Response.error_json(400, "invalid_parameter", detail),
+            err => http.Response.error_json(422, "render_error", std.text.show(err)),
+        }
+    }
+}

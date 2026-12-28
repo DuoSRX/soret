@@ -1,0 +1,264 @@
+namespace soret.catalog
+
+@derive(std.Json)
+pub struct Facet {
+    pub name: str,
+    pub count: u64,
+}
+
+@derive(Copy, std.Json)
+pub struct FlagCounts {
+    pub none: u64 = 0,
+    pub pick: u64 = 0,
+    pub reject: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Facets {
+    pub total: u64 = 0,
+    pub flags: FlagCounts = FlagCounts {},
+    pub ratings: Vec<u64> = [0u64, 0, 0, 0, 0, 0],
+    pub cameras: Vec<Facet> = [],
+    pub lenses: Vec<Facet> = [],
+    pub albums: Vec<Facet> = [],
+    pub tags: Vec<Facet> = [],
+}
+
+@derive(std.Json)
+pub struct Page {
+    pub total: u64,
+    pub offset: u64,
+    pub limit: u64,
+    pub seq: u64,
+    pub items: Vec<PhotoSummary>,
+    pub facets: Facets,
+}
+
+// Numeric filtering scans one cache line per photo. Keep strings and grid
+// payloads out of that loop, and intern repeated facet names for counting.
+@derive(Copy)
+priv struct Row {
+    phash: u64,
+    ingested: u64,
+    focal: f64,
+    aperture: f64,
+    iso: i64,
+    camera: u32,
+    lens: u32,
+    bits: u8,
+    rating: u8,
+}
+
+priv struct TextRow {
+    name: str,
+    make: str,
+    model: str,
+    date: str,
+    tags: Vec<u32> = [],
+    albums: Vec<u32> = [],
+}
+
+priv struct Names {
+    slots: Map<str, u32>,
+    display: Vec<str> = [],
+    folded: Vec<str> = [],
+}
+
+priv fn intern(mut names: Names, name: str) -> u32 {
+    if names.slots.lookup(name) is .Some(i) { return i }
+    let i = names.display.len().to_u32()
+    names.slots.insert(name.clone(), i)
+    names.display.push(name.clone())
+    names.folded.push(name.lower())
+    i
+}
+
+pub struct SearchIndex {
+    rows: Vec<Row> = [],
+    text: Vec<TextRow> = [],
+    summaries: Vec<PhotoSummary> = [],
+    ids: Map<str, u64>,
+    names: Names,
+}
+
+pub fn SearchIndex.new() -> SearchIndex {
+    SearchIndex { ids: Map.new<str, u64>(), names: Names { slots: Map.new<str, u32>() } }
+}
+
+pub fn SearchIndex.upsert(mut idx: SearchIndex, r: PhotoRecord) fails { Error } {
+    if r.state.rating > 5 { fail .InvalidParameter { detail: "rating outside [0,5]" } }
+    let i = idx.ids.lookup(r.meta.id) ?? idx.rows.len()
+    update_row(mut idx, i, r)
+}
+
+priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord) {
+    let camera = "${r.meta.make} ${r.meta.model}".trim()
+    let bits: u8 = match r.state.flag { .Pick => 1, .Reject => 2, .None => 0 }
+    bits |= match r.state.color_label { .None => 0, .Red => 4, .Yellow => 8, .Green => 12, .Blue => 16, .Purple => 20 }
+    if r.meta.is_raw { bits |= 32 }
+    if r.state.deleted { bits |= 128 }
+    let row = Row {
+        phash: r.meta.phash, ingested: r.meta.ingested_at_ms,
+        focal: r.meta.focal_length_mm ?? -1.0, aperture: r.meta.f_number ?? -1.0,
+        iso: if r.meta.iso is .Some(iso) { iso.to_i64() } else { -1 },
+        camera: intern(mut idx.names, camera), lens: intern(mut idx.names, r.meta.lens),
+        bits, rating: r.state.rating,
+    }
+    let text = TextRow {
+        name: r.meta.filename.lower(), make: r.meta.make.lower(), model: r.meta.model.lower(),
+        date: (r.meta.captured_at ?? "").replace(":", "-"),
+    }
+    for tag in r.state.tags { text.tags.push(intern(mut idx.names, tag)) }
+    for album in r.state.albums { text.albums.push(intern(mut idx.names, album)) }
+    if i == idx.rows.len() {
+        idx.ids.insert(r.meta.id.clone(), i)
+        idx.rows.push(row)
+        idx.text.push(move text)
+        idx.summaries.push(summary(r))
+    } else {
+        idx.rows[i] = row
+        idx.text[i] = move text
+        idx.summaries[i] = summary(r)
+    }
+}
+
+priv fn has(names: Names, ids: [u32], value: str, exact: bool) -> bool {
+    for id in ids {
+        if exact {
+            if names.folded[id.to_u64()] == value { return true }
+        } else if names.folded[id.to_u64()].contains(value) { return true }
+    }
+    false
+}
+
+priv fn matches_text(names: Names, row: Row, text: TextRow, term: Term) -> bool {
+    match term {
+        .Text(v) => text.name.contains(v) || names.folded[row.camera.to_u64()].contains(v)
+            || names.folded[row.lens.to_u64()].contains(v) || has(names, text.tags, v, false)
+            || has(names, text.albums, v, false),
+        .Camera(v) => names.folded[row.camera.to_u64()].contains(v),
+        .Make(v) => text.make.contains(v),
+        .Model(v) => text.model.contains(v),
+        .Lens(v) => names.folded[row.lens.to_u64()].contains(v),
+        .Tag(v) => has(names, text.tags, v, true),
+        .Album(v) => has(names, text.albums, v, true),
+        .Date(a, b) => text.date != "" && text.date >= a && text.date < b,
+    }
+}
+
+priv fn matches(idx: SearchIndex, i: u64, query: Query) -> bool {
+    let row = idx.rows[i]
+    if query.impossible || (row.bits & query.mask) != query.bits { return false }
+    if query.similar is .Some(hash) {
+        if std.u64.popcount(row.phash ^ hash) > query.distance { return false }
+    }
+    for n in query.numbers {
+        let v = match n.field {
+            .Focal => row.focal, .Aperture => row.aperture,
+            .Iso => row.iso.to_f64(), .Rating => row.rating.to_f64(),
+        }
+        if v < n.low || v > n.high || (n.open_low && v == n.low) || (n.open_high && v == n.high) { return false }
+    }
+    for term in query.terms {
+        if !matches_text(idx.names, row, idx.text[i], term) { return false }
+    }
+    true
+}
+
+priv fn top(names: Names, counts: [u64], full: bool) -> Vec<Facet> {
+    let out: Vec<Facet> = []
+    for i in 0..counts.len() {
+        if counts[i] != 0 && names.display[i] != "" {
+            let facet = Facet { name: names.display[i].clone(), count: counts[i] }
+            if full {
+                out.push(move facet)
+                continue
+            }
+            out.insert_top_k(move facet, 20, { a, b =>
+                a.count > b.count || (a.count == b.count && a.name < b.name)
+            })
+        }
+    }
+    if full {
+        out.sort_by { a, b =>
+            if a.count == b.count { std.text.cmp(a.name, b.name) }
+            else if a.count > b.count { .Less } else { .Greater }
+        }
+    }
+    move out
+}
+
+@derive(Copy)
+priv enum Sort { DateDesc, DateAsc, NameAsc, RatingDesc, IsoDesc, IngestedDesc }
+
+priv fn parse_sort(sort: str) -> Sort fails { Error } {
+    match sort {
+        "" | "date_desc" => .DateDesc,
+        "date_asc" => .DateAsc,
+        "name_asc" => .NameAsc,
+        "rating_desc" => .RatingDesc,
+        "iso_desc" => .IsoDesc,
+        "ingested_desc" => .IngestedDesc,
+        _ => fail .InvalidParameter { detail: "unknown sort" },
+    }
+}
+
+priv fn order(idx: SearchIndex, mut hits: Vec<u64>, sort: Sort, similar: Option<u64>) {
+    if similar is .Some(hash) {
+        hits.sort_by_key { i => std.u64.popcount(idx.rows[i].phash ^ hash) }
+        return
+    }
+    match sort {
+        .DateDesc => hits.sort_by { a, b => std.text.cmp(idx.text[b].date, idx.text[a].date) },
+        .DateAsc => hits.sort_by { a, b => std.text.cmp(idx.text[a].date, idx.text[b].date) },
+        .NameAsc => hits.sort_by { a, b => std.text.cmp(idx.text[a].name, idx.text[b].name) },
+        .RatingDesc => hits.sort_by_key { i => 255u8 - idx.rows[i].rating },
+        .IsoDesc => hits.sort_by_key { i => -idx.rows[i].iso },
+        .IngestedDesc => hits.sort_by_key { i => std.u64.MAX - idx.rows[i].ingested },
+    }
+}
+
+pub fn SearchIndex.search(idx: SearchIndex, q: str, sort: str = "date_desc", offset: u64 = 0,
+    limit: u64 = 100, seq: u64 = 0, full_facets: bool = false) -> Page fails { Error } {
+    let ordering = parse_sort(sort)?
+    let query = parse_query(idx, q)?
+    let hits = Vec.with_capacity<u64>(idx.rows.len())
+    let facets = Facets {}
+    let n = idx.names.display.len()
+    let cameras = Vec.filled<u64>(n, 0)
+    let lenses = Vec.filled<u64>(n, 0)
+    let tags = Vec.filled<u64>(n, 0)
+    let albums = Vec.filled<u64>(n, 0)
+    for i in 0..idx.rows.len() {
+        if !matches(idx, i, query) { continue }
+        hits.push(i)
+        let row = idx.rows[i]
+        match row.bits & 3 {
+            1 => facets.flags.pick += 1,
+            2 => facets.flags.reject += 1,
+            _ => facets.flags.none += 1,
+        }
+        facets.ratings[row.rating.to_u64()] += 1
+        cameras[row.camera.to_u64()] += 1
+        lenses[row.lens.to_u64()] += 1
+        for id in idx.text[i].tags { tags[id.to_u64()] += 1 }
+        for id in idx.text[i].albums { albums[id.to_u64()] += 1 }
+    }
+    facets.total = hits.len()
+    facets.cameras = top(idx.names, cameras, full_facets)
+    facets.lenses = top(idx.names, lenses, full_facets)
+    facets.tags = top(idx.names, tags, full_facets)
+    facets.albums = top(idx.names, albums, full_facets)
+    if !full_facets { order(idx, mut hits, ordering, query.similar) }
+    let items: Vec<PhotoSummary> = []
+    let start = std.num.min(offset, hits.len())
+    for i in start..(start + std.num.min(limit, hits.len() - start)) {
+        items.push(idx.summaries[hits[i]].clone())
+    }
+    Page { total: hits.len(), offset, limit, seq, items: move items, facets: move facets }
+}
+
+pub fn SyncLog.search(log: SyncLog, q: str, sort: str = "date_desc", offset: u64 = 0, limit: u64 = 100)
+    -> Page fails { Error } {
+    log.index.search(q, sort, offset, limit, log.seq())?
+}

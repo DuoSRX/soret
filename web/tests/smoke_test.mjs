@@ -1,0 +1,237 @@
+// Run from any directory with Node 22.7+ and a built ./soret-server.
+// This uses the app's actual ES module and an isolated catalog on loopback.
+import assert from 'node:assert/strict';
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import * as api from '../api.js';
+import { defaultRecipe } from '../develop.js';
+import { catalog, png } from './fixture.mjs';
+
+const { temp, base, start, stop } = await catalog();
+const rawDir = process.env.SORET_RAWS_DIR;
+const nativeFetch = globalThis.fetch;
+globalThis.fetch = async (path, options) => {
+  const res = await nativeFetch(new URL(path, base), options);
+  assert.equal(res.status, 200, `${path}: HTTP ${res.status}`);
+  return res;
+};
+
+async function assets() {
+  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/thumbhash.js'];
+  const loaded = new Set();
+  async function check(path) {
+    if (loaded.has(path)) return;
+    loaded.add(path);
+    const response = await fetch(path);
+    const mime = response.headers.get('Content-Type').split(';')[0];
+    const body = await response.text();
+    assert.ok(body.trim(), path);
+    if (path === '/') {
+      assert.equal(mime, 'text/html');
+      assert.match(body, /<script type="module" src="\/app.js">/);
+      assert.match(body, /href="\/styles.css"/);
+      assert.ok(body.includes(`<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'">`));
+      await check('/styles.css');
+      await check('/app.js');
+    } else if (path.endsWith('.css')) assert.equal(mime, 'text/css');
+    else {
+      assert.match(mime, /^(text|application)\/javascript$/);
+      for (const [, relative] of body.matchAll(/^\s*import\s+(?:[^;]+?\s+from\s+)?['"]([^'"]+)['"]/gm)) {
+        assert.match(relative, /^\.{1,2}\//);
+        await check(new URL(relative, base + path).pathname);
+      }
+    }
+  }
+  await check('/');
+  assert.deepEqual([...loaded].sort(), required.sort());
+  console.log('PASS static assets: 9 HTTP 200, MIME types and module graph');
+}
+
+async function jpeg(blob) {
+  assert.equal(blob.type, 'image/jpeg');
+  const bytes = Buffer.from(await blob.arrayBuffer());
+  assert.equal(bytes.readUInt16BE(), 0xffd8);
+  assert.equal(bytes.readUInt16BE(bytes.length - 2), 0xffd9);
+  return bytes;
+}
+
+// Decode the wire stream directly so the test also runs without EventSource in Node.
+async function events() {
+  const response = await fetch('/api/events', { signal: AbortSignal.timeout(30000) });
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let text = '';
+  async function next(expected) {
+    for (;;) {
+      text = text.replaceAll('\r\n', '\n');
+      const end = text.indexOf('\n\n');
+      if (end === -1) {
+        const { value, done } = await reader.read();
+        assert.ok(!done, 'SSE stream ended');
+        text += value;
+        continue;
+      }
+      const block = text.slice(0, end);
+      text = text.slice(end + 2);
+      const type = block.match(/^event: *(.+)$/m)?.[1];
+      if (!type) continue;
+      assert.equal(type, expected);
+      const { seq } = JSON.parse(block.match(/^data: *(.+)$/m)[1]);
+      assert.equal(+block.match(/^id: *(\d+)/m)[1], seq);
+      return seq;
+    }
+  }
+  return { next, close: () => reader.cancel() };
+}
+
+async function exercise() {
+  await assets();
+  const raws = rawDir ? (await readdir(rawDir)).filter(name => /\.arw$/i.test(name)) : [];
+  if (rawDir) assert.ok(raws.length, 'SORET_RAWS_DIR must contain ARW files');
+  const folder = raws.length ? rawDir : join(temp, 'images');
+  if (!raws.length) {
+    await mkdir(folder);
+    await writeFile(join(folder, 'fallback.png'), png(100));
+  }
+  const report = await api.importFolder(folder, true);
+  assert.equal(report.storage_errors, 0);
+  assert.equal(report.added, report.photo_ids.length);
+  assert.ok(report.added >= (raws.length || 1));
+  for (const message of report.errors) console.log('Import warning:', message);
+  const page = await api.fetchPhotos({ q: raws.length ? 'raw:true' : '', sort: 'name_asc' });
+  assert.equal(page.offset, 0);
+  assert.equal(page.limit, 200);
+  assert.equal(page.total, raws.length || 1);
+  assert.deepEqual(page.items.map(p => p.filename).sort(), raws.length ? raws.sort() : ['fallback.png']);
+  for (const p of page.items) {
+    assert.match(p.id, /^[0-9a-f]{64}$/);
+    assert.ok(p.width && p.height && p.thumbhash_b64 && p.recipe_rev === 0);
+    if (raws.length) assert.ok(p.is_raw && p.make && p.model);
+  }
+  console.log('PASS folder import:', page.items.map(p => p.filename).join(', '));
+  const upload = await api.uploadFile(new File([png(184)], 'upload + test.png', { type: 'image/png' }));
+  assert.equal(upload.meta.filename, 'upload + test.png');
+  assert.equal(upload.state.flag, 'None');
+  const original = await fetch(api.photoPath(upload.meta.id) + '/original');
+  assert.deepEqual(Buffer.from(await original.arrayBuffer()), png(184));
+  console.log('PASS binary upload, filename encoding and original download');
+
+  const { id } = page.items[0];
+  const record = await api.fetchPhoto(id);
+  assert.ok(!('source_path' in record.meta));
+  assert.equal(record.meta.id, id);
+  const recipe = structuredClone(record.state.recipe);
+  assert.deepEqual(recipe, defaultRecipe());
+  recipe.tone.exposure_ev = 1.25;
+  recipe.wb.temp = 15;
+  recipe.curves.master = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  recipe.color.hsl.red.saturation = 5;
+  recipe.color.grade.balance = 15;
+  recipe.detail.clarity = 12;
+  recipe.denoise.luma = 7;
+  recipe.crop.left = .125;
+  const beforeThumb = await jpeg(await api.fetchThumb(id, 0));
+  const before = await jpeg(await api.fetchPreview(id, 0));
+  const draft = await jpeg(await api.renderDevelop(id, recipe));
+  const basePreview = await jpeg(await api.renderDevelop(id, { version: 1 }, undefined, 2048));
+  assert.deepEqual(basePreview, before);
+  assert.notDeepEqual(draft, before);
+  assert.equal((await api.fetchPhoto(id)).state.recipe_rev, 0);
+  console.log('PASS base preview, temporary develop JPEG and unchanged saved recipe');
+
+  const feed = await events();
+  const initial = await feed.next('connected');
+  const probe = await api.fetchSync(0, null, undefined, 1);
+  assert.equal(probe.ops.length, 1);
+  assert.equal(probe.seq, initial);
+  const start = await api.fetchSync(0);
+  assert.equal(probe.epoch, start.epoch);
+  assert.equal(start.seq, initial);
+  assert.ok(start.epoch && !start.has_more && !start.reset_required);
+  assert.ok(start.ops.every(op => op.kind.UpsertPhoto[0].id === op.photo_id && !('source_path' in op.kind.UpsertPhoto[0])));
+  const ops = [
+    ['SetRating', 5], ['SetFlag', 'Pick'], ['SetColorLabel', 'Purple'],
+    ['AddTag', 'Travel'], ['AddToAlbum', 'Big Sky'], ['SetRecipe', recipe],
+  ].map(([name, value]) => api.operation(id, name, value));
+  assert.deepEqual(ops[0].kind, { SetRating: { 0: 5 } });
+  assert.equal(new Set(ops.map(op => op.op_id)).size, ops.length);
+  assert.equal(new Set(ops.map(op => op.client_id)).size, 1);
+  const batch = await api.submitOps(ops);
+  assert.equal(batch.seq, initial + ops.length);
+  assert.equal(batch.applied.length, ops.length);
+  assert.ok(batch.results.every((r, i) => r.op_id === ops[i].op_id && r.status === 'applied' && r.error === null && r.seq === initial + i + 1));
+  assert.equal(await feed.next('sync'), batch.seq);
+  await feed.close();
+  assert.ok((await api.submitOps(ops)).results.every(r => r.status === 'duplicate' && r.seq === null));
+  const changes = await api.fetchSync(initial, start.epoch);
+  assert.deepEqual(changes.ops, batch.applied);
+  assert.ok(!changes.has_more && !changes.reset_required);
+  const reset = await api.fetchSync(batch.seq, 'different-epoch');
+  assert.ok(reset.reset_required && reset.epoch === start.epoch && !reset.ops.length);
+  assert.ok((await api.fetchSync(batch.seq + 1, start.epoch)).reset_required);
+  console.log('PASS 6 edits, idempotent retry, connected/sync SSE, cursor and epoch reset');
+
+  const q = 'stars:>=4 flag:pick color:purple album:"Big Sky" tag:Travel';
+  const results = await api.fetchPhotos({ q, sort: 'rating_desc' });
+  assert.equal(results.total, 1);
+  assert.equal(results.items[0].id, id);
+  assert.equal(results.items[0].recipe_rev, 1);
+  assert.equal((await api.fetchPhotos({ q: 'similar:' + id })).items[0].id, id);
+  const facets = await api.fetchFacets(q);
+  assert.equal(facets.flags.pick, 1);
+  assert.equal(facets.ratings[5], 1);
+  assert.deepEqual(facets.albums, [{ name: 'Big Sky', count: 1 }]);
+  assert.deepEqual(facets.tags, [{ name: 'Travel', count: 1 }]);
+  assert.notDeepEqual(await jpeg(await api.fetchThumb(id, 1)), beforeThumb);
+  assert.notDeepEqual(await jpeg(await api.fetchPreview(id, 1)), before);
+  const sidecar = api.photoPath(id) + '/sidecar?format=';
+  const json = await (await fetch(sidecar + 'json')).json();
+  assert.deepEqual(json.state.recipe, recipe);
+  assert.equal(json.state.recipe_rev, 1);
+  const xmp = await fetch(sidecar + 'xmp');
+  assert.match(xmp.headers.get('content-type'), /^application\/rdf\+xml/);
+  const xml = await xmp.text();
+  for (const part of ['Travel', 'Big Sky', '<xmp:Rating>5', '<soret:RecipeRev>1', 'Purple']) assert.ok(xml.includes(part));
+  console.log('PASS search, similarity, facets, developed thumbnail/preview and XMP/JSON sidecars');
+
+  const resetOp = api.operation(id, 'ResetRecipe');
+  assert.equal(resetOp.kind, 'ResetRecipe');
+  await api.submitOps([resetOp, api.operation(id, 'RemoveTag', 'Travel'),
+    api.operation(id, 'RemoveFromAlbum', 'Big Sky'), api.operation(id, 'SetDeleted', true)]);
+  assert.equal((await api.fetchPhotos({ q: 'deleted:only' })).items[0].id, id);
+  await api.submitOps([api.operation(id, 'SetDeleted', false)]);
+  const restored = (await api.fetchPhoto(id)).state;
+  assert.ok(!restored.deleted && !restored.tags.length && !restored.albums.length);
+  assert.deepEqual(restored.recipe, record.state.recipe);
+  assert.equal(restored.recipe_rev, 2);
+  console.log('PASS reset recipe, remove tag/album, trash and restore');
+
+  const reconnected = await events();
+  let cursor = await reconnected.next('connected');
+  const ratings = Array.from({ length: 501 }, (_, i) => api.operation(id, 'SetRating', i % 6));
+  const largeBatch = await api.submitOps(ratings);
+  assert.equal(await reconnected.next('sync'), largeBatch.seq);
+  await reconnected.close();
+  const received = [];
+  do {
+    const page = await api.fetchSync(cursor, start.epoch);
+    assert.ok(!page.reset_required && page.ops.length > 0);
+    assert.equal(page.seq, largeBatch.seq);
+    assert.equal(page.ops.length, received.length ? 1 : 500);
+    received.push(...page.ops.map(op => op.op_id));
+    cursor = page.ops.at(-1).seq;
+    if (!page.has_more) break;
+    assert.ok(cursor < page.seq);
+  } while (cursor < largeBatch.seq);
+  assert.deepEqual(received, ratings.map(op => op.op_id));
+  assert.equal(cursor, largeBatch.seq);
+  console.log('PASS SSE reconnect and 501 operations drained in pages of 500 and 1');
+}
+
+try {
+  await start();
+  await exercise();
+} finally {
+  await stop();
+  await rm(temp, { recursive: true, force: true });
+}

@@ -1,0 +1,25 @@
+namespace soret.server
+
+priv const TOPIC: str = "catalog"
+
+priv fn event(name: str, seq: u64) -> http.SseFrame {
+    http.SseFrame { event: name.clone(), id: "$seq", data: "{\"seq\":$seq}" }
+}
+
+priv layer Broadcast: soret.catalog.Changes needs { http.SseHub } {
+    fn notify(seq: u64) {
+        let _ = http.SseHub.publish(TOPIC, event("sync", seq))
+    }
+}
+
+priv fn connect(conn: http.ConnId) -> http.Outcome needs { soret.catalog.Library, http.SseHub } {
+    let seq = soret.catalog.Library.stats().1
+    if !http.SseHub.push_to(conn, event("connected", seq)) || !http.SseHub.subscribe(conn, TOPIC) {
+        http.SseHub.unsubscribe_all(conn)
+        return .Reply(http.Response.status_json(503).with_header("Retry-After", "1"))
+    }
+    // Cover a commit racing the gap between the initial snapshot and subscribe.
+    let current = soret.catalog.Library.stats().1
+    if current != seq { let _ = http.SseHub.push_to(conn, event("sync", current)) }
+    .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15000 } }
+}

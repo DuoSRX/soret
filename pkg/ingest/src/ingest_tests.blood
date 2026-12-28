@@ -1,0 +1,377 @@
+namespace soret.ingest
+
+priv fn pattern() -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(96, 64)?)?
+    for i in 0..img.tile.u8_data.len() { img.tile.u8_data[i] = (i % 175).to_u8() }
+    move img
+}
+
+test "identity JPEG, geometry and visible adjustments" {
+    provide { std.tasks.PoolTasks } {
+        let data = jpeg_bytes(pattern()?, 88)?
+        let recipe = soret.catalog.Recipe {}
+        assert render_developed_preview(data, recipe, 128)? == data
+        recipe.crop.turns = 1
+        recipe.crop.flip_h = true
+        recipe.crop.flip_v = true
+        recipe.crop.bottom = 0.5f32
+        recipe.tone.exposure_ev = 1.5f32
+        recipe.color.saturation = -100.0f32
+        recipe.detail.vignette = -50.0f32
+        let adjusted = render_developed_preview(data, recipe, 32)?
+        let changed = heme.codecs.decode_jpeg(adjusted, heme.codecs.DecodeOptions {})?
+        assert changed.image.meta.width == 32 && changed.image.meta.height == 24
+        recipe.crop.angle_deg = 12.0f32
+        let tilted = heme.codecs.decode_jpeg(render_developed_preview(data, recipe, 120)?, heme.codecs.DecodeOptions {})?
+        assert tilted.image.meta.width == 64 && tilted.image.meta.height == 48
+        recipe.crop.turns = 9
+        let invalid = render_developed_preview(data, recipe, 32) ?? []
+        assert invalid.is_empty()
+    }
+}
+
+test "standard ingest, EXIF, deduplication, nested folder and invalid file" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("data")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
+            let doc = heme.codecs.ExifDocument.empty()
+            doc.set_orientation(.Rotate90)
+            doc.set_make("SONY")
+            doc.set_model("Alpha")
+            doc.set_iso(400)
+            doc.set_f_number(28, 10)
+            doc.set_exposure_time(1, 500)
+            doc.set_focal_length(50, 1)
+            doc.set_ascii(.ExifIFD, 0xa434, "FE 50mm")
+            let md = heme.codecs.ImageMetadata.empty()
+            md.exif = heme.codecs.serialize_exif(doc, true)?
+            md.orientation = .Rotate90
+            let data = heme.codecs.encode_jpeg(pattern()?, md, heme.codecs.EncodeOptions {})?
+            let report = ingest_bytes(data, "one.jpg")
+            assert report.added == 1 && report.failed == 0
+            let id = std.enc.hex_32(std.hash.blake3(data))
+            let r = soret.catalog.Library.photo(id)?
+            assert r.meta.width == 64 && r.meta.height == 96 && r.meta.orientation == 6
+            assert r.meta.f_number == .Some(2.8) && r.meta.iso == .Some(400) && r.meta.lens == "FE 50mm"
+            assert soret.catalog.BlobStore.get(r.meta.original_key)? == data
+            assert ingest_bytes(data, "other.jpg").skipped == 1
+            std.sys.Fs.make_dir_all("src/sub")?
+            std.sys.Fs.write("src/a.jpg", data)?
+            std.sys.Fs.write("src/b.jpg", b"broken")?
+            std.sys.Fs.write("src/sub/b.jpg", jpeg_bytes(pattern()?, 60)?)?
+            let first = ingest_folder("src", false)
+            assert first.skipped == 1 && first.ignored == 1 && first.failed == 0 && first.added == 0
+            let all = ingest_folder("src", true)
+            assert all.skipped == 1 && all.ignored == 1 && all.failed == 0 && all.added == 1
+            assert soret.catalog.Library.stats().1 == 2
+        }
+    }
+}
+
+priv fn compare_thumbs(img: heme.core.RasterImage) needs { std.tasks.Tasks, std.sys.Stdio } fails { heme.core.HemeError } {
+    for fmt in [heme.codecs.CodecFormat.Jpeg, .Webp] {
+        let start = std.perf.now_ns()
+        let bytes = heme.codecs.encode_image_parallel(img, fmt, heme.codecs.ImageMetadata.empty(),
+            heme.codecs.EncodeOptions { quality: 82, strip_metadata: true })?
+        let ns = std.perf.now_ns() - start
+        let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
+        let quality = heme.ops.compare_ssim(img, decoded.image)?
+        std.sys.Stdio.eprintln("${fmt.extension()} q82: $ns ns, ${bytes.len()} bytes, SSIM $quality")
+        assert quality > 0.85
+    }
+}
+
+test "real Sony A7R IV RAW ingest, preview orientation and exposure" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "soret-sony")?
+        defer temp.close_quiet()
+        let dir = temp.path()
+        let log = soret.catalog.SyncLog.open(dir)?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(dir.clone()), soret.catalog.Database(move log) } {
+            let names = ["DSC01459", "DSC05610", "DSC06767", "DSC07311"]
+            let isos = [100u32, 5000, 6400, 100]
+            let apertures = [8.0f64, 6.3, 2.8, 4.0]
+            let focal = [70.0f64, 600.0, 40.0, 52.0]
+            let exposure = [400u32, 400, 30, 400]
+            let lenses = ["E 70-180mm F2.8 A056", "FE 200-600mm F5.6-6.3 G OSS", "E 28-75mm F2.8-2.8", "E 28-75mm F2.8-2.8"]
+            let dates = ["2020:08:16 20:14:15", "2021:07:09 11:10:26", "2024:12:28 17:28:25", "2025:04:05 17:36:09"]
+            for i in 0..4u64 {
+                let path = "/Users/xavier/Desktop/raws/${names[i]}.ARW"
+                if !std.sys.Fs.exists(path)? { continue }
+                let start = std.perf.now_ns()
+                let report = ingest_file(path)
+                let ns = std.perf.now_ns() - start
+                std.sys.Stdio.eprintln("${names[i]} ingest $ns ns: ${std.json.encode(report)}")
+                assert report.added == 1
+                let r = soret.catalog.Library.photo(report.photo_ids[0])?
+                assert r.meta.lens == lenses[i] && r.meta.captured_at == .Some(dates[i].clone())
+                assert r.meta.f_number == .Some(apertures[i]) && r.meta.focal_length_mm == .Some(focal[i])
+                assert r.meta.exposure_num == .Some(1) && r.meta.exposure_den == .Some(exposure[i])
+                assert r.meta.make == "SONY" && r.meta.model == "ILCE-7RM4" && r.meta.iso == .Some(isos[i])
+                assert r.meta.phash != 0 && r.meta.dhash != 0 && r.meta.thumbhash_b64 != ""
+                assert r.meta.is_raw
+                if i == 1 || i == 3 {
+                    assert r.meta.orientation == 8 && r.meta.height == 9504 && r.meta.width == 6336
+                } else {
+                    assert r.meta.orientation == 1 && r.meta.height == 6336 && r.meta.width == 9504
+                }
+                let data = soret.catalog.BlobStore.get(r.meta.preview_key)?
+                let preview = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {})?
+                let thumb = heme.codecs.decode_image_parallel(soret.catalog.BlobStore.get(r.meta.thumb_key)?, heme.codecs.DecodeOptions {})?
+                assert std.num.max(thumb.image.meta.width, thumb.image.meta.height) == 400
+                assert std.num.max(preview.image.meta.width, preview.image.meta.height) <= 2048
+                assert (r.meta.height > r.meta.width) == (preview.image.meta.height > preview.image.meta.width)
+                assert (r.meta.height > r.meta.width) == (thumb.image.meta.height > thumb.image.meta.width)
+                let recipe = soret.catalog.Recipe {}
+                recipe.tone.exposure_ev = 1.5f32
+                let developed = render_developed_preview(data, recipe, 2048)?
+                let changed = heme.codecs.decode_image_parallel(developed, heme.codecs.DecodeOptions {})?
+                assert changed.image.tile.u8_data != preview.image.tile.u8_data
+                compare_thumbs(scaled(move preview.image, 400)?)?
+            }
+        }
+    }
+}
+
+test "all standard codecs produce decodable JPEG previews without upscaling" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let log = soret.catalog.SyncLog.open("data")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
+            let image = pattern()?
+            for fmt in [heme.codecs.CodecFormat.Jpeg, .Png, .Webp, .Avif, .Jxl, .Tiff, .Gif, .Bmp, .Qoi] {
+                std.sys.Stdio.eprintln("checking ${fmt.extension()}")
+                let original = heme.codecs.encode_image_parallel(image, fmt, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+                assert image_header(original)
+                let report = ingest_bytes(original, "example.${fmt.extension()}")
+                assert report.added == 1 && report.failed == 0
+                let r = soret.catalog.Library.photo(report.photo_ids[0])?
+                assert !r.meta.is_raw && r.meta.mime == fmt.mime_type()
+                for key in [r.meta.preview_key.clone(), r.meta.thumb_key.clone()] {
+                    let jpg = heme.codecs.decode_jpeg(soret.catalog.BlobStore.get(key)?, heme.codecs.DecodeOptions {})?
+                    assert jpg.image.meta.width == 96 && jpg.image.meta.height == 64
+                }
+            }
+        }
+    }
+}
+
+test "each live tone and color adjustment changes decoded pixels" {
+    provide { std.tasks.PoolTasks } {
+        let source = jpeg_bytes(pattern()?, 88)?
+        let baseline = heme.codecs.decode_jpeg(source, heme.codecs.DecodeOptions {})?
+        for control in 0..11u64 {
+            let recipe = soret.catalog.Recipe {}
+            match control {
+                0 => recipe.wb.temp = 75.0f32,
+                1 => recipe.wb.tint = 75.0f32,
+                2 => recipe.tone.exposure_ev = 1.5f32,
+                3 => recipe.tone.contrast = 75.0f32,
+                4 => recipe.tone.highlights = 75.0f32,
+                5 => recipe.tone.shadows = 75.0f32,
+                6 => recipe.tone.whites = 75.0f32,
+                7 => recipe.tone.blacks = 75.0f32,
+                8 => recipe.color.saturation = -100.0f32,
+                9 => recipe.color.vibrance = 100.0f32,
+                _ => recipe.detail.vignette = -100.0f32,
+            }
+            let bytes = render_developed_preview(source, recipe, 1200)?
+            let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions {})?
+            assert decoded.image.tile.u8_data != baseline.image.tile.u8_data
+        }
+    }
+}
+
+test "reupload repairs truncated and missing blobs and restores future-dated deletion" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("data")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
+            let bytes = jpeg_bytes(pattern()?, 88)?
+            let id = ingest_bytes(bytes, "one.jpg").photo_ids[0]
+            let meta = soret.catalog.Library.photo(id)?.meta
+            let thumb = soret.catalog.BlobStore.get(meta.thumb_key)?
+            let preview = soret.catalog.BlobStore.get(meta.preview_key)?
+            assert meta.thumb_size == thumb.len() && meta.preview_size == preview.len()
+            for key in [meta.thumb_key.clone(), meta.preview_key.clone(), meta.original_key.clone()] {
+                soret.catalog.BlobStore.put(key, b"damaged")?
+                assert ingest_bytes(bytes, "two.jpg").skipped == 1
+                assert soret.catalog.BlobStore.get(meta.thumb_key)? == thumb
+                assert soret.catalog.BlobStore.get(meta.preview_key)? == preview
+                assert soret.catalog.BlobStore.get(meta.original_key)? == bytes
+            }
+            assert soret.catalog.Library.stats() == (1u64, 1u64)
+            let op = soret.catalog.SyncOp { op_id: "del", client_id: "test", timestamp_ms: 300000,
+                photo_id: id.clone(), kind: .SetDeleted(true) }
+            assert soret.catalog.Library.apply([op.clone()])?.seq == 2
+            assert soret.catalog.Library.search("deleted:true", "", 0, 10)?.total == 1
+            soret.catalog.BlobStore.delete(meta.thumb_key)?
+            soret.catalog.BlobStore.put(meta.preview_key, b"")?
+            soret.catalog.BlobStore.delete(meta.original_key)?
+            std.sys.Fs.write("one.jpg", bytes)?
+            assert ingest_file("one.jpg").added == 1
+            assert soret.catalog.BlobStore.get(meta.original_key)? == bytes
+            assert soret.catalog.BlobStore.get(meta.preview_key)? == preview
+            assert soret.catalog.BlobStore.get(meta.thumb_key)? == thumb
+            let restored = soret.catalog.Library.since(2, 1, .None).ops[0]
+            assert restored.kind == .SetDeleted(false) && restored.timestamp_ms > op.timestamp_ms
+            assert !soret.catalog.Library.photo(id)?.state.deleted
+            assert soret.catalog.Library.search("deleted:true", "", 0, 10)?.total == 0
+            // An intact re-upload should also undelete without regenerating files.
+            let second = ingest_bytes(jpeg_bytes(pattern()?, 70)?, "two.jpg").photo_ids[0]
+            let deletion = op.clone()
+            deletion.photo_id = second.clone()
+            deletion.op_id = "del-again"
+            deletion.timestamp_ms = 15
+            let _ = soret.catalog.Library.apply([move deletion])?
+            assert ingest_bytes(jpeg_bytes(pattern()?, 70)?, "two.jpg").added == 1
+            assert !soret.catalog.Library.photo(second)?.state.deleted
+            assert soret.catalog.Library.stats() == (2u64, 6u64)
+        }
+        assert !soret.catalog.SyncLog.open("data")?.search("")?.items.is_empty()
+    }
+}
+
+test "failed catalog commit removes only newly published blobs" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("data")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
+            let bytes = jpeg_bytes(pattern()?, 88)?
+            let id = std.enc.hex_32(std.hash.blake3(bytes))
+            let original = soret.catalog.blob_key("originals", id, "jpg")?
+            let preview = soret.catalog.blob_key("previews", id, "jpg")?
+            let thumb = soret.catalog.blob_key("thumbs", id, "jpg")?
+            soret.catalog.BlobStore.put_durable(original, bytes)?
+            std.sys.Fs.remove("data/sync.ndjson")?
+            std.sys.Fs.create_dir("data/sync.ndjson")?
+            assert ingest_bytes(bytes, "one.jpg").failed == 1
+            assert soret.catalog.BlobStore.get(original)? == bytes
+            assert !soret.catalog.BlobStore.exists(thumb)? && !soret.catalog.BlobStore.exists(preview)?
+            soret.catalog.BlobStore.delete(original)?
+            assert ingest_bytes(bytes, "one.jpg").failed == 1
+            assert !soret.catalog.BlobStore.exists(original)? && !soret.catalog.Library.contains(id)
+        }
+    }
+}
+
+// Fail the test if a movie is opened past the cap or read past its header.
+priv layer HeaderOnly: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path.ends_with("huge.mov") { st.len = 1200000000 }
+        move st
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("huge.mov") { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { fail std.sys.io(.Invalid, path) }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at + len > 4096 { fail std.sys.io(.Invalid, "past sniff window") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "folder preflight ignores huge movies, non-images and links without a full read" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("data")?
+        std.sys.Fs.create_dir("src")?
+        std.sys.Fs.write("src/huge.mov", b"huge")?
+        let movie: Vec<u8> = b"\x00\x00\x00\x14ftypisomavifmp42avif"
+        movie.resize_u8(8192, 0)
+        std.sys.Fs.write("src/movie.jpg", movie)?
+        std.sys.Fs.symlink("src/movie.jpg", "src/link")?
+        provide { HeaderOnly, soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
+            let report = ingest_folder("src", true)
+            assert report.ignored == 3 && report.failed == 0 && report.added == 0
+            assert ingest_file("src", Options { max_bytes: 1 }).ignored == 1
+            assert ingest_file("src/movie.jpg", Options { max_bytes: 10 }).ignored == 1
+        }
+        assert image_header(b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00avif")
+        assert image_header(b"\x00\x00\x00\x10ftypmif1\x00\x00\x00\x00")
+        assert image_header(b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00")
+    }
+}
+
+priv fn tiff_field(mut bytes: Vec<u8>, tag: u16, kind: u16, count: u32, value: u32) {
+    bytes.push_u16_le(tag)
+    bytes.push_u16_le(kind)
+    bytes.push_u32_le(count)
+    bytes.push_u32_le(value)
+}
+
+// A single little-endian IFD. Sony's uncompressed sensor is 32 x 24 with
+// one 16-bit word per sample. The JPEG pointer is independent of the CFA.
+priv fn raw_fixture(jpeg: [u8], dng: bool) -> Vec<u8> {
+    let data: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+    data.push_u16_le(if dng { 5 } else { 11 })
+    if !dng {
+        tiff_field(mut data, 256, 4, 1, 32)
+        tiff_field(mut data, 257, 4, 1, 24)
+        tiff_field(mut data, 258, 3, 1, 14)
+        tiff_field(mut data, 259, 3, 1, 1)
+        tiff_field(mut data, 262, 3, 1, 32803)
+    }
+    tiff_field(mut data, 271, 2, 5, 160)
+    if !dng { tiff_field(mut data, 273, 4, 1, 256) }
+    tiff_field(mut data, 274, 3, 1, 6)
+    if !dng { tiff_field(mut data, 279, 4, 1, 1536) }
+    tiff_field(mut data, 513, 4, 1, 1792)
+    tiff_field(mut data, 514, 4, 1, jpeg.len().to_u32())
+    if dng { tiff_field(mut data, 0xc612, 1, 4, 0x00000401) }
+    data.push_u32_le(0)
+    data.resize_u8(160, 0)
+    data.push_bytes(b"SONY\x00")
+    data.resize_u8(256, 0)
+    for i in 0..768u64 { data.push_u16_le((2048 + i * 8).to_u16()) }
+    data.push_bytes(jpeg)
+    move data
+}
+
+test "DNG uses embedded preview and TIFF orientation, and reports missing previews" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            let bytes = raw_fixture(jpeg_bytes(pattern()?, 88)?, true)
+            let report = ingest_bytes(bytes, "one.dng")
+            assert report.added == 1
+            let m = soret.catalog.Library.photo(report.photo_ids[0])?.meta
+            assert m.mime == "image/x-adobe-dng" && m.is_raw && m.make == "SONY"
+            assert m.orientation == 6 && m.width == 64 && m.height == 96
+            assert m.original_key.ends_with(".dng") && soret.catalog.BlobStore.get(m.original_key)? == bytes
+            assert m.phash != 0 && m.dhash != 0 && m.thumbhash_b64 != ""
+            let jpg = heme.codecs.decode_jpeg(soret.catalog.BlobStore.get(m.preview_key)?, heme.codecs.DecodeOptions {})?
+            assert jpg.image.meta.width == 64 && jpg.image.meta.height == 96
+            let bad = ingest_bytes(raw_fixture(b"", true), "bad.dng")
+            assert bad.failed == 1 && bad.errors[0].contains("DNG has no embedded JPEG preview")
+        }
+    }
+}
+
+test "corrupt and tiny Sony JPEG previews fall back to the half-size sensor" {
+    provide { std.tasks.PoolTasks } {
+        // Valid SOF dimensions let Heme extract this truncated JPEG.
+        let corrupt: Vec<u8> = b"\xff\xd8\xff\xc0\x00\x08\x08\x01\x90\x02\x00\x03"
+        for jpeg in [move corrupt, jpeg_bytes(pattern()?, 85)?] {
+            let bytes = raw_fixture(jpeg, false)
+            assert heme.raw.extract_preview_jpeg(bytes) == .Some(jpeg.clone())
+            let image = raw_image(bytes, .Rotate90)?
+            assert image.meta.width == 16 && image.meta.height == 12 && image.meta.orientation == .Rotate90
+        }
+    }
+}
+
+test "rotated uniform image clamps edge pixels instead of introducing black corners" {
+    provide { std.tasks.PoolTasks } {
+        let white = pattern()?
+        for i in 0..white.tile.u8_data.len() { white.tile.u8_data[i] = 245 }
+        let data = jpeg_bytes(white, 90)?
+        for angle in [-45.0f32, 25.0f32] {
+            let recipe = soret.catalog.Recipe { crop: soret.catalog.Crop { angle_deg: angle } }
+            let result = render_developed_preview(data, recipe, 128)?
+            let image = heme.codecs.decode_jpeg(result, heme.codecs.DecodeOptions {})?.image
+            for y in [0u64, 63] {
+                for x in [0u64, 95] { assert image.tile.u8_data[y * image.tile.stride_elems + x * 3] > 230 }
+            }
+        }
+    }
+}

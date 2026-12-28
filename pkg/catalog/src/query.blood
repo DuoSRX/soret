@@ -1,0 +1,169 @@
+namespace soret.catalog
+
+@derive(Copy)
+priv enum NumericField { Focal, Aperture, Iso, Rating }
+
+@derive(Copy)
+priv struct Numeric {
+    field: NumericField,
+    low: f64 = 0.0,
+    high: f64 = std.f64.MAX,
+    open_low: bool = false,
+    open_high: bool = false,
+}
+
+priv enum Term {
+    Text(str), Camera(str), Make(str), Model(str), Lens(str), Tag(str), Album(str), Date(str, str),
+}
+
+priv struct Query {
+    impossible: bool = false,
+    mask: u8 = 0,
+    include_deleted: bool = false,
+    distance: u64 = 16,
+    bits: u8 = 0,
+    numbers: Vec<Numeric> = [],
+    terms: Vec<Term> = [],
+    similar: Option<u64> = .None,
+}
+
+priv fn number(s: str, field: NumericField) -> f64 fails { Error } {
+    let value = match field {
+        .Aperture => s.strip_prefix("f/") ?? s.clone(),
+        .Focal => s.strip_suffix("mm") ?? s.clone(),
+        _ => s.clone(),
+    }
+    let v = std.num.parse_f64(value) ?? fail .InvalidParameter { detail: "invalid number '$s'" }
+    if !std.f64.is_finite(v) || v < 0.0 || (field is .Rating && (v > 5.0 || v != v.to_u8().to_f64())) {
+        fail .InvalidParameter { detail: "out of range '$s'" }
+    }
+    v
+}
+
+priv fn numeric(field: NumericField, s: str) -> Numeric fails { Error } {
+    for op in [">=", "<=", ">", "<"] {
+        let rest = s.strip_prefix(op) ?? continue
+        let v = number(rest, field)?
+        if op.starts_with(">") { return Numeric { field, low: v, open_low: op == ">" } }
+        return Numeric { field, high: v, open_high: op == "<" }
+    }
+    let pair = s.split("..")
+    if pair.len() > 2 || s == ".." { fail .InvalidParameter { detail: "invalid range" } }
+    if pair[0] == "" { return Numeric { field, high: number(pair[1], field)? } }
+    let low = number(pair[0], field)?
+    if pair.len() == 1 { return Numeric { field, low, high: low } }
+    if pair[1] == "" { return Numeric { field, low } }
+    Numeric { field, low, high: number(pair[1], field)? }
+}
+
+// A bound names a whole calendar prefix. The suffix sorts after all digits,
+// dashes and time separators, including an EXIF time on the last day.
+priv fn date_term(s: str) -> Term fails { Error } {
+    let date = s.replace(":", "-")
+    for op in [">=", "<=", ">", "<"] {
+        let d = date.strip_prefix(op) ?? continue
+        if d == "" { fail .InvalidParameter { detail: "missing date" } }
+        return match op {
+            ">=" => .Date(d.clone(), "~"),
+            ">" => .Date("$d~", "~"),
+            "<=" => .Date("", "$d~"),
+            _ => .Date("", d.clone()),
+        }
+    }
+    let ends = date.split("..")
+    if ends.len() > 2 { fail .InvalidParameter { detail: "invalid date range" } }
+    .Date(ends[0].clone(), "${ends[ends.len() - 1]}~")
+}
+
+priv fn tokens(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let quoted = false
+    for part in q.lower().split("\"") {
+        if quoted {
+            word.push(part)
+        } else {
+            for c: u32 in part.chars() {
+                if c == 32 || c == 9 || c == 10 || c == 13 {
+                    if word != "" { out.push(word.clone()) }
+                    word = ""
+                } else {
+                    word.push_scalar(c)
+                }
+            }
+        }
+        quoted = !quoted
+    }
+    if word != "" { out.push(move word) }
+    move out
+}
+
+priv fn filter_bits(mut q: Query, mask: u8, bits: u8) {
+    if ((q.bits ^ bits) & mask & q.mask) != 0 { q.impossible = true }
+    q.mask |= mask
+    q.bits |= bits
+}
+
+priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
+    let q = Query {}
+    for token in tokens(text) {
+        let pair = token.splitn(":", 2)
+        if pair.len() < 2 {
+            q.terms.push(.Text(token.clone()))
+            continue
+        }
+        let v = pair[1]
+        if v == "" { continue }
+        match pair[0] {
+            "camera" => q.terms.push(.Camera(v.clone())),
+            "make" => q.terms.push(.Make(v.clone())),
+            "model" => q.terms.push(.Model(v.clone())),
+            "lens" => q.terms.push(.Lens(v.clone())),
+            "tag" => q.terms.push(.Tag(v.clone())),
+            "album" => q.terms.push(.Album(v.clone())),
+            "focal" => q.numbers.push(numeric(.Focal, v)?),
+            "aperture" | "f" => q.numbers.push(numeric(.Aperture, v)?),
+            "iso" => q.numbers.push(numeric(.Iso, v)?),
+            "stars" | "rating" => q.numbers.push(numeric(.Rating, v)?),
+            "date" => q.terms.push(date_term(v)?),
+            "deleted" => {
+                q.include_deleted = true
+                match v {
+                    "only" | "true" => filter_bits(mut q, 128, 128),
+                    "false" => filter_bits(mut q, 128, 0),
+                    "all" => {},
+                    _ => fail .InvalidParameter { detail: "invalid deletion filter" },
+                }
+            },
+            "flag" => filter_bits(mut q, 3, match v {
+                "none" => 0, "pick" => 1, "reject" => 2,
+                _ => fail .InvalidParameter { detail: "invalid flag" },
+            }),
+            "color" => filter_bits(mut q, 28, match v {
+                "none" => 0, "red" => 4, "yellow" => 8, "green" => 12, "blue" => 16, "purple" => 20,
+                _ => fail .InvalidParameter { detail: "invalid color" },
+            }),
+            "raw" => filter_bits(mut q, 32, match v {
+                "true" => 32, "false" => 0,
+                _ => fail .InvalidParameter { detail: "invalid raw filter" },
+            }),
+            "similar" => {
+                let parts = v.splitn(":", 2)
+                if parts.len() == 2 {
+                    q.distance = std.num.parse_u64(parts[1]) ?? fail .InvalidParameter { detail: "invalid distance" }
+                    if q.distance > 64 { fail .InvalidParameter { detail: "distance outside [0,64]" } }
+                }
+                let id = parts[0]
+                if id.len() == 16 && std.enc.is_lower_hex(id) {
+                    q.similar = .Some(std.num.parse_u64_radix(id, 16) ?? fail .InvalidParameter { detail: "invalid pHash" })
+                } else {
+                    let i = idx.ids.lookup(id) ?? fail .MissingPhoto
+                    q.similar = .Some(idx.rows[i].phash)
+                }
+            },
+            _ => q.terms.push(.Text(token.clone())),
+        }
+    }
+    if !q.include_deleted { q.mask |= 128 }
+    move q
+}

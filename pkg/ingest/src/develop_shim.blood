@@ -1,0 +1,97 @@
+namespace soret.ingest
+
+// Phase 1 display-referred preview only. Replace this file's implementation
+// with heme.develop.process_parallel when the pinned Heme exposes it.
+// The catalog always retains the full recipe, including unsupported sliders.
+priv fn adjust(mut image: heme.core.RasterImage, r: soret.catalog.Recipe) needs { std.tasks.Tasks } {
+    let stride = image.tile.stride_elems
+    let width = image.meta.width.to_u64()
+    let height = image.meta.height.to_f32()
+    let gain = std.f32.exp2(r.tone.exposure_ev / 2.2f32)
+    let red = gain * (1.0f32 + r.wb.temp * 0.003f32 + r.wb.tint * 0.001f32)
+    let green = gain * (1.0f32 - r.wb.tint * 0.002f32)
+    let blue = gain * (1.0f32 - r.wb.temp * 0.003f32 + r.wb.tint * 0.001f32)
+    let tone = r.tone
+    let saturation = 1.0f32 + r.color.saturation * 0.01f32
+    let vibrance = r.color.vibrance * 0.01f32
+    let vignette = r.detail.vignette * 0.004f32
+    std.tasks.par_for_chunks_mut(mut image.tile.u8_data.view_of_mut(), stride, { y, mut row =>
+        let dy = (2.0f32 * y.to_f32() + 1.0f32) / height - 1.0f32
+        for x in 0..width {
+            let p = x * 3
+            let a = row[p].to_f32() * red
+            let b = row[p + 1].to_f32() * green
+            let c = row[p + 2].to_f32() * blue
+            let luma = 0.2126f32 * a + 0.7152f32 * b + 0.0722f32 * c
+            let u = std.f32.min(1.0f32, luma / 255.0f32)
+            let v = 1.0f32 - u
+            let dx = (2.0f32 * x.to_f32() + 1.0f32) / width.to_f32() - 1.0f32
+            let falloff = 1.0f32 + vignette * (dx * dx + dy * dy)
+            let value = luma + (luma - 127.5f32) * tone.contrast * 0.01f32
+                + (tone.highlights * u * u + tone.shadows * v * v) * 0.8f32
+                + (tone.whites * u * u * u * u + tone.blacks * v * v * v * v) * 0.65f32
+            let spread = std.f32.max(a, std.f32.max(b, c)) - std.f32.min(a, std.f32.min(b, c))
+            let sat = saturation * (1.0f32 + vibrance * (1.0f32 - std.f32.min(1.0f32, spread / 255.0f32)))
+            row[p] = ((value + (a - luma) * sat) * falloff + 0.5f32).to_u8()
+            row[p + 1] = ((value + (b - luma) * sat) * falloff + 0.5f32).to_u8()
+            row[p + 2] = ((value + (c - luma) * sat) * falloff + 0.5f32).to_u8()
+        }
+    })
+}
+
+priv fn geometry(mut pipe: heme.core.Pipeline, src: heme.core.NodeId, crop: soret.catalog.Crop)
+    -> heme.core.NodeId fails { heme.core.HemeError } {
+    let root = src
+    if crop.turns != 0 {
+        root = pipe.add_rotate90(root, match crop.turns { 1 => .Deg90, 2 => .Deg180, _ => .Deg270 })?
+    }
+    if crop.flip_h { root = pipe.add_flop(root)? }
+    if crop.flip_v { root = pipe.add_flip(root)? }
+    let m = pipe.meta_of(root)?
+    let x = std.num.min(m.width - 1, (crop.left * m.width.to_f32() + 0.5f32).to_u32())
+    let y = std.num.min(m.height - 1, (crop.top * m.height.to_f32() + 0.5f32).to_u32())
+    let end_x = std.num.max(x + 1, (crop.right * m.width.to_f32() + 0.5f32).to_u32())
+    let end_y = std.num.max(y + 1, (crop.bottom * m.height.to_f32() + 0.5f32).to_u32())
+    let w = end_x - x
+    let h = end_y - y
+    if crop.angle_deg != 0.0f32 {
+        // Rotate about the selected crop center without expanding its canvas.
+        let (sine, cosine) = std.f32.sin_cos(crop.angle_deg * std.f32.PI / 180.0f32)
+        let cx = (w - 1).to_f32() * 0.5f32
+        let cy = (h - 1).to_f32() * 0.5f32
+        // Extend far enough for the rotated rectangle plus bilinear taps.
+        let ax = std.f32.abs(sine) * cy + cosine * cx - cx
+        let ay = std.f32.abs(sine) * cx + cosine * cy - cy
+        let pad = heme.core.Halo.separable(std.f32.max(0.0f32, ax).to_u32() + 2,
+            std.f32.max(0.0f32, ay).to_u32() + 2)
+        root = pipe.add_extend(root, pad, .ClampEdge, [0.0f32; 4])?
+        return heme.ops.add_affine(mut pipe, root, heme.core.AffineParams {
+            m00: cosine, m01: sine, tx: (x + pad.left).to_f32() + cx - cosine * cx - sine * cy,
+            m10: -sine, m11: cosine, ty: (y + pad.top).to_f32() + cy + sine * cx - cosine * cy,
+            out_w: w, out_h: h, kernel: .Bilinear, bg: [0.0f32; 4],
+        })?
+    }
+    if w == m.width && h == m.height { return root }
+    pipe.add_crop(root, heme.core.TileRect { x: x.to_i64(), y: y.to_i64(), w, h })?
+}
+
+pub fn render_developed_preview(preview_bytes: [u8], recipe: soret.catalog.Recipe, max_edge: u32)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    recipe.validate()?
+    if max_edge == 0 { fail heme.core.HemeError.InvalidParameter { detail: "max_edge must be positive" } }
+    let decoded = heme.codecs.decode_image_parallel(preview_bytes, heme.codecs.DecodeOptions {})?
+    let m = decoded.image.meta
+    if recipe.is_default() && decoded.format == .Jpeg && std.num.max(m.width, m.height) <= max_edge {
+        return preview_bytes.to_vec()
+    }
+    let pipe = heme.core.Pipeline.new()
+    let root = pipe.add_raster(move decoded.image)?
+    root = geometry(mut pipe, root, recipe.crop)?
+    root = fit(mut pipe, root, max_edge)?
+    root = pipe.add_convert_color(root, .Srgb)?
+    root = pipe.add_cast(root, .U8)?
+    root = heme.ops.add_flatten(mut pipe, root, [255u8, 255, 255])?
+    let image = render(pipe, root)?
+    adjust(mut image, recipe)
+    jpeg_bytes(image, 88)?
+}
