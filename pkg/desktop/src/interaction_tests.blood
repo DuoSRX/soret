@@ -277,6 +277,18 @@ test "native full screen ignores zoom within two points of the complete display 
     }
 }
 
+test "programmatic maximize syncs session viewport so layout fills resized window" {
+    let session = ui.Session.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer session.scene.close()
+    session.dirty = false
+    session.scene.staged = true
+    sync_scene_viewport(mut session,1728.0,1040.0)
+    assert session.scene.slab.v.vw == 1728.0 && session.scene.slab.v.vh == 1040.0
+    assert session.dirty && !session.scene.staged
+    sync_scene_viewport(mut session,WINDOW_W,WINDOW_H)
+    assert session.scene.slab.v.vw == WINDOW_W && session.scene.slab.v.vh == WINDOW_H
+}
+
 test "Compare header omits pane controls and Before waits for a comparison texture" {
     let s = local_state()
     s.before = true

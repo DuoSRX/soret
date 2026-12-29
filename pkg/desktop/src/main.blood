@@ -115,18 +115,23 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                 changed = true
             }
             if runner.window(ui.app.MAIN) is .Some(info) {
-                ready = runner.with_window(ui.app.MAIN) { mut win =>
-                    if !ready { load_font(mut s, mut win) }
-                    if s.zoom.capture || s.zoom.pending {
-                        s.resize(s.zoom.apply_window(mut win,info))
-                        changed = true
-                    } else { s.resize(info) }
-                    if results.try_recv() is .Ok(result) {
-                        s.settle(mut win, move result, ms)
-                        changed = true
+                if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+                    let leased = runner.take_slot(ix)
+                    if move leased is .Some(lw) {
+                        defer runner.restore_slot(ix, move lw)
+                        if !ready { load_font(mut s, mut lw.sh) }
+                        if s.zoom.capture || s.zoom.pending {
+                            s.resize(s.zoom.apply_window(mut lw.sh, mut lw.session, info))
+                            changed = true
+                        } else { s.resize(info) }
+                        if results.try_recv() is .Ok(result) {
+                            s.settle(mut lw.sh, move result, ms)
+                            changed = true
+                        }
+                        if s.refresh_clipping(mut lw.sh) { changed = true }
+                        if changed || s.pair.release || !s.overlay.handle.is_none() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut lw.sh) }
+                        ready = true
                     }
-                    if s.refresh_clipping(mut win) { changed = true }
-                    if changed || s.pair.release || !s.overlay.handle.is_none() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut win) }
                 }
             }
             if !s.dragging && (try s.checkpoint(ms)) is .Err(err) {

@@ -28,8 +28,21 @@ pub fn WindowZoom.target(mut z: WindowZoom, frame: ui.Rect, visible: ui.Rect, fu
     .Some(visible)
 }
 
-pub fn WindowZoom.apply_window(mut z: WindowZoom, mut win: ui.Window, info: ui.WindowInfo) -> ui.WindowInfo
-    needs { ui.WindowHost } {
+// Programmatic set_logical_size suppresses EV_RESIZE on native hosts, so update
+// the session viewport directly to match ui.app's own resize path.
+pub fn sync_scene_viewport(mut session: ui.Session<Msg>, w: f32, h: f32) {
+    let nw = ui.nonneg_f32(w)
+    let nh = ui.nonneg_f32(h)
+    if session.scene.slab.v.vw == nw && session.scene.slab.v.vh == nh { return }
+    session.scene.slab.v.vw = nw
+    session.scene.slab.v.vh = nh
+    session.scene.staged = false
+    session.scene.pending = session.scene.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+    session.dirty = true
+}
+
+pub fn WindowZoom.apply_window(mut z: WindowZoom, mut win: ui.Window, mut session: ui.Session<Msg>,
+    info: ui.WindowInfo) -> ui.WindowInfo needs { ui.WindowHost } {
     let capture = std.mem.replace(mut z.capture,false)
     let pending = std.mem.replace(mut z.pending,false)
     let (x,y) = win.panel_origin() ?? return info
@@ -47,5 +60,6 @@ pub fn WindowZoom.apply_window(mut z: WindowZoom, mut win: ui.Window, info: ui.W
     // set_logical_size preserves the top edge on macOS, moving the origin.
     win.set_logical_size(w.to_u32(),h.to_u32())
     let _ = win.set_panel_origin(target.x,target.y)
+    sync_scene_viewport(mut session,w,h)
     ui.WindowInfo { w,h,..info }
 }
