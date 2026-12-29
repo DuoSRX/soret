@@ -180,7 +180,11 @@ priv fn compare_view(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, h: f32) {
     }
     v.row("pair-tools",ui.Box { h: fixed(STRIP_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
         let side = if s.pair.focus_peer == s.pair.swapped { "Left" } else { "Right" }
-        v.text_box("status",if s.notice == "" { "$side active   ·   Click to focus   ·   Z for Fit / 1:1   ·   Drag to pan" } else { s.notice.clone() },.Fill,fixed(18.0),t.body)
+        let omitted = s.area.omitted_spots + s.pair.area.omitted_spots
+        let status = if s.notice != "" { s.notice.clone() }
+            else if s.mode == .Pixels && omitted > 0 { "$side active   ·   ${spot_hint(omitted)}" }
+            else { "$side active   ·   Click to focus   ·   Z for Fit / 1:1   ·   Drag to pan" }
+        v.text_box("status",status,.Fill,fixed(18.0),t.body)
         cancel_button(mut v,s,t)
         v.button_box("swap","Swap",fixed(70.0),fixed(28.0),t.button,.Pair(.Swap))
         v.button_box("lock",if s.pair.locked { "Pan locked" } else { "Pan unlocked" },fixed(110.0),fixed(28.0),

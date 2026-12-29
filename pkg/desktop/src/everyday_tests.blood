@@ -183,6 +183,23 @@ test "selective paste snapshots its mask for off-page destinations and preserves
     assert s.record.state.recipe == src
 }
 
+test "selective WB paste preserves destination spots and masks" {
+    let s = sample_state()
+    let target = soret.catalog.Recipe {
+        spots: [soret.catalog.Spot { x: 0.4, y: 0.5, src_x: 0.2, src_y: 0.3, radius: 0.03 }],
+        masks: [soret.catalog.Mask { name: "Sky", components: [soret.catalog.MaskComponent {
+            shape: .Linear { x0: 0.0, y0: 0.1, x1: 0.0, y1: 0.5 },
+        }], adjustments: soret.catalog.MaskAdjustments { exposure_ev: -0.5 } }],
+    }
+    s.record.state.recipe = target.clone()
+    s.clipboard = .Some(soret.catalog.Recipe { wb: balance(3), color: soret.catalog.Color { bw: true } })
+    s.modules = [false; 13]
+    s.modules[0] = true
+    s.apply(.Selective)
+    target.wb = balance(3)
+    assert s.record.state.recipe == target
+}
+
 test "native compare, eyedropper, info, clipping and focused metadata fields route input" {
     let s = sample_state()
     let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)

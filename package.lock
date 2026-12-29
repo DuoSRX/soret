@@ -28,7 +28,7 @@ Lock {
       name: "heme.codecs"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "a28476cf6f0d488127a07af52620af29e6f8afb8"
+      commit: "a67785a21774363d019748caa9cdb6bd577c0163"
       hash: "blake3:70116ffb609eeee3266c5ef19995b0374227da1541f7d8bc3cfd0d54a1362a7d"
       path: "pkg/codecs"
       deps: ["heme.core", "heme.ops"]
@@ -38,7 +38,7 @@ Lock {
       name: "heme.core"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "a28476cf6f0d488127a07af52620af29e6f8afb8"
+      commit: "a67785a21774363d019748caa9cdb6bd577c0163"
       hash: "blake3:a745859bd78ee38df8d788d13d50a81f168baaa53907974f2ca7bfc58a9b8c3d"
       path: "pkg/core"
       caps: [.Fs, .Scheduler]
@@ -47,8 +47,8 @@ Lock {
       name: "heme.develop"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "a28476cf6f0d488127a07af52620af29e6f8afb8"
-      hash: "blake3:d4144d0c2e421c256e5cd1f625963c635fc621a7c7b176a2c6fbae21df9419d7"
+      commit: "a67785a21774363d019748caa9cdb6bd577c0163"
+      hash: "blake3:8ba1520203a077d3825fbccd1f568e4f7178376cb07cf486c36efa2b9b32c8c3"
       path: "pkg/develop"
       deps: ["heme.codecs", "heme.core", "heme.ops"]
       caps: [.Fs, .Scheduler]
@@ -57,7 +57,7 @@ Lock {
       name: "heme.ops"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "a28476cf6f0d488127a07af52620af29e6f8afb8"
+      commit: "a67785a21774363d019748caa9cdb6bd577c0163"
       hash: "blake3:36a5866a997d4e988e03257cc12b0c62149b9a33578a5b25b8eacd14d3c7c516"
       path: "pkg/ops"
       deps: ["heme.core"]
@@ -67,7 +67,7 @@ Lock {
       name: "heme.raw"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "a28476cf6f0d488127a07af52620af29e6f8afb8"
+      commit: "a67785a21774363d019748caa9cdb6bd577c0163"
       hash: "blake3:3e38fd982a871f188668eca057199861a2adba92f062096ee0a68ae7958e7385"
       path: "pkg/raw"
       deps: ["heme.codecs", "heme.core"]

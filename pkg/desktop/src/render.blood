@@ -16,6 +16,10 @@ priv struct Viewport {
 priv struct Region {
     crop: soret.catalog.Crop = soret.catalog.Crop {},
     source: heme.core.TileRect = heme.core.TileRect.empty(),
+    full: heme.core.TileRect = heme.core.TileRect.empty(),
+    // For warped crops, geometry and WB must use the original tile extent.
+    warp_window: Option<heme.core.TileRect> = .None,
+    omitted_spots: u64 = 0,
     x: i64 = 0,
     y: i64 = 0,
     max_x: i64 = 0,
@@ -82,13 +86,120 @@ priv fn viewport_region(width: u32, height: u32, c: soret.catalog.Crop, v: Viewp
     let source = heme.core.TileRect {
         x: sx, y: sy, w: (if odd { rh } else { rw }).to_u32(), h: (if odd { rw } else { rh }).to_u32(),
     }
-    Region { source, crop, x, y, max_x: cw - w, max_y: ch - h }
+    Region { source, full: heme.core.TileRect.from_size(width, height), crop, x, y, max_x: cw - w, max_y: ch - h }
 }
 
 priv fn raw_region(probe: heme.raw.Probe, c: soret.catalog.Crop, v: Viewport) -> Region {
     let crop = probe.crop_rect
     if probe.info.orientation.swaps_axes() { viewport_region(crop.h, crop.w, c, v) }
     else { viewport_region(crop.w, crop.h, c, v) }
+}
+
+// Keep the RAW cache key stable while a spot moves inside a 256 px cell.
+priv fn snap_spot_tile(rect: heme.core.TileRect, full: heme.core.TileRect, budget: u64) -> heme.core.TileRect {
+    let x = rect.x / 256 * 256
+    let y = rect.y / 256 * 256
+    let right = std.num.min(full.right(), (rect.right() + 255) / 256 * 256)
+    let bottom = std.num.min(full.bottom(), (rect.bottom() + 255) / 256 * 256)
+    let snapped = heme.core.TileRect { x, y, w: (right - x).to_u32(), h: (bottom - y).to_u32() }
+    if snapped.area() <= budget { snapped } else { rect }
+}
+
+priv fn spot_region(mut spots: Vec<heme.develop.Spot>, full: heme.core.TileRect, need: heme.core.TileRect,
+    denoise: heme.core.Halo) -> heme.core.TileRect {
+    // Allow at least the viewport and its filter margins. Additional spot
+    // sources normally fit in 192 MiB of linear RGB.
+    let request = need.expand_clamped(denoise, full)
+    let budget = std.num.max(16777216u64, request.area())
+    loop {
+        let bounds = need
+        let reach = 0i64
+        let farthest = 0u64
+        // Follow dependencies backwards, tracking the spot that pushed an
+        // edge furthest from the request. Unrelated spots never enter the count.
+        for j in 0..spots.len() {
+            let i = spots.len() - 1 - j
+            bounds = heme.develop.spot_tile_bounds(spots.view_of()[i..i+1], full.w, full.h, bounds)
+            let distance = std.num.max(std.num.max(need.x - bounds.x, need.y - bounds.y),
+                std.num.max(bounds.right() - need.right(), bounds.bottom() - need.bottom()))
+            if distance > reach { reach = distance; farthest = i }
+        }
+        let outer = bounds.expand_clamped(denoise, full)
+        if outer == request { return request }
+        if outer.area() <= budget { return snap_spot_tile(outer, full, budget) }
+        // Only the transient development recipe is mutable. Replan after
+        // each removal because earlier spots may have fed this source.
+        let _ = spots.remove(farthest) ?? return request
+    }
+}
+
+// The viewport stays in display pixels. Only the backing source and the crop
+// within that source change, so comparison, histogram and WB see the same slice.
+priv fn expand_region(mut area: Region, mut r: heme.develop.Recipe) {
+    if r.spots.is_empty() && r.masks.is_empty() { return }
+    let active = for spot in r.spots.view_of() {
+        if spot.opacity > 0.0 { break true }
+    } else { false }
+    let pad = 0u32
+    for m in r.masks.view_of() {
+        let a = m.adjustments
+        if !m.enabled || m.opacity == 0.0 || m.components.is_empty() || (a == heme.develop.MaskAdjustments {}) { continue }
+        active = true
+        if a.clarity != 0.0 || a.texture != 0.0 || a.dehaze != 0.0 || a.sharpen != 0.0
+            || a.denoise_luma != 0.0 || a.highlights != 0.0 || a.shadows != 0.0 {
+            pad = 256
+            break
+        }
+        for c in m.components.view_of() {
+            if c.shape is .LumaRange { .. } || c.shape is .ColorRange { .. } {
+                pad = std.num.min(256u32, pad + std.num.max(1u32, std.num.max(area.full.w, area.full.h) / 600))
+                break
+            }
+        }
+    }
+    if !active { return }
+    // Global filters can also sample local edits just outside the viewport.
+    if r.detail.clarity != 0.0 || r.detail.texture != 0.0 || r.detail.sharpen_amount > 0.0
+        || r.tone.highlights != 0.0 || r.tone.shadows != 0.0
+        || r.color.defringe_purple > 0.0 || r.color.defringe_green > 0.0 { pad = 256 }
+    let inner = area.source
+    // Include targets that feed a mask's filter margin, then follow spot
+    // dependencies backwards. Global denoise also needs pixels around sources.
+    let need = inner.expand_clamped(heme.core.Halo.uniform(pad), area.full)
+    let denoise = if r.denoise.luma > 0.0 || r.denoise.chroma > 0.0 { 48u32 } else { 0u32 }
+    let count = r.spots.len()
+    let outer = spot_region(mut r.spots, area.full, need, heme.core.Halo.uniform(denoise))
+    area.omitted_spots = count - r.spots.len()
+    if outer == inner { return }
+    area.source = outer
+
+    let left = inner.x - outer.x
+    let top = inner.y - outer.y
+    let c = area.crop
+    if c.vertical != 0.0 || c.horizontal != 0.0 || c.distortion != 0.0 {
+        area.warp_window = .Some(heme.core.TileRect { x: left, y: top, w: inner.w, h: inner.h })
+        return
+    }
+
+    // Rotate and mirror the four extra margins into displayed order. Compose
+    // with the existing inset, which may already include straighten padding.
+    let bottom = outer.bottom() - inner.bottom()
+    let right = outer.right() - inner.right()
+    let (x0, y0, x1, y1) = match c.turns {
+        1 => (bottom, left, top, right),
+        2 => (right, bottom, left, top),
+        3 => (top, right, bottom, left),
+        _ => (left, top, right, bottom),
+    }
+    let odd = c.turns % 2 == 1
+    let w = (if odd { inner.h } else { inner.w }).to_f32()
+    let h = (if odd { inner.w } else { inner.h }).to_f32()
+    let x = (if c.flip_h { x1 } else { x0 }).to_f32()
+    let y = (if c.flip_v { y1 } else { y0 }).to_f32()
+    let tw = w + (x0 + x1).to_f32()
+    let th = h + (y0 + y1).to_f32()
+    area.crop = soret.catalog.Crop { left: (x + c.left*w)/tw, right: (x + c.right*w)/tw,
+        top: (y + c.top*h)/th, bottom: (y + c.bottom*h)/th, ..c }
 }
 
 priv fn sensor_tile(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: soret.catalog.Recipe = soret.catalog.Recipe {}) -> heme.core.RasterImage
@@ -107,6 +218,22 @@ priv fn raster_tile(img: heme.core.RasterImage, rect: heme.core.TileRect) -> hem
     tile.blit_from(img.tile, rect)?
     tile.rect = meta.bounds()
     heme.core.RasterImage { meta, tile: move tile }
+}
+
+// Heme centers a perspective or distortion warp on its input raster. Finish
+// local edits in linear light, then restore the original raster for geometry.
+priv fn local_window(img: heme.core.RasterImage, mut r: heme.develop.Recipe, window: heme.core.TileRect,
+    move options: heme.develop.RenderOptions) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let local = heme.develop.Recipe {
+        denoise: std.mem.replace(mut r.denoise, heme.develop.Denoise {}),
+        spots: std.mem.replace(mut r.spots, []), masks: std.mem.replace(mut r.masks, []),
+    }
+    options.output_space = img.meta.color_space.to_linear()
+    options.output_format = .F32
+    options.compute_histogram = false
+    let output = heme.develop.process_parallel(img, local, options)?
+    raster_tile(output.image, window)?
 }
 
 priv struct Pixels {
@@ -135,9 +262,12 @@ priv fn pixels(img: heme.core.RasterImage, move histogram: heme.develop.Histogra
 
 priv fn develop(img: heme.core.RasterImage, r: soret.catalog.Recipe, edge: u32) -> Pixels
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let output = heme.develop.process_parallel(img, soret.ingest.edits(r), heme.develop.RenderOptions {
-        max_edge: edge, output_space: .Srgb, output_format: .U8, compute_histogram: true,
-    })?
+    develop_pixels(img, soret.ingest.edits(r), heme.develop.RenderOptions { max_edge: edge, output_space: .Srgb })?
+}
+
+priv fn develop_pixels(img: heme.core.RasterImage, r: heme.develop.Recipe, options: heme.develop.RenderOptions) -> Pixels
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let output = heme.develop.process_parallel(img, r, options)?
     let hist = output.histogram ?? fail .InvalidParameter { detail: "Missing histogram" }
     pixels(output.image, move hist)
 }
@@ -252,6 +382,8 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     let area = if s.sensor is .Some(frame) { raw_region(frame.probe, c, v) }
         else if s.full is .Some(full) { viewport_region(full.meta.width, full.meta.height, c, v) }
         else { fail .InvalidParameter { detail: "No source" } }
+    let r = soret.ingest.edits(recipe)
+    expand_region(mut area, mut r)
     let hit = s.tile is .Some(tile) && tile.rect == area.source && tile.optics == recipe.optics
     let rect_ns = 0u64
     if !hit {
@@ -267,20 +399,32 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     }
     let .Some(tile) = s.tile else { fail .InvalidParameter { detail: "No viewport tile" } }
     // Dehaze needs full-frame airlight and would otherwise change as the viewport pans.
-    let r = recipe.clone()
-    r.crop = area.crop
+    r.crop = soret.ingest.develop_crop(area.crop)
     r.detail.dehaze = 0.0f32
-    let developed = develop(tile.image, r, 0)?
+    let w = area.full.w.to_f32()
+    let h = area.full.h.to_f32()
+    let options = heme.develop.RenderOptions {
+        output_space: .Srgb, tile_u0: tile.rect.x.to_f32()/w, tile_v0: tile.rect.y.to_f32()/h,
+        tile_u1: tile.rect.right().to_f32()/w, tile_v1: tile.rect.bottom().to_f32()/h, full_aspect: w/h,
+    }
+    let neutral = heme.develop.Recipe { crop: r.crop }
+    let changed = r != neutral || (recipe.optics != soret.catalog.Optics {})
+    let display_options = heme.develop.RenderOptions { output_space: .Srgb }
+    let developed = if area.warp_window is .Some(window) {
+        let input = local_window(tile.image, mut r, window, move options)?
+        develop_pixels(input, r, display_options)?
+    } else { develop_pixels(tile.image, r, options)? }
     let elapsed = if rect_ns > 0 { rect_ns } else { std.sys.Clock.now() - start }
-    let neutral = soret.catalog.Recipe { crop: r.crop }
     let original: Option<Pixels> = .None
-    if r != neutral {
+    if changed {
         // Centering becomes an explicit position after the first completed frame.
         let viewport = Viewport { x: area.x, y: area.y, ..v }
         if s.before is .Some(before) && before.viewport == viewport && before.crop == c {
             original = .Some(before.pixels.clone())
         } else {
-            let px = develop(tile.image, neutral, 0)?
+            let px = if area.warp_window is .Some(window) {
+                develop_pixels(raster_tile(tile.image, window)?, neutral, display_options)?
+            } else { develop_pixels(tile.image, neutral, display_options)? }
             s.before = .Some(Before { viewport, crop: c, pixels: px.clone() })
             original = .Some(move px)
         }

@@ -812,3 +812,137 @@ test "stored ZIP headers, CRC, central offsets and archive budget" {
     assert bytes.load_u32_le(central) == 0x02014b50 && bytes.load_u32_le(central + 42) == 0
     assert bytes.load_u32_le(central + 46 + 9 + 42) == 48
 }
+
+test "local edits mirror Heme wire types and the empty v1 render" {
+    let r = soret.catalog.Recipe {
+        spots: [
+            soret.catalog.Spot { x: 0.5, y: 0.5, src_x: 0.2, src_y: 0.3, radius: 0.05 },
+            soret.catalog.Spot { x: 0.3, y: 0.2, src_x: 0.9, src_y: 0.8, radius: 0.08, mode: .Clone, feather: 7.0, opacity: 69.0 },
+        ],
+        masks: [soret.catalog.Mask { name: "Sky", invert: true, opacity: 52.0, components: [
+            soret.catalog.MaskComponent { shape: .Linear { x0: 0.0, y0: 0.1, x1: 0.3, y1: 1.0 } },
+            soret.catalog.MaskComponent { op: .Subtract, shape: .Radial { cx: 0.3, cy: 0.5, rx: 0.2, ry: 0.3, angle_deg: 11.0 } },
+            soret.catalog.MaskComponent { op: .Intersect, invert: true, shape: .Brush {
+                points: [soret.catalog.BrushPoint { x: 0.4, y: 0.1 }], radius: 0.02, flow: 12.0 } },
+            soret.catalog.MaskComponent { shape: .LumaRange { low: 0.3 } },
+            soret.catalog.MaskComponent { shape: .ColorRange { hue_deg: 12.0 } },
+        ], adjustments: soret.catalog.MaskAdjustments {
+            exposure_ev: 0.5, contrast: 2.0, highlights: 3.0, shadows: 4.0, whites: 5.0, blacks: 6.0,
+            temp: 7.0, tint: 8.0, saturation: 9.0, hue_shift: 10.0, clarity: 11.0, texture: 12.0,
+            dehaze: 13.0, sharpen: 14.0, denoise_luma: 15.0,
+        } }],
+    }
+    r.validate()?
+    let mirror = edits(r)
+    mirror.validate()?
+    assert std.json.encode(r.spots) == std.json.encode(mirror.spots)
+    assert std.json.encode(r.masks) == std.json.encode(mirror.masks)
+    let legacy = std.json.decode<soret.catalog.Recipe>("{\"version\":1,\"tone\":{\"exposure_ev\":0.5}}")?
+    let src = pattern()?
+    let opts = heme.develop.RenderOptions { output_space: .Srgb }
+    let expected = heme.develop.Recipe { tone: heme.develop.Tone { exposure_ev: 0.5 } }
+    assert heme.develop.process(src, edits(legacy), opts)?.image == heme.develop.process(src, expected, opts)?.image
+    assert suggest_spot_source(src, r, 0.7, 0.4, 0.04)? == heme.develop.suggest_spot_source(src, 0.7, 0.4, 0.04, mirror)?
+    let invalid: Option<(f32, f32)> = try suggest_spot_source(src, r, 0.7, 0.4, 0.0)
+    assert invalid is .None
+}
+
+test "ruby coverage follows Heme geometry, mask order, opacity and stride" {
+    let src = pattern()?
+    let r = soret.catalog.Recipe {
+        crop: soret.catalog.Crop { turns: 1, left: 0.25, flip_v: true },
+        masks: [soret.catalog.Mask {}, soret.catalog.Mask { opacity: 80.0, components: [
+            soret.catalog.MaskComponent { shape: .Linear { x0: 0.25, y0: 0.5, x1: 0.75, y1: 0.5 } },
+        ] }],
+    }
+    let (w, h, rgba) = render_mask_overlay_rgba(src, r, 1, 48)?
+    assert w == 24 && h == 48 && rgba.len() == 24*48*4
+    provide { std.tasks.PoolTasks } {
+        let (pw, ph, parallel) = render_mask_overlay_rgba_parallel(src, r, 1, 48)?
+        assert pw == w && ph == h && parallel == rgba
+    }
+    let alpha = heme.develop.render_mask_overlay(src, edits(r), 1, 48)?
+    for i in 0..alpha.tile.f32_data.len() {
+        assert rgba[4*i] == 225 && rgba[4*i+1] == 45 && rgba[4*i+2] == 55
+        assert rgba[4*i+3] == std.f32.round(alpha.tile.f32_data[i]*165.0).to_u8()
+    }
+    assert rgba[3] != rgba[rgba.len()-1]
+    let invalid: Option<(u32, u32, Vec<u8>)> = try render_mask_overlay_rgba(src, r, 2, 48)
+    assert invalid is .None
+}
+
+test "color range samples the oriented patch after spots and earlier masks, before global color" {
+    let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(40, 32, .F32, .LinearSrgb, .Rgb)?)?
+    for i in 0..1280u64 {
+        let channel = if i % 40 < 20 { 0u64 } else { 2u64 }
+        src.tile.f32_data[3*i+channel] = 1.0
+    }
+    let r = soret.catalog.Recipe { crop: soret.catalog.Crop { flip_h: true }, color: soret.catalog.Color { bw: true } }
+    let (blue, c) = pick_color_range(src, r, 0.25, 0.5)?
+    assert std.f32.abs(blue-264.05) < 0.1 && std.f32.abs(c-0.3132) < 0.001
+    r.spots.push(soret.catalog.Spot { mode: .Clone, x: 0.75, y: 0.5, src_x: 0.25, src_y: 0.5, radius: 0.2, feather: 0.0 })
+    let (red, chroma) = pick_color_range(src, r, 0.25, 0.5)?
+    assert std.f32.abs(red-29.23) < 0.1 && std.f32.abs(chroma-0.2577) < 0.001
+    r.masks.push(soret.catalog.Mask { components: [soret.catalog.MaskComponent {
+        shape: .Radial { cx: 0.75, cy: 0.5, rx: 0.2, ry: 0.2, feather: 0.0 } }],
+        adjustments: soret.catalog.MaskAdjustments { exposure_ev: -3.0 } })
+    let (_, darker) = pick_color_range(src, r, 0.25, 0.5)?
+    assert std.f32.abs(darker*2.0-chroma) < 0.001
+    let crop = soret.catalog.Crop { turns: 1, flip_v: true, left: 0.12, horizontal: 5.0, angle_deg: 8.0 }
+    let (u, v) = map_coords(crop, 40, 32, 0.37, 0.4, true)?
+    let (x, y) = map_coords(crop, 40, 32, u, v, false)?
+    assert std.f32.abs(x-0.37) < 0.0001 && std.f32.abs(y-0.4) < 0.0001
+    for bad in [std.f32.NAN, std.f32.INFINITY, -0.01f32, 1.01f32] {
+        let invalid: Option<(f32, f32)> = try pick_color_range(src, r, 0.5, bad)
+        assert invalid is .None
+    }
+}
+
+test "color picks match the Oklab range guide at high contrast edges and night lights" {
+    for space in [heme.core.ColorSpace.LinearSrgb, .LinearDisplayP3] {
+        let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(1200, 12, .F32, space, .Rgb)?)?
+        let center = 6u64 * 1200 + 600
+        for i in 0..14400u64 { src.tile.f32_data[3*i+2] = 0.008 }
+        // One bright warm pixel surrounded by deep blue. Averaging linear
+        // RGB first would let the red highlight dominate the entire pick.
+        src.tile.f32_data[3*center] = 1.0
+        let r = soret.catalog.Recipe {}
+        let (hue_deg, chroma) = pick_color_range(src, r, 0.5, 0.5)?
+        assert hue_deg > 260.0 && hue_deg < 285.0 && chroma > 0.04
+        r.masks.push(soret.catalog.Mask { components: [soret.catalog.MaskComponent {
+            shape: .ColorRange { hue_deg, chroma, range: 5.0, feather: 100.0 },
+        }] })
+        let alpha = heme.develop.render_mask_overlay(src, edits(r), 0, 0)?
+        assert alpha.tile.f32_data[6*alpha.tile.stride_elems+600] > 0.99
+    }
+}
+
+test "re-picking a desaturated sky samples earlier masks and excludes its own adjustments" {
+    let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(40, 32, .F32, .LinearSrgb, .Rgb)?)?
+    for i in 0..1280u64 { src.tile.f32_data[3*i+2] = 1.0 }
+    let r = soret.catalog.Recipe { masks: [soret.catalog.Mask {
+        components: [soret.catalog.MaskComponent { shape: .LumaRange {} }],
+        adjustments: soret.catalog.MaskAdjustments { exposure_ev: -3.0 },
+    }] }
+    let (hue_deg, chroma) = pick_color_range(src, r, 0.5, 0.5)?
+    assert std.f32.abs(chroma - 0.1566) < 0.001
+    r.masks.push(soret.catalog.Mask { name: "Sky", components: [soret.catalog.MaskComponent {
+        shape: .ColorRange { hue_deg, chroma },
+    }], adjustments: soret.catalog.MaskAdjustments { saturation: -100.0 } })
+    assert pick_color_range(src, r, 0.5, 0.5, .Some(1))? == (hue_deg, chroma)
+    let all = pick_color_range(src, r, 0.5, 0.5)?
+    assert all.1 < 0.001 && pick_color_range(src, r, 0.5, 0.5, .Some(99))? == all
+}
+
+test "off-crop mask handles map in both directions within finite handle bounds" {
+    let crop = soret.catalog.Crop { left: 0.25, right: 0.75, top: 0.25, bottom: 0.75 }
+    let (u, v) = map_coords(crop, 40, 32, -0.25, 1.25, true)?
+    assert (u, v) == (0.125f32, 0.875f32)
+    assert map_coords(crop, 40, 32, u, v, false)? == (-0.25f32, 1.25f32)
+    assert map_coords(soret.catalog.Crop {}, 40, 32, -1.0, 2.0, false)? == (-1.0f32, 2.0f32)
+    for bad in [std.f32.NAN, std.f32.INFINITY, -1.01f32, 2.01f32] {
+        assert (try map_coords(crop, 40, 32, bad, 0.5, true)).is_err()
+        assert (try map_coords(crop, 40, 32, 0.5, bad, false)).is_err()
+    }
+    assert (try map_coords(crop, 0, 32, 0.5, 0.5, true)).is_err()
+}

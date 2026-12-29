@@ -779,3 +779,95 @@ test "master smart preview repairs propagate to virtual copies without changing 
         assert collision is .None && replay.seq() == 4
     }
 }
+
+test "v1 recipe log replay and selective copying of source-space edits" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let id = example(1).meta.id
+        let _ = log.append([operation("a", 1, .UpsertPhoto(example(1).meta))])?
+        let legacy = "{\"seq\":2,\"op_id\":\"old\",\"client_id\":\"c\",\"timestamp_ms\":2,\"photo_id\":\"$id\",\"kind\":{\"SetRecipe\":{\"0\":{\"version\":1,\"tone\":{\"contrast\":7}}}}}\n"
+        persist(mut log, legacy)?
+        let replay = SyncLog.open("db")?
+        assert replay.seq() == 2 && replay.contains(id)
+        let old = replay.photo(id)?.state.recipe
+        assert old == Recipe { tone: Tone { contrast: 7.0 } }
+        old.validate()?
+        let local = std.json.decode<Recipe>("{\"spots\":[{\"x\":0,\"y\":1,\"src_x\":1,\"src_y\":0,\"radius\":0.25}],\"masks\":[{\"components\":[{\"shape\":{\"LumaRange\":{}}}]}]}")?
+        local.validate()?
+        assert !local.is_default() && local.spots[0].mode == .Heal && local.spots[0].feather == 50.0
+        assert local.masks[0].components[0].shape == MaskShape.LumaRange {}
+        let _ = replay.append([operation("local", 3, .SetRecipe(local.clone()))])?
+        assert SyncLog.open("db")?.photo(id)?.state.recipe == local
+        assert old.apply_masked(local, RecipeMask {}) == local
+        let kept = local.apply_masked(old, RecipeMask.without_crop())
+        assert kept.tone == old.tone && kept.spots == local.spots && kept.masks == local.masks
+        let spot = old.apply_masked(local, RecipeMask { masks: false })
+        let mask = old.apply_masked(local, RecipeMask { spots: false })
+        assert spot.spots == local.spots && spot.masks.is_empty()
+        assert mask.masks == local.masks && mask.spots.is_empty()
+    }
+}
+
+test "local edits reject unknown fields, nonfinite values and invalid shape and slider bounds" {
+    for bad in ["{\"spots\":[{\"x\":0,\"y\":0,\"src_x\":1,\"src_y\":1,\"radius\":0.1,\"extra\":1}]}",
+        "{\"masks\":[{\"adjustments\":{\"extra\":0}}]}", "{\"masks\":[{\"extra\":1}]}",
+        "{\"masks\":[{\"components\":[{\"shape\":{\"ColorRange\":{\"extra\":1}}}]}]}"] {
+        assert (try std.json.decode<Recipe>(bad)).is_err()
+    }
+    let s = Spot { x: 0.0, y: 1.0, src_x: 1.0, src_y: 0.0, radius: 0.001, mode: .Clone }
+    for invalid in [Spot { src_x: std.f32.NAN, ..s }, Spot { y: 1.01, ..s }, Spot { radius: 0.0009, ..s },
+        Spot { radius: 0.251, ..s }, Spot { opacity: -1.0, ..s }, Spot { feather: 101.0, ..s }] {
+        let r = Recipe { spots: [invalid] }
+        assert (try r.validate()).is_err()
+    }
+    let shapes: Vec<MaskShape> = [
+        .Linear { x0: 0.0, y0: 0.0, x1: 1.0, y1: std.f32.INFINITY },
+        .Radial { cx: 0.0, cy: 1.0, rx: 0.001, ry: 1.0 },
+        .Radial { cx: 0.0, cy: 1.0, rx: 0.002, ry: 2.0, angle_deg: -181.0 },
+        .Brush { points: [], radius: 0.1 }, .Brush { points: [BrushPoint { x: -0.1, y: 0.2 }], radius: 0.1 },
+        .LumaRange { low: 0.5, high: 0.4 }, .ColorRange { chroma: 0.51 }, .ColorRange { hue_deg: 361.0 },
+        .ColorRange { range: std.f32.NAN },
+    ]
+    for shape in shapes.view_of() {
+        let r = Recipe { masks: [Mask { components: [MaskComponent { shape: shape.clone() }] }] }
+        assert (try r.validate()).is_err()
+    }
+    for adjustments in [MaskAdjustments { exposure_ev: -4.1 }, MaskAdjustments { hue_shift: 181.0 },
+        MaskAdjustments { clarity: std.f32.NAN }, MaskAdjustments { sharpen: -1.0 }, MaskAdjustments { denoise_luma: 101.0 }] {
+        let r = Recipe { masks: [Mask { enabled: false, adjustments }] }
+        assert (try r.validate()).is_err()
+    }
+}
+
+priv fn stroke(n: u64) -> MaskComponent {
+    MaskComponent { shape: .Brush { points: Vec.filled<BrushPoint>(n, BrushPoint { x: 1.0, y: 0.0 }), radius: 0.25 } }
+}
+
+test "local edit budgets are inclusive and brush points are counted across all masks" {
+    let s = Spot { x: 0.5, y: 0.5, src_x: 1.0, src_y: 0.0, radius: 0.001 }
+    let r = Recipe { spots: Vec.filled<Spot>(128, s) }
+    for _ in 0..16u64 { r.masks.push(Mask {}) }
+    for i in 0..8u64 { r.masks[i].components.push(stroke(512)) }
+    for _ in 0..64u64 { r.masks[8].components.push(MaskComponent { shape: .ColorRange { hue_deg: 360.0, chroma: 0.5 } }) }
+    r.masks[8].adjustments = MaskAdjustments { exposure_ev: 4.0, hue_shift: -180.0, sharpen: 100.0 }
+    r.validate()?
+    r.masks[9].components.push(stroke(1))
+    assert (try r.validate()).is_err()
+    r.masks[9].components.clear()
+    r.masks[8].components.push(MaskComponent { shape: .LumaRange {} })
+    assert (try r.validate()).is_err()
+    r.masks[8].components.clear()
+    r.spots.push(s)
+    assert (try r.validate()).is_err()
+    r.spots.clear()
+    r.masks.push(Mask {})
+    assert (try r.validate()).is_err()
+    let name = ""
+    for _ in 0..40u64 { name.push("é") }
+    let named = Recipe { masks: [Mask { name: move name }] }
+    named.validate()?
+    named.masks[0].name.push("!")
+    assert (try named.validate()).is_err()
+    let oversized = Recipe { masks: [Mask { components: [stroke(513)] }] }
+    assert (try oversized.validate()).is_err()
+}

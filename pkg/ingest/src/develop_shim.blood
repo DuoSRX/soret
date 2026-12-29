@@ -18,13 +18,61 @@ priv fn wheel(w: soret.catalog.GradeWheel) -> heme.develop.GradeWheel {
     heme.develop.GradeWheel { hue_deg: w.hue_deg, saturation: w.saturation, luminance: w.luminance }
 }
 
+pub fn develop_crop(c: soret.catalog.Crop) -> heme.develop.Crop {
+    heme.develop.Crop { left: c.left, top: c.top, right: c.right, bottom: c.bottom,
+        angle_deg: c.angle_deg, turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v,
+        horizontal: c.horizontal, vertical: c.vertical, distortion: c.distortion }
+}
+
+priv fn spots(src: [soret.catalog.Spot]) -> Vec<heme.develop.Spot> {
+    let dst = Vec.with_capacity<heme.develop.Spot>(src.len())
+    for s in src {
+        dst.push(heme.develop.Spot { x: s.x, y: s.y, src_x: s.src_x, src_y: s.src_y, radius: s.radius,
+            feather: s.feather, opacity: s.opacity, mode: match s.mode { .Heal => .Heal, .Clone => .Clone } })
+    }
+    move dst
+}
+
+priv fn shape(src: soret.catalog.MaskShape) -> heme.develop.MaskShape {
+    match src {
+        .Linear { x0, y0, x1, y1 } => .Linear { x0, y0, x1, y1 },
+        .Radial { cx, cy, rx, ry, angle_deg, feather } => .Radial { cx, cy, rx, ry, angle_deg, feather },
+        .Brush { points, radius, feather, flow } => {
+            let path = Vec.with_capacity<heme.develop.BrushPoint>(points.len())
+            for p in points.view_of() { path.push(heme.develop.BrushPoint { x: p.x, y: p.y }) }
+            .Brush { points: move path, radius, feather, flow }
+        },
+        .LumaRange { low, high, feather } => .LumaRange { low, high, feather },
+        .ColorRange { hue_deg, chroma, range, feather } => .ColorRange { hue_deg, chroma, range, feather },
+    }
+}
+
+priv fn masks(src: [soret.catalog.Mask]) -> Vec<heme.develop.Mask> {
+    let dst = Vec.with_capacity<heme.develop.Mask>(src.len())
+    for m in src {
+        let components = Vec.with_capacity<heme.develop.MaskComponent>(m.components.len())
+        for c in m.components.view_of() {
+            let op: heme.develop.MaskOp = match c.op { .Add => .Add, .Subtract => .Subtract, .Intersect => .Intersect }
+            components.push(heme.develop.MaskComponent { op, invert: c.invert, shape: shape(c.shape) })
+        }
+        let a = m.adjustments
+        dst.push(heme.develop.Mask { name: m.name.clone(), enabled: m.enabled, invert: m.invert, opacity: m.opacity,
+            components: move components, adjustments: heme.develop.MaskAdjustments {
+                exposure_ev: a.exposure_ev, contrast: a.contrast, highlights: a.highlights, shadows: a.shadows,
+                whites: a.whites, blacks: a.blacks, temp: a.temp, tint: a.tint, saturation: a.saturation,
+                hue_shift: a.hue_shift, clarity: a.clarity, texture: a.texture, dehaze: a.dehaze,
+                sharpen: a.sharpen, denoise_luma: a.denoise_luma,
+            } })
+    }
+    move dst
+}
+
 pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
     let t = r.tone
     let b = r.color.bw_mix
     let h = r.color.hsl
     let g = r.color.grade
     let d = r.detail
-    let c = r.crop
     heme.develop.Recipe {
         version: r.version,
         wb: heme.develop.WhiteBalance { temp: r.wb.temp, tint: r.wb.tint },
@@ -46,10 +94,129 @@ pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
         detail: heme.develop.Detail { clarity: d.clarity, dehaze: d.dehaze, sharpen_amount: d.sharpen_amount,
             sharpen_radius: d.sharpen_radius, sharpen_masking: d.sharpen_masking, vignette: d.vignette,
             texture: d.texture, grain_amount: d.grain_amount, grain_size: d.grain_size, grain_roughness: d.grain_roughness },
-        crop: heme.develop.Crop { left: c.left, top: c.top, right: c.right, bottom: c.bottom,
-            angle_deg: c.angle_deg, turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v,
-            horizontal: c.horizontal, vertical: c.vertical, distortion: c.distortion },
+        crop: develop_crop(r.crop), spots: spots(r.spots), masks: masks(r.masks),
     }
+}
+
+// Shared JSON results for the HTTP and Wasm interfaces.
+@derive(Copy, std.Json)
+pub struct SpotSource { pub src_x: f32, pub src_y: f32 }
+
+@derive(Copy, std.Json)
+pub struct ColorPick { pub hue_deg: f32, pub chroma: f32 }
+
+@derive(Copy, std.Json)
+pub struct Coordinates { pub x: f32, pub y: f32 }
+
+/// Both the target and the suggested source use uncropped, oriented source UVs.
+pub fn suggest_spot_source(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, x: f32, y: f32, radius: f32)
+    -> (f32, f32) fails { heme.core.HemeError, soret.catalog.Error } {
+    recipe.validate()?
+    heme.develop.suggest_spot_source(src, x, y, radius, edits(recipe))?
+}
+
+/// Straight alpha, including at zero coverage. A zero edge keeps the proxy at 1:1.
+pub fn render_mask_overlay_rgba(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, mask_index: u64, max_edge: u32)
+    -> (u32, u32, Vec<u8>) fails { heme.core.HemeError, soret.catalog.Error } {
+    recipe.validate()?
+    let alpha = heme.develop.render_mask_overlay(src, edits(recipe), mask_index, max_edge)?
+    overlay_rgba(alpha)
+}
+
+pub fn render_mask_overlay_rgba_parallel(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, mask_index: u64, max_edge: u32)
+    -> (u32, u32, Vec<u8>) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    recipe.validate()?
+    let alpha = heme.develop.render_mask_overlay_parallel(src, edits(recipe), mask_index, heme.develop.RenderOptions { max_edge })?
+    overlay_rgba(alpha)
+}
+
+priv fn overlay_rgba(alpha: heme.core.RasterImage) -> (u32, u32, Vec<u8>) {
+    let w = alpha.meta.width
+    let h = alpha.meta.height
+    let rgba = Vec.filled<u8>(alpha.meta.bounds().area() * 4, 0)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let i = (y * w.to_u64() + x) * 4
+            let a = alpha.tile.f32_data[y * alpha.tile.stride_elems + x]
+            rgba[i] = 225
+            rgba[i+1] = 45
+            rgba[i+2] = 55
+            rgba[i+3] = std.f32.round(std.f32.clamp(a, 0.0, 1.0) * 165.0).to_u8()
+        }
+    }
+    (w, h, move rgba)
+}
+
+pub fn map_coords(crop: soret.catalog.Crop, src_w: u32, src_h: u32, x: f32, y: f32, to_source: bool)
+    -> (f32, f32) fails { soret.catalog.Error } {
+    if src_w == 0 || src_h == 0 || !(x >= -1.0 && x <= 2.0 && y >= -1.0 && y <= 2.0) {
+        fail .InvalidParameter { detail: "invalid source dimensions or normalized coordinates" }
+    }
+    let base = soret.catalog.Recipe { crop }
+    base.validate()?
+    let c = develop_crop(crop)
+    let aspect = src_w.to_f32() / src_h.to_f32()
+    let (u, v) = if to_source { heme.develop.view_to_source(c, aspect, x, y) }
+        else { heme.develop.source_to_view(c, aspect, x, y) }
+    // Off-crop handles deliberately project outside the view.
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) { fail .InvalidParameter { detail: "invalid projection" } }
+    (u, v)
+}
+
+/// Sample the input to a ColorRange mask, after denoise, spots and earlier
+/// masks. A new mask follows every existing mask, before global adjustments.
+pub fn pick_color_range(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, vx: f32, vy: f32,
+    mask_index: Option<u64> = .None)
+    -> (f32, f32) fails { heme.core.HemeError, soret.catalog.Error } {
+    recipe.validate()?
+    if !(vx >= 0.0 && vx <= 1.0 && vy >= 0.0 && vy <= 1.0) {
+        fail soret.catalog.Error.InvalidParameter { detail: "color pick must be inside the view" }
+    }
+    let w = src.meta.width
+    let h = src.meta.height
+    let (u, v) = map_coords(recipe.crop, w, h, vx, vy, true)?
+    let cx = std.num.min(w - 1, (u * w.to_f32()).to_u32())
+    let cy = std.num.min(h - 1, (v * h.to_f32()).to_u32())
+    // Match Heme's range guide radius and clipped box at the image edges.
+    // Heme fetches the filter margins and any distant spot sources.
+    let radius = std.num.max(1u32, std.num.max(w, h) / 600)
+    let end = std.num.min(mask_index ?? recipe.masks.len(), recipe.masks.len())
+    let local = heme.develop.Recipe {
+        crop: heme.develop.Crop {
+            left: (cx - std.num.min(cx, radius)).to_f32() / w.to_f32(),
+            top: (cy - std.num.min(cy, radius)).to_f32() / h.to_f32(),
+            right: (cx + std.num.min(w - cx, radius + 1)).to_f32() / w.to_f32(),
+            bottom: (cy + std.num.min(h - cy, radius + 1)).to_f32() / h.to_f32(),
+        },
+        denoise: heme.develop.Denoise { luma: recipe.denoise.luma, luma_detail: recipe.denoise.luma_detail, chroma: recipe.denoise.chroma },
+        spots: spots(recipe.spots), masks: masks(recipe.masks.view_of()[..end]),
+    }
+    let patch = heme.develop.process(src, local, heme.develop.RenderOptions {
+        output_space: src.meta.color_space.to_linear(), output_format: .F32, compute_histogram: false,
+    })?
+    // Heme clips negative channels in the working primaries before Oklab.
+    // Preserve signed sRGB values introduced by the P3 conversion itself.
+    for c in mut patch.image.tile.f32_data { c = std.f32.max(0.0, c) }
+    let image = if patch.image.meta.color_space == .LinearSrgb { move patch.image }
+        else { linear_proxy(patch.image, false, 0)? }
+    let tile = image.tile
+    let sum = [0.0f64; 3]
+    for y in 0..tile.rect.h.to_u64() {
+        for x in 0..tile.rect.w.to_u64() {
+            let i = y * tile.stride_elems + 3*x
+            let rgb = [tile.f32_data[i], tile.f32_data[i+1], tile.f32_data[i+2]]
+            let lab = heme.ops.srgb_to_oklab(heme.ops.scrgb_to_srgb(rgb))
+            for c in 0..3u64 { sum[c] += lab[c].to_f64() }
+        }
+    }
+    let mean = [0.0f32; 3]
+    for c in 0..3u64 { mean[c] = (sum[c] / tile.rect.area().to_f64()).to_f32() }
+    let lch = heme.ops.oklab_to_oklch(mean)
+    if !std.f32.is_finite(lch[1]) || !std.f32.is_finite(lch[2]) {
+        fail soret.catalog.Error.InvalidParameter { detail: "invalid color sample" }
+    }
+    if lch[1] < 0.000001 { return (0.0f32, 0.0f32) }
+    (std.f32.clamp(lch[2], 0.0, 360.0), std.f32.clamp(lch[1], 0.0, 0.5))
 }
 
 priv fn convert_profile(mut decoded: heme.codecs.DecodedImage)

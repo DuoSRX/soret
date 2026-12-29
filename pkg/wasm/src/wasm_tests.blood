@@ -142,3 +142,70 @@ test "WB eyedropper validates proxy, patch and strict recipe and returns a sized
     for i in 16..bytes.len() { bytes[i] = 0 }
     assert soret_wb_eyedropper(bytes, json, 0.5, 0.5, mut out[..]) == -1
 }
+
+test "local edit ABI sizes both buffers, retries exactly and rejects invalid inputs" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 16)?)?
+    for i in 0..512u64 { image.tile.u8_data[3*i] = (i%255).to_u8() }
+    let data = heme.codecs.encode_png(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    let bytes = Vec.filled<u8>(6160, 0)
+    let out = Vec.filled<u8>(512, 0)
+    let rgba = Vec.filled<u8>(2048, 0)
+    assert soret_prepare_proxy(data, 32, mut bytes[..], mut out[..]) == 6160
+    let src = proxy(bytes)?
+    let r = soret.catalog.Recipe {
+        crop: soret.catalog.Crop { turns: 1, left: 0.25 },
+        masks: [soret.catalog.Mask { components: [soret.catalog.MaskComponent {
+            shape: .Linear { x0: 0.1, y0: 0.5, x1: 0.9, y1: 0.5 },
+        }], adjustments: soret.catalog.MaskAdjustments { saturation: -100.0 } }],
+    }
+    let recipe = std.json.encode(r)
+    let crop = std.json.encode(r.crop)
+    assert soret_suggest_spot_source(bytes, recipe, 0.6, 0.5, 0.1, mut out[..4]) == -2
+    let n = out.view_of().load_u32_le(0).to_u64()
+    assert soret_suggest_spot_source(bytes, recipe, 0.6, 0.5, 0.1, mut out[..n]) == n.to_i32()-1 && out[n-1] == 0
+    let source = std.json.decode<soret.ingest.SpotSource>(json_data(out))?
+    assert (source.src_x, source.src_y) == soret.ingest.suggest_spot_source(src, r, 0.6, 0.5, 0.1)?
+    assert soret_color_pick(bytes, recipe, 0.6, 0.5, -1, mut out[..4]) == -2
+    n = out.view_of().load_u32_le(0).to_u64()
+    assert soret_color_pick(bytes, recipe, 0.6, 0.5, -1, mut out[..n]) == n.to_i32()-1 && out[n-1] == 0
+    let pick = std.json.decode<soret.ingest.ColorPick>(json_data(out))?
+    assert (pick.hue_deg, pick.chroma) == soret.ingest.pick_color_range(src, r, 0.6, 0.5)?
+    assert soret_color_pick(bytes, recipe, 0.6, 0.5, 0, mut out[..]) > 0
+    let repick = std.json.decode<soret.ingest.ColorPick>(json_data(out))?
+    assert (repick.hue_deg, repick.chroma) == soret.ingest.pick_color_range(src, r, 0.6, 0.5, .Some(0))?
+    assert repick.chroma > pick.chroma
+    assert soret_map_coords(crop, 32, 16, -1.0, 2.0, 0, mut out[..]) > 0
+    assert soret_map_coords(crop, 32, 16, -1.01, 2.0, 0, mut out[..]) == -1
+    for direction in [0u32, 1] {
+        assert soret_map_coords(crop, 32, 16, 0.25, 0.5, direction, mut out[..4]) == -2
+        n = out.view_of().load_u32_le(0).to_u64()
+        assert soret_map_coords(crop, 32, 16, 0.25, 0.5, direction, mut out[..n]) == n.to_i32()-1 && out[n-1] == 0
+        let p = std.json.decode<soret.ingest.Coordinates>(json_data(out))?
+        assert (p.x, p.y) == soret.ingest.map_coords(r.crop, 32, 16, 0.25, 0.5, direction == 1)?
+    }
+    assert soret_mask_overlay_rgba(bytes, recipe, 0, mut rgba[..4], mut out[..4]) == -2
+    let size = rgba.view_of().load_u32_le(0).to_u64()
+    n = out.view_of().load_u32_le(0).to_u64()
+    assert size == 12 * 32 * 4 && n > 4
+    assert soret_mask_overlay_rgba(bytes, recipe, 0, mut rgba[..size], mut out[..n-1]) == -2
+    assert soret_mask_overlay_rgba(bytes, recipe, 0, mut rgba[..size-1], mut out[..n]) == -2
+    assert soret_mask_overlay_rgba(bytes, recipe, 0, mut rgba[..size], mut out[..n]) == size.to_i32()
+    assert out[n-1] == 0 && json_data(out) == "{\"width\":12,\"height\":32}"
+    let (_, _, expected) = soret.ingest.render_mask_overlay_rgba(src, r, 0, 0)?
+    assert rgba.view_of()[..size] == expected.view_of()
+    assert soret_mask_overlay_rgba(bytes, recipe, 1, mut rgba[..], mut out[..]) == -1
+    for bad in ["{", "{\"version\":2}", "{\"masks\":[{\"opacity\":101}]}"] {
+        assert soret_suggest_spot_source(bytes, bad, 0.5, 0.5, 0.1, mut out[..]) == -1
+        assert soret_mask_overlay_rgba(bytes, bad, 0, mut rgba[..], mut out[..]) == -1
+        assert soret_color_pick(bytes, bad, 0.5, 0.5, -1, mut out[..]) == -1
+        assert soret_map_coords(bad, 32, 16, 0.5, 0.5, 1, mut out[..]) == -1
+    }
+    let short = bytes.view_of()[..6159]
+    assert soret_suggest_spot_source(short, recipe, 0.5, 0.5, 0.1, mut out[..]) == -1
+    assert soret_mask_overlay_rgba(short, recipe, 0, mut rgba[..], mut out[..]) == -1
+    assert soret_color_pick(short, recipe, 0.5, 0.5, -1, mut out[..]) == -1
+    assert soret_color_pick(bytes, recipe, std.f32.NAN, 0.5, -1, mut out[..]) == -1
+    assert soret_suggest_spot_source(bytes, recipe, 0.5, std.f32.NAN, 0.1, mut out[..]) == -1
+    assert soret_map_coords(crop, 32, 16, 0.5, std.f32.NAN, 1, mut out[..]) == -1
+    assert soret_map_coords(crop, 32, 16, 0.5, 0.5, 2, mut out[..]) == -1
+}

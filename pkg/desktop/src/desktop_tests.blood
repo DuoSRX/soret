@@ -179,16 +179,18 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
     }
 }
 
-priv fn synthetic_frame() -> heme.raw.Frame {
+priv fn synthetic_frame(width: u32 = 151, height: u32 = 111, flat: bool = false) -> heme.raw.Frame {
     let probe = heme.raw.Probe {
-        width: 151, height: 111, active_rect: heme.core.TileRect.from_size(151, 111),
-        crop_rect: heme.core.TileRect { x: 3, y: 5, w: 143, h: 103 },
+        width, height, active_rect: heme.core.TileRect.from_size(width, height),
+        crop_rect: heme.core.TileRect { x: 3, y: 5, w: width - 8, h: height - 8 },
         bits_per_sample: 14, pattern: .Rggb, black_level: [0.0f32; 4], white_level: [4096.0f32; 4],
         wb_as_shot: [1.0f32; 3], xyz_to_cam_d65: [1.0f32,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0],
         brand: .SonyArw, compression: .Uncompressed, info: heme.raw.Metadata { orientation: .Rotate270 },
     }
-    let samples = Vec.with_capacity<u16>(151 * 111)
-    for i in 0..(151u64 * 111) { samples.push(((i * 713 + i / 7) % 4095).to_u16()) }
+    let samples = Vec.filled<u16>(width.to_u64() * height.to_u64(), 1024)
+    if !flat {
+        for i in 0..samples.len() { samples[i] = ((i * 713 + i / 7) % 4095).to_u16() }
+    }
     heme.raw.Frame { probe: move probe, cfa: move samples }
 }
 
@@ -843,4 +845,159 @@ test "closing the worker interrupts the active thumbnail and skips remaining ite
             }
         })?
     }
+}
+
+test "1:1 RAW Heal source outside the viewport and local masks match full-frame slices" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Leave real image content beyond both sides of the clarity margin.
+        let frame = synthetic_frame(151, 775)
+        let full = sensor_tile(frame, heme.core.TileRect.from_size(767, 143))?
+        let slot = Slot { id: "local", sensor: .Some(move frame) }
+        let v = Viewport { w: 33, h: 29 }
+        let r = soret.catalog.Recipe {
+            spots: [soret.catalog.Spot { x: 0.49, y: 0.49, src_x: 0.74, src_y: 0.8, radius: 0.08 }],
+            masks: [
+                soret.catalog.Mask { components: [soret.catalog.MaskComponent {
+                    shape: .Radial { cx: 0.47, cy: 0.53, rx: 0.17, ry: 0.12, angle_deg: 23.0 },
+                }], adjustments: soret.catalog.MaskAdjustments { exposure_ev: 0.9 } },
+                soret.catalog.Mask { components: [soret.catalog.MaskComponent {
+                    shape: .Linear { x0: 0.2, y0: 0.1, x1: 0.7, y1: 0.9 },
+                }], adjustments: soret.catalog.MaskAdjustments { exposure_ev: -0.6 } },
+            ],
+        }
+        for transform in 0..16u8 {
+            r.crop = soret.catalog.Crop { left: 0.08, right: 0.92, top: 0.11, bottom: 0.89,
+                turns: transform % 4, flip_h: transform & 4 != 0, flip_v: transform & 8 != 0 }
+            if transform == 15 { r.masks[0].adjustments.clarity = 30.0 }
+            let reference = develop(full, r, 0)?
+            let got = slot.render(.Pixels, v, r, true)?
+            assert got.area.source.area() > 33 * 29
+            assert got.area.source.area() < full.meta.bounds().area()
+            if transform == 15 {
+                assert got.area.source.x > 0 && got.area.source.right() < full.meta.width.to_i64()
+                assert got.area.source.w == v.h + 512
+            }
+            assert got.developed.w == v.w && got.developed.h == v.h
+            assert got.original is .Some(px) && px.w == v.w && px.h == v.h && px.rgba != got.developed.rgba
+            let count = 0u64
+            for n in got.developed.histogram.luma { count += n }
+            assert count == 33 * 29
+            for row in 0..v.h.to_u64() {
+                let start = 4 * ((got.area.y.to_u64() + row) * reference.w.to_u64() + got.area.x.to_u64())
+                let offset = 4 * row * v.w.to_u64()
+                for i in 0..4*v.w.to_u64() {
+                    let diff = got.developed.rgba[offset+i].to_i32() - reference.rgba[start+i].to_i32()
+                    assert diff >= -1 && diff <= 1
+                }
+            }
+        }
+    }
+}
+
+test "1:1 RAW omits distant clones on a 61 MP frame and reuses the snapped tile while dragging" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let slot = Slot { id: "large", sensor: .Some(synthetic_frame(6344, 9512, true)) }
+        let v = Viewport { w: 256, h: 192, x: 0, y: 0 }
+        let near = soret.catalog.Spot { mode: .Clone, x: 0.01, y: 0.01, src_x: 0.04, src_y: 0.01, radius: 0.002 }
+        let r = soret.catalog.Recipe { spots: [
+            soret.catalog.Spot { src_x: 0.95, src_y: 0.95, ..near },
+            near,
+            soret.catalog.Spot { src_x: 0.72, src_y: 0.72, ..near },
+            // This target is outside the request and feeds no later spot.
+            soret.catalog.Spot { x: 0.99, y: 0.99, ..near },
+        ] }
+        let pic = slot.render(.Pixels, v, r)?
+        assert pic.area.omitted_spots == 2 && r.spots.len() == 4
+        assert pic.area.source == heme.core.TileRect.from_size(512, 256)
+        assert pic.developed.w == v.w && pic.developed.h == v.h
+        r.spots[1].src_x += 1.0 / 9504.0
+        let moved = slot.render(.Pixels, v, r)?
+        assert moved.engine == "1:1 RAW cached" && moved.area == pic.area
+        let s = sample_state()
+        s.mode = .Pixels
+        let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
+        let win = ui.Window.open(320.0, 240.0, "Spots", .Dark, mode)
+        defer win.close()
+        let scene = ui.Scene.open<Msg>(4096, WINDOW_W, WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        s.settle(mut win, Result { generation: s.generation, value: .Ok(.Picture("a", .Pixels, move moved)) }, 1)
+        assert s.shown == "a" && s.area.omitted_spots == 2
+        let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+        assert panel_rect(scene, ["root","body","center","loupe","hud","omitted"]).w > 0.0
+        r.spots.clear()
+        let clean = slot.render(.Pixels, v, r)?
+        s.settle(mut win, Result { generation: s.generation, value: .Ok(.Picture("a", .Pixels, move clean)) }, 2)
+        scene.invalidate()
+        let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+        assert s.area.omitted_spots == 0 && panel_rect(scene, ["root","body","center","loupe","hud","omitted"]).w == 0.0
+    }
+}
+
+test "1:1 retains the closer spot when only one of two sources fits" {
+    let near = heme.develop.Spot { mode: .Clone, x: 0.5, y: 0.5, src_x: 0.5, src_y: 0.01, radius: 0.01 }
+    let far = heme.develop.Spot { src_x: 0.98, src_y: 0.5, ..near }
+    for reverse in [false, true] {
+        let area = viewport_region(9504, 6336, soret.catalog.Crop {}, Viewport { w: 800, h: 600 })
+        let r = heme.develop.Recipe { spots: if reverse { [far, near] } else { [near, far] } }
+        expand_region(mut area, mut r)
+        assert area.omitted_spots == 1 && r.spots.len() == 1 && r.spots[0] == near
+        assert area.source.area() <= 16777216 && area.source.y == 0
+    }
+}
+
+test "1:1 budget always includes the viewport, filter and denoise margins" {
+    let v = Viewport { w: 4900, h: 3200, x: 0, y: 0 }
+    let area = viewport_region(9504, 6336, soret.catalog.Crop {}, v)
+    let r = heme.develop.Recipe {
+        detail: heme.develop.Detail { clarity: 30.0 }, denoise: heme.develop.Denoise { luma: 10.0 },
+        spots: [heme.develop.Spot { mode: .Clone, x: 0.05, y: 0.05, src_x: 0.95, src_y: 0.95, radius: 0.025 }],
+    }
+    expand_region(mut area, mut r)
+    assert area.source == heme.core.TileRect.from_size(5204, 3504) && area.source.area() > 16777216
+    assert area.omitted_spots == 1 && r.spots.is_empty()
+    let tight = heme.core.TileRect { x: 5, y: 7, w: 4096, h: 4096 }
+    assert snap_spot_tile(tight, area.full, 16777216) == tight
+}
+
+test "warped 1:1 RAW keeps framing and neutral comparison stable when a spot grows the tile" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let slot = Slot { id: "warp", sensor: .Some(synthetic_frame(335, 563)) }
+        let v = Viewport { x: 37, y: 31, w: 191, h: 121 }
+        let r = soret.catalog.Recipe {
+            crop: soret.catalog.Crop { vertical: 40.0, horizontal: -25.0 },
+            tone: soret.catalog.Tone { exposure_ev: -0.4 },
+        }
+        let before = slot.render(.Pixels, v, r, true)?
+        r.spots.push(soret.catalog.Spot { mode: .Clone, x: 0.24, y: 0.26, src_x: 0.76, src_y: 0.8, radius: 0.009 })
+        let after = slot.render(.Pixels, v, r, true)?
+        assert after.area.source.area() > before.area.source.area()
+        assert after.developed.w == v.w && after.developed.h == v.h
+        assert before.original is .Some(a) && after.original is .Some(b) && a.rgba == b.rgba
+        let drift = 0u64
+        for i in 0..before.developed.rgba.len() {
+            let a = before.developed.rgba[i]
+            let b = after.developed.rgba[i]
+            drift += (std.num.max(a, b) - std.num.min(a, b)).to_u64()
+        }
+        assert drift > 0 && drift < 3 * v.w.to_u64() * v.h.to_u64()
+    }
+}
+
+test "disabled local edits keep the cached viewport and spatial masks clamp at the source edge" {
+    let area = viewport_region(6000, 4000, soret.catalog.Crop {}, Viewport { w: 800, h: 600, x: 0, y: 0 })
+    let r = heme.develop.Recipe {
+        denoise: heme.develop.Denoise { luma: 10.0 },
+        spots: [heme.develop.Spot { x: 0.05, y: 0.05, src_x: 0.9, src_y: 0.9, radius: 0.02, opacity: 0.0 }],
+        masks: [heme.develop.Mask { enabled: false, components: [heme.develop.MaskComponent { shape: .LumaRange {} }],
+            adjustments: heme.develop.MaskAdjustments { texture: 30.0 } }],
+    }
+    expand_region(mut area, mut r)
+    assert area.source == heme.core.TileRect.from_size(800, 600)
+    r.masks[0].enabled = true
+    expand_region(mut area, mut r)
+    assert area.source == heme.core.TileRect.from_size(1104, 904)
+    assert area.crop.left == 0.0 && area.crop.top == 0.0
+    assert extent(area.source.w, area.crop.left, area.crop.right) == (0i64, 800i64)
+    assert extent(area.source.h, area.crop.top, area.crop.bottom) == (0i64, 600i64)
 }

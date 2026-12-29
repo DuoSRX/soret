@@ -50,6 +50,7 @@ export function defaultRecipe() {
       texture: 0, grain_amount: 0, grain_size: 25, grain_roughness: 50 },
     optics: { lens_correction: true, remove_ca: true },
     crop: { ...framingDefaults, distortion: 0 },
+    spots: [], masks: [],
   };
 }
 
@@ -84,7 +85,7 @@ function validPreset(r) {
       Object.keys(value).length === Object.keys(shape).length &&
       Object.keys(shape).every(key => matches(value[key], shape[key]));
   }
-  if (r?.version !== 1 || !matches(r, defaults)) return false;
+  if (r?.version !== 1 || !matches({ spots: [], masks: [], ...r }, defaults)) return false;
   for (const [section, , specs] of groups) {
     for (const [key, , min = -100, max = 100] of specs) {
       if (r[section][key] < min || r[section][key] > max) return false;
@@ -212,7 +213,7 @@ export class Develop {
       const input = group.querySelector('input'), name = input.value.trim();
       if (!name) return;
       const items = read().filter(p => p.name !== name);
-      items.push({ name, recipe: structuredClone(this.recipe) });
+      items.push({ name, recipe: structuredClone({ ...this.recipe, spots: [], masks: [] }) });
       write(items, builtins.length + items.length - 1);
       input.value = '';
     };
@@ -223,6 +224,8 @@ export class Develop {
       if (i < builtins.length) looks[builtins[i]](recipe);
       // A look changes development, leaving framing and external LUT settings alone.
       recipe.crop = this.recipe.crop;
+      recipe.spots = this.recipe.spots ?? [];
+      recipe.masks = this.recipe.masks ?? [];
       recipe.color.lut_strength = this.recipe.color.lut_strength;
       this.recipe = recipe;
       this.save();

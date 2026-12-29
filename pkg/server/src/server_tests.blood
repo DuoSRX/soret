@@ -808,3 +808,69 @@ test "HTTP WB patch, TIFF and ZIP honor input checks and same-origin policy" {
         }
     }
 }
+
+test "local edit POSTs share the request gate and return native picks, mapping and RGBA8 PNG" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let id = soret.ingest.ingest_bytes(sample()?, "sample.jpg").photo_ids[0]
+            let base = "/api/photos/$id"
+            for route in ["spot-source", "color-pick", "map-coords", "mask-overlay"] {
+                let url = "$base/$route"
+                assert post("/api/photos/missing/$route", "{}").status == 404
+                assert post(url, "{").status == 400 && post(url, "{}").status == 400
+                assert http.call_exchange(http.TestReq.post(url).host("evil:8090").body_json("{}")).status == 403
+                assert http.call_exchange(http.TestReq.post(url).host("localhost:8090").body_text("{}")).status == 403
+                assert http.call_exchange(http.TestReq.post(url).host("localhost:8090")
+                    .header("Origin", "https://evil.test").body_json("{}")).status == 403
+                assert http.call_exchange(http.TestReq.post(url).host("localhost:8090")
+                    .header("Sec-Fetch-Site", "cross-site").body_json("{}")).status == 403
+            }
+            let r = soret.catalog.Recipe { crop: soret.catalog.Crop { turns: 1, left: 0.25, flip_v: true },
+                masks: [soret.catalog.Mask { components: [soret.catalog.MaskComponent {
+                    shape: .Linear { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.3 } }],
+                    adjustments: soret.catalog.MaskAdjustments { temp: 80.0 } }] }
+            let proxy = photo_proxy(soret.catalog.Library.photo(id)?.meta)?
+            let spot = post("$base/spot-source", std.json.encode(SpotInput { recipe: r.clone(), x: 0.6, y: 0.4, radius: 0.08 }))
+            let s = spot.json<soret.ingest.SpotSource>()?
+            assert (s.src_x, s.src_y) == soret.ingest.suggest_spot_source(proxy, r, 0.6, 0.4, 0.08)?
+            let color = post("$base/color-pick", std.json.encode(PickInput { recipe: r.clone(), x: 0.6, y: 0.4 }))
+            let p = color.json<soret.ingest.ColorPick>()?
+            assert (p.hue_deg, p.chroma) == soret.ingest.pick_color_range(proxy, r, 0.6, 0.4)?
+            let repick = post("$base/color-pick", std.json.encode(ColorPickInput {
+                recipe: r.clone(), x: 0.6, y: 0.4, mask_index: .Some(0),
+            })).json<soret.ingest.ColorPick>()?
+            assert (repick.hue_deg, repick.chroma) == soret.ingest.pick_color_range(proxy, r, 0.6, 0.4, .Some(0))?
+            assert repick.chroma != p.chroma
+            assert post("$base/color-pick", "{\"recipe\":{},\"x\":0,\"y\":0,\"mask_index\":-1}").status == 400
+            for to_source in [true, false] {
+                let m = post("$base/map-coords", std.json.encode(MapInput { crop: r.crop, x: 0.6, y: 0.4, to_source }))
+                let point = m.json<soret.ingest.Coordinates>()?
+                assert (point.x, point.y) == soret.ingest.map_coords(r.crop, 48, 32, 0.6, 0.4, to_source)?
+            }
+            let overlay = post("$base/mask-overlay", std.json.encode(OverlayInput { recipe: r.clone(), mask_index: 0, max_edge: 24 }))
+            assert overlay.status == 200 && overlay.content_type() == .Some("image/png")
+            assert overlay.header("Cache-Control") == .Some("no-store") && overlay.body[25] == 6
+            let decoded = heme.codecs.decode_png(overlay.body, heme.codecs.DecodeOptions {})?.image
+            let (w, h, rgba) = soret.ingest.render_mask_overlay_rgba(proxy, r, 0, 24)?
+            assert decoded.meta.layout == .Rgba && decoded.meta.width == w && decoded.meta.height == h
+            assert decoded.tile.u8_data == rgba
+            assert post("$base/mask-overlay", std.json.encode(OverlayInput { recipe: r.clone(), mask_index: 1 })).status == 400
+            for max_edge in [0u32, 2049] {
+                assert post("$base/mask-overlay", std.json.encode(OverlayInput { recipe: r.clone(), mask_index: 0, max_edge })).status == 400
+            }
+            assert post("$base/map-coords", "{\"crop\":{\"turns\":4},\"x\":0,\"y\":0,\"to_source\":true}").status == 400
+            assert post("$base/map-coords", "{\"crop\":{},\"x\":-1,\"y\":2,\"to_source\":false}").status == 200
+            assert post("$base/map-coords", "{\"crop\":{},\"x\":NaN,\"y\":0,\"to_source\":false}").status == 400
+            assert post("$base/spot-source", "{\"recipe\":{},\"x\":0,\"y\":0,\"radius\":0}").status == 400
+            assert post("$base/color-pick", "{\"recipe\":{},\"x\":0,\"y\":1.1}").status == 400
+            r.masks[0].adjustments.sharpen = -1.0
+            assert post("$base/color-pick", std.json.encode(PickInput { recipe: r.clone(), x: 0.6, y: 0.4 })).status == 400
+            assert post("$base/mask-overlay", std.json.encode(OverlayInput { recipe: r.clone(), mask_index: 0 })).status == 400
+            assert post("$base/spot-source", std.json.encode(SpotInput { recipe: r.clone(), x: 0.6, y: 0.4, radius: 0.08 })).status == 400
+        }
+    }
+}

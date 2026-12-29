@@ -22,6 +22,10 @@ priv const WB_PICK: u32 = 19
 priv const AUTO_STACK: u32 = 20
 priv const SMART_ALBUMS: u32 = 21
 priv const BATCH_EXPORT: u32 = 22
+priv const SPOT_SOURCE: u32 = 23
+priv const MASK_OVERLAY: u32 = 24
+priv const COLOR_PICK: u32 = 25
+priv const MAP_COORDS: u32 = 26
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -85,6 +89,10 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         b.add_with_plan(.Post, "/api/stacks/auto", AUTO_STACK, json)?
         b.add_with_plan(.Post, "/api/export/batch", BATCH_EXPORT, json)?
         b.add_with_plan(.Post, "/api/photos/{id}/wb-pick", WB_PICK, json)?
+        b.add_with_plan(.Post, "/api/photos/{id}/spot-source", SPOT_SOURCE, json)?
+        b.add_with_plan(.Post, "/api/photos/{id}/mask-overlay", MASK_OVERLAY, json)?
+        b.add_with_plan(.Post, "/api/photos/{id}/color-pick", COLOR_PICK, json)?
+        b.add_with_plan(.Post, "/api/photos/{id}/map-coords", MAP_COORDS, json)?
         b.add_with_plan(.Get, "/api/photos", PHOTOS, read)?
         b.add_with_plan(.Get, "/api/photos/{id}", PHOTO, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
@@ -134,6 +142,22 @@ priv struct DevelopInput { recipe: soret.catalog.Recipe, max_edge: u32 = 1200 }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct PickInput { recipe: soret.catalog.Recipe, x: f32, y: f32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ColorPickInput { recipe: soret.catalog.Recipe, x: f32, y: f32, mask_index: Option<u64> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SpotInput { recipe: soret.catalog.Recipe, x: f32, y: f32, radius: f32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct OverlayInput { recipe: soret.catalog.Recipe, mask_index: u64, max_edge: u32 = 1200 }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MapInput { crop: soret.catalog.Crop, x: f32, y: f32, to_source: bool }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -234,7 +258,7 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
     res.with_header("ETag", tag).with_header("Cache-Control", policy)
 }
 
-priv fn photo_proxy(meta: soret.catalog.PhotoMeta) -> heme.core.RasterImage
+priv fn photo_proxy(meta: soret.catalog.PhotoMeta, edge: u32 = 1200) -> heme.core.RasterImage
     needs { soret.catalog.BlobStore, Previews }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
     let smart = Previews.smart(meta)?
@@ -246,7 +270,36 @@ priv fn photo_proxy(meta: soret.catalog.PhotoMeta) -> heme.core.RasterImage
         let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })?
         move decoded.image
     }
-    soret.ingest.linear_proxy(src, hdr)?
+    soret.ingest.linear_proxy(src, hdr, edge)?
+}
+
+priv fn overlay_chunk(mut png: Vec<u8>, kind: [u8], data: [u8]) {
+    png.push_u32_be(data.len().to_u32())
+    let start = png.len()
+    png.push_bytes(kind)
+    png.push_bytes(data)
+    let crc = std.hash.crc32(png.view_of()[start..])
+    png.push_u32_be(crc)
+}
+
+// Heme automatically switches this single-color overlay to indexed PNG.
+// Keep the wire format explicitly RGBA8 (IHDR type 6), even at zero opacity.
+priv fn overlay_png(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    let png: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let header: Vec<u8> = []
+    header.push_u32_be(w)
+    header.push_u32_be(h)
+    header.push_bytes([8u8, 6, 0, 0, 0])
+    overlay_chunk(mut png, b"IHDR", header)
+    let stride = 4 * w.to_u64()
+    let rows = Vec.with_capacity<u8>(rgba.len() + h.to_u64())
+    for y in 0..h.to_u64() {
+        rows.push(0)
+        rows.push_bytes(rgba[y*stride..(y+1)*stride])
+    }
+    overlay_chunk(mut png, b"IDAT", std.compress.deflate.deflate_zlib(rows))
+    overlay_chunk(mut png, b"IEND", b"")
+    move png
 }
 
 priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
@@ -275,6 +328,36 @@ priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
         std.url.encode_component(mut name, filename)
         return http.Response.bytes(200, move data).with_content_type(mime)
             .with_header("Content-Disposition", "attachment; filename*=UTF-8''$name").with_header("Cache-Control", "no-store")
+    }
+    if route == MAP_COORDS {
+        let input = std.json.decode_bytes<MapInput>(req.body_bytes())?
+        let (x, y) = soret.ingest.map_coords(input.crop, record.meta.width, record.meta.height,
+            input.x, input.y, input.to_source)?
+        return http.Response.json(200, soret.ingest.Coordinates { x, y }).with_header("Cache-Control", "no-store")
+    }
+    if route == SPOT_SOURCE {
+        let input = std.json.decode_bytes<SpotInput>(req.body_bytes())?
+        input.recipe.validate()?
+        let (src_x, src_y) = soret.ingest.suggest_spot_source(photo_proxy(record.meta)?, input.recipe,
+            input.x, input.y, input.radius)?
+        return http.Response.json(200, soret.ingest.SpotSource { src_x, src_y }).with_header("Cache-Control", "no-store")
+    }
+    if route == MASK_OVERLAY {
+        let input = std.json.decode_bytes<OverlayInput>(req.body_bytes())?
+        input.recipe.validate()?
+        if input.mask_index >= input.recipe.masks.len() { fail bad("mask index out of range") }
+        if input.max_edge == 0 || input.max_edge > 2048 { fail bad("invalid overlay size") }
+        let proxy = photo_proxy(record.meta, std.num.max(1200u32, input.max_edge))?
+        let (w, h, rgba) = soret.ingest.render_mask_overlay_rgba_parallel(proxy, input.recipe, input.mask_index, input.max_edge)?
+        let png = overlay_png(w, h, rgba)
+        return http.Response.bytes(200, move png).with_content_type("image/png").with_header("Cache-Control", "no-store")
+    }
+    if route == COLOR_PICK {
+        let input = std.json.decode_bytes<ColorPickInput>(req.body_bytes())?
+        input.recipe.validate()?
+        let (hue_deg, chroma) = soret.ingest.pick_color_range(photo_proxy(record.meta)?, input.recipe,
+            input.x, input.y, input.mask_index)?
+        return http.Response.json(200, soret.ingest.ColorPick { hue_deg, chroma }).with_header("Cache-Control", "no-store")
     }
     if route == WB_PICK {
         let input = std.json.decode_bytes<PickInput>(req.body_bytes())?
@@ -352,7 +435,9 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
         let page = soret.catalog.Library.search(params.lookup("q") ?? "", params.lookup("sort") ?? "date_desc", offset, limit, collapse)?
         return http.Response.json(200, page)
     }
-    if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT || route == AUTO || route == WB_PICK { return handle_photo(req, params)? }
+    if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT
+        || route == AUTO || route == WB_PICK || route == SPOT_SOURCE || route == MASK_OVERLAY
+        || route == COLOR_PICK || route == MAP_COORDS { return handle_photo(req, params)? }
     if route == SYNC {
         let seq = number(params, "since", 0)?
         let limit = std.num.min(1000u64, number(params, "limit", 500)?)

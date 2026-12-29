@@ -467,6 +467,16 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
     s.settle_one(mut win,Result { generation, retry: move retry, value: move value },ms)
 }
 
+// Keep crop, sampling window and omitted spot count tied to the pixels just
+// uploaded in either pane, even while a newer pan request is pending.
+priv fn present_region(mut visible: Region, mut viewport: Viewport, move area: Region, current: bool) {
+    visible = move area
+    if current {
+        viewport.x = visible.x
+        viewport.y = visible.y
+    }
+}
+
 pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
     needs { ui.WindowHost } {
     s.busy = false
@@ -621,11 +631,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             }
             s.render_retry.clear(mut s.notice)
             s.shown = move id
-            s.area = pic.area
-            if current && s.mode == .Pixels {
-                s.viewport.x = s.area.x
-                s.viewport.y = s.area.y
-            }
+            present_region(mut s.area, mut s.viewport, move pic.area, current && mode == .Pixels)
             s.split_ready = pic.split
             s.engine = move pic.engine
             s.elapsed = pic.elapsed
@@ -658,11 +664,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             s.pair.requested = r.meta.id.clone()
             for op in s.edits { if op.photo_id == r.meta.id { overlay_op(mut r.state,op.kind) } }
             s.pair.record = move r
-            s.pair.area = pic.area
-            if current && mode == .Pixels {
-                s.pair.viewport.x = s.pair.area.x
-                s.pair.viewport.y = s.pair.area.y
-            }
+            present_region(mut s.pair.area, mut s.pair.viewport, move pic.area, current && mode == .Pixels)
         },
         .Saved(path) => s.complete_export(path,""),
         .Refreshed(detail) => { s.notice = move detail; s.sync = true },

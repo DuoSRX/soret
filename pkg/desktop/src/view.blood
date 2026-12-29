@@ -196,6 +196,11 @@ priv fn grid(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
     }
 }
 
+priv fn spot_hint(count: u64) -> str {
+    if count == 1 { "1 distant spot shown only in Fit and Export" }
+    else { "$count distant spots shown only in Fit and Export" }
+}
+
 priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
     let zoom = s.mode == .Pixels
     v.stack("loupe", ui.Box.fixed(l.w, l.h).with_style(v.style(ui.Style { clip_children: true }))) { mut v =>
@@ -226,6 +231,9 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                 chip(mut v, if s.eye { "White balance   ·   Click a neutral area    Esc to cancel" } else { label }, t)
                 if zoom && s.record.state.recipe.detail.dehaze != 0.0 {
                     v.text("dehaze", "Dehaze is shown in Fit and Export only", t.note)
+                }
+                if zoom && s.area.omitted_spots > 0 {
+                    v.text("omitted", spot_hint(s.area.omitted_spots), t.note)
                 }
             }
             if s.split { v.col("split", at(l.w - 150.0, 15.0)) { mut v => chip(mut v, "BEFORE  |  AFTER", t) } }

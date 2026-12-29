@@ -148,6 +148,85 @@ pub struct Optics {
     pub remove_ca: bool = true,
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum SpotMode { Heal, Clone }
+
+/// Centers use normalized edges of the oriented, uncropped source.
+/// Radius is a fraction of its shorter edge.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Spot {
+    pub x: f32,
+    pub y: f32,
+    pub src_x: f32,
+    pub src_y: f32,
+    pub radius: f32,
+    pub feather: f32 = 50.0f32,
+    pub opacity: f32 = 100.0f32,
+    pub mode: SpotMode = .Heal,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MaskOp { Add, Subtract, Intersect }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BrushPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// All points use the same oriented source UVs as Spot. Both radial
+/// semiaxes and brush radius are fractions of the shorter source edge.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub enum MaskShape {
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32 },
+    Radial { cx: f32, cy: f32, rx: f32, ry: f32, angle_deg: f32 = 0.0f32, feather: f32 = 50.0f32 },
+    Brush { points: Vec<BrushPoint>, radius: f32, feather: f32 = 50.0f32, flow: f32 = 100.0f32 },
+    LumaRange { low: f32 = 0.0f32, high: f32 = 1.0f32, feather: f32 = 15.0f32 },
+    ColorRange { hue_deg: f32 = 0.0f32, chroma: f32 = 0.1f32, range: f32 = 35.0f32, feather: f32 = 25.0f32 },
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MaskComponent {
+    pub op: MaskOp = .Add,
+    pub invert: bool = false,
+    pub shape: MaskShape,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MaskAdjustments {
+    pub exposure_ev: f32 = 0.0f32,
+    pub contrast: f32 = 0.0f32,
+    pub highlights: f32 = 0.0f32,
+    pub shadows: f32 = 0.0f32,
+    pub whites: f32 = 0.0f32,
+    pub blacks: f32 = 0.0f32,
+    pub temp: f32 = 0.0f32,
+    pub tint: f32 = 0.0f32,
+    pub saturation: f32 = 0.0f32,
+    pub hue_shift: f32 = 0.0f32,
+    pub clarity: f32 = 0.0f32,
+    pub texture: f32 = 0.0f32,
+    pub dehaze: f32 = 0.0f32,
+    pub sharpen: f32 = 0.0f32,
+    pub denoise_luma: f32 = 0.0f32,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Mask {
+    pub name: str = "",
+    pub enabled: bool = true,
+    pub invert: bool = false,
+    pub opacity: f32 = 100.0f32,
+    pub components: Vec<MaskComponent> = [],
+    pub adjustments: MaskAdjustments = MaskAdjustments {},
+}
+
 /// All edits are relative to the source. The external Cube is a render resource.
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
@@ -161,6 +240,8 @@ pub struct Recipe {
     pub detail: Detail = Detail {},
     pub crop: Crop = Crop {},
     pub optics: Optics = Optics {},
+    pub spots: Vec<Spot> = [],
+    pub masks: Vec<Mask> = [],
 }
 
 priv fn within(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
@@ -190,6 +271,63 @@ priv fn bands(h: Hsl) -> [HslBand; 8] {
 
 priv fn mixer(b: BwMix) -> [f32; 8] {
     [b.red, b.orange, b.yellow, b.green, b.aqua, b.blue, b.purple, b.magenta]
+}
+
+priv fn unit_point(x: f32, y: f32) -> bool {
+    within(x, 0.0f32, 1.0f32) && within(y, 0.0f32, 1.0f32)
+}
+
+priv fn percent(v: f32) -> bool { within(v, 0.0f32, 100.0f32) }
+
+priv fn patch_radius(r: f32) -> bool { within(r, 0.001f32, 0.25f32) }
+
+priv fn valid_shape(shape: MaskShape) -> bool {
+    match shape {
+        .Linear { x0, y0, x1, y1 } => unit_point(x0, y0) && unit_point(x1, y1),
+        .Radial { cx, cy, rx, ry, angle_deg, feather } =>
+            unit_point(cx, cy) && within(rx, 0.002f32, 2.0f32) && within(ry, 0.002f32, 2.0f32)
+                && within(angle_deg, -180.0f32, 180.0f32) && percent(feather),
+        .Brush { points, radius, feather, flow } => {
+            if points.is_empty() || points.len() > 512 { return false }
+            for p in points.view_of() { if !unit_point(p.x, p.y) { return false } }
+            patch_radius(radius) && percent(feather) && percent(flow)
+        },
+        .LumaRange { low, high, feather } => low >= 0.0f32 && low <= high && high <= 1.0f32 && percent(feather),
+        .ColorRange { hue_deg, chroma, range, feather } => within(hue_deg, 0.0f32, 360.0f32)
+            && within(chroma, 0.0f32, 0.5f32) && percent(range) && percent(feather),
+    }
+}
+
+priv fn validate_local(r: Recipe) fails { Error } {
+    if r.spots.len() > 128 || r.masks.len() > 16 {
+        fail .InvalidParameter { detail: "too many spots or masks" }
+    }
+    for s in r.spots.view_of() {
+        if !unit_point(s.x, s.y) || !unit_point(s.src_x, s.src_y) || !patch_radius(s.radius)
+            || !percent(s.feather) || !percent(s.opacity) {
+            fail .InvalidParameter { detail: "invalid spot" }
+        }
+    }
+    let brush_points = 0u64
+    for m in r.masks.view_of() {
+        if m.name.len() > 80 || !percent(m.opacity) || m.components.len() > 64 {
+            fail .InvalidParameter { detail: "invalid mask name, opacity or component count" }
+        }
+        for c in m.components.view_of() {
+            if c.shape is .Brush { points, .. } {
+                brush_points += points.len()
+                if brush_points > 4096 { fail .InvalidParameter { detail: "recipe exceeds 4096 brush points" } }
+            }
+            if !valid_shape(c.shape) { fail .InvalidParameter { detail: "invalid mask shape" } }
+        }
+        let a = m.adjustments
+        sliders([a.contrast, a.highlights, a.shadows, a.whites, a.blacks, a.temp, a.tint,
+            a.saturation, a.clarity, a.texture, a.dehaze])?
+        if !within(a.exposure_ev, -4.0f32, 4.0f32) || !within(a.hue_shift, -180.0f32, 180.0f32)
+            || !percent(a.sharpen) || !percent(a.denoise_luma) {
+            fail .InvalidParameter { detail: "invalid mask adjustments" }
+        }
+    }
 }
 
 pub fn Recipe.validate(r: Recipe) fails { Error } {
@@ -226,6 +364,7 @@ pub fn Recipe.validate(r: Recipe) fails { Error } {
     check_points(r.curves.red)?
     check_points(r.curves.green)?
     check_points(r.curves.blue)?
+    if !r.spots.is_empty() || !r.masks.is_empty() { validate_local(r)? }
 }
 
 pub fn Recipe.is_default(r: Recipe) -> bool { r == Recipe {} }
@@ -246,9 +385,13 @@ pub struct RecipeMask {
     pub grain: bool = true,
     pub optics: bool = true,
     pub crop: bool = true,
+    pub spots: bool = true,
+    pub masks: bool = true,
 }
 
-pub fn RecipeMask.without_crop() -> RecipeMask { RecipeMask { crop: false } }
+pub fn RecipeMask.without_crop() -> RecipeMask {
+    RecipeMask { crop: false, spots: false, masks: false }
+}
 
 pub fn Recipe.apply_masked(dst: Recipe, src: Recipe, mask: RecipeMask) -> Recipe {
     let out = dst.clone()
@@ -278,5 +421,7 @@ pub fn Recipe.apply_masked(dst: Recipe, src: Recipe, mask: RecipeMask) -> Recipe
     out.detail.grain_roughness = grain.grain_roughness
     if mask.optics { out.optics = src.optics }
     if mask.crop { out.crop = src.crop }
+    if mask.spots { out.spots = src.spots.clone() }
+    if mask.masks { out.masks = src.masks.clone() }
     move out
 }
