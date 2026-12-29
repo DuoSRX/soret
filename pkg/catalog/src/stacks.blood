@@ -1,0 +1,104 @@
+namespace soret.catalog
+
+@derive(Copy, std.Json)
+pub struct StackResult {
+    pub stacks_created: u64 = 0,
+    pub photos_stacked: u64 = 0,
+    pub seq: u64,
+}
+
+@derive(Copy)
+priv struct Exposure {
+    index: u64,
+    seconds: i64,
+}
+
+priv fn preferred(candidate: PhotoState, best: PhotoState) -> bool {
+    if candidate.rating != best.rating { return candidate.rating > best.rating }
+    candidate.flag == .Pick && best.flag != .Pick
+}
+
+// Within each burst the chosen cover comes first. Other members stay
+// chronological. Ties on rating and Pick go to the earliest exposure.
+pub fn auto_stack_groups(records: [PhotoRecord], threshold_secs: u64, unstacked_only: bool = false) -> Vec<Vec<str>> {
+    let timeline: Vec<Exposure> = []
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.state.deleted || r.meta.source_id is .Some || (unstacked_only && r.state.stack_id is .Some)
+            || r.meta.model.trim() == "" { continue }
+        let ts = effective_capture(r) ?? continue
+        let t = parse_capture(ts, true) ?? continue
+        timeline.push(Exposure { index: i, seconds: std.time.days_from_civil(t.date) * 86400 + t.second - t.offset })
+    }
+    timeline.sort_by { a, b =>
+        let left = records[a.index].meta
+        let right = records[b.index].meta
+        if left.model != right.model { std.text.cmp(left.model, right.model) }
+        else if a.seconds < b.seconds { .Less }
+        else if a.seconds > b.seconds { .Greater }
+        else { std.text.cmp(left.id, right.id) }
+    }
+    let groups: Vec<Vec<str>> = []
+    let i = 0u64
+    while i < timeline.len() {
+        let end = i + 1
+        let best = timeline[i].index
+        while end < timeline.len() {
+            let candidate = timeline[end].index
+            if records[candidate].meta.model != records[best].meta.model
+                || (timeline[end].seconds - timeline[end - 1].seconds).to_u64() > threshold_secs { break }
+            if preferred(records[candidate].state, records[best].state) { best = candidate }
+            end += 1
+        }
+        if end > i + 1 {
+            let ids = [records[best].meta.id.clone()].to_vec()
+            for j in i..end {
+                let member = timeline[j].index
+                if member != best { ids.push(records[member].meta.id.clone()) }
+            }
+            groups.push(move ids)
+        }
+        i = end
+    }
+    move groups
+}
+
+priv fn stack_op(log: SyncLog, client: str, id: str, seq: u64, move kind: SyncOpKind) -> SyncOp
+    needs { std.sys.Clock } fails { Error } {
+    let key = "$id/${group(kind)}"
+    let ms = if log.winners.contains(key) { next_stamp(log, key)? } else { now_ms() }
+    SyncOp { photo_id: id.clone(), op_id: "auto-stack-${log.epoch}-$seq",
+        client_id: client.clone(), timestamp_ms: ms, kind: move kind }
+}
+
+// Select and publish under the same database lock, so a concurrent manual
+// stack or second auto-stack cannot grab a member in between.
+priv fn stack_unassigned(mut log: SyncLog, threshold_secs: u64, client: str) -> StackResult
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if client.trim() == "" { fail .InvalidParameter { detail: "expected client ID" } }
+    check_text(client, 128)?
+    let groups = auto_stack_groups(log.records, threshold_secs, true)
+    let ops: Vec<SyncOp> = []
+    let taken = Set.new<str>()
+    for r in log.records { if r.state.stack_id is .Some(stack) { taken.insert(stack.clone()) } }
+    let serial = log.seq()
+    for ids in groups {
+        let stack = ""
+        loop {
+            stack = "${log.epoch}-$serial"
+            serial += 1
+            if taken.insert(stack.clone()) { break }
+        }
+        for id in ids {
+            let membership = stack_op(log, client, id, log.seq() + ops.len(), .SetStack(.Some(stack.clone())))?
+            let cover = stack_op(log, client, id, log.seq() + ops.len() + 1, .SetStackCover(id == ids[0]))?
+            // A prior unstack can be ahead of the clock. Sequence numbers
+            // also need not sort lexically across a decimal boundary.
+            if newer(membership, cover) { cover.timestamp_ms = membership.timestamp_ms + 1 }
+            ops.push(move membership)
+            ops.push(move cover)
+        }
+    }
+    let result = commit(mut log, ops, false, std.u64.MAX)?
+    StackResult { stacks_created: groups.len(), photos_stacked: ops.len() / 2, seq: result.seq }
+}

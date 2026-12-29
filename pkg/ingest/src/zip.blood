@@ -1,0 +1,69 @@
+namespace soret.ingest
+
+// Classic ZIP, stored entries. Keep only the output buffer and small central
+// directory between renders. The archive limit includes the directory and EOCD.
+pub struct StoredZip {
+    data: Vec<u8> = [],
+    directory: Vec<u8> = [],
+    count: u16 = 0,
+}
+
+priv fn zip_name(filename: str) -> str {
+    let name = ""
+    for c: u32 in filename.chars() {
+        if c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        name.push_scalar(c)
+    }
+    move name
+}
+
+pub const MAX_ZIP_BYTES: u64 = 536870912
+
+pub fn StoredZip.add(mut zip: StoredZip, filename: str, bytes: [u8], max_bytes: u64 = MAX_ZIP_BYTES)
+    fails { soret.catalog.Error } {
+    let name = zip_name(filename)
+    if name.len() > 65535 || !soret.catalog.valid_key(name) || name.contains("/") || name.contains(":") {
+        fail .InvalidParameter { detail: "invalid ZIP entry name" }
+    }
+    let size = zip.data.len() + zip.directory.len() + 30 + 46 + 22 + name.len() * 2 + bytes.len()
+    if zip.count == 65534 || size > std.num.min(max_bytes, 4294967294u64) {
+        fail .InvalidParameter { detail: "batch export too large, try fewer photos or a smaller max_edge" }
+    }
+    let offset = zip.data.len().to_u32()
+    zip.data.push_u32_le(0x04034b50)
+    zip.data.push_u16_le(20)
+    zip.data.push_u16_le(0x0800) // UTF-8 filenames
+    zip.data.push_u16_le(0)
+    zip.data.push_u16_le(0)
+    zip.data.push_u16_le(33) // 1980-01-01
+    zip.data.push_u32_le(std.hash.crc32(bytes))
+    zip.data.push_u32_le(bytes.len().to_u32())
+    zip.data.push_u32_le(bytes.len().to_u32())
+    zip.data.push_u16_le(name.len().to_u16())
+    zip.data.push_u16_le(0)
+    zip.directory.push_u32_le(0x02014b50)
+    zip.directory.push_u16_le(20)
+    zip.directory.push_bytes(zip.data.view_of()[offset.to_u64() + 4..])
+    zip.directory.push_u16_le(0)
+    zip.directory.push_u16_le(0)
+    zip.directory.push_u16_le(0)
+    zip.directory.push_u32_le(0)
+    zip.directory.push_u32_le(offset)
+    zip.directory.push_bytes(name)
+    zip.data.push_bytes(name)
+    zip.data.push_bytes(bytes)
+    zip.count += 1
+}
+
+pub fn StoredZip.finish(move zip: StoredZip) -> Vec<u8> {
+    let offset = zip.data.len().to_u32()
+    zip.data.append_copy(zip.directory)
+    zip.data.push_u32_le(0x06054b50)
+    zip.data.push_u32_le(0)
+    zip.data.push_u16_le(zip.count)
+    zip.data.push_u16_le(zip.count)
+    zip.data.push_u32_le(zip.directory.len().to_u32())
+    zip.data.push_u32_le(offset)
+    zip.data.push_u16_le(0)
+    move zip.data
+}

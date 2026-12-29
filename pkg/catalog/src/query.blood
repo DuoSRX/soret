@@ -14,14 +14,15 @@ priv struct Numeric {
 
 priv enum Term {
     Text(str), Camera(str), Make(str), Model(str), Lens(str), Tag(str), Album(str), Date(str, str),
+    Title(str), Caption(str), Stack(str),
 }
 
 priv struct Query {
     impossible: bool = false,
-    mask: u8 = 0,
+    mask: u16 = 0,
     include_deleted: bool = false,
     distance: u64 = 16,
-    bits: u8 = 0,
+    bits: u16 = 0,
     numbers: Vec<Numeric> = [],
     terms: Vec<Term> = [],
     similar: Option<u64> = .None,
@@ -80,7 +81,7 @@ priv fn tokens(q: str) -> Vec<str> {
     let word = ""
     let quoted = false
     let escape = false
-    for c: u32 in q.lower().chars() {
+    for c: u32 in q.chars() {
         if escape {
             if c != 34 && c != 92 { word.push("\\") }
             word.push_scalar(c)
@@ -97,7 +98,7 @@ priv fn tokens(q: str) -> Vec<str> {
     move out
 }
 
-priv fn filter_bits(mut q: Query, mask: u8, bits: u8) {
+priv fn filter_bits(mut q: Query, mask: u16, bits: u16) {
     if ((q.bits ^ bits) & mask & q.mask) != 0 { q.impossible = true }
     q.mask |= mask
     q.bits |= bits
@@ -105,7 +106,8 @@ priv fn filter_bits(mut q: Query, mask: u8, bits: u8) {
 
 priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
     let q = Query {}
-    for token in tokens(text) {
+    for raw in tokens(text) {
+        let token = raw.lower()
         let pair = token.splitn(":", 2)
         if pair.len() < 2 {
             q.terms.push(.Text(token.clone()))
@@ -114,6 +116,16 @@ priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
         let v = pair[1]
         if v == "" { continue }
         match pair[0] {
+            "title" => q.terms.push(.Title(v.clone())),
+            "caption" => q.terms.push(.Caption(v.clone())),
+            "stack" => q.terms.push(.Stack(raw.splitn(":", 2)[1].clone())),
+            "edited" | "virtual" => {
+                let bit = if pair[0] == "edited" { 64u16 } else { 256u16 }
+                filter_bits(mut q, bit, match v {
+                    "true" => bit, "false" => 0,
+                    _ => fail .InvalidParameter { detail: "expected true or false" },
+                })
+            },
             "camera" => q.terms.push(.Camera(v.clone())),
             "make" => q.terms.push(.Make(v.clone())),
             "model" => q.terms.push(.Model(v.clone())),

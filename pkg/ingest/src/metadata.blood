@@ -1,0 +1,108 @@
+namespace soret.ingest
+
+priv fn read_u16(b: [u8], off: u64, le: bool) -> u16 {
+    if le { b.load_u16_le(off) } else { b.load_u16_be(off) }
+}
+
+priv fn read_u32(b: [u8], off: u64, le: bool) -> u32 {
+    if le { b.load_u32_le(off) } else { b.load_u32_be(off) }
+}
+
+priv fn write_u16(mut b: Vec<u8>, off: u64, v: u16, le: bool) {
+    if le { b[off] = (v & 255).to_u8(); b[off + 1] = (v >> 8).to_u8() }
+    else { b[off] = (v >> 8).to_u8(); b[off + 1] = (v & 255).to_u8() }
+}
+
+// Patch EXIF ColorSpace (0xA001) to sRGB (1) in place so MakerNote offsets stay valid.
+priv fn patch_color_space_in_place(mut buf: Vec<u8>) -> bool {
+    let base = if buf.view_of().starts_with(b"Exif\x00\x00") { 6u64 } else { 0u64 }
+    if buf.len() < base + 8 { return false }
+    let le = buf[base] == 0x49 && buf[base + 1] == 0x49
+    let be = buf[base] == 0x4d && buf[base + 1] == 0x4d
+    if !le && !be { return false }
+    if read_u16(buf, base + 2, le) != 42 { return false }
+    let ifd0 = base + read_u32(buf, base + 4, le).to_u64()
+    if ifd0 + 2 > buf.len() { return false }
+    let n0 = read_u16(buf, ifd0, le).to_u64()
+    let exif_off = 0u64
+    for i in 0..n0 {
+        let e = ifd0 + 2 + i * 12
+        if e + 12 > buf.len() { return false }
+        if read_u16(buf, e, le) == 0x8769 && read_u16(buf, e + 2, le) == 4 && read_u32(buf, e + 4, le) == 1 {
+            exif_off = base + read_u32(buf, e + 8, le).to_u64()
+            break
+        }
+    }
+    if exif_off == 0 || exif_off + 2 > buf.len() { return false }
+    let n1 = read_u16(buf, exif_off, le).to_u64()
+    for i in 0..n1 {
+        let e = exif_off + 2 + i * 12
+        if e + 12 > buf.len() { return false }
+        if read_u16(buf, e, le) == 0xa001 && read_u16(buf, e + 2, le) == 3 && read_u32(buf, e + 4, le) == 1 {
+            write_u16(mut buf, e + 8, 1u16, le)
+            return true
+        }
+    }
+    false
+}
+
+// Discard malformed source metadata without losing the rendered pixels. Keep
+// original bytes intact when patching 0xA001 in place; drop MakerNote (0x927C)
+// whenever rebuilding shifts directory offsets.
+priv fn export_exif(exif: [u8], strip_gps: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    if !strip_gps && !exif.is_empty() {
+        let copy = Vec.new<u8>()
+        copy.push_bytes(exif)
+        if (try heme.codecs.parse_exif(exif)) is .Err { return [] }
+        if patch_color_space_in_place(mut copy) { return move copy }
+    }
+    let doc = if exif.is_empty() { heme.codecs.ExifDocument.empty() }
+        else { heme.codecs.parse_exif(exif) ?? return [] }
+    if strip_gps {
+        doc.tags.retain { t => t.ifd != .GpsIFD && t.tag != 0x8825 && descriptive(t) }
+    }
+    doc.tags.retain { t => t.tag != 0x927c }
+    doc.set_tag(.ExifIFD, 0xa001, .Short([1u16])) // RenderOptions.output_space is sRGB.
+    heme.codecs.serialize_exif(doc, exif.starts_with(b"Exif\x00\x00"))?
+}
+
+// Only descriptive fields may cross from IFD0 into a new TIFF. Strip offsets,
+// compression, bit depth and other storage tags belong to the new raster.
+priv fn descriptive(tag: heme.codecs.ExifTag) -> bool {
+    // XMP, Photoshop resources, IPTC and offset-sensitive MakerNotes are dropped on rebuild.
+    if tag.ifd != .Ifd0 { return tag.tag != 0x02bc && tag.tag != 0x8649 && tag.tag != 0x83bb && tag.tag != 0x927c }
+    match tag.tag {
+        0x010d | 0x010e | 0x010f | 0x0110 | 0x011a | 0x011b | 0x0128 | 0x0131 | 0x0132
+            | 0x013b | 0x013c | 0x8298 | 0x9c9b | 0x9c9c | 0x9c9d | 0x9c9e | 0x9c9f => true,
+        _ => false,
+    }
+}
+
+// The TIFF codec writes its own structural IFD, but doesn't carry EXIF.
+// Serialize a merged directory ahead of the existing encoded strips. The
+// second pass changes only the values of LONGs, so its length is identical.
+priv fn tiff_with_exif(encoded: [u8], exif: [u8]) -> Vec<u8> fails { heme.core.HemeError } {
+    let doc = heme.codecs.parse_exif(encoded)?
+    let source = heme.codecs.parse_exif(exif)?
+    for tag in source.tags {
+        if descriptive(tag) { doc.tags.push(tag.clone()) }
+    }
+    let .Some(.Long(offsets)) = doc.get_tag(.Ifd0, 273) else {
+        fail .InvalidParameter { detail: "missing TIFF strip offsets" }
+    }
+    let .Some(.Long(sizes)) = doc.get_tag(.Ifd0, 279) else {
+        fail .InvalidParameter { detail: "missing TIFF strip sizes" }
+    }
+    let shift = heme.codecs.serialize_exif(doc, false)?.len() - 8
+    let moved: Vec<u32> = []
+    let end = 8u64
+    for i in 0..offsets.len() {
+        let pos = offsets[i].to_u64()
+        end = pos + sizes[i].to_u64()
+        moved.push((pos + shift).to_u32())
+    }
+    doc.set_tag(.Ifd0, 273, .Long(move moved))
+    let result = heme.codecs.serialize_exif(doc, false)?
+    result.push_bytes(encoded[8..end])
+    move result
+}

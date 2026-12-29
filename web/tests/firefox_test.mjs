@@ -297,6 +297,23 @@ async function coldStart() {
   return 'H4 100,000 photos, 1 sync probe (' + test.bytes + ' bytes), 1 grid page, 1 facet request';
 }
 
+async function virtualCopyEvent() {
+  const { $, check, ready, until, nativeFetch } = test;
+  await ready();
+  const { total, items } = await (await nativeFetch('/api/photos?limit=1')).json();
+  check($('#count').textContent === total.toLocaleString(), 'unexpected initial grid count');
+  const op = {
+    op_id: crypto.randomUUID(), client_id: 'other-client', timestamp_ms: Date.now(),
+    photo_id: 'f'.repeat(64), kind: { CreateVirtualCopy: { source_id: items[0].id, copy_label: 'Variant' } },
+  };
+  const response = await nativeFetch('/api/ops', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ops: [op] }),
+  });
+  check(response.ok, 'virtual copy rejected');
+  await until(() => $('#count').textContent === (total + 1).toLocaleString(), 'SSE virtual copy');
+  return 'SSE refreshes the unfiltered grid for a new virtual copy';
+}
+
 async function filteredCulling() {
   const { $, check, search, until, sleep, key, saved, inspecting, posts } = test;
   search('stars:0');
@@ -1247,6 +1264,8 @@ try {
     await navigate('?hdr');
     await run(localDevelop);
   }
+  await navigate('?copy');
+  await run(virtualCopyEvent);
 } finally {
   socket?.close();
   if (browser?.pid && browser.exitCode === null && browser.signalCode === null) {

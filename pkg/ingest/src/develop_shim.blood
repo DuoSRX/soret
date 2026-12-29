@@ -20,6 +20,7 @@ priv fn wheel(w: soret.catalog.GradeWheel) -> heme.develop.GradeWheel {
 
 pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
     let t = r.tone
+    let b = r.color.bw_mix
     let h = r.color.hsl
     let g = r.color.grade
     let d = r.detail
@@ -33,6 +34,9 @@ pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
             green: points(r.curves.green), blue: points(r.curves.blue) },
         color: heme.develop.Color {
             vibrance: r.color.vibrance, saturation: r.color.saturation, lut_strength: r.color.lut_strength,
+            bw: r.color.bw, bw_mix: heme.develop.BwMix { red: b.red, orange: b.orange, yellow: b.yellow,
+                green: b.green, aqua: b.aqua, blue: b.blue, purple: b.purple, magenta: b.magenta },
+            defringe_purple: r.color.defringe_purple, defringe_green: r.color.defringe_green,
             hsl: heme.develop.Hsl { red: band(h.red), orange: band(h.orange), yellow: band(h.yellow),
                 green: band(h.green), aqua: band(h.aqua), blue: band(h.blue), purple: band(h.purple), magenta: band(h.magenta) },
             grade: heme.develop.ColorGrade { shadows: wheel(g.shadows), midtones: wheel(g.midtones),
@@ -40,9 +44,11 @@ pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
         },
         denoise: heme.develop.Denoise { luma: r.denoise.luma, luma_detail: r.denoise.luma_detail, chroma: r.denoise.chroma },
         detail: heme.develop.Detail { clarity: d.clarity, dehaze: d.dehaze, sharpen_amount: d.sharpen_amount,
-            sharpen_radius: d.sharpen_radius, sharpen_masking: d.sharpen_masking, vignette: d.vignette },
+            sharpen_radius: d.sharpen_radius, sharpen_masking: d.sharpen_masking, vignette: d.vignette,
+            texture: d.texture, grain_amount: d.grain_amount, grain_size: d.grain_size, grain_roughness: d.grain_roughness },
         crop: heme.develop.Crop { left: c.left, top: c.top, right: c.right, bottom: c.bottom,
-            angle_deg: c.angle_deg, turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v },
+            angle_deg: c.angle_deg, turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v,
+            horizontal: c.horizontal, vertical: c.vertical, distortion: c.distortion },
     }
 }
 
@@ -66,10 +72,10 @@ priv fn oriented_rgb(move image: heme.core.RasterImage) -> heme.core.RasterImage
     render(pipe, root)?
 }
 
-priv fn develop(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32)
+priv fn develop(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32, sixteen_bit: bool = false)
     -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let output = heme.develop.process_parallel(src, edits(recipe), heme.develop.RenderOptions {
-        max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: false,
+        max_edge, output_space: .Srgb, output_format: if sixteen_bit { .U16 } else { .U8 }, compute_histogram: false,
     })?
     move output.image
 }
@@ -108,19 +114,27 @@ priv fn crop_extent(lo: f32, hi: f32, n: u32) -> u32 {
     std.num.clamp((hi * n.to_f32() + 0.5f32).to_u32(), start + 1, n) - start
 }
 
+pub fn export_dimensions(width: u32, height: u32, c: soret.catalog.Crop, max_edge: u32)
+    -> (u64, u64) fails { soret.catalog.Error } {
+    if width == 0 || height == 0 { fail .InvalidParameter { detail: "invalid export dimensions" } }
+    let odd = c.turns % 2 == 1
+    let w = crop_extent(c.left, c.right, if odd { height } else { width }).to_u64()
+    let h = crop_extent(c.top, c.bottom, if odd { width } else { height }).to_u64()
+    let longest = std.num.max(w, h)
+    let edge = max_edge.to_u64()
+    if edge == 0 || edge >= longest { return (w, h) }
+    (std.num.max(1u64, (w * edge + longest / 2) / longest), std.num.max(1u64, (h * edge + longest / 2) / longest))
+}
+
 pub fn check_webp_dimensions(width: u32, height: u32, c: soret.catalog.Crop, max_edge: u32)
     fails { soret.catalog.Error } {
-    if width == 0 || height == 0 { fail .InvalidParameter { detail: "invalid export dimensions" } }
-    if max_edge > 0 && max_edge <= WEBP_MAX_EDGE { return }
-    let odd = c.turns % 2 == 1
-    let w = crop_extent(c.left, c.right, if odd { height } else { width })
-    let h = crop_extent(c.top, c.bottom, if odd { width } else { height })
-    if std.num.max(w, h) > WEBP_MAX_EDGE {
+    let (w, h) = export_dimensions(width, height, c, max_edge)?
+    if std.num.max(w, h) > WEBP_MAX_EDGE.to_u64() {
         fail .InvalidParameter { detail: "WebP dimensions cannot exceed 16383 pixels" }
     }
 }
 
-priv fn export_source(bytes: [u8], webp: bool, crop: soret.catalog.Crop, max_edge: u32)
+priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max_edge: u32)
     -> (heme.core.RasterImage, heme.codecs.ImageMetadata)
     needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let brand = heme.raw.sniff_brand(bytes)
@@ -130,10 +144,10 @@ priv fn export_source(bytes: [u8], webp: bool, crop: soret.catalog.Crop, max_edg
             let probe = heme.raw.probe(bytes, options)?
             let swap = probe.info.orientation.swaps_axes()
             let r = probe.crop_rect
-            check_webp_dimensions(if swap { r.h } else { r.w }, if swap { r.w } else { r.h }, crop, max_edge)?
+            check_webp_dimensions(if swap { r.h } else { r.w }, if swap { r.w } else { r.h }, recipe.crop, max_edge)?
         }
         let frame = heme.raw.decode_frame_parallel(bytes, options)?
-        let image = sensor(frame, false)?
+        let image = sensor(frame, false, raw_lens_options(recipe))?
         let metadata = heme.codecs.ImageMetadata.empty()
         metadata.exif = move frame.probe.info.raw_exif
         return (move image, move metadata)
@@ -153,7 +167,11 @@ priv fn export_source(bytes: [u8], webp: bool, crop: soret.catalog.Crop, max_edg
     if webp {
         let m = decoded.image.meta
         let swap = m.orientation.swaps_axes()
-        check_webp_dimensions(if swap { m.height } else { m.width }, if swap { m.width } else { m.height }, crop, max_edge)?
+        check_webp_dimensions(if swap { m.height } else { m.width }, if swap { m.width } else { m.height }, recipe.crop, max_edge)?
+    }
+    if decoded.format == .Tiff && (try heme.codecs.parse_exif(bytes)) is .Ok(doc) {
+        doc.tags.retain { t => descriptive(t) }
+        decoded.metadata.exif = heme.codecs.serialize_exif(doc, false)?
     }
     // The output is sRGB. Never label it with the source ICC profile.
     convert_profile(mut decoded)?
@@ -164,28 +182,50 @@ priv fn export_source(bytes: [u8], webp: bool, crop: soret.catalog.Crop, max_edg
 /// Full-size, oriented RGB with the same profile handling and DNG fallback as export.
 pub fn decode_original_raster(bytes: [u8]) -> heme.core.RasterImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    let (image, _) = export_source(bytes, false, soret.catalog.Crop {}, 0)?
+    let (image, _) = export_source(bytes, false, soret.catalog.Recipe {}, 0)?
     move image
+}
+
+pub struct ExportOptions {
+    pub format: str = "jpeg",
+    pub quality: u8 = 92,
+    pub max_edge: u32 = 0,
+    pub strip_gps: bool = false,
+    pub strip_metadata: bool = false,
 }
 
 pub fn export_full_resolution(original_bytes: [u8], recipe: soret.catalog.Recipe, format: str, quality: u8, max_edge: u32)
     -> (Vec<u8>, str) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    export_with_options(original_bytes, recipe, ExportOptions { format: format.clone(), quality, max_edge })?
+}
+
+pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, options: ExportOptions)
+    -> (Vec<u8>, str) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     recipe.validate()?
+    let format = options.format
+    let quality = options.quality
+    let max_edge = options.max_edge
+    let strip_metadata = options.strip_metadata
     let codec: heme.codecs.CodecFormat = match format {
-        "jpeg" => .Jpeg, "png" => .Png, "webp" => .Webp, "avif" => .Avif, "jxl" => .Jxl,
+        "jpeg" => .Jpeg, "png" => .Png, "webp" => .Webp, "avif" => .Avif, "jxl" => .Jxl, "tiff" => .Tiff,
         _ => fail soret.catalog.Error.InvalidParameter { detail: "unsupported export format" },
     }
     if quality < 1 || quality > 100 { fail soret.catalog.Error.InvalidParameter { detail: "quality outside [1,100]" } }
-    let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe.crop, max_edge)?
-    let image = develop(src, recipe, max_edge)?
+    let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe, max_edge)?
+    let image = develop(src, recipe, max_edge, codec == .Tiff)?
+    if strip_metadata { metadata = heme.codecs.ImageMetadata.empty() }
+    else { metadata.exif = export_exif(metadata.exif, options.strip_gps)? }
     metadata.normalize_orientation()
     heme.codecs.update_exif_dimensions(mut metadata.exif, image.meta.width, image.meta.height)
-    let bytes = if codec == .Jxl && image.meta.total_samples() > 134217728 {
+    let bytes = if codec == .Tiff {
+        let tiff = heme.codecs.encode_tiff(image, metadata, heme.codecs.EncodeOptions { compression_level: 0, strip_metadata })?
+        if metadata.exif.is_empty() { move tiff } else { tiff_with_exif(tiff, metadata.exif)? }
+    } else if codec == .Jxl && image.meta.total_samples() > 134217728 {
         jxl_strips(image, metadata, quality, 512)?
     } else if codec == .Avif && image.meta.bounds().area() > 16777216 {
         avif_grid(image, metadata, quality, 2048)?
     } else {
-        heme.codecs.encode_image_parallel(image, codec, metadata, heme.codecs.EncodeOptions { quality })?
+        heme.codecs.encode_image_parallel(image, codec, metadata, heme.codecs.EncodeOptions { quality, strip_metadata })?
     }
     (move bytes, codec.mime_type())
 }

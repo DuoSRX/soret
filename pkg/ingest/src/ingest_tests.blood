@@ -431,7 +431,7 @@ test "spatial adjustments, HSL, grade and curves change pixels before compressio
                 _ => r.curves.master = [soret.catalog.CurvePoint { x: 0.0f32, y: 0.2f32 },
                     soret.catalog.CurvePoint { x: 1.0f32, y: 1.0f32 }],
             }
-            assert std.json.encode(edits(r)) == std.json.encode(r)
+            assert edits(r) == std.json.decode<heme.develop.Recipe>(std.json.encode(r))?
             assert develop(img, r, 0)?.tile.u8_data != base.tile.u8_data
         }
     }
@@ -659,16 +659,156 @@ test "custom ICC conversion happens before preview and thumbnail resampling" {
             let image = pattern()?
             let metadata = heme.codecs.ImageMetadata.empty()
             metadata.icc = wide_profile()
+            let doc = heme.codecs.ExifDocument.empty()
+            doc.set_tag(.ExifIFD, 0xa001, .Short([65535u16]))
+            metadata.exif = heme.codecs.serialize_exif(doc, false)?
             let png = heme.codecs.encode_png(image, metadata, heme.codecs.EncodeOptions {})?
             let decoded = heme.codecs.decode_png(png, heme.codecs.DecodeOptions {})?
             assert decoded.image.meta.icc == .Custom
             let (srgb, _) = export_full_resolution(png, soret.catalog.Recipe {}, "png", 90, 0)?
-            let converted = heme.codecs.decode_png(srgb, heme.codecs.DecodeOptions {})?.image
-            assert converted.tile.u8_data != image.tile.u8_data
+            let converted = heme.codecs.decode_png(srgb, heme.codecs.DecodeOptions {})?
+            assert converted.image.tile.u8_data != image.tile.u8_data
+            assert heme.codecs.parse_exif(converted.metadata.exif)?.get_tag(.ExifIFD, 0xa001) == .Some(.Short([1u16]))
             let id = ingest_bytes(png, "wide.png").photo_ids[0]
             let meta = soret.catalog.Library.photo(id)?.meta
-            assert soret.catalog.BlobStore.get(meta.preview_key)? == jpeg_bytes(converted, 88)?
-            assert soret.catalog.BlobStore.get(meta.thumb_key)? == jpeg_bytes(converted, 82)?
+            assert soret.catalog.BlobStore.get(meta.preview_key)? == jpeg_bytes(converted.image, 88)?
+            assert soret.catalog.BlobStore.get(meta.thumb_key)? == jpeg_bytes(converted.image, 82)?
         }
     }
+}
+
+test "all v1 development controls map to Heme and optical corrections remain independent" {
+    let r = soret.catalog.Recipe {}
+    assert raw_lens_options(r) == heme.raw.LensCorrectionOptions.optical()
+    r.optics.lens_correction = false
+    assert !raw_lens_options(r).distortion && raw_lens_options(r).chromatic_aberration
+    r.optics.remove_ca = false
+    assert raw_lens_options(r) == heme.raw.LensCorrectionOptions {}
+    r.color.bw = true
+    r.color.bw_mix = soret.catalog.BwMix { red: 1.0, orange: 2.0, yellow: 3.0, green: 4.0, aqua: 5.0,
+        blue: 6.0, purple: 7.0, magenta: 8.0 }
+    r.color.defringe_purple = 17.0
+    r.color.defringe_green = 42.0
+    r.detail = soret.catalog.Detail { texture: -21.0, grain_amount: 11.0, grain_size: 22.0, grain_roughness: 33.0 }
+    r.crop = soret.catalog.Crop { vertical: -5.0, horizontal: 12.0, distortion: -35.0 }
+    r.validate()?
+    let heme_recipe = edits(r)
+    heme_recipe.validate()?
+    assert heme_recipe == std.json.decode<heme.develop.Recipe>(std.json.encode(r))?
+}
+
+priv fn location_jpeg(little: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    let doc = heme.codecs.ExifDocument { little_endian: little }
+    doc.set_make("SONY")
+    doc.set_model("ILCE-7RM4")
+    doc.set_ascii(.ExifIFD, 0xa434, "FE 50mm")
+    doc.set_iso(800)
+    doc.set_exposure_time(1, 250)
+    doc.set_gps(45.5, -73.6)?
+    let xmp = b"<rdf:Description exif:GPSLatitude=\"45,30N\"/>"
+    let photoshop: Vec<u8> = b"8BIM\x04\x24\x00\x00"
+    photoshop.push_u32_be(xmp.len().to_u32())
+    photoshop.push_bytes(xmp)
+    doc.set_tag(.Ifd0, 0x8649, .Byte(move photoshop))
+    doc.set_tag(.Ifd0, 0x83bb, .Undefined(b"\x1c\x02\x5a\x00\x08Montreal"))
+    let md = heme.codecs.ImageMetadata.empty()
+    md.exif = heme.codecs.serialize_exif(doc, true)?
+    heme.codecs.encode_jpeg(pattern()?, md, heme.codecs.EncodeOptions {})?
+}
+
+priv fn check_camera(doc: heme.codecs.ExifDocument) {
+    assert doc.camera_make() == .Some("SONY") && doc.model() == .Some("ILCE-7RM4")
+    assert doc.get_ascii(.ExifIFD, 0xa434) == .Some("FE 50mm")
+    assert doc.iso() == .Some(800) && doc.exposure_time() == .Some((1u32,250u32))
+    assert doc.get_tag(.ExifIFD, 0xa001) == .Some(.Short([1u16]))
+}
+
+test "GPS removal drops GPS, Photoshop XMP and IPTC in all formats and TIFF keeps 16-bit RGB and camera EXIF" {
+    provide { std.tasks.PoolTasks } {
+        let recipe = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.25 } }
+        for le in [true, false] {
+            let src = location_jpeg(le)?
+            let from = heme.codecs.decode_jpeg(src, heme.codecs.DecodeOptions {})?
+            let source = heme.codecs.parse_exif(from.metadata.exif)?
+            assert source.gps_latitude() is .Some
+            assert source.get_tag(.Ifd0, 0x8649) is .Some && source.get_tag(.Ifd0, 0x83bb) is .Some
+            let (tiff, mime) = export_full_resolution(src, recipe, "tiff", 92, 0)?
+            assert mime == "image/tiff"
+            let full = heme.codecs.parse_exif(tiff)?
+            check_camera(full)
+            assert full.gps_longitude() is .Some
+            let decoded = heme.codecs.decode_tiff(tiff, heme.codecs.DecodeOptions {})?
+            assert decoded.image.meta.layout == .Rgb && decoded.image.meta.format == .U16
+            assert decoded.image.tile.u16_data == develop(from.image, recipe, 0, true)?.tile.u16_data
+            for format in ["jpeg", "tiff", "png", "webp", "avif", "jxl"] {
+                let options = ExportOptions { format: format.clone(), strip_gps: true, max_edge: 48 }
+                let (safe, _) = export_with_options(src, recipe, options)?
+                let image = heme.codecs.decode_image_parallel(safe, heme.codecs.DecodeOptions {})?
+                assert image.image.meta.width == 48
+                let doc = if format == "tiff" { heme.codecs.parse_exif(safe)? } else { heme.codecs.parse_exif(image.metadata.exif)? }
+                check_camera(doc)
+                assert doc.gps_latitude() is .None && doc.gps_longitude() is .None
+                for tag in doc.tags {
+                    assert tag.ifd != .GpsIFD && tag.tag != 0x8825 && tag.tag != 0x8649 && tag.tag != 0x83bb
+                }
+                options.strip_metadata = true
+                let (stripped, _) = export_with_options(src, recipe, options)?
+                let clean = heme.codecs.decode_image_parallel(stripped, heme.codecs.DecodeOptions {})?
+                assert clean.metadata.exif.is_empty() && clean.metadata.icc.is_empty()
+                if format == "tiff" {
+                    let minimal = heme.codecs.parse_exif(stripped)?
+                    assert minimal.camera_make() is .None && minimal.iso() is .None && minimal.gps_latitude() is .None
+                }
+            }
+        }
+    }
+}
+
+test "malformed EXIF is discarded without failing TIFF or GPS-stripped exports" {
+    provide { std.tasks.PoolTasks } {
+        let md = heme.codecs.ImageMetadata.empty()
+        md.exif = heme.codecs.build_exif_orientation(.Normal)
+        let _ = md.exif.pop()? // Truncated IFD next pointer.
+        let src = heme.codecs.encode_jpeg(pattern()?, md, heme.codecs.EncodeOptions {})?
+        let from = heme.codecs.decode_jpeg(src, heme.codecs.DecodeOptions {})?
+        assert !from.metadata.exif.is_empty() && (try heme.codecs.parse_exif(from.metadata.exif)).is_err()
+        for options in [ExportOptions { format: "tiff" }, ExportOptions { strip_gps: true },
+            ExportOptions { format: "tiff", strip_gps: true }] {
+            let (bytes, _) = export_with_options(src, soret.catalog.Recipe {}, options)?
+            let image = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
+            assert image.metadata.exif.is_empty() && image.image.meta.width == from.image.meta.width
+            if options.format == "tiff" { assert heme.codecs.parse_exif(bytes)?.get_tag(.ExifIFD, 0xa001) is .None }
+        }
+    }
+}
+
+test "ZIP removes bidi controls from local and central names before validating paths" {
+    let zip = StoredZip {}
+    let controls = ""
+    for c in [0x200eu32, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069] {
+        controls.push_scalar(c)
+    }
+    assert (try zip.add(".$controls.jpg", b"")).is_err()
+    zip.add("été$controls.jpg", b"")?
+    let archive = StoredZip.finish(move zip)
+    let bytes = archive.view_of()
+    let central = bytes.load_u32_le(bytes.len() - 6).to_u64()
+    assert std.text.from_utf8_slice(bytes[30..central])? == "été.jpg"
+    assert std.text.from_utf8_slice(bytes[central + 46..bytes.len() - 22])? == "été.jpg"
+}
+
+test "stored ZIP headers, CRC, central offsets and archive budget" {
+    let zip = StoredZip {}
+    assert (try zip.add("../image.jpg", b"abc")).is_err()
+    assert (try zip.add("image.jpg", b"abc", 50)).is_err()
+    zip.add("image.jpg", b"123456789")?
+    zip.add("été.png", b"second")?
+    let archive = StoredZip.finish(move zip)
+    let bytes = archive.view_of()
+    assert bytes.load_u32_le(0) == 0x04034b50 && bytes.load_u32_le(14) == 0xcbf43926
+    let end = bytes.len() - 22
+    assert bytes.load_u32_le(end) == 0x06054b50 && bytes.load_u16_le(end + 10) == 2
+    let central = bytes.load_u32_le(end + 16).to_u64()
+    assert bytes.load_u32_le(central) == 0x02014b50 && bytes.load_u32_le(central + 42) == 0
+    assert bytes.load_u32_le(central + 46 + 9 + 42) == 48
 }

@@ -89,7 +89,19 @@ pub fn soret_auto_proxy(proxy_bytes: [u8], recipe_json: [u8], mode: u32, mut out
     let base = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
     base.validate() ?? return -1
     let result = soret.ingest.auto_packed(proxy_bytes[16..],w,h,space,base,mode == 2)
-    let json = std.json.encode(result)
+    write_json(std.json.encode(result), mut out_json)
+}
+
+@export("soret_wb_eyedropper")
+pub fn soret_wb_eyedropper(proxy_bytes: [u8], recipe_json: [u8], x_norm: f32, y_norm: f32, mut out_json: [u8]) -> i32 {
+    let base = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    base.validate() ?? return -1
+    let image = proxy(proxy_bytes) ?? return -1
+    let wb = heme.develop.wb_from_patch(image, x_norm, y_norm, soret.ingest.edits(base)) ?? return -1
+    write_json(std.json.encode(wb), mut out_json)
+}
+
+priv fn write_json(json: str, mut out_json: [u8]) -> i32 {
     if out_json.len() <= json.len() {
         if out_json.len() >= 4 { std.bytes.store_u32_le_slice(mut out_json,0,(json.len()+1).to_u32()) }
         return -2

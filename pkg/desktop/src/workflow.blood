@@ -181,7 +181,7 @@ priv fn overlay_op(mut state: soret.catalog.PhotoState, kind: soret.catalog.Sync
         .RemoveFromAlbum(name) => chip_change(mut state.albums, name, false),
         .SetRecipe(r) => state.recipe = r.clone(),
         .ResetRecipe => state.recipe = soret.catalog.Recipe {},
-        .UpsertPhoto(_) => {},
+        _ => {},
     }
 }
 

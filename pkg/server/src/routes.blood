@@ -18,6 +18,10 @@ priv const FACETS: u32 = 15
 priv const SMART_PREVIEW: u32 = 16
 priv const EXPORT: u32 = 17
 priv const AUTO: u32 = 18
+priv const WB_PICK: u32 = 19
+priv const AUTO_STACK: u32 = 20
+priv const SMART_ALBUMS: u32 = 21
+priv const BATCH_EXPORT: u32 = 22
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -77,6 +81,10 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         let json = http.BodyPlan.Worker { max_bytes: .Some(8388608) }
         b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
         b.add_with_plan(.Get, "/api/facets", FACETS, read)?
+        b.add_with_plan(.Get, "/api/smart-albums", SMART_ALBUMS, read)?
+        b.add_with_plan(.Post, "/api/stacks/auto", AUTO_STACK, json)?
+        b.add_with_plan(.Post, "/api/export/batch", BATCH_EXPORT, json)?
+        b.add_with_plan(.Post, "/api/photos/{id}/wb-pick", WB_PICK, json)?
         b.add_with_plan(.Get, "/api/photos", PHOTOS, read)?
         b.add_with_plan(.Get, "/api/photos/{id}", PHOTO, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
@@ -125,14 +133,39 @@ priv struct DevelopInput { recipe: soret.catalog.Recipe, max_edge: u32 = 1200 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct PickInput { recipe: soret.catalog.Recipe, x: f32, y: f32 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StackInput { threshold_secs: u64 = 2, client_id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct ExportInput {
     format: str = "jpeg",
     quality: u8 = 92,
     max_edge: u32 = 0,
+    strip_gps: bool = false,
+    strip_metadata: bool = false,
     recipe: Option<soret.catalog.Recipe> = .None,
 }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BatchExportInput {
+    photo_ids: Vec<str>,
+    format: str = "jpeg",
+    quality: u8 = 92,
+    max_edge: u32 = 0,
+    strip_gps: bool = false,
+    strip_metadata: bool = false,
+}
+
 priv fn bad(detail: str) -> soret.catalog.Error { .InvalidParameter { detail: detail.clone() } }
+
+priv fn missing_export_photo(id: str) -> http.Response {
+    http.Response.error_json(404, "missing_photo", "Photo $id is missing or deleted")
+}
 
 priv fn query(req: http.Request) -> Map<str, str> fails { soret.catalog.Error } {
     let out = Map.new<str, str>()
@@ -201,6 +234,21 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
     res.with_header("ETag", tag).with_header("Cache-Control", policy)
 }
 
+priv fn photo_proxy(meta: soret.catalog.PhotoMeta) -> heme.core.RasterImage
+    needs { soret.catalog.BlobStore, Previews }
+    fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
+    let smart = Previews.smart(meta)?
+    let hdr = smart is .Some
+    let src = if smart is .Some(hsp) {
+        hsp.decoded ?? heme.develop.decode_smart_preview_with_limit(hsp.bytes, soret.ingest.MAX_PREVIEW_PIXELS)?
+    } else {
+        let bytes = soret.catalog.BlobStore.get(meta.preview_key)?
+        let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })?
+        move decoded.image
+    }
+    soret.ingest.linear_proxy(src, hdr)?
+}
+
 priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
     needs { soret.catalog.Library, soret.catalog.BlobStore, Previews, std.tasks.Tasks }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
@@ -219,38 +267,27 @@ priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
     }
     if route == SMART_PREVIEW { return smart_response(req, record.meta, params.lookup("v"))? }
     if route == EXPORT {
-        if record.meta.width.to_u64() * record.meta.height.to_u64() > soret.ingest.MAX_EXPORT_PIXELS {
-            fail bad("export exceeds 100 megapixels")
-        }
         let input = std.json.decode_bytes<ExportInput>(req.body_bytes())?
-        let recipe = input.recipe ?? record.state.recipe.clone()
-        recipe.validate()?
-        if input.format == "webp" {
-            soret.ingest.check_webp_dimensions(record.meta.width, record.meta.height, recipe.crop, input.max_edge)?
-        }
-        let source = soret.catalog.BlobStore.get(record.meta.original_key)?
-        let (data, mime) = soret.ingest.export_full_resolution(source, recipe, input.format, input.quality, input.max_edge)?
-        let stem = if (try record.meta.filename.rsplit_once(".")) is .Ok(pair) { pair.before.clone() } else { record.meta.filename.clone() }
-        let ext = if input.format == "jpeg" { "jpg" } else { input.format.clone() }
+        check_export(record, input)?
+        let (data, mime) = export_photo(record, input)?
+        let filename = export_name(record.meta.filename, input.format)
         let name = ""
-        std.url.encode_component(mut name, "$stem.$ext")
+        std.url.encode_component(mut name, filename)
         return http.Response.bytes(200, move data).with_content_type(mime)
             .with_header("Content-Disposition", "attachment; filename*=UTF-8''$name").with_header("Cache-Control", "no-store")
+    }
+    if route == WB_PICK {
+        let input = std.json.decode_bytes<PickInput>(req.body_bytes())?
+        input.recipe.validate()?
+        let proxy = photo_proxy(record.meta)?
+        let wb = heme.develop.wb_from_patch(proxy, input.x, input.y, soret.ingest.edits(input.recipe))?
+        return http.Response.json(200, wb).with_header("Cache-Control", "no-store")
     }
     if route == AUTO {
         let input = std.json.decode_bytes<AutoInput>(req.body_bytes())?
         input.recipe.validate()?
         if input.mode != "tone" && input.mode != "wb" { fail bad("expected tone or wb") }
-        let smart = Previews.smart(record.meta)?
-        let hdr = smart is .Some
-        let src = if smart is .Some(hsp) {
-            hsp.decoded ?? heme.develop.decode_smart_preview_with_limit(hsp.bytes, soret.ingest.MAX_PREVIEW_PIXELS)?
-        } else {
-            let bytes = soret.catalog.BlobStore.get(record.meta.preview_key)?
-            let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })?
-            move decoded.image
-        }
-        let proxy = soret.ingest.linear_proxy(src,hdr)?
+        let proxy = photo_proxy(record.meta)?
         let recipe = if input.mode == "tone" { soret.ingest.auto_tone(proxy,input.recipe) }
             else { soret.ingest.auto_wb(proxy,input.recipe) }
         return http.Response.json(200, AutoOutput { recipe: move recipe }).with_header("Cache-Control", "no-store")
@@ -297,13 +334,25 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
     }
     let params = query(req)?
     if route == FACETS { return http.Response.json(200, soret.catalog.Library.facets(params.lookup("q") ?? "")?) }
+    if route == SMART_ALBUMS { return http.Response.json(200, soret.catalog.Library.smart_albums()) }
+    if route == AUTO_STACK {
+        let input = std.json.decode_bytes<StackInput>(req.body_bytes())?
+        return http.Response.json(200, soret.catalog.Library.auto_stack(input.threshold_secs, input.client_id)?)
+    }
+    if route == BATCH_EXPORT {
+        return export_batch(std.json.decode_bytes<BatchExportInput>(req.body_bytes())?)?
+    }
     if route == PHOTOS {
         let offset = number(params, "offset", 0)?
         let limit = std.num.min(1000u64, number(params, "limit", 100)?)
-        let page = soret.catalog.Library.search(params.lookup("q") ?? "", params.lookup("sort") ?? "date_desc", offset, limit)?
+        let collapse = match params.lookup("collapse_stacks") ?? "false" {
+            "true" => true, "false" => false,
+            _ => fail bad("invalid collapse_stacks"),
+        }
+        let page = soret.catalog.Library.search(params.lookup("q") ?? "", params.lookup("sort") ?? "date_desc", offset, limit, collapse)?
         return http.Response.json(200, page)
     }
-    if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT || route == AUTO { return handle_photo(req, params)? }
+    if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT || route == AUTO || route == WB_PICK { return handle_photo(req, params)? }
     if route == SYNC {
         let seq = number(params, "since", 0)?
         let limit = std.num.min(1000u64, number(params, "limit", 500)?)
@@ -383,7 +432,7 @@ priv layer Handlers(move web: str): Api needs {
     let exporting: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
     fn reply(req: http.Request) -> http.Response {
-        let export = req.route_id() == EXPORT
+        let export = req.route_id() == EXPORT || req.route_id() == BATCH_EXPORT
         if export {
             let (_, admitted) = exporting.compare_exchange(false, true, .Acquire, .Relaxed)
             if !admitted { return http.Response.status_json(503).with_header("Retry-After", "2") }

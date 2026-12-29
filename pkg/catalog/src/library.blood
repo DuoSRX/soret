@@ -36,12 +36,21 @@ pub shareable service Library {
     fn stats() -> (u64, u64)
     fn contains(id: str) -> bool
     fn photo(id: str) -> PhotoRecord fails { Error }
-    fn search(q: str, sort: str, offset: u64, limit: u64) -> Page fails { Error }
+    fn search_page(q: str, sort: str, offset: u64, limit: u64, collapse_stacks: bool) -> Page fails { Error }
     fn facets(q: str) -> Facets fails { Error }
+    fn smart_albums() -> Vec<SmartAlbum>
+    fn auto_stack(threshold_secs: u64, client_id: str) -> StackResult fails { Error, std.sys.IoError }
     fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta
     fn apply(ops: [SyncOp]) -> Applied fails { Error, std.sys.IoError }
     fn restore(id: str) -> bool fails { Error, std.sys.IoError }
     fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8]) -> bool fails { Error, std.sys.IoError }
+}
+
+// Service operations have fixed arity. Keep the public call compatible with
+// existing four-argument searches.
+pub fn Library.search(q: str, sort: str, offset: u64, limit: u64, collapse_stacks: bool = false) -> Page
+    needs { Library } fails { Error } {
+    Library.search_page(q, sort, offset, limit, collapse_stacks)?
 }
 
 // Serialize only log operations. Blob reads, decoding, rendering, JSON
@@ -67,12 +76,28 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
         db.with({ mut log => log.photo(id)? })
     }
 
-    fn search(q: str, sort: str, offset: u64, limit: u64) -> Page fails { Error } {
-        db.with({ mut log => log.search(q, sort, offset, limit)? })
+    fn search_page(q: str, sort: str, offset: u64, limit: u64, collapse_stacks: bool) -> Page fails { Error } {
+        db.with({ mut log => log.search(q, sort, offset, limit, collapse_stacks)? })
     }
 
     fn facets(q: str) -> Facets fails { Error } {
-        db.with({ mut log => log.index.search(q, "", 0, 0, log.seq(), true)?.facets })
+        db.with({ mut log =>
+            let facets = log.index.search(q, "", 0, 0, log.seq(), true)?.facets
+            facets.smart_albums = log.smart_albums()
+            move facets
+        })
+    }
+
+    fn smart_albums() -> Vec<SmartAlbum> { db.with { mut log => log.smart_albums() } }
+
+    fn auto_stack(threshold_secs: u64, client_id: str) -> StackResult fails { Error, std.sys.IoError } {
+        let result = db.with({ mut log =>
+            let result = stack_unassigned(mut log, threshold_secs, client_id)?
+            head_seq.store(log.seq(), .Release)
+            result
+        })
+        if result.stacks_created > 0 { Changes.notify(result.seq) }
+        result
     }
 
     fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta {
@@ -87,6 +112,7 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
     fn apply(ops: [SyncOp]) -> Applied fails { Error, std.sys.IoError } {
         let result = db.with({ mut log =>
             let result = commit(mut log, ops, true, now_ms() + MAX_SKEW_MS)?
+            photo_count.store(log.count(), .Release)
             head_seq.store(log.seq(), .Release)
             move result
         })
@@ -114,7 +140,12 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
             fail .InvalidParameter { detail: "smart preview size or key mismatch" }
         }
         let (seq, added) = publishing.with({ mut _gate =>
-            let fresh = !db.with({ mut log => log.contains(meta.id) })
+            let fresh = db.with({ mut log =>
+                if log.slots.lookup(meta.id) is .Some(i) && log.records[i].meta.source_id is .Some {
+                    fail Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
+                }
+                !log.contains(meta.id)
+            })
             // Cleanup is safe only for blobs created by this publication.
             let created: Vec<str> = []
             if fresh {

@@ -1,0 +1,61 @@
+namespace soret.catalog
+
+@derive(Copy)
+priv struct CaptureTime {
+    date: std.time.Date,
+    second: i64,
+    offset: i64,
+}
+
+priv fn two_digits(ts: str, pos: u64) -> Option<i64> {
+    let a = ts.byte(pos)
+    let b = ts.byte(pos + 1)
+    if a < 48 || a > 57 || b < 48 || b > 57 { return .None }
+    .Some((a - 48).to_i64() * 10 + (b - 48).to_i64())
+}
+
+priv fn zone_offset(ts: str) -> Option<i64> {
+    let i = 19u64
+    if i < ts.len() && ts.byte(i) == 46 {
+        i += 1
+        while i < ts.len() && ts.byte(i) >= 48 && ts.byte(i) <= 57 { i += 1 }
+        if i == 20 { return .None }
+    }
+    if i == ts.len() || (i + 1 == ts.len() && ts.byte(i) == 90) { return .Some(0) }
+    if ts.byte(i) != 43 && ts.byte(i) != 45 { return .None }
+    if i + 5 != ts.len() && !(i + 6 == ts.len() && ts.byte(i + 3) == 58) { return .None }
+    let hour = two_digits(ts, i + 1) ?? return .None
+    let minute = two_digits(ts, ts.len() - 2) ?? return .None
+    if hour > 23 || minute > 59 { return .None }
+    let seconds = hour * 3600 + minute * 60
+    .Some(if ts.byte(i) == 45 { -seconds } else { seconds })
+}
+
+// Original captures can still have EXIF's YYYY:MM:DD HH:MM:SS spelling.
+// Use civil days, avoiding the narrower range of nanosecond Unix timestamps.
+priv fn parse_capture(ts: str, allow_exif: bool) -> Option<CaptureTime> {
+    if ts.len() < 19 || ts.len() > 64 || ts.byte(13) != 58 || ts.byte(16) != 58 { return .None }
+    let exif = allow_exif && ts.byte(10) == 32 && ts.byte(4) == 58 && ts.byte(7) == 58
+    if !exif && ts.byte(10) != 84 { return .None }
+    let raw = (ts.get_view(0, 10) ?? return .None).to_owned()
+    let date = std.time.parse_date(if exif { raw.replace(":", "-") } else { move raw }) ?? return .None
+    let hour = two_digits(ts, 11) ?? return .None
+    let minute = two_digits(ts, 14) ?? return .None
+    let second = two_digits(ts, 17) ?? return .None
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let offset = zone_offset(ts) ?? return .None
+    .Some(CaptureTime { date, second: hour * 3600 + minute * 60 + second, offset })
+}
+
+priv fn padded(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn shift_iso_timestamp(ts: str, delta_secs: i64) -> Option<str> {
+    let stamp = parse_capture(ts, true) ?? return .None
+    let total = stamp.second.checked_add(delta_secs) ?? return .None
+    let days = total.div_floor(86400)
+    let date = std.time.add_days_checked(stamp.date, days) ?? return .None
+    if date.year < 0 || date.year > 9999 { return .None }
+    let sec = total - days * 86400
+    let suffix = ts.get_view(19, ts.len()) ?? return .None
+    .Some("${std.time.format_date(date)}T${padded(sec / 3600)}:${padded(sec / 60 % 60)}:${padded(sec % 60)}$suffix")
+}

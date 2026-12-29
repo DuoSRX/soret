@@ -19,7 +19,7 @@ const groups = [
     ['top', 'Top', 0, 1, .001], ['right', 'Right', 0, 1, .001], ['bottom', 'Bottom', 0, 1, .001],
   ]],
 ];
-const cropDefaults = { ...edges, turns: 0, angle_deg: 0, flip_h: false, flip_v: false };
+const cropDefaults = { ...edges, turns: 0, angle_deg: 0, flip_h: false, flip_v: false, vertical: 0, horizontal: 0, distortion: 0 };
 const defaults = defaultRecipe();
 
 // Mirror Recipe v1, including defaults for fields without a slider.
@@ -32,11 +32,15 @@ export function defaultRecipe() {
     curves: { master: [], red: [], green: [], blue: [] },
     color: {
       vibrance: 0, saturation: 0, lut_strength: 1,
+      bw: false, bw_mix: Object.fromEntries(bands.map(b => [b, 0])),
+      defringe_purple: 0, defringe_green: 0,
       hsl: Object.fromEntries(bands.map(b => [b, { hue: 0, saturation: 0, luminance: 0 }])),
       grade: { shadows: wheel(), midtones: wheel(), highlights: wheel(), balance: 0, blending: 50 },
     },
     denoise: { luma: 0, chroma: 0, luma_detail: 50 },
-    detail: { clarity: 0, dehaze: 0, sharpen_amount: 0, sharpen_radius: 1, sharpen_masking: 0, vignette: 0 },
+    detail: { clarity: 0, dehaze: 0, sharpen_amount: 0, sharpen_radius: 1, sharpen_masking: 0, vignette: 0,
+      texture: 0, grain_amount: 0, grain_size: 25, grain_roughness: 50 },
+    optics: { lens_correction: true, remove_ca: true },
     crop: { ...cropDefaults },
   };
 }

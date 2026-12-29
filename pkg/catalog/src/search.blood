@@ -22,6 +22,8 @@ pub struct Facets {
     pub lenses: Vec<Facet> = [],
     pub albums: Vec<Facet> = [],
     pub tags: Vec<Facet> = [],
+    pub smart_albums: Vec<SmartAlbum> = [],
+    pub dates: Vec<Facet> = [],
 }
 
 @derive(std.Json)
@@ -45,7 +47,7 @@ priv struct Row {
     iso: i64,
     camera: u32,
     lens: u32,
-    bits: u8,
+    bits: u16,
     rating: u8,
 }
 
@@ -54,8 +56,18 @@ priv struct TextRow {
     make: str,
     model: str,
     date: str,
+    month: u32,
+    title: str,
+    caption: str,
+    stack: str,
+    cover: Option<CoverStamp>,
     tags: Vec<u32> = [],
     albums: Vec<u32> = [],
+}
+
+priv struct CoverStamp {
+    timestamp_ms: u64,
+    op_id: str,
 }
 
 priv struct Names {
@@ -88,15 +100,20 @@ pub fn SearchIndex.new() -> SearchIndex {
 pub fn SearchIndex.upsert(mut idx: SearchIndex, r: PhotoRecord) fails { Error } {
     if r.state.rating > 5 { fail .InvalidParameter { detail: "rating outside [0,5]" } }
     let i = idx.ids.lookup(r.meta.id) ?? idx.rows.len()
-    update_row(mut idx, i, r)
+    let cover: Option<CoverStamp> = if r.state.stack_cover && r.state.stack_id is .Some {
+        .Some(CoverStamp { timestamp_ms: 0, op_id: r.meta.id.clone() })
+    } else { .None }
+    update_row(mut idx, i, r, move cover)
 }
 
-priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord) {
+priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord, move cover: Option<CoverStamp>) {
     let camera = "${r.meta.make} ${r.meta.model}".trim()
-    let bits: u8 = match r.state.flag { .Pick => 1, .Reject => 2, .None => 0 }
+    let bits: u16 = match r.state.flag { .Pick => 1, .Reject => 2, .None => 0 }
     bits |= match r.state.color_label { .None => 0, .Red => 4, .Yellow => 8, .Green => 12, .Blue => 16, .Purple => 20 }
     if r.meta.is_raw { bits |= 32 }
+    if !r.state.recipe.is_default() { bits |= 64 }
     if r.state.deleted { bits |= 128 }
+    if r.meta.source_id is .Some { bits |= 256 }
     let row = Row {
         phash: r.meta.phash, ingested: r.meta.ingested_at_ms,
         focal: r.meta.focal_length_mm ?? -1.0, aperture: r.meta.f_number ?? -1.0,
@@ -104,9 +121,16 @@ priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord) {
         camera: intern(mut idx.names, camera), lens: intern(mut idx.names, r.meta.lens),
         bits, rating: r.state.rating,
     }
+    let date = (effective_capture(r) ?? "").replace(":", "-").replace(" ", "t").lower()
+    let month = if date.len() >= 7 && date.is_char_boundary(7) {
+        let prefix = date[0..7]
+        if (try std.time.parse_date("$prefix-01")).is_ok() { prefix.clone() } else { "" }
+    } else { "" }
     let text = TextRow {
         name: r.meta.filename.lower(), make: r.meta.make.lower(), model: r.meta.model.lower(),
-        date: (r.meta.captured_at ?? "").replace(":", "-"),
+        date: move date, month: intern(mut idx.names, month),
+        title: r.state.title.lower(), caption: r.state.caption.lower(),
+        stack: r.state.stack_id.clone() ?? "", cover: move cover,
     }
     for tag in r.state.tags { text.tags.push(intern(mut idx.names, tag)) }
     for album in r.state.albums { text.albums.push(intern(mut idx.names, album)) }
@@ -135,7 +159,10 @@ priv fn matches_text(names: Names, row: Row, text: TextRow, term: Term) -> bool 
     match term {
         .Text(v) => text.name.contains(v) || names.folded[row.camera.to_u64()].contains(v)
             || names.folded[row.lens.to_u64()].contains(v) || has(names, text.tags, v, false)
-            || has(names, text.albums, v, false),
+            || has(names, text.albums, v, false) || text.title.contains(v) || text.caption.contains(v),
+        .Title(v) => text.title.contains(v),
+        .Caption(v) => text.caption.contains(v),
+        .Stack(v) => text.stack == v,
         .Camera(v) => names.folded[row.camera.to_u64()].contains(v),
         .Make(v) => text.make.contains(v),
         .Model(v) => text.model.contains(v),
@@ -218,8 +245,33 @@ priv fn order(idx: SearchIndex, mut hits: Vec<u64>, sort: Sort, similar: Option<
     }
 }
 
+priv fn consider_cover(idx: SearchIndex, mut covers: Map<str, u64>, i: u64) {
+    let t = idx.text[i]
+    let candidate = t.cover ?? return
+    if covers.lookup(t.stack) is .Some(prev) && idx.text[prev].cover is .Some(best) {
+        if candidate.timestamp_ms < best.timestamp_ms
+            || (candidate.timestamp_ms == best.timestamp_ms && candidate.op_id <= best.op_id) { return }
+    }
+    covers.insert(t.stack.clone(), i)
+}
+
+// The newest matching cover wins regardless of grid order. Only stacks
+// without a matching cover fall back to their first sorted member.
+priv fn collapse(idx: SearchIndex, mut hits: Vec<u64>, mut covers: Map<str, u64>) {
+    for i in hits {
+        let t = idx.text[i]
+        if t.stack != "" && !covers.contains(t.stack) { covers.insert(t.stack.clone(), i) }
+    }
+    hits.retain { i => idx.text[i].stack == "" || covers.lookup(idx.text[i].stack) == .Some(i) }
+}
+
 pub fn SearchIndex.search(idx: SearchIndex, q: str, sort: str = "date_desc", offset: u64 = 0,
     limit: u64 = 100, seq: u64 = 0, full_facets: bool = false) -> Page fails { Error } {
+    search_page(idx, q, sort, offset, limit, seq, full_facets, false)?
+}
+
+priv fn search_page(idx: SearchIndex, q: str, sort: str, offset: u64, limit: u64, seq: u64,
+    full_facets: bool, collapse_stacks: bool) -> Page fails { Error } {
     let ordering = parse_sort(sort)?
     let query = parse_query(idx, q)?
     let hits = Vec.with_capacity<u64>(idx.rows.len())
@@ -229,8 +281,17 @@ pub fn SearchIndex.search(idx: SearchIndex, q: str, sort: str = "date_desc", off
     let lenses = Vec.filled<u64>(n, 0)
     let tags = Vec.filled<u64>(n, 0)
     let albums = Vec.filled<u64>(n, 0)
+    let dates = Vec.filled<u64>(n, 0)
+    let stacks = Map.new<str, u64>()
+    let covers = Map.new<str, u64>()
     for i in 0..idx.rows.len() {
+        if !full_facets && idx.text[i].stack != "" && (query.include_deleted || idx.rows[i].bits & 128 == 0) {
+            let stack = idx.text[i].stack
+            let count = stacks.lookup(stack) ?? 0
+            stacks.insert(stack.clone(), count + 1)
+        }
         if !matches(idx, i, query) { continue }
+        if idx.text[i].cover is .Some { consider_cover(idx, mut covers, i) }
         hits.push(i)
         let row = idx.rows[i]
         match row.bits & 3 {
@@ -239,6 +300,7 @@ pub fn SearchIndex.search(idx: SearchIndex, q: str, sort: str = "date_desc", off
             _ => facets.flags.none += 1,
         }
         facets.ratings[row.rating.to_u64()] += 1
+        dates[idx.text[i].month.to_u64()] += 1
         cameras[row.camera.to_u64()] += 1
         lenses[row.lens.to_u64()] += 1
         for id in idx.text[i].tags { tags[id.to_u64()] += 1 }
@@ -249,16 +311,28 @@ pub fn SearchIndex.search(idx: SearchIndex, q: str, sort: str = "date_desc", off
     facets.lenses = top(idx.names, lenses, full_facets)
     facets.tags = top(idx.names, tags, full_facets)
     facets.albums = top(idx.names, albums, full_facets)
-    if !full_facets { order(idx, mut hits, ordering, query.similar) }
+    facets.dates = top(idx.names, dates, true)
+    facets.dates.sort_by { a, b => std.text.cmp(b.name, a.name) }
+    if !full_facets {
+        order(idx, mut hits, ordering, query.similar)
+        if collapse_stacks { collapse(idx, mut hits, mut covers) }
+    }
     let items: Vec<PhotoSummary> = []
     let start = std.num.min(offset, hits.len())
     for i in start..(start + std.num.min(limit, hits.len() - start)) {
-        items.push(idx.summaries[hits[i]].clone())
+        let item = idx.summaries[hits[i]].clone()
+        if item.stack_id is .Some(stack) {
+            item.stack_count = stacks.lookup(stack) ?? 0
+            item.stack_cover = item.stack_cover && covers.lookup(stack) == .Some(hits[i])
+        }
+        items.push(move item)
     }
     Page { total: hits.len(), offset, limit, seq, items: move items, facets: move facets }
 }
 
-pub fn SyncLog.search(log: SyncLog, q: str, sort: str = "date_desc", offset: u64 = 0, limit: u64 = 100)
-    -> Page fails { Error } {
-    log.index.search(q, sort, offset, limit, log.seq())?
+pub fn SyncLog.search(log: SyncLog, q: str, sort: str = "date_desc", offset: u64 = 0, limit: u64 = 100,
+    collapse_stacks: bool = false) -> Page fails { Error } {
+    let page = search_page(log.index, q, sort, offset, limit, log.seq(), false, collapse_stacks)?
+    page.facets.smart_albums = log.smart_albums()
+    move page
 }

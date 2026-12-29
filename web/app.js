@@ -471,7 +471,7 @@ let dirty = new Set(), dirtyThrough = 0, reorder = false, refreshTimer, facetTim
 function invalidate(id, kind, seq = Infinity) {
   grid.membershipChanged([id], kind);
   dirtyThrough = Math.max(dirtyThrough, seq);
-  if (kind === 'SetDeleted' || kind === 'UpsertPhoto' || state.q ||
+  if (kind === 'SetDeleted' || kind === 'UpsertPhoto' || kind === 'CreateVirtualCopy' || state.q ||
       (kind === 'SetRating' && state.sort === 'rating_desc')) reorder = true;
   if (!reorder) dirty.add(id);
   // Bound coalescing even if imports stream continuously.

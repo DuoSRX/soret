@@ -50,6 +50,10 @@ pub struct PhotoMeta {
     pub smart_preview_key: Option<str> = .None,
     @std.Json(omit_empty)
     pub smart_preview_size: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub source_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub copy_label: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -64,6 +68,11 @@ pub struct PhotoState {
     pub updated_at_ms: u64 = 0,
     pub updated_by: str = "",
     pub deleted: bool = false,
+    pub title: str = "",
+    pub caption: str = "",
+    pub captured_at: Option<str> = .None,
+    pub stack_id: Option<str> = .None,
+    pub stack_cover: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
@@ -89,6 +98,17 @@ pub struct PhotoSummary {
     pub flag: Flag,
     pub color_label: ColorLabel,
     pub recipe_rev: u64,
+    pub source_id: Option<str> = .None,
+    pub copy_label: str = "",
+    pub stack_id: Option<str> = .None,
+    pub stack_count: u64 = 0,
+    pub stack_cover: bool = false,
+    pub title: str = "",
+    pub caption: str = "",
+}
+
+pub fn effective_capture(record: PhotoRecord) -> Option<str> {
+    if record.state.captured_at is .Some { record.state.captured_at.clone() } else { record.meta.captured_at.clone() }
 }
 
 pub fn summary(record: PhotoRecord) -> PhotoSummary {
@@ -97,13 +117,21 @@ pub fn summary(record: PhotoRecord) -> PhotoSummary {
         width: record.meta.width, height: record.meta.height, is_raw: record.meta.is_raw,
         has_smart_preview: record.meta.smart_preview_key is .Some,
         make: record.meta.make.clone(), model: record.meta.model.clone(), iso: record.meta.iso,
-        captured_at: record.meta.captured_at.clone(), thumbhash_b64: record.meta.thumbhash_b64.clone(),
+        source_id: record.meta.source_id.clone(), copy_label: record.meta.copy_label.clone(),
+        title: record.state.title.clone(), caption: record.state.caption.clone(), stack_id: record.state.stack_id.clone(),
+        stack_cover: record.state.stack_id is .Some && record.state.stack_cover,
+        captured_at: effective_capture(record), thumbhash_b64: record.meta.thumbhash_b64.clone(),
         rating: record.state.rating, flag: record.state.flag,
         color_label: record.state.color_label, recipe_rev: record.state.recipe_rev,
     }
 }
 
-pub fn export_sidecar_json(record: PhotoRecord) -> str { std.json.encode(record) }
+pub fn export_sidecar_json(record: PhotoRecord) -> str {
+    let sidecar = record.clone()
+    sidecar.meta.source_path = .None
+    sidecar.meta.captured_at = effective_capture(record)
+    std.json.encode(sidecar)
+}
 
 priv fn xml(s: str) -> str {
     let out = ""
@@ -131,6 +159,12 @@ pub fn export_sidecar_xmp(record: PhotoRecord) -> str {
     let out = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
     out.push("<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:soret=\"https://soret.app/ns/1.0/\">")
     out.push("<xmp:Rating>${record.state.rating}</xmp:Rating><xmp:Label>$label</xmp:Label>")
+    out.push("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">${xml(record.state.title)}</rdf:li></rdf:Alt></dc:title>")
+    out.push("<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">${xml(record.state.caption)}</rdf:li></rdf:Alt></dc:description>")
+    if effective_capture(record) is .Some(ts) {
+        let date = shift_iso_timestamp(ts, 0) ?? ts.clone()
+        out.push("<xmp:CreateDate>${xml(date)}</xmp:CreateDate>")
+    }
     out.push("<dc:subject><rdf:Bag>$tags</rdf:Bag></dc:subject>")
     out.push("<soret:Flag>$flag</soret:Flag>")
     out.push("<soret:Albums><rdf:Bag>$albums</rdf:Bag></soret:Albums>")

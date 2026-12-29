@@ -168,6 +168,18 @@ test "album tombstones, per-field winners and undelete survive reopen" {
     }
 }
 
+test "edited follows the current recipe even after a reset increments the revision" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let _ = log.append([operation("seed", 1, .UpsertPhoto(example(1).meta)),
+            operation("bw", 2, .SetRecipe(Recipe { color: Color { bw: true } }))])?
+        assert log.search("edited:true")?.total == 1 && log.search("edited:false")?.total == 0
+        let _ = log.append([operation("reset", 3, .ResetRecipe)])?
+        assert log.search("edited:true")?.total == 0
+        assert SyncLog.open("db")?.search("edited:false")?.items[0].recipe_rev == 2
+    }
+}
+
 test "strict recipe version and nested keys" {
     let r = std.json.decode<Recipe>("{\"tone\":{\"exposure_ev\":1}}")?
     assert r.version == 1 && r.tone.exposure_ev == 1.0f32
@@ -425,5 +437,345 @@ test "quoted facets escape double quotes and backslashes" {
             operation("b",2,.AddTag(name.clone())),operation("c",3,.AddToAlbum(album.clone()))])?
         assert log.search("tag:${std.json.encode(name)} album:${std.json.encode(album)}")?.total == 1
         assert log.search("tag:\"5 print\"")?.total == 0
+    }
+}
+
+test "old v1 payloads and masks preserve independent mixer, grain, optics and geometry" {
+    let old = std.json.decode<Recipe>("{\"version\":1,\"color\":{},\"detail\":{},\"crop\":{}}")?
+    old.validate()?
+    assert old.is_default() && old.optics.lens_correction && old.optics.remove_ca
+    assert old.detail.grain_size == 25.0 && old.detail.grain_roughness == 50.0
+    let src = Recipe {
+        color: Color { bw: true, bw_mix: BwMix { red: -100.0, orange: -50.0, yellow: -25.0, green: -1.0,
+            aqua: 1.0, blue: 25.0, purple: 50.0, magenta: 100.0 }, defringe_purple: 50.0, defringe_green: 100.0,
+            saturation: 7.0, hsl: Hsl { green: HslBand { hue: 13.0 } }, grade: ColorGrade { balance: -7.0 } },
+        detail: Detail { texture: -100.0, grain_amount: 80.0, grain_size: 0.0, grain_roughness: 100.0 },
+        crop: Crop { vertical: 100.0, horizontal: -100.0, distortion: 15.0 },
+        optics: Optics { lens_correction: false, remove_ca: false },
+        wb: WhiteBalance { tint: 10.0 }, tone: Tone { contrast: 18.0 }, denoise: Denoise { chroma: 16.0 },
+        curves: Curves { green: [CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }] },
+    }
+    src.validate()?
+    assert std.json.decode<Recipe>(std.json.encode(src))? == src
+    assert old.apply_masked(src, RecipeMask {}) == src
+    let merged = old.apply_masked(src, RecipeMask.without_crop())
+    assert merged.crop == old.crop && merged.optics == src.optics && merged.color == src.color
+    let mask = RecipeMask { wb: false, tone: false, curves: false, color: false, hsl: false, denoise: false,
+        grade: false, defringe: false, detail: false, optics: false, crop: false }
+    let subset = old.apply_masked(src, mask)
+    assert subset.color.bw && subset.color.bw_mix == src.color.bw_mix && subset.detail.grain_amount == 80.0
+    assert subset.color.defringe_green == 0.0 && subset.detail.texture == 0.0 && subset.optics == old.optics
+    assert src.apply_masked(old, mask) == old.apply_masked(src, RecipeMask { bw: false, grain: false })
+    for bad in ["{\"color\":{\"bw_mix\":{\"blue\":101}}}", "{\"color\":{\"defringe_green\":-1}}",
+        "{\"detail\":{\"texture\":-101}}", "{\"detail\":{\"grain_amount\":101}}",
+        "{\"detail\":{\"grain_size\":-1}}", "{\"detail\":{\"grain_roughness\":101}}",
+        "{\"crop\":{\"vertical\":101}}", "{\"crop\":{\"horizontal\":101}}", "{\"crop\":{\"distortion\":-101}}"] {
+        let recipe = std.json.decode<Recipe>(bad)?
+        assert (try recipe.validate()).is_err()
+    }
+    assert (try std.json.decode<Recipe>("{\"optics\":{\"foo\":true}}")).is_err()
+    assert (try std.json.decode<Recipe>("{\"color\":{\"bw_mix\":{\"pink\":3}}}")).is_err()
+}
+
+priv fn targeted(target: str, id: str, ms: u64, move kind: SyncOpKind) -> SyncOp {
+    SyncOp { photo_id: target.clone(), op_id: id.clone(), timestamp_ms: ms, client_id: "test", kind: move kind }
+}
+
+test "virtual copies flatten on creation, snapshot same-batch edits and survive replay and compaction" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let master = example(1).meta
+        let a = example(2).meta.id
+        let b = example(3).meta.id
+        assert !std.json.encode(master).contains("copy_label") && !std.json.encode(master).contains("source_id")
+        master.smart_preview_key = .Some(blob_key("smart", master.id, "hsp1")?)
+        master.source_path = .Some("/private/path")
+        let r = Recipe { color: Color { bw: true } }
+        let changed = Recipe { crop: Crop { vertical: -25.0 } }
+        let ops: Vec<SyncOp> = [
+            operation("master", 1, .UpsertPhoto(master.clone())), operation("stars", 2, .SetRating(5)),
+            operation("edit", 5, .SetRecipe(r.clone())), operation("old", 4, .ResetRecipe),
+            targeted(a, "copy", 6, .CreateVirtualCopy { source_id: master.id.clone(), copy_label: "Monochrome" }),
+            targeted(a, "tweak", 7, .SetRecipe(changed.clone())),
+            targeted(b, "another", 8, .CreateVirtualCopy { source_id: a.clone(), copy_label: "Second" }),
+            targeted(a, "trash", 9, .SetDeleted(true)),
+        ]
+        let stored = log.append(ops)?
+        assert log.append(ops)?.is_empty()
+        let replay = SyncLog.open("db")?
+        let copy = replay.photo(b)?
+        assert replay.seq() == 8 && replay.count() == 3 && replay.photo(a)?.state.deleted
+        assert copy.meta.source_id == .Some(master.id.clone()) && copy.meta.source_path is .None
+        assert copy.meta.preview_key == master.preview_key && copy.meta.original_key == master.original_key
+        assert copy.meta.thumb_key == master.thumb_key && copy.meta.smart_preview_key == master.smart_preview_key
+        assert copy.state.recipe == changed && copy.state.rating == 0 && copy.state.recipe_rev == 1
+        assert replay.photo(master.id)?.state.recipe == r && !replay.photo(master.id)?.state.deleted
+        let page = replay.search("virtual:true edited:true")?
+        assert page.total == 1 && page.items[0].copy_label == "Second" && page.items[0].id == b
+        assert replay.search("virtual:false edited:true")?.total == 1
+        let compact = SyncLog.open("compact")?
+        let _ = compact.append([stored[0].clone(), stored[6].clone()])?
+        assert SyncLog.open("compact")?.photo(b)? == copy
+        for op in [targeted(a,"collision",10,.CreateVirtualCopy { source_id: b.clone(), copy_label: "" }),
+            targeted(master.id,"overwrite",10,.CreateVirtualCopy { source_id: b.clone(), copy_label: "" }),
+            targeted(example(4).meta.id,"missing",10,.CreateVirtualCopy { source_id: example(5).meta.id, copy_label: "" }),
+            targeted(b,"self",10,.CreateVirtualCopy { source_id: b.clone(), copy_label: "" })] {
+            let invalid: Option<Vec<SyncOp>> = try replay.append([op.clone()])
+            assert invalid is .None
+        }
+    }
+}
+
+test "virtual copies snapshot the effective override across batch edits, flattening and replay" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let master = example(1).meta
+        let a = example(2).meta.id
+        let b = example(3).meta.id
+        let date = "2025-01-02T00:01:02Z"
+        let stored = log.append([operation("seed", 1, .UpsertPhoto(master.clone())),
+            operation("shift", 4, .SetCapturedAt(.Some(date.clone()))), operation("late", 3, .SetCapturedAt(.None)),
+            targeted(a, "first", 5, .CreateVirtualCopy { source_id: master.id.clone(), copy_label: "" })])?
+        let page = log.search("date:2025-01", "date_asc")?
+        assert page.total == 2 && page.facets.dates[0].count == 2
+        assert page.items[0].captured_at == page.items[1].captured_at
+        let _ = log.append([operation("clear", 6, .SetCapturedAt(.None)),
+            targeted(b, "second", 7, .CreateVirtualCopy { source_id: a.clone(), copy_label: "" })])?
+        let replay = SyncLog.open("db")?
+        assert replay.search("date:2025-01 virtual:true")?.total == 2
+        assert replay.search("", "date_asc")?.items[0].id == master.id
+        assert replay.photo(b)?.state.captured_at == .Some(date.clone())
+        let compact = SyncLog.open("compact")?
+        let _ = compact.append([stored[0].clone(), stored[3].clone()])?
+        assert compact.photo(a)?.state.captured_at == .Some(date.clone())
+    }
+}
+
+test "trashed sources reject copies including pending deletes and allow a winning restore" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let source = example(1).meta.id
+        let id = example(2).meta.id
+        let copy = targeted(id, "copy", 6, .CreateVirtualCopy { source_id: source.clone(), copy_label: "" })
+        let _ = log.append([operation("seed", 1, .UpsertPhoto(example(1).meta))])?
+        let applied = commit(mut log, [operation("trash", 4, .SetDeleted(true)),
+            operation("old", 3, .SetDeleted(false)), copy.clone()], true, 10)?
+        assert applied.results[2].status == "rejected" && !log.contains(id)
+        let invalid: Option<Vec<SyncOp>> = try log.append([copy.clone()])
+        assert invalid is .None
+        let _ = log.append([operation("restore", 5, .SetDeleted(false)), copy.clone()])?
+        assert SyncLog.open("db")?.contains(id)
+    }
+}
+
+test "civil timestamp shifts validate leap years, ISO zones, EXIF and integer limits" {
+    assert shift_iso_timestamp("2024-02-28T23:59:59.123-05:00", 1) == .Some("2024-02-29T00:00:00.123-05:00")
+    assert shift_iso_timestamp("2000-03-01T00:00:00Z", -1) == .Some("2000-02-29T23:59:59Z")
+    assert shift_iso_timestamp("1900-03-01T00:00:00", -86400) == .Some("1900-02-28T00:00:00")
+    assert shift_iso_timestamp("2023:12:31 23:00:00", 7200) == .Some("2024-01-01T01:00:00")
+    assert shift_iso_timestamp("2023-12-31T23:00:00+0900", 7200) == .Some("2024-01-01T01:00:00+0900")
+    for ts in ["2023-02-29T00:00:00", "2023-01-01T24:00:00", "2023-02-28T20:10:00+24:00",
+        "2023-12-31T10:00:00x", "2023-01", "2023-01-01T12:00:0é", ""] {
+        assert shift_iso_timestamp(ts, 0) is .None
+    }
+    for n in [std.i64.MIN, std.i64.MAX] { assert shift_iso_timestamp("2024-01-01T20:00:00", n) is .None }
+}
+
+test "metadata winners feed text, date ordering, date facets and XML/JSON sidecars" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let a = example(1).meta
+        let b = example(2).meta
+        let stamp = "2025-04-03T00:01:02Z"
+        let _ = log.append([operation("m", 1, .UpsertPhoto(a.clone())), targeted(b.id, "n", 1, .UpsertPhoto(b.clone())),
+            operation("title", 4, .SetTitle("Été & Sky")), operation("old", 2, .SetTitle("outdated")),
+            operation("caption", 5, .SetCaption("Blue <clouds>")), operation("date", 6, .SetCapturedAt(.Some(stamp.clone()))),
+            operation("stale", 5, .SetCapturedAt(.None))])?
+        let replay = SyncLog.open("db")?
+        let page = replay.search("edited:false", "date_desc")?
+        assert page.items[0].id == a.id && page.items[0].captured_at == .Some(stamp.clone())
+        assert page.facets.dates.len() == 2 && page.facets.dates[0].name == "2025-04" && page.facets.dates[1].count == 1
+        assert replay.search("", "date_asc")?.items[0].id == b.id
+        assert replay.search("title:été caption:clouds sky blue date:2025-04")?.total == 1
+        assert replay.search("date:2024")?.total == 1
+        let item = replay.photo(a.id)?
+        let side = std.json.decode<PhotoRecord>(export_sidecar_json(item))?
+        assert side.meta.captured_at == .Some(stamp.clone()) && side.state.title == "Été & Sky"
+        let xmp = export_sidecar_xmp(item)
+        assert xmp.contains("Été &amp; Sky") && xmp.contains("Blue &lt;clouds&gt;") && xmp.contains(stamp)
+        let _ = replay.append([operation("clear", 7, .SetCapturedAt(.None))])?
+        assert replay.search("date:2024")?.facets.dates[0].count == 2
+        for op in [operation("bad", 8, .SetCapturedAt(.Some("2024:02:01 00:00:00"))),
+            operation("bad", 8, .SetTitle("x\x00y")), operation("bad", 8, .SetCaption("x".repeat(16385)))] {
+            assert (try validate_op(op)).is_err()
+        }
+    }
+}
+
+test "smart album catalog operations are per-name LWW with tombstones and parse validation" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let save = SyncOpKind.SaveSmartAlbum { name: "Five", query: "rating:5" }
+        let _ = log.append([targeted(CATALOG_OP_ID,"one",1,save.clone()),
+            targeted(CATALOG_OP_ID,"delete",4,.DeleteSmartAlbum("Five")),
+            targeted(CATALOG_OP_ID,"other",2,.SaveSmartAlbum { name: "B&W", query: "edited:true" }),
+            targeted(CATALOG_OP_ID,"late",3,save.clone())])?
+        let replay = SyncLog.open("db")?
+        assert replay.count() == 0 && replay.smart_albums().len() == 1
+        assert replay.search("")?.facets.smart_albums[0].name == "B&W"
+        let _ = replay.append([targeted(CATALOG_OP_ID,"new",5,save.clone())])?
+        assert replay.smart_albums()[1].query == "rating:5"
+        for op in [operation("wrong",6,save.clone()), targeted(CATALOG_OP_ID,"bad",6,.DeleteSmartAlbum(" ")),
+            targeted(CATALOG_OP_ID,"long",6,.DeleteSmartAlbum("é".repeat(101))),
+            targeted(CATALOG_OP_ID,"query",6,.SaveSmartAlbum { name: "Bad", query: "rating:9" })] {
+            let invalid: Option<Vec<SyncOp>> = try replay.append([op.clone()])
+            assert invalid is .None
+        }
+    }
+}
+
+test "smart album names are trimmed before validation, storage and winner selection" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let stored = log.append([
+            targeted(CATALOG_OP_ID,"new",3,.SaveSmartAlbum { name: " Trip ", query: "rating:4" }),
+            targeted(CATALOG_OP_ID,"old",2,.SaveSmartAlbum { name: "Trip", query: "rating:1" })])?
+        assert stored[0].kind == .SaveSmartAlbum { name: "Trip", query: "rating:4" }
+        let replay = SyncLog.open("db")?
+        assert replay.smart_albums().len() == 1 && replay.smart_albums()[0].query == "rating:4"
+        let _ = replay.append([targeted(CATALOG_OP_ID,"del",4,.DeleteSmartAlbum("  Trip"))])?
+        assert replay.smart_albums().is_empty()
+        let name = "é".repeat(100)
+        let _ = replay.append([targeted(CATALOG_OP_ID,"long",5,.SaveSmartAlbum { name: " $name ", query: "" })])?
+        assert replay.smart_albums()[0].name == name
+    }
+}
+
+test "a master and virtual copy alone never form a burst" {
+    let master = example(1)
+    let copy = PhotoRecord { meta: copy_meta(master.meta, example(2).meta.id, "Alternate") }
+    assert auto_stack_groups([master.clone(), copy.clone()], 2).is_empty()
+    let other = example(3)
+    other.meta.captured_at = master.meta.captured_at.clone()
+    let groups = auto_stack_groups([move master, copy.clone(), move other], 2)
+    assert groups.len() == 1 && groups[0].len() == 2 && !groups[0].contains(copy.meta.id)
+}
+
+test "consecutive bursts respect model, override, deletion, threshold, rating, Pick and capture time" {
+    let rows: Vec<PhotoRecord> = []
+    for i in 0..8u64 {
+        let r = example(i)
+        r.meta.captured_at = .Some("2024:07:31 23:59:5$i")
+        r.state.rating = 4
+        r.state.flag = .None
+        rows.push(move r)
+    }
+    rows[1].meta.model = "Other"
+    rows[3].state.deleted = true
+    rows[4].state.flag = .Pick
+    rows[5].state.flag = .Pick
+    rows[6].state.captured_at = .Some("2024-08-01T00:00:10Z")
+    rows[7].state.captured_at = .Some("2024-08-01T01:00:11+01:00")
+    rows[7].state.rating = 5
+    let groups = auto_stack_groups(rows, 2)
+    assert groups.len() == 2 && groups[0].len() == 4 && groups[1].len() == 2
+    assert groups[0][0] == rows[4].meta.id && groups[1][0] == rows[7].meta.id
+    assert auto_stack_groups(rows, 0).is_empty()
+    rows[0].state.rating = 5
+    assert auto_stack_groups(rows, 2)[0][0] == rows[0].meta.id
+}
+
+test "stack winners, auto assignment, collapse before pagination and filtered cover fallback" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        for i in 1..5u64 {
+            let meta = example(i).meta
+            meta.captured_at = .Some("2024:05:01 00:00:0$i")
+            let _ = log.append([targeted(meta.id, "m$i", 1, .UpsertPhoto(meta.clone()))])?
+        }
+        let a = example(1).meta.id
+        let b = example(2).meta.id
+        let c = example(3).meta.id
+        let _ = log.append([targeted(a, "manual", 4, .SetStack(.Some("Mixed-ID"))),
+            targeted(a, "stale", 3, .SetStack(.None)), targeted(c, "star", 3, .SetRating(5)),
+            targeted(b, "old-cover", 4, .SetStackCover(true))])?
+        let result = stack_unassigned(mut log, 2, "device")?
+        assert result.stacks_created == 1 && result.photos_stacked == 3 && result.seq == 14
+        assert stack_unassigned(mut log, 2, "device")?.seq == result.seq
+        let replay = SyncLog.open("db")?
+        assert replay.search("stack:Mixed-ID")?.total == 1 && replay.search("stack:mixed-id")?.total == 0
+        assert !replay.photo(b)?.state.stack_cover && replay.photo(c)?.state.stack_cover
+        let stack = replay.photo(c)?.state.stack_id ?? ""
+        let page = replay.search("", "date_desc", 0, 1, true)?
+        assert page.total == 2 && page.items[0].id == c && page.items[0].stack_count == 3
+        assert replay.search("", "date_desc", 1, 1, true)?.items[0].id == a
+        let filtered = replay.search("rating:0 stack:$stack", "date_asc", 0, 100, true)?
+        assert filtered.total == 1 && filtered.items[0].id == b && filtered.items[0].stack_count == 3
+        assert replay.search("stack:$stack")?.total == 3
+        for bad in ["", " ", "../abc", "a/b", "x".repeat(65)] {
+            assert (try validate_op(operation("invalid", 1, .SetStack(.Some(bad.clone()))))).is_err()
+        }
+    }
+}
+
+priv fn check_cover(log: SyncLog, id: str) fails { Error } {
+    for sort in ["date_asc", "date_desc"] {
+        let collapsed = log.search("", sort, 0, 1, true)?
+        assert collapsed.total == 1 && collapsed.items[0].id == id && collapsed.items[0].stack_cover
+        let expanded = log.search("", sort)?
+        assert expanded.total == 2
+        for item in expanded.items { assert item.stack_cover == (item.id == id) }
+    }
+}
+
+test "stack cover uses the newest stamp in either sort order and never carries across re-stacking" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let a = example(1).meta.id
+        let b = example(2).meta.id
+        let _ = log.append([operation("first", 1, .UpsertPhoto(example(1).meta)),
+            targeted(b, "second", 1, .UpsertPhoto(example(2).meta)),
+            operation("z-first", 3, .SetStackCover(true)), operation("join", 2, .SetStack(.Some("group"))),
+            targeted(b, "other", 2, .SetStack(.Some("group")))])?
+        check_cover(log, a)?
+        let _ = log.append([targeted(b, "a-second", 4, .SetStackCover(true))])?
+        check_cover(log, b)?
+        let _ = log.append([operation("z-tie", 4, .SetStackCover(true))])?
+        check_cover(log, a)?
+        let _ = log.append([operation("leave", 5, .SetStack(.None))])?
+        assert !log.photo(a)?.state.stack_cover
+        let _ = log.append([operation("rejoin", 6, .SetStack(.Some("group")))])?
+        let replay = SyncLog.open("db")?
+        assert !replay.photo(a)?.state.stack_cover
+        check_cover(replay, b)?
+        let _ = replay.append([operation("a-same-ms", 6, .SetStackCover(true))])?
+        check_cover(replay, a)?
+        let _ = replay.append([operation("clear-a", 7, .SetStackCover(false)),
+            targeted(b, "clear", 7, .SetStackCover(false))])?
+        let fallback = replay.search("", "date_asc", 0, 1, true)?
+        assert fallback.items[0].id == a && !fallback.items[0].stack_cover
+        assert replay.search("", "date_desc", 0, 1, true)?.items[0].id == b
+    }
+}
+
+test "master smart preview repairs propagate to virtual copies without changing their state" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let master = example(1).meta
+        let copy = example(2).meta.id
+        assert record_ingest(mut log, master)?
+        let _ = log.append([targeted(copy,"variant",2,.CreateVirtualCopy { source_id: master.id.clone(), copy_label: "A" }),
+            targeted(copy,"edit",3,.SetRecipe(Recipe { color: Color { bw: true } }))])?
+        let state = log.photo(copy)?.state
+        master.smart_preview_key = .Some(blob_key("smart", master.id, "hsp1")?)
+        master.smart_preview_size = .Some(42)
+        assert record_ingest(mut log, master)?
+        let replay = SyncLog.open("db")?
+        let repaired = replay.photo(copy)?
+        assert repaired.state == state && repaired.meta.copy_label == "A"
+        assert repaired.meta.smart_preview_key == master.smart_preview_key && repaired.meta.smart_preview_size == .Some(42)
+        assert replay.search("virtual:true")?.items[0].has_smart_preview
+        let collision: Option<bool> = try record_ingest(mut replay, example(2).meta)
+        assert collision is .None && replay.seq() == 4
     }
 }

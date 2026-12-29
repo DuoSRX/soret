@@ -75,6 +75,19 @@ pub struct ColorGrade {
     pub blending: f32 = 50.0f32,
 }
 
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BwMix {
+    pub red: f32 = 0.0f32,
+    pub orange: f32 = 0.0f32,
+    pub yellow: f32 = 0.0f32,
+    pub green: f32 = 0.0f32,
+    pub aqua: f32 = 0.0f32,
+    pub blue: f32 = 0.0f32,
+    pub purple: f32 = 0.0f32,
+    pub magenta: f32 = 0.0f32,
+}
+
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Color {
@@ -83,6 +96,10 @@ pub struct Color {
     pub hsl: Hsl = Hsl {},
     pub grade: ColorGrade = ColorGrade {},
     pub lut_strength: f32 = 1.0f32,
+    pub bw: bool = false,
+    pub bw_mix: BwMix = BwMix {},
+    pub defringe_purple: f32 = 0.0f32,
+    pub defringe_green: f32 = 0.0f32,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -102,6 +119,10 @@ pub struct Detail {
     pub sharpen_radius: f32 = 1.0f32,
     pub sharpen_masking: f32 = 0.0f32,
     pub vignette: f32 = 0.0f32,
+    pub texture: f32 = 0.0f32,
+    pub grain_amount: f32 = 0.0f32,
+    pub grain_size: f32 = 25.0f32,
+    pub grain_roughness: f32 = 50.0f32,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -115,6 +136,16 @@ pub struct Crop {
     pub turns: u8 = 0u8,
     pub flip_h: bool = false,
     pub flip_v: bool = false,
+    pub vertical: f32 = 0.0f32,
+    pub horizontal: f32 = 0.0f32,
+    pub distortion: f32 = 0.0f32,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Optics {
+    pub lens_correction: bool = true,
+    pub remove_ca: bool = true,
 }
 
 /// All edits are relative to the source. The external Cube is a render resource.
@@ -129,6 +160,7 @@ pub struct Recipe {
     pub denoise: Denoise = Denoise {},
     pub detail: Detail = Detail {},
     pub crop: Crop = Crop {},
+    pub optics: Optics = Optics {},
 }
 
 priv fn within(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
@@ -156,6 +188,10 @@ priv fn bands(h: Hsl) -> [HslBand; 8] {
     [h.red, h.orange, h.yellow, h.green, h.aqua, h.blue, h.purple, h.magenta]
 }
 
+priv fn mixer(b: BwMix) -> [f32; 8] {
+    [b.red, b.orange, b.yellow, b.green, b.aqua, b.blue, b.purple, b.magenta]
+}
+
 pub fn Recipe.validate(r: Recipe) fails { Error } {
     if r.version != 1u32 { fail .InvalidParameter { detail: "unsupported recipe version" } }
     let c = r.crop
@@ -172,8 +208,11 @@ pub fn Recipe.validate(r: Recipe) fails { Error } {
         fail .InvalidParameter { detail: "invalid exposure, LUT intensity or sharpening" }
     }
     sliders([r.wb.temp, r.wb.tint, t.contrast, t.highlights, t.shadows, t.whites, t.blacks,
-        r.color.vibrance, r.color.saturation, g.balance, d.clarity, d.dehaze, d.vignette])?
-    for v in [r.denoise.chroma, r.denoise.luma, r.denoise.luma_detail, d.sharpen_masking, g.blending] {
+        r.color.vibrance, r.color.saturation, g.balance, d.clarity, d.dehaze, d.vignette,
+        d.texture, c.vertical, c.horizontal, c.distortion])?
+    sliders(mixer(r.color.bw_mix))?
+    for v in [r.denoise.chroma, r.denoise.luma, r.denoise.luma_detail, d.sharpen_masking, g.blending,
+        r.color.defringe_purple, r.color.defringe_green, d.grain_amount, d.grain_size, d.grain_roughness] {
         if !within(v, 0.0f32, 100.0f32) { fail .InvalidParameter { detail: "strength outside [0,100]" } }
     }
     for b in bands(r.color.hsl) { sliders([b.hue, b.saturation, b.luminance])? }
@@ -190,3 +229,54 @@ pub fn Recipe.validate(r: Recipe) fails { Error } {
 }
 
 pub fn Recipe.is_default(r: Recipe) -> bool { r == Recipe {} }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RecipeMask {
+    pub wb: bool = true,
+    pub tone: bool = true,
+    pub curves: bool = true,
+    pub color: bool = true,
+    pub bw: bool = true,
+    pub hsl: bool = true,
+    pub grade: bool = true,
+    pub defringe: bool = true,
+    pub denoise: bool = true,
+    pub detail: bool = true,
+    pub grain: bool = true,
+    pub optics: bool = true,
+    pub crop: bool = true,
+}
+
+pub fn RecipeMask.without_crop() -> RecipeMask { RecipeMask { crop: false } }
+
+pub fn Recipe.apply_masked(dst: Recipe, src: Recipe, mask: RecipeMask) -> Recipe {
+    let out = dst.clone()
+    if mask.wb { out.wb = src.wb }
+    if mask.tone { out.tone = src.tone }
+    if mask.curves { out.curves = src.curves.clone() }
+    if mask.color {
+        out.color.vibrance = src.color.vibrance
+        out.color.saturation = src.color.saturation
+        out.color.lut_strength = src.color.lut_strength
+    }
+    if mask.bw {
+        out.color.bw = src.color.bw
+        out.color.bw_mix = src.color.bw_mix
+    }
+    if mask.hsl { out.color.hsl = src.color.hsl.clone() }
+    if mask.grade { out.color.grade = src.color.grade }
+    if mask.defringe {
+        out.color.defringe_purple = src.color.defringe_purple
+        out.color.defringe_green = src.color.defringe_green
+    }
+    if mask.denoise { out.denoise = src.denoise }
+    if mask.detail { out.detail = src.detail }
+    let grain = if mask.grain { src.detail } else { dst.detail }
+    out.detail.grain_amount = grain.grain_amount
+    out.detail.grain_size = grain.grain_size
+    out.detail.grain_roughness = grain.grain_roughness
+    if mask.optics { out.optics = src.optics }
+    if mask.crop { out.crop = src.crop }
+    move out
+}

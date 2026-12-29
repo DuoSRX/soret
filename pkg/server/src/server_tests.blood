@@ -612,11 +612,13 @@ priv fn check_concurrent_export(id: str, move log: soret.catalog.SyncLog,
             }
             let waiting = wait_flag(started)
             let busy = post(url, "{}")
+            let batch_busy = post("/api/export/batch", "{}")
             let list = get("/api/photos")
             resume.store(true, .Release)
             let status = std.tasks.Task.join_ok(move first)
             assert waiting && status == 200 && list.status == 200
             assert busy.status == 503 && busy.header("Retry-After") == .Some("2")
+            assert batch_busy.status == 503 && batch_busy.header("Retry-After") == .Some("2")
         }
         assert post(url, "{").status == 400
         assert post(url, "{}").status == 200
@@ -660,6 +662,149 @@ test "HTTP export rejects excessive dimensions before opening the original and c
             soret.catalog.BlobStore.put(meta.original_key, header)?
             let rejected = post(url, "{}")
             assert rejected.status == 400 && rejected.body_text()?.contains("100 megapixels")
+        }
+    }
+}
+
+test "batch preflight names missing and deleted IDs and rejects oversized RGB16 before reading originals" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let id = std.enc.hex_32(std.hash.blake3("large"))
+        let deleted = std.enc.hex_32(std.hash.blake3("trashed"))
+        let log = seeded_log(id)?
+        let meta = log.photo(id)?.meta
+        meta.width = 9000
+        meta.height = 6000
+        let _ = log.append([edit_op(id, "large", 2, .UpsertPhoto(move meta)),
+            edit_op(deleted, "variant", 3, .CreateVirtualCopy { source_id: id.clone(), copy_label: "" }),
+            edit_op(deleted, "trash", 4, .SetDeleted(true))])?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            // No blob exists for the first ID. Reading it would give a generic 404.
+            let batch = "/api/export/batch"
+            for unavailable in ["missing-photo", deleted.clone()] {
+                let res = post(batch, "{\"photo_ids\":[\"$id\",\"$unavailable\"]}")
+                assert res.status == 404 && res.body_text()?.contains(unavailable)
+            }
+            let ids = "[\"$id\",\"$id\"]"
+            let large = post(batch, "{\"format\":\"tiff\",\"photo_ids\":$ids}")
+            assert large.status == 400 && large.body_text()?.contains("too large")
+            assert post(batch, "{\"format\":\"tiff\",\"photo_ids\":$ids,\"max_edge\":8500}").status == 400
+            assert post(batch, "{\"format\":\"tiff\",\"photo_ids\":$ids,\"max_edge\":8000}").status == 404
+            let crop = soret.catalog.Recipe { crop: soret.catalog.Crop { turns: 1, right: 0.5 } }
+            let _ = soret.catalog.Library.apply([edit_op(id, "crop", 5, .SetRecipe(move crop))])?
+            assert post(batch, "{\"format\":\"tiff\",\"photo_ids\":$ids}").status == 404
+        }
+    }
+}
+
+test "copy shares originals with master, stack covers and smart albums work over HTTP and replay" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let id = std.enc.hex_32(std.hash.blake3("master"))
+        let copy = std.enc.hex_32(std.hash.blake3("copy"))
+        let meta = soret.catalog.PhotoMeta {
+            id: id.clone(), filename: "one.jpg", width: 48, height: 32, original_key: "original/one.jpg",
+            thumb_key: "thumbs/one.jpg", preview_key: "previews/one.jpg", source_path: .Some("/secret/path"),
+            model: "ILCE-7RM4", captured_at: .Some("2024:06:01 10:30:20"),
+        }
+        let _ = log.append([edit_op(id, "seed", 1, .UpsertPhoto(move meta))])?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let image = sample()?
+            soret.catalog.BlobStore.put("original/one.jpg", image)?
+            soret.catalog.BlobStore.put("previews/one.jpg", image)?
+            soret.catalog.BlobStore.put("thumbs/one.jpg", image)?
+            let batch = Batch { ops: [
+                edit_op(copy,"copy",2,.CreateVirtualCopy { source_id: id.clone(), copy_label: "Variant" }),
+                edit_op(copy,"rate",3,.SetRating(5)),
+                edit_op(copy,"title",4,.SetTitle("Alt & sky")),
+                edit_op(copy,"caption",5,.SetCaption("Blue")),
+                edit_op(copy,"date",6,.SetCapturedAt(.Some("2024-06-01T10:30:22"))),
+                edit_op(soret.catalog.CATALOG_OP_ID,"save",7,.SaveSmartAlbum { name: "Variants", query: "virtual:true" }),
+            ] }
+            let applied = post("/api/ops", std.json.encode(batch)).json<soret.catalog.Applied>()?
+            assert applied.seq == 7 && applied.applied.len() == 6
+            assert get("/health").body_text()?.contains("\"photos\":2")
+            assert get("/api/photos/$copy/original").body == image && get("/api/photos/$copy/thumb").body == image
+            assert !get("/api/sync").body_text()?.contains("/secret")
+            assert !get("/api/photos/$copy").body_text()?.contains("/secret")
+            assert get("/api/photos/$copy/sidecar?format=xmp").body_text()?.contains("Alt &amp; sky")
+            let json = get("/api/photos/$copy/sidecar").json<soret.catalog.PhotoRecord>()?
+            assert json.meta.captured_at == json.state.captured_at && json.state.caption == "Blue"
+            let albums = get("/api/smart-albums").json<Vec<soret.catalog.SmartAlbum>>()?
+            assert albums.len() == 1 && albums[0].name == "Variants"
+            let facets = get("/api/facets").json<soret.catalog.Facets>()?
+            assert facets.smart_albums == albums && facets.dates[0].count == 2
+            let body = "{\"threshold_secs\":2,\"client_id\":\"desktop\"}"
+            let grouped = post("/api/stacks/auto", body).json<soret.catalog.StackResult>()?
+            assert grouped.stacks_created == 0 && grouped.photos_stacked == 0 && grouped.seq == 7
+            assert get("/api/photos?collapse_stacks=true").json<soret.catalog.Page>()?.total == 2
+            let _ = soret.catalog.Library.apply([edit_op(id,"stack",8,.SetStack(.Some("manual"))),
+                edit_op(copy,"also-stack",8,.SetStack(.Some("manual"))), edit_op(copy,"cover",9,.SetStackCover(true))])?
+            let grid = get("/api/photos?collapse_stacks=true").json<soret.catalog.Page>()?
+            assert grid.total == 1 && grid.items[0].id == copy && grid.items[0].stack_count == 2 && grid.items[0].stack_cover
+            assert grid.facets.smart_albums == albums && grid.items[0].source_id == .Some(id.clone())
+            assert get("/api/photos?collapse_stacks=true&q=virtual:false").json<soret.catalog.Page>()?.items[0].id == id
+            assert get("/api/photos?collapse_stacks=unknown").status == 400
+            let _ = soret.catalog.Library.apply([edit_op(copy,"delete",8,.SetDeleted(true))])?
+            assert get("/api/photos/$id/original").body == image && get("/api/photos").json<soret.catalog.Page>()?.total == 1
+        }
+        let replay = soret.catalog.SyncLog.open("db")?
+        assert replay.photo(copy)?.state.deleted && !replay.photo(id)?.state.deleted
+        assert replay.smart_albums().len() == 1 && replay.photo(copy)?.state.stack_cover
+    }
+}
+
+test "HTTP WB patch, TIFF and ZIP honor input checks and same-origin policy" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let id = soret.ingest.ingest_bytes(sample()?, "été.jpg").photo_ids[0]
+            let base = "/api/photos/$id"
+            let pick = "$base/wb-pick"
+            let batch = "/api/export/batch"
+            let body = "{\"recipe\":{\"crop\":{\"turns\":1}},\"x\":0.5,\"y\":0.5}"
+            let wb = post(pick, body).json<heme.develop.WhiteBalance>()?
+            let proxy = photo_proxy(soret.catalog.Library.photo(id)?.meta)?
+            let expected = heme.develop.wb_from_patch(proxy, 0.5, 0.5, heme.develop.Recipe { crop: heme.develop.Crop { turns: 1 } })?
+            assert wb == expected
+            assert post("/api/photos/missing/wb-pick", body).status == 404
+            assert post(pick, "{\"recipe\":{},\"x\":1.1,\"y\":0.5}").status == 400
+            assert post(pick, "{\"recipe\":{\"optics\":{\"bad\":1}},\"x\":0.1,\"y\":0.5}").status == 400
+            let black = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(16,16)?)?
+            let png = heme.codecs.encode_png(black, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            let other = soret.ingest.ingest_bytes(png, "dark.png").photo_ids[0]
+            let bad_patch = post("/api/photos/$other/wb-pick", body)
+            assert bad_patch.status == 400 && bad_patch.body_text()?.contains("too dark")
+            for i in 0..black.tile.u8_data.len() { black.tile.u8_data[i] = 255 }
+            let white = heme.codecs.encode_png(black, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            let bright = soret.ingest.ingest_bytes(white, "white.png").photo_ids[0]
+            let clipped = post("/api/photos/$bright/wb-pick", body)
+            assert clipped.status == 400 && clipped.body_text()?.contains("unclipped")
+            for url in [pick.clone(), batch.clone(), "/api/stacks/auto", "$base/export"] {
+                assert http.call_exchange(http.TestReq.post(url).host("wrong:8090").body_json(body)).status == 403
+                assert http.call_exchange(http.TestReq.post(url).host("localhost:8090").header("Origin","http://other").body_json(body)).status == 403
+                assert http.call_exchange(http.TestReq.post(url).host("localhost:8090").body_text(body)).status == 403
+            }
+            let tiff = post("$base/export", "{\"format\":\"tiff\",\"strip_gps\":true,\"strip_metadata\":true}")
+            assert tiff.status == 200 && tiff.content_type() == .Some("image/tiff")
+            assert heme.codecs.decode_tiff(tiff.body, heme.codecs.DecodeOptions {})?.image.meta.format == .U16
+            let archive = post(batch, "{\"photo_ids\":[\"$id\",\"$id\"],\"format\":\"tiff\",\"strip_metadata\":true}")
+            assert archive.status == 200 && archive.content_type() == .Some("application/zip")
+            assert archive.header("Content-Disposition") == .Some("attachment; filename=\"soret-export.zip\"")
+            assert archive.body.view_of().load_u32_le(0) == 0x04034b50
+            assert archive.body.view_of().load_u16_le(archive.body.len() - 12) == 2
+            assert post(batch, "{\"photo_ids\":[]}").status == 400
+            assert post(batch, "{\"photo_ids\":[\"missing\"]}").status == 404
+            let many = Vec.filled<str>(201, id.clone())
+            assert post(batch, "{\"photo_ids\":${std.json.encode(many)}}").status == 400
         }
     }
 }

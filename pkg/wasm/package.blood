@@ -1,16 +1,16 @@
 Package {
     name: "soret.wasm"
     ffi: Ffi { symbols: [
-        "soret_wasm_version", "soret_auto_proxy", "soret_prepare_proxy", "soret_develop_proxy_rgba", "soret_develop_rgba"
+        "soret_wasm_version", "soret_wb_eyedropper", "soret_auto_proxy", "soret_prepare_proxy", "soret_develop_proxy_rgba", "soret_develop_rgba"
     ] }
     caps: [.Fs, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Clock, .Random, .Scheduler]
     deps: [
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.ops", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/ops" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "137bed995c6cfe89cbfbad58798a720ed7f1c353", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "a28476cf6f0d488127a07af52620af29e6f8afb8", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "a28476cf6f0d488127a07af52620af29e6f8afb8", path: "pkg/ops" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "a28476cf6f0d488127a07af52620af29e6f8afb8", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "a28476cf6f0d488127a07af52620af29e6f8afb8", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
     ]
 }

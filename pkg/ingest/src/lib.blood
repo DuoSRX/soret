@@ -79,13 +79,19 @@ priv fn embedded_image(bytes: [u8], name: str, options: heme.codecs.DecodeOption
     move decoded
 }
 
-priv fn sensor(frame: heme.raw.Frame, preview: bool) -> heme.core.RasterImage
+pub fn raw_lens_options(r: soret.catalog.Recipe) -> heme.raw.LensCorrectionOptions {
+    heme.raw.LensCorrectionOptions {
+        distortion: r.optics.lens_correction, chromatic_aberration: r.optics.remove_ca, vignetting: false,
+    }
+}
+
+priv fn sensor(frame: heme.raw.Frame, preview: bool, lens: heme.raw.LensCorrectionOptions = heme.raw.LensCorrectionOptions.optical()) -> heme.core.RasterImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let half = preview && std.num.max(frame.probe.width, frame.probe.height) >= 4096
     heme.raw.render_parallel(frame, heme.raw.RenderOptions {
         demosaic: if half { .HalfSize } else { .Rcd }, wb: .AsShot, highlights: .Blend,
         output_space: .LinearDisplayP3, output_format: .F32, apply_crop: true, auto_orient: true,
-        lens_corrections: heme.raw.LensCorrectionOptions.optical(),
+        lens_corrections: lens,
     })?
 }
 
@@ -227,6 +233,9 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     if soret.catalog.Library.contains(id) {
         let old = soret.catalog.Library.photo(id)?
+        if old.meta.source_id is .Some {
+            fail soret.catalog.Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
+        }
         if old.state.deleted && !restore_deleted { return false }
         if intact_smart(old.meta)? && old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
             && intact(old.meta.thumb_key, old.meta.thumb_size)? && intact(old.meta.preview_key, old.meta.preview_size)? {
