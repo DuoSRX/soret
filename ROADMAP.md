@@ -46,6 +46,7 @@ Planned work for Soret across the catalog server, WebAssembly editor, native des
    - **Lightroom `.lrcat` / Cloud migration:** bulk-import existing libraries (ratings, flags, labels, albums/collections, keywords, stacks, virtual copies, and non-destructive recipes) with resume and deduplication.
    - **In-place folder workflows:** support Add in Place, Copy, Move, folder/rename templates, and watched folders alongside Soret's managed blob store.
    - **NAS Docker, Tailscale & secondary backup:** `Dockerfile` + `docker-compose.yml` for self-hosted NAS deployment (RAID HDD originals + SSD catalog/thumbs/HSP1 tiering, Tailscale networking, multi-device desktop/web sync) and automated encrypted/rclone secondary backup (e.g. Files.com / Google Drive).
+   - **Mobile-compatible Web UI:** responsive phone/tablet layouts (collapsible drawer sidebars, bottom action/develop sheet, safe-area insets), touch-first gestures (pinch-to-zoom, pan, swipe between photos, touch sliders, tap-to-rate/flag culling, touch crop/brush/mask handles), and PWA installability for browsing, culling, and editing on iOS/Android over Tailscale.
 
 8. **Culling, Export, HDR & Publishing**
    - **Culling & grid views:** **Survey view** (multi-photo side-by-side culling beyond 2-up Compare) and a **Justified Photo Grid** (aspect-ratio-preserving masonry alongside the square grid).
