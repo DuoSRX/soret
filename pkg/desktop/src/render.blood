@@ -393,15 +393,15 @@ pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoc
     }
     if s.source is .Some { return }
     let bytes = Catalog.asset(item, .Original, epoch)?
-    if heme.raw.sniff_brand(bytes) == .Some(.SonyArw) {
-        let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {
-            max_pixels: soret.ingest.MAX_EXPORT_PIXELS, preserve_exif: false,
-        }) ?? fail bad("Cannot decode Sony sensor. Use the fit preview.")
-        s.set_source(raw_source(move frame))
-    } else {
-        let full = soret.ingest.decode_original_raster(bytes) ?? fail bad("Cannot decode original")
-        s.set_source(rgb_source(move full))
+    if heme.raw.sniff_brand(bytes) is .Some(brand) {
+        let options = heme.raw.DecodeOptions { max_pixels: soret.ingest.MAX_EXPORT_PIXELS, preserve_exif: false }
+        match try heme.raw.decode_frame_parallel(bytes, options) {
+            .Ok(frame) => { s.set_source(raw_source(move frame)); return },
+            .Err(_) => if brand == .SonyArw { fail bad("Cannot decode Sony sensor. Use the fit preview.") },
+        }
     }
+    let full = soret.ingest.decode_original_raster(bytes) ?? fail bad("Cannot decode original")
+    s.set_source(rgb_source(move full))
 }
 
 priv struct Picture {

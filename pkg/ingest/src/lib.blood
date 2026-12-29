@@ -140,13 +140,18 @@ priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8
     needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let brand = heme.raw.sniff_brand(bytes)
     meta.is_raw = brand is .Some
-    if brand == .Some(.SonyArw) {
-        meta.mime = "image/x-sony-arw"
-        meta.original_key = soret.catalog.blob_key("originals", meta.id, "arw")?
+    if brand is .Some(raw_brand) {
+        let dng = raw_brand == .Dng
+        meta.mime = if dng { "image/x-adobe-dng" } else { "image/x-sony-arw" }
+        meta.original_key = soret.catalog.blob_key("originals", meta.id, if dng { "dng" } else { "arw" })?
+        let label = if dng { "DNG" } else { "ARW" }
         let frame = match try heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {}) {
             .Ok(sensor_frame) => move sensor_frame,
             .Err(err) => {
-                let decoded = embedded_image(bytes, "ARW", heme.codecs.DecodeOptions {}) ?? fail err
+                let decoded = match try embedded_image(bytes, label, heme.codecs.DecodeOptions {}) {
+                    .Ok(preview) => move preview,
+                    .Err(preview_err) => if dng { fail preview_err } else { fail err },
+                }
                 preview_image(mut decoded, mut meta)?
                 // Distinguish an attempted sensor decode from a legacy JPEG-only import.
                 meta.smart_preview_size = .Some(0)
@@ -162,15 +167,9 @@ priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8
         meta.smart_preview_size = .Some(smart.len())
         return raw_image(bytes, frame.probe.info.orientation, move linear)
     }
-    let dng = brand == .Some(.Dng)
-    let decoded = if dng {
-        embedded_image(bytes, "DNG", heme.codecs.DecodeOptions {})?
-    } else {
-        heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
-    }
-    meta.mime = if dng { "image/x-adobe-dng" } else { decoded.format.mime_type() }
-    let ext = if dng { "dng" } else { decoded.format.extension() }
-    meta.original_key = soret.catalog.blob_key("originals", meta.id, ext)?
+    let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
+    meta.mime = decoded.format.mime_type()
+    meta.original_key = soret.catalog.blob_key("originals", meta.id, decoded.format.extension())?
     preview_image(mut decoded, mut meta)?
     move decoded.image
 }
@@ -220,7 +219,7 @@ priv fn intact(key: str, expected: u64) -> bool
 // length can be repaired without decoding the JPEG XL payload.
 priv fn intact_smart(meta: soret.catalog.PhotoMeta) -> bool
     needs { soret.catalog.BlobStore } fails { std.sys.IoError, soret.catalog.Error } {
-    let key = meta.smart_preview_key ?? return meta.mime != "image/x-sony-arw" || meta.smart_preview_size == .Some(0)
+    let key = meta.smart_preview_key ?? return (meta.mime != "image/x-sony-arw" && meta.mime != "image/x-adobe-dng") || meta.smart_preview_size == .Some(0)
     if !intact(key, meta.smart_preview_size ?? 0)? { return false }
     let bytes = soret.catalog.BlobStore.get(key)?
     let data = bytes.view_of()

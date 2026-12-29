@@ -1,6 +1,6 @@
 # Soret Desktop
 
-Build on macOS with Blood 0.0.25 from the workspace root.
+Build on macOS with Blood 0.0.26 from the workspace root.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -25,7 +25,7 @@ An explicit data directory holds the log, originals and derivatives. The desktop
 
 A positional file or directory gets a separate catalog under `~/.cache/soret-desktop/catalogs`, keyed by its resolved path. Reopening scans for new files and preserves Trash. These catalogs contain original copies and the edit history, so the download limits do not apply to them. Use `--data` for a permanent library and back it up.
 
-**Import…** expands `~/` for local paths, including **Upload File** in server mode. **Server Folder** sends the path as entered, so use a path the server can read. Folder imports include subdirectories. The status strip shows the result. Blood 0.0.25 does not expose file drops to the window.
+**Import…** expands `~/` for local paths, including **Upload File** in server mode. **Server Folder** sends the path as entered, so use a path the server can read. Folder imports include subdirectories. The status strip shows the result. Blood 0.0.26 does not expose file drops to the window.
 
 ## Controls
 

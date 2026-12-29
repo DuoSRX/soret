@@ -82,7 +82,7 @@ test "HTTP catalog, photos, render, cache validators, sidecars, sync, edits, imp
             let edit = op.clone()
             edit.kind = .SetRecipe(recipe.clone())
             edit.op_id = "b"
-            let batch = Batch { ops: [op.clone(), edit.clone()] }
+            let batch = Batch { ops: [op.clone(), edit] }
             let accepted = post("/api/ops", std.json.encode(batch)).json<soret.catalog.Applied>()?
             assert accepted.seq == 3 && accepted.applied.len() == 2
             assert post("/api/ops", std.json.encode(batch)).json<soret.catalog.Applied>()?.applied.is_empty()
@@ -330,7 +330,7 @@ test "developed 400px thumbnail uses revision and renderer cache keys" {
             assert before.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
             let recipe = soret.catalog.Recipe {}
             recipe.tone.exposure_ev = 1.5f32
-            let _ = soret.catalog.Library.apply([edit_op(id, "edit", 2, .SetRecipe(recipe.clone()))])?
+            let _ = soret.catalog.Library.apply([edit_op(id, "edit", 2, .SetRecipe(move recipe))])?
             let after = get("$url?rev=1")
             let tag = "\"$id-thumb-1-heme-develop-v1\""
             assert after.status == 200 && after.body != before.body && after.header("ETag") == .Some(tag)

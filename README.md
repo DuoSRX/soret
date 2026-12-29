@@ -2,7 +2,7 @@
 
 # soret
 
-Build the local catalog server, browser editor, and native macOS desktop app with Blood 0.0.25 and `wasm-ld`:
+Build the local catalog server, browser editor, and native macOS desktop app with Blood 0.0.26 and `wasm-ld`:
 
 ```sh
 make               # builds ./soret-server, ./web/soret.wasm, and ./soret-desktop

@@ -362,6 +362,60 @@ test "DNG uses embedded preview and TIFF orientation, and reports missing previe
     }
 }
 
+priv fn bayer_dng_fixture() -> Vec<u8> {
+    let data: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+    data.push_u16_le(15)
+    tiff_field(mut data, 256, 4, 1, 32)
+    tiff_field(mut data, 257, 4, 1, 24)
+    tiff_field(mut data, 258, 3, 1, 14)
+    tiff_field(mut data, 259, 3, 1, 1)
+    tiff_field(mut data, 262, 3, 1, 32803)
+    tiff_field(mut data, 271, 2, 6, 200)
+    tiff_field(mut data, 273, 4, 1, 320)
+    tiff_field(mut data, 274, 3, 1, 1)
+    tiff_field(mut data, 277, 3, 1, 1)
+    tiff_field(mut data, 279, 4, 1, 1536)
+    tiff_field(mut data, 0x828d, 3, 2, 0x00020002)
+    tiff_field(mut data, 0x828e, 1, 4, 0x02010100)
+    tiff_field(mut data, 0xc612, 1, 4, 0x00000401)
+    tiff_field(mut data, 0xc61a, 3, 1, 512)
+    tiff_field(mut data, 0xc621, 10, 9, 224)
+    data.push_u32_le(0)
+    data.resize_u8(200, 0)
+    data.push_bytes(b"RICOH\x00")
+    data.resize_u8(224, 0)
+    let cm = [7662i32, -2686, -660, -5240, 12965, 2530, -796, 1508, 6167]
+    for v in cm {
+        data.push_u32_le(v.to_u32())
+        data.push_u32_le(10000u32)
+    }
+    data.resize_u8(320, 0)
+    for i in 0..768u64 { data.push_u16_le((2048 + (i % 64) * 128).to_u16()) }
+    move data
+}
+
+test "Bayer DNG generates HSP1 smart preview and exports full-resolution sensor data" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            let bytes = bayer_dng_fixture()
+            let report = ingest_bytes(bytes, "sensor.dng")
+            assert report.added == 1
+            let m = soret.catalog.Library.photo(report.photo_ids[0])?.meta
+            assert m.mime == "image/x-adobe-dng" && m.is_raw && m.make == "RICOH"
+            assert m.width == 32 && m.height == 24 && m.smart_preview_key is .Some
+            let smart_key = m.smart_preview_key ?? ""
+            assert soret.catalog.BlobStore.get(smart_key)?.view_of().starts_with(b"HSP1")
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 0.5f32
+            let (exported, mime) = export_full_resolution(bytes, recipe, "jpeg", 90, 0)?
+            assert mime == "image/jpeg"
+            let decoded = heme.codecs.decode_jpeg(exported, heme.codecs.DecodeOptions {})?
+            assert decoded.image.meta.width == 32 && decoded.image.meta.height == 24
+        }
+    }
+}
+
 test "corrupt and tiny Sony JPEG previews reuse the oriented linear sensor" {
     provide { std.tasks.PoolTasks } {
         // Valid SOF dimensions let Heme extract this truncated JPEG.

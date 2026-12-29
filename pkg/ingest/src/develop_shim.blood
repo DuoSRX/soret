@@ -305,19 +305,28 @@ priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max
     -> (heme.core.RasterImage, heme.codecs.ImageMetadata)
     needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let brand = heme.raw.sniff_brand(bytes)
-    if brand == .Some(.SonyArw) {
+    if brand is .Some(raw_brand) {
         let options = heme.raw.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }
-        if webp {
-            let probe = heme.raw.probe(bytes, options)?
+        let sensor_probe: Option<heme.raw.Probe> = if webp {
+            match try heme.raw.probe(bytes, options) {
+                .Ok(p) => .Some(move p),
+                .Err(err) => if raw_brand == .Dng { .None } else { fail err },
+            }
+        } else { .None }
+        if sensor_probe is .Some(probe) {
             let swap = probe.info.orientation.swaps_axes()
             let r = probe.crop_rect
             check_webp_dimensions(if swap { r.h } else { r.w }, if swap { r.w } else { r.h }, recipe.crop, max_edge)?
         }
-        let frame = heme.raw.decode_frame_parallel(bytes, options)?
-        let image = sensor(frame, false, raw_lens_options(recipe))?
-        let metadata = heme.codecs.ImageMetadata.empty()
-        metadata.exif = move frame.probe.info.raw_exif
-        return (move image, move metadata)
+        match try heme.raw.decode_frame_parallel(bytes, options) {
+            .Ok(frame) => {
+                let image = sensor(frame, false, raw_lens_options(recipe))?
+                let metadata = heme.codecs.ImageMetadata.empty()
+                metadata.exif = move frame.probe.info.raw_exif
+                return (move image, move metadata)
+            },
+            .Err(err) => if raw_brand != .Dng { fail err },
+        }
     }
     // Reject an oversized IHDR even when the compressed payload is absent.
     // Other codecs enforce the same budget as they parse their headers.
