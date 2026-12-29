@@ -49,7 +49,7 @@ priv fn viewport_region(width: u32, height: u32, c: soret.catalog.Crop, v: Viewp
     let t = top+y
     let rw = w
     let rh = h
-    let crop = soret.catalog.Crop { turns: c.turns, flip_h: c.flip_h, flip_v: c.flip_v, angle_deg: c.angle_deg }
+    let crop = soret.catalog.Crop { left: 0.0, right: 1.0, top: 0.0, bottom: 1.0, ..c }
     if c.angle_deg != 0.0 {
         // Map the viewport centre about the full crop centre before extracting
         // the tile. Keep the neighbouring pixels sampled by its rotated corners.
@@ -91,12 +91,12 @@ priv fn raw_region(probe: heme.raw.Probe, c: soret.catalog.Crop, v: Viewport) ->
     else { viewport_region(crop.w, crop.h, c, v) }
 }
 
-priv fn sensor_tile(frame: heme.raw.Frame, rect: heme.core.TileRect) -> heme.core.RasterImage
+priv fn sensor_tile(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: soret.catalog.Recipe = soret.catalog.Recipe {}) -> heme.core.RasterImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     heme.raw.render_rect_parallel(frame, rect, heme.raw.RenderOptions {
         demosaic: .Rcd, wb: .AsShot, highlights: .Blend, output_space: .LinearDisplayP3,
         output_format: .F32, apply_crop: true, auto_orient: true,
-        lens_corrections: heme.raw.LensCorrectionOptions.optical(),
+        lens_corrections: soret.ingest.raw_lens_options(recipe),
     })?
 }
 
@@ -153,7 +153,7 @@ priv fn thumbnail(item: soret.catalog.PhotoSummary, epoch: str) -> Pixels
     pixels(img, move h)
 }
 
-priv struct SourceTile { rect: heme.core.TileRect, image: heme.core.RasterImage }
+priv struct SourceTile { optics: soret.catalog.Optics, rect: heme.core.TileRect, image: heme.core.RasterImage }
 priv struct Before { viewport: Viewport, crop: soret.catalog.Crop, pixels: Pixels }
 
 // This object never leaves the worker. Discard all large allocations as soon
@@ -252,17 +252,17 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     let area = if s.sensor is .Some(frame) { raw_region(frame.probe, c, v) }
         else if s.full is .Some(full) { viewport_region(full.meta.width, full.meta.height, c, v) }
         else { fail .InvalidParameter { detail: "No source" } }
-    let hit = s.tile is .Some(tile) && tile.rect == area.source
+    let hit = s.tile is .Some(tile) && tile.rect == area.source && tile.optics == recipe.optics
     let rect_ns = 0u64
     if !hit {
         let image = if s.sensor is .Some(frame) {
             let begin = std.sys.Clock.now()
-            let raw = sensor_tile(frame, area.source)?
+            let raw = sensor_tile(frame, area.source, recipe)?
             rect_ns = std.sys.Clock.now() - begin
             move raw
         } else if s.full is .Some(full) { raster_tile(full, area.source)? }
         else { fail .InvalidParameter { detail: "No source" } }
-        s.tile = .Some(SourceTile { rect: area.source, image: move image })
+        s.tile = .Some(SourceTile { optics: recipe.optics, rect: area.source, image: move image })
         s.before = .None
     }
     let .Some(tile) = s.tile else { fail .InvalidParameter { detail: "No viewport tile" } }

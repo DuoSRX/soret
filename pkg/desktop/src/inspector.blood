@@ -17,7 +17,7 @@ priv fn histogram_channel(mut v: ui.View<Msg>, key: str, bins: [u64; 256], peak:
     }
 }
 
-priv fn histogram(mut v: ui.View<Msg>, hist: heme.develop.Histogram, t: Theme) {
+priv fn histogram(mut v: ui.View<Msg>, hist: heme.develop.Histogram, t: Theme, clipping: bool) {
     let peak = 1u64
     for i in 0..256u64 {
         peak = std.num.max(peak, std.num.max(hist.r[i], hist.g[i]))
@@ -25,6 +25,7 @@ priv fn histogram(mut v: ui.View<Msg>, hist: heme.develop.Histogram, t: Theme) {
     }
     v.row("title", ui.Box { h: fixed(24.0), align: .Center, gap: 6.0 }) { mut v =>
         v.text("label", "Histogram", t.title)
+        v.button_box("clip","Clip J",fixed(45.0),fixed(22.0),if clipping { t.on } else { t.button },.Clipping)
         v.space()
         dot(mut v, "black", if hist.clipped_shadows > 0 { 0x72a9ff } else { LINE }, 6.0)
         v.text("shadows", "Shadows", t.note)
@@ -137,6 +138,15 @@ priv fn module(mut v: ui.View<Msg>, title: str, start: u64, end: u64, s: State, 
                 v.button_box("auto", if start == 0 { "Auto WB" } else { "Auto" }, fixed(74.0), fixed(22.0), t.button, .Auto(start == 0))
             }
         }
+        if start == 0 {
+            let i = wb_index(s.record.state.recipe.wb)
+            let label = if i == WB_NAMES.len() { "Custom" } else { WB_NAMES[i].clone() }
+            v.row("wb",ui.Box { gap: 5.0, align: .Center, h: fixed(31.0) }) { mut v =>
+                select_button(mut v,"$label   ›",false,.Develop(.Wb(if i >= 6 { 0 } else { i+1 })),t)
+                select_button(mut v,"Eyedropper   W",s.eye,.Eye,t)
+            }
+        }
+        if start == 10 { slider(mut v,.Texture,"Texture",s.record.state.recipe,t) }
         for i in start..end { slider(mut v, PARAMS[i], LABELS[i], s.record.state.recipe, t) }
     }
 }
@@ -145,19 +155,22 @@ priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.col("rack", ui.Box { w: fixed(RACK_W), h: .Fill, style: t.panel }) { mut v =>
         if s.cropping { crop_panel(mut v, s, t); return }
         v.col("panels", ui.Box { pad: ui.Insets.xy(18.0, 10.0), gap: 5.0 }) { mut v =>
-            let names = ["Basic", "Curves", "HSL", "Grade", "Presets", "Tags & Albums"]
+            let names = ["Basic", "Curves", "Mixer", "Grade", "Presets", "Info", "Export", "Paste…", "Optics"]
             for row in 0..2u64 {
                 v.row_at("row", row, ui.Box { gap: 4.0 }) { mut v =>
-                    let end = if row == 0 { 4u64 } else { 6u64 }
-                    for i in row*4..end { select_button(mut v, names[i], s.panel == i, .Panel(i), t) }
+                    let tabs = [0u64,1,2,3,4,5,8,7]
+                    for i in row*4..row*4+4 {
+                        let tab = tabs[i]
+                        select_button(mut v, names[tab], s.panel == tab, .Panel(tab), t)
+                    }
                 }
             }
         }
         v.scroll(if s.panel == 0 { "controls" } else { "panel${s.panel}" }, ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
             if s.mode == .Grid && s.selected < s.items.len() && s.tile(tile_key(s.items[s.selected])) is .Some(i) {
-                histogram(mut v, s.tiles[i].texture.hist, t)
-            } else if s.before && !s.original.handle.is_none() { histogram(mut v, s.original.hist, t) }
-            else { histogram(mut v, s.developed.hist, t) }
+                histogram(mut v, s.tiles[i].texture.hist, t, s.clipping)
+            } else if s.before && !s.original.handle.is_none() { histogram(mut v, s.original.hist, t, s.clipping) }
+            else { histogram(mut v, s.developed.hist, t, s.clipping) }
             culling(mut v, s, t)
             if !s.marked.is_empty() { v.text("selected", "${s.marked.len()} selected", ink(mut v, CORAL, 12.0)) }
             rule(mut v, "section", t)
@@ -173,12 +186,18 @@ priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
                     module(mut v, "Tone", 2, 8, s, t)
                     module(mut v, "Color", 8, 10, s, t)
                     module(mut v, "Detail & Denoise", 10, 19, s, t)
+                    v.text("grain","Film Grain",t.title)
+                    slider(mut v,.Grain,"Amount",s.record.state.recipe,t)
+                    slider(mut v,.Size,"Size",s.record.state.recipe,t)
+                    slider(mut v,.Roughness,"Roughness",s.record.state.recipe,t)
                 },
                 1 => curve_panel(mut v, s, t),
                 2 => mixer_panel(mut v, s, t),
                 3 => grade_panel(mut v, s, t),
                 4 => presets_panel(mut v, s, t),
-                5 => membership_panel(mut v, s, t),
+                5 => { metadata_panel(mut v,s,t); membership_panel(mut v, s, t) },
+                7 => paste_panel(mut v,s,t),
+                8 => optics_panel(mut v,s,t),
                 _ => export_panel(mut v, s, t),
             }
         }
@@ -187,12 +206,13 @@ priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
             v.row("history", ui.Box { gap: 5.0 }) { mut v =>
                 select_button(mut v, "Undo", false, .Undo(false), t)
                 select_button(mut v, "Redo", false, .Undo(true), t)
-                select_button(mut v, "Reset Recipe", false, .Reset, t)
+                select_button(mut v, "Reset", false, .Reset, t)
+                v.button_box("virtual","Virtual Copy",fixed(92.0),fixed(27.0),t.button,.Library(.Virtual))
             }
             v.row("clipboard", ui.Box { gap: 5.0 }) { mut v =>
                 v.button_box("copy", "Copy Recipe", .Fill, fixed(32.0), t.button, .Copy)
                 v.button_box("paste", "Paste Recipe", .Fill, fixed(32.0), t.button, .Paste)
-                v.button_box("export", if s.panel == 6 { "Export" } else { "Export…" }, fixed(100.0), fixed(32.0), t.primary,
+                v.button_box("export", if s.panel == 6 && s.marked.len() > 1 { "Export ${s.marked.len()}" } else if s.panel == 6 { "Export" } else { "Export…" }, fixed(100.0), fixed(32.0), t.primary,
                     if s.panel == 6 { Msg.Export } else { Msg.Panel(6) })
             }
         }

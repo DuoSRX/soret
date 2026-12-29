@@ -1,8 +1,10 @@
 // Same-origin only. A retry reuses the serialized body, including operation IDs.
-/** @typedef {{id:string,filename:string,width:number,height:number,is_raw:boolean,has_smart_preview:boolean,make:string,model:string,iso:number|null,captured_at:string|null,thumbhash_b64:string,rating:number,flag:string,color_label:string,recipe_rev:number}} PhotoSummary */
+/** @typedef {{id:string,filename:string,width:number,height:number,is_raw:boolean,has_smart_preview:boolean,make:string,model:string,iso:number|null,captured_at:string|null,thumbhash_b64:string,rating:number,flag:string,color_label:string,recipe_rev:number,source_id:string|null,copy_label:string,title:string,caption:string,stack_id:string|null,stack_count:number,stack_cover:boolean}} PhotoSummary */
 /** @typedef {{op_id:string,client_id:string,photo_id:string,timestamp_ms:number,kind:object|string,seq?:number}} SyncOp */
 
-const uuid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+export const CATALOG_OP_ID = '0'.repeat(64);
+export const photoId = () => uuid(32);
+const uuid = (size = 16) => Array.from(crypto.getRandomValues(new Uint8Array(size)),
   byte => byte.toString(16).padStart(2, '0')).join('');
 
 function clientId() {
@@ -25,7 +27,9 @@ export function operation(photo_id, name, value, after = 0) {
   lastTime = Math.max(lastTime + 1, after + 1, Date.now());
   return {
     photo_id, client_id: client, op_id: client + '-' + uuid(), timestamp_ms: lastTime,
-    kind: name === 'ResetRecipe' ? name : { [name]: { 0: value } },
+    kind: name === 'ResetRecipe' ? name : {
+      [name]: name === 'SaveSmartAlbum' || name === 'CreateVirtualCopy' ? value : { 0: value },
+    },
   };
 }
 
@@ -71,8 +75,10 @@ const post = (url, data, signal, binary) => request(url, {
 export const photoPath = id => '/api/photos/' + encodeURIComponent(id);
 
 /** @returns {Promise<{items:PhotoSummary[], total:number, seq:number, offset:number, limit:number, facets:object}>} */
-export function fetchPhotos({ q = '', sort = 'date_desc', offset = 0, limit = 200 } = {}, signal) {
-  return request('/api/photos?' + new URLSearchParams({ q, sort, offset, limit }), { signal });
+export function fetchPhotos({ q = '', sort = 'date_desc', offset = 0, limit = 200, collapse_stacks = false } = {}, signal) {
+  const params = new URLSearchParams({ q, sort, offset, limit });
+  if (collapse_stacks) params.set('collapse_stacks', 'true');
+  return request('/api/photos?' + params, { signal });
 }
 
 export const fetchPhoto = (id, signal) => request(photoPath(id), { signal });
@@ -82,16 +88,23 @@ export const fetchThumb = (id, rev, signal) =>
   request(`${photoPath(id)}/thumb?rev=${rev}`, { signal }, true);
 export const fetchPreview = (id, rev, signal) =>
   request(`${photoPath(id)}/preview?rev=${rev}`, { signal }, true);
+export const fetchSmartAlbums = signal => request('/api/smart-albums', { signal });
+export const autoStack = (threshold_secs = 2, signal) =>
+  post('/api/stacks/auto', { threshold_secs, client_id: client }, signal);
+export const pickWB = (id, recipe, x, y, signal) =>
+  post(photoPath(id) + '/wb-pick', { recipe, x, y }, signal);
 export const autoPhoto = (id, recipe, mode, signal) => post(photoPath(id) + '/auto', { recipe, mode }, signal);
 export const renderDevelop = (id, recipe, signal, max_edge = 1200) =>
   post(photoPath(id) + '/develop', { recipe, max_edge }, signal, true);
-export const exportPhoto = (id, recipe, format, quality, signal) =>
-  post(photoPath(id) + '/export', { recipe, format, quality, max_edge: 0 }, signal, true);
+export const exportPhoto = (id, recipe, options, signal) =>
+  post(photoPath(id) + '/export', { ...options, recipe }, signal, true);
+export const exportBatch = (photo_ids, options, signal) =>
+  post('/api/export/batch', { ...options, photo_ids }, signal, true);
 export const importFolder = (path, recursive = true, signal) =>
   post('/api/import/folder', { path, recursive }, signal);
 
 /** @param {SyncOp[]} ops */
-export const submitOps = (ops, signal) => post('/api/ops', { ops }, signal);
+export const submitOps = (ops, signal, epoch) => post('/api/ops', { ops, epoch }, signal);
 
 /** @returns {Promise<{epoch:string, reset_required:boolean, seq:number, has_more:boolean, ops:SyncOp[]}>} */
 export function fetchSync(since, epoch, signal, limit = 500) {

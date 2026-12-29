@@ -1,12 +1,20 @@
-import { autoPhoto, fetchPhoto, fetchPreview, photoPath, renderDevelop } from './api.js';
+import { shiftCapture } from './dates.js';
+import { autoPhoto, pickWB, fetchPhoto, fetchPreview, photoPath, renderDevelop } from './api.js';
 import { LocalDeveloper } from './wasm-client.js';
 import { jpegHistogram, paintHistogram } from './histogram.js';
-import { aspect, centered, clamp, constrainCrop, cropSpace, dragCrop, edges } from './darkroom.js';
-import { Develop, defaultRecipe, transformCrop } from './develop.js';
+import { aspect, centered, clamp, clippingPixels, constrainCrop, cropSpace, dragCrop, edges } from './darkroom.js';
+import { Develop, transformCrop } from './develop.js';
 
 const $ = selector => document.querySelector(selector);
 const labels = ['None', 'Red', 'Yellow', 'Green', 'Blue', 'Purple'];
 const format = new Intl.NumberFormat();
+
+export function cullingShortcut(key, shift = false, code = '') {
+  if (/^[0-5]$/.test(key)) return ['SetRating', +key];
+  if (/^[pxu]$/.test(key)) return ['SetFlag', { p: 'Pick', x: 'Reject', u: 'None' }[key]];
+  if (shift && (key === '(' || code === 'Digit9')) return ['SetColorLabel', 'Purple'];
+  if (/^[6-9]$/.test(key)) return ['SetColorLabel', labels[+key - 5]];
+}
 
 export function culling(root, edit) {
   const controls = [];
@@ -87,6 +95,8 @@ export class Loupe {
   img = $('#preview');
   canvas = $('#live-preview');
   stage = $('#stage');
+  warnings = $('#clip-layer');
+  splitWarnings = $('#split-clip-layer');
   tab = 'info';
   zoom = 0;
   x = 0;
@@ -105,12 +115,36 @@ export class Loupe {
         this.render('draft', recipe);
       },
       auto: mode => this.auto(mode), undo: events.undo, crop: () => this.toggleCrop(),
-      commit: events.edit, notify: events.notify,
+      commit: events.edit, notify: events.notify, settings: events.settings, exportCurrent: events.exportCurrent,
+      pick: () => this.eyedropper(), clip: () => this.toggleClipping(),
       finished: () => {
         if (this.deferred) this.show(...this.deferred);
         this.activateEngine();
       },
     });
+    $('#overlay-info').onclick = () => {
+      this.hud = !this.hud;
+      $('#overlay-info').setAttribute('aria-pressed', this.hud);
+      $('#hud').hidden = !this.hud || !this.record;
+    };
+    $('#title').onchange = e => events.edit(this.id, 'SetTitle', e.target.value);
+    $('#caption').onchange = e => events.edit(this.id, 'SetCaption', e.target.value);
+    const captured = $('#captured-at');
+    const commitDate = () => {
+      const date = captured.value;
+      if (!this.record || date === this.captureValue || !captured.validity.valid) return;
+      this.captureValue = date;
+      const suffix = shiftCapture(this.record.state.captured_at ?? this.record.meta.captured_at)?.slice(19) || '';
+      events.edit(this.id, 'SetCapturedAt', date ? date + (date.length === 16 ? ':00' : '') + suffix : null);
+    };
+    captured.onblur = commitDate;
+    captured.onkeydown = e => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      e.preventDefault();
+      commitDate();
+      captured.blur();
+    };
+    $('#restore-date').onclick = () => events.edit(this.id, 'SetCapturedAt', null);
     $('#back').onclick = events.back;
     $('#next').onclick = () => events.move(1);
     $('#prev').onclick = () => events.move(-1);
@@ -173,7 +207,7 @@ export class Loupe {
       return;
     }
     this.clear();
-    $('#viewer-name').textContent = photo?.filename || 'Loading…';
+    $('#viewer-name').textContent = photo ? [photo.filename, photo.copy_label].filter(Boolean).join(' · ') : 'Loading…';
     if (!photo) return;
     this.id = photo.id;
     // Both the 1200px proxy and the server JPEG occupy the same logical pixels.
@@ -225,6 +259,12 @@ export class Loupe {
   }
 
   clear() {
+    this.eyedropper(false);
+    this.previewImage = null;
+    this.frameCrop = this.frameRevision = this.savedCrop = null;
+    this.warnings.hidden = true;
+    this.warnings.width = this.warnings.height = 0;
+    $('#hud').hidden = true;
     this.autoRequest?.abort();
     this.autoRequest = null;
     this.crop = null;
@@ -267,12 +307,15 @@ export class Loupe {
       const record = await fetchPhoto(this.id, request.signal);
       if (request.signal.aborted) return;
       const changed = !this.record;
+      const rev = record.state.recipe_rev;
+      // A saved JPEG can precede its metadata. Associate the revision with
+      // its server crop before pending local edits overlay the record.
+      this.savedCrop = record.state.recipe.crop;
+      if (this.frameRevision === rev) this.frameCrop = this.savedCrop;
       this.events.overlay(record.state, this.id);
       this.record = record;
-      this.info(record.meta);
       this.update(changed);
       $('#inspector').classList.remove('waiting');
-      const rev = record.state.recipe_rev;
       if (this.wantCrop) { this.wantCrop = false; this.toggleCrop(); }
       if (!this.before && !this.develop.dragging && !this.crop) {
         if (this.events.savingRecipe(this.id)) {
@@ -287,9 +330,22 @@ export class Loupe {
     }
   }
 
-  info(meta) {
-    const { filename, is_raw, make, model, lens, captured_at, byte_size, width, height, focal_length_mm, f_number, iso } = meta;
-    $('.info-title strong').textContent = filename;
+  info(meta, state, changed) {
+    const { filename, is_raw, make, model, lens, byte_size, width, height, focal_length_mm, f_number, iso } = meta;
+    const title = [filename, meta.copy_label].filter(Boolean).join(' · ');
+    $('.info-title strong').textContent = title;
+    const captured = state.captured_at ?? meta.captured_at;
+    for (const [field, value] of [['title', state.title], ['caption', state.caption],
+      ['captured-at', shiftCapture(captured)?.slice(0, 19)]]) {
+      const input = $('#' + field);
+      if (changed || input !== document.activeElement) {
+        input.value = value || '';
+        if (field === 'captured-at') this.captureValue = input.value;
+      }
+    }
+    $('#restore-date').disabled = !state.captured_at;
+    $('#shift-date').disabled = !shiftCapture(captured);
+    $('#info-copy').disabled = state.deleted;
     $('.format').textContent = is_raw ? 'RAW' : meta.mime.split('/').at(-1).toUpperCase();
     const exposure = $('.exposure');
     exposure.replaceChildren();
@@ -300,7 +356,7 @@ export class Loupe {
     }
     const list = $('#metadata');
     list.replaceChildren();
-    const date = captured_at?.replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3').replace('T', ' ');
+    const date = captured?.replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3').replace('T', ' ');
     for (const [key, value] of Object.entries({
       Camera: [make, model].filter(Boolean).join(' '), Lens: lens, Captured: date,
       Dimensions: `${width} × ${height}`, 'File size': fileSize(byte_size),
@@ -310,6 +366,10 @@ export class Loupe {
       dd.textContent = value || '—';
       list.append(dt, dd);
     }
+    $('#hud').textContent = [title, state.title, [make, model].filter(Boolean).join(' '), lens,
+      Array.from(exposure.children, el => el.textContent).filter(v => v !== '—').join('   '),
+      [width + ' × ' + height, date].filter(Boolean).join('   ')].filter(Boolean).join('\n');
+    $('#hud').hidden = !this.hud;
     const path = photoPath(this.id);
     $('#original').href = path + '/original';
     $('#original').download = filename;
@@ -321,6 +381,7 @@ export class Loupe {
 
   update(changed = false) {
     const { state } = this.record;
+    this.info(this.record.meta, state, changed);
     this.updateCulling(this.id, state);
     this.tags(this.id, state.tags, changed);
     this.albums(this.id, state.albums, changed);
@@ -337,6 +398,7 @@ export class Loupe {
 
   compare() {
     if (!this.record || this.crop) return;
+    this.eyedropper(false);
     this.setSplit(false);
     this.setBefore(!this.before);
     if (this.before) this.render('before', { version: 1 }, 2048);
@@ -372,16 +434,20 @@ export class Loupe {
     let next;
     try {
       if (recipe) {
-        const local = await this.local?.render(structuredClone(recipe), request.signal);
+        // Sliders can mutate the draft again before either renderer finishes.
+        recipe = structuredClone(recipe);
+        const local = await this.local?.render(recipe, request.signal);
         if (request.signal.aborted) return;
         if (local) {
           const { width, height, rgba, histogram } = local;
           if (this.canvas.width !== width) this.canvas.width = width;
           if (this.canvas.height !== height) this.canvas.height = height;
           this.canvas.getContext('2d').putImageData(new ImageData(rgba, width, height), 0, 0);
-          this.frameSize(width, height, recipe.crop);
+          this.frameSize(width, height, key, recipe.crop);
           this.img.hidden = true;
           this.canvas.hidden = false;
+          this.previewImage = null;
+          this.drawClipping();
           paintHistogram(histogram);
           this.place();
           return;
@@ -401,10 +467,12 @@ export class Loupe {
       catch { /* Pixel readback can be unavailable even for a displayable JPEG. */ }
       const previous = this.url;
       this.img.src = this.url = next;
+      this.previewImage = decoded;
       this.canvas.hidden = true;
       this.img.hidden = false;
+      this.drawClipping();
       if (previous) URL.revokeObjectURL(previous);
-      this.frameSize(decoded.naturalWidth, decoded.naturalHeight, recipe ? recipe.crop : this.record?.state.recipe.crop);
+      this.frameSize(decoded.naturalWidth, decoded.naturalHeight, key, recipe?.crop);
       paintHistogram(histogram);
       this.place();
     } catch (error) {
@@ -428,7 +496,10 @@ export class Loupe {
     }
   }
 
-  frameSize(width, height, crop) {
+  frameSize(width, height, key, crop) {
+    this.frameRevision = typeof key === 'number' ? key : null;
+    if (this.frameRevision === this.record?.state.recipe_rev) crop = this.savedCrop;
+    this.frameCrop = crop;
     let w = this.baseWidth, h = this.baseHeight;
     if (crop?.turns % 2) [w, h] = [h, w];
     if (crop) {
@@ -454,8 +525,9 @@ export class Loupe {
     frame.style.width = width + 'px';
     frame.style.height = height + 'px';
     frame.style.transform = `translate(${this.x}px, ${this.y}px)`;
-    const overlay = this.crop ? $('#crop-overlay') : $('#split-image');
-    if (this.crop || this.split) {
+    const split = $('#split-image');
+    for (const overlay of [this.warnings, $('#crop-overlay'), split, this.splitWarnings]) {
+      if (overlay.hidden) continue;
       overlay.style.width = frame.style.width;
       overlay.style.height = frame.style.height;
       overlay.style.transform = frame.style.transform;
@@ -463,7 +535,8 @@ export class Loupe {
     if (this.split) {
       const x = (this.divider ?? .5) * w;
       $('#wipe').style.left = x + 'px';
-      overlay.style.clipPath = 'inset(0 ' + Math.max(0, (width+w)/2 + this.x - x) + 'px 0 0)';
+      split.style.clipPath = this.splitWarnings.style.clipPath =
+        'inset(0 ' + Math.max(0, (width+w)/2 + this.x - x) + 'px 0 0)';
     }
     this.stage.classList.toggle('zoomed', Boolean(this.zoom));
   }
@@ -519,7 +592,7 @@ export class Loupe {
       this.drawCrop(true, true);
     };
     $('#crop-reset').onclick = () => {
-      this.crop = defaultRecipe().crop;
+      transformCrop(this.crop, 'reset');
       $('#aspect button').click();
       this.drawCrop(true);
     };
@@ -544,7 +617,48 @@ export class Loupe {
     wipe.onpointerup = wipe.onpointercancel = wipe.onlostpointercapture = () => { moving = false; };
   }
 
-  async auto(mode) {
+  toggleClipping() {
+    this.clipping = !this.clipping;
+    $('#clipping').setAttribute('aria-pressed', this.clipping);
+    this.drawClipping();
+    if (this.split) this.drawClipping(this.splitWarnings, $('#split-image'));
+    this.place();
+  }
+
+  drawClipping(layer = this.warnings, source = this.previewImage || this.canvas) {
+    layer.hidden = true;
+    if (!this.clipping || source.hidden) return;
+    const width = source.naturalWidth || source.width, height = source.naturalHeight || source.height;
+    if (layer.width !== width) layer.width = width;
+    if (layer.height !== height) layer.height = height;
+    const ctx = layer.getContext('2d', { willReadFrequently: true });
+    try {
+      ctx.drawImage(source, 0, 0);
+      const image = ctx.getImageData(0, 0, width, height);
+      clippingPixels(image.data);
+      ctx.putImageData(image, 0, 0);
+      layer.hidden = false;
+    } catch {
+      this.clipping = false;
+      this.warnings.hidden = this.splitWarnings.hidden = true;
+      $('#clipping').setAttribute('aria-pressed', false);
+      this.events.notify('Clipping warnings need canvas pixel access.');
+    }
+  }
+
+  eyedropper(active = !this.picking) {
+    if (active && (!this.record || this.crop || this.autoRequest)) return;
+    if (active) {
+      if (this.before) this.compare();
+      this.setSplit(false);
+    }
+    this.picking = active;
+    this.stage.classList.toggle('picking', active);
+    $('#eyedropper').setAttribute('aria-pressed', active);
+    $('#pick-hint').hidden = !active;
+  }
+
+  async auto(mode, point) {
     if (!this.record || this.crop || this.autoRequest) return;
     this.develop.finishDrag();
     const id = this.id, base = structuredClone(this.record.state.recipe);
@@ -553,7 +667,13 @@ export class Loupe {
     const request = this.autoRequest = new AbortController();
     try {
       const local = this.local || this.pendingEngine?.engine;
-      const result = await local?.auto(base, mode);
+      let result;
+      if (point) {
+        const { x, y } = point;
+        const wb = await local?.pickWB(base, x, y) ?? await pickWB(id, base, x, y, request.signal);
+        if (wb.unusable) throw Object.assign(new Error(), { status: 400 });
+        result = { ...base, wb };
+      } else result = await local?.auto(base, mode);
       if (request.signal.aborted) return;
       const recipe = result ?? (await autoPhoto(id, base, mode, request.signal)).recipe;
       if (request.signal.aborted || this.id !== id || this.crop || this.develop.dragging ||
@@ -566,7 +686,9 @@ export class Loupe {
       this.develop.recipe = recipe;
       this.develop.save();
     } catch (error) {
-      if (!request.signal.aborted) this.events.notify('Auto failed. ' + error.message);
+      if (!request.signal.aborted) this.events.notify(point && error.status === 400
+        ? 'Patch is clipped or too dark. Sample a neutral midtone.'
+        : (point ? 'White balance failed. ' : 'Auto failed. ') + error.message);
     } finally {
       if (this.autoRequest === request) this.autoRequest = null;
     }
@@ -576,6 +698,7 @@ export class Loupe {
     if (this.crop) return this.endCrop(true);
     if (!this.record) { this.wantCrop = true; return; }
     this.develop.finishDrag();
+    this.eyedropper(false);
     this.setSplit(false);
     this.setBefore(false);
     this.zoom = this.x = this.y = 0;
@@ -593,7 +716,7 @@ export class Loupe {
     this.root.classList.toggle('cropping', active);
     $('#crop-overlay').hidden = $('#crop-panel').hidden = !active;
     for (const id of ['back', 'delete', 'prev', 'next', 'similar']) $('#'+id).inert = active;
-    $('#zoom').disabled = $('#compare').disabled = $('#split').disabled = active;
+    $('#loupe-compare').disabled = $('#zoom').disabled = $('#compare').disabled = $('#split').disabled = active;
     $('#crop').setAttribute('aria-pressed', active);
   }
 
@@ -627,6 +750,7 @@ export class Loupe {
   toggleSplit() {
     if (!this.record || this.crop) return;
     if (this.before) this.compare();
+    this.eyedropper(false);
     this.setSplit(!this.split);
   }
 
@@ -638,9 +762,10 @@ export class Loupe {
     else {
       this.splitRequest?.abort();
       this.splitKey = null;
-      const canvas = $('#split-image');
-      canvas.hidden = true;
-      canvas.width = canvas.height = 0;
+      for (const canvas of [$('#split-image'), this.splitWarnings]) {
+        canvas.hidden = true;
+        canvas.width = canvas.height = 0;
+      }
     }
     this.place();
   }
@@ -667,6 +792,7 @@ export class Loupe {
         if (local) ctx.putImageData(frame, 0, 0);
         else ctx.drawImage(frame, 0, 0);
         canvas.hidden = false;
+        this.drawClipping(this.splitWarnings, canvas);
         this.place();
       } finally { frame.close?.(); }
     } catch (error) {
@@ -706,7 +832,21 @@ export class Loupe {
   panEvents() {
     this.stage.onpointerdown = e => {
       if (this.crop || e.target.closest('#wipe') || e.button !== 0 || (!this.url && this.canvas.hidden)) return;
-      this.stage.setPointerCapture(e.pointerId);
+      if (this.picking) {
+        const crop = this.record.state.recipe.crop;
+        if (this.develop.dragging || !this.frameCrop || Object.keys(crop).some(k => this.frameCrop[k] !== crop[k])) {
+          this.events.notify('Wait for the updated preview, then click again.');
+          return;
+        }
+        const rect = (this.canvas.hidden ? this.img : this.canvas).getBoundingClientRect();
+        const x = (e.clientX - rect.left) / rect.width, y = (e.clientY - rect.top) / rect.height;
+        if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
+          this.eyedropper(false);
+          this.auto('pick', { x, y });
+        }
+        return;
+      }
+      if (e.isTrusted) this.stage.setPointerCapture(e.pointerId);
       this.drag = { px: e.clientX, py: e.clientY, x: this.x, y: this.y };
     };
     this.stage.onpointermove = e => {

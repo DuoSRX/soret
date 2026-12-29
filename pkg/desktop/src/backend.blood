@@ -12,6 +12,7 @@ priv struct Query {
     sort: str = "date_desc",
     offset: u64 = 0,
     limit: u64 = 12,
+    collapse_stacks: bool = false,
 }
 
 priv struct Cursor { seq: u64 = 0, epoch: str = "" }
@@ -21,6 +22,8 @@ priv enum Asset { Thumb, Smart, Original }
 
 // A remote session never interprets a server-supplied path as a local path.
 priv shareable service Catalog {
+    fn auto_stack(client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, Transient }
+    fn import_path(path: str, upload: bool, cancel: std.tasks.CancelToken) -> soret.catalog.IngestReport fails { soret.catalog.Error, Transient }
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, Transient }
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, Transient }
     fn push(ops: [soret.catalog.SyncOp], epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error, Transient }
@@ -44,9 +47,54 @@ priv fn local_smart(m: soret.catalog.PhotoMeta) -> Vec<u8>
     soret.catalog.BlobStore.get(m.preview_key) ?? fail bad("Cannot read ${m.filename} preview")
 }
 
-priv layer Local: Catalog needs { soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks } {
+// Yield between files. The ingest library performs validation, duplicate
+// detection and the atomic per-photo commit.
+priv fn import_folder(dir: str, stop: std.tasks.CancelToken, options: soret.ingest.Options = soret.ingest.Options {})
+    -> soret.catalog.IngestReport needs { soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let report = soret.catalog.IngestReport {}
+    let dirs = [dir.clone()].to_vec()
+    while !stop.is_cancelled() {
+        let path = dirs.pop() ?? break
+        let entries = std.sys.Fs.list(path) ?? {
+            report.failed += 1
+            report.errors.push("Cannot read $path")
+            continue
+        }
+        for entry in entries {
+            if stop.is_cancelled() { return move report }
+            if entry.name.starts_with(".") { continue }
+            let file = "$path/${entry.name}"
+            if entry.kind == .Dir { dirs.push(move file); continue }
+            if entry.kind != .File { report.ignored += 1; continue }
+            let one = soret.ingest.ingest_file(file,options)
+            report.added += one.added
+            report.skipped += one.skipped
+            report.ignored += one.ignored
+            report.failed += one.failed
+            report.storage_errors += one.storage_errors
+            for err in move one.errors { report.errors.push(move err) }
+            for id in move one.photo_ids { report.photo_ids.push(move id) }
+        }
+    }
+    move report
+}
+
+priv layer Local: Catalog needs { soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    fn auto_stack(client: str) -> soret.catalog.StackResult fails { soret.catalog.Error } {
+        // Group unassigned bursts and commit memberships and covers in one DB transaction.
+        soret.catalog.Library.auto_stack(2, client) ?? fail bad("Could not stack bursts")
+    }
+
+    fn import_path(path: str, _upload: bool, cancel: std.tasks.CancelToken) -> soret.catalog.IngestReport fails { soret.catalog.Error } {
+        if cancel.is_cancelled() { fail bad("Import cancelled") }
+        let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot read $path")
+        if stat.kind == .Dir { return import_folder(path,cancel) }
+        if stat.kind != .File { fail bad("Choose a file or folder") }
+        soret.ingest.ingest_file(path)
+    }
+
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error } {
-        soret.catalog.Library.search(q.text, q.sort, q.offset, q.limit)?
+        soret.catalog.Library.search(q.text, q.sort, q.offset, q.limit, q.collapse_stacks)?
     }
 
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error } {
@@ -93,10 +141,11 @@ priv fn request(url: str, body: str = "") -> http.ClientRequest fails { soret.ca
 }
 
 @derive(Copy, Eq)
-priv enum Transfer { Normal, Original, Push, Flush }
+priv enum Transfer { Normal, Original, Push, Flush, Import, Lookup }
 
 priv fn timeout_for(kind: Transfer) -> http.ClientTimeout {
     match kind {
+        .Import => http.ClientTimeout { connect_ms: 2000, headers_ms: 1800000, total_ms: 0, idle_ms: 60000 },
         .Original => http.ClientTimeout { connect_ms: 2000, total_ms: 0, idle_ms: 60000 },
         .Flush => http.ClientTimeout { connect_ms: 2000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 },
         _ => http.ClientTimeout { connect_ms: 2000 },
@@ -113,7 +162,12 @@ priv fn http_detail(status: u16, data: [u8]) -> str {
 
 priv fn fetch(url: str, stop: std.tasks.CancelToken, kind: Transfer = .Normal, body: str = "", limit: u64 = 16777216) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
-    let req = request(url, body)?.with_max_response_bytes(limit).with_timeout(timeout_for(kind))
+    send(request(url, body)?, stop, kind, limit)?
+}
+
+priv fn send(move request: http.ClientRequest, stop: std.tasks.CancelToken, kind: Transfer, limit: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    let req = request.with_max_response_bytes(limit).with_timeout(timeout_for(kind))
     let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(limit) }
     provide { http.TlsNone, http.DnsLookup } {
         let stream = http.HttpStream.open_with_cancel(req, config, stop)
@@ -123,7 +177,7 @@ priv fn fetch(url: str, stop: std.tasks.CancelToken, kind: Transfer = .Normal, b
         let data = stream.read_all_bytes_with_cancel(stop) ?? fail Transient { detail: "Incomplete server response" }
         // An all-rejected operation batch is a terminal acknowledgement, even on 400.
         let permanent = status >= 400 && status < 500 && status != 408 && status != 429 && status != 409
-        if !stream.is_ok() && !(permanent && (kind == .Push || kind == .Flush)) {
+        if !stream.is_ok() && !(permanent && (kind == .Push || kind == .Flush)) && !(kind == .Lookup && status == 404) {
             let detail = http_detail(status, data)
             if status >= 500 || status == 408 || status == 429 || status == 409 { fail Transient { detail: move detail } }
             fail bad(move detail)
@@ -154,13 +208,17 @@ priv fn post_ops(base: str, ops: [soret.catalog.SyncOp], stop: std.tasks.CancelT
     fail Transient { detail: "Invalid operation acknowledgement" }
 }
 
-// Evict only our content-addressed files, even if --cache names an existing folder.
-priv fn trim(dir: str, budget: u64, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+// Only the dedicated Edit In folder uses TIFF filenames. Download caches
+// must only evict content-addressed files, even in an existing directory.
+priv fn trim(dir: str, budget: u64, count: u64, keep_tiff: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
     let files: Vec<(i64, str, u64)> = []
     let used = 0u64
     for entry in std.sys.Fs.list(dir)? {
-        if entry.kind != .File || !soret.catalog.valid_id(entry.name.strip_suffix(".soret") ?? "") { continue }
+        if entry.kind != .File { continue }
         let path = "$dir/${entry.name}"
+        if keep_tiff != "" {
+            if !entry.name.ends_with(".tiff") || path == keep_tiff { continue }
+        } else if !soret.catalog.valid_id(entry.name.strip_suffix(".soret") ?? "") { continue }
         let stat = std.sys.Fs.stat(path) ?? continue
         if stat.kind != .File { continue }
         used += stat.len
@@ -176,7 +234,7 @@ priv fn trim(dir: str, budget: u64, count: u64) needs { std.sys.Fs } fails { std
 }
 
 priv fn cache_key(base: str, item: soret.catalog.PhotoSummary, kind: Asset, epoch: str) -> str {
-    let id = item.id
+    let id = if kind == .Original { item.source_id.clone() ?? item.id.clone() } else { item.id.clone() }
     let key = match kind {
         .Original => id.clone(),
         .Smart => "$base/$epoch/$id/smart-v1/${item.has_smart_preview}",
@@ -194,7 +252,8 @@ priv fn store_download(dir: str, path: str, data: [u8], budget: u64, count: u64)
 
 priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.catalog.PhotoSummary, kind: Asset, epoch: str) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
-    if !soret.catalog.valid_id(item.id) { fail bad("Invalid content ID") }
+    let content = item.source_id.clone() ?? item.id.clone()
+    if !soret.catalog.valid_id(item.id) || !soret.catalog.valid_id(content) { fail bad("Invalid content ID") }
     let (bucket, route, limit, budget, count) = match kind {
         .Original => ("originals", "original", 268435456u64, 2147483648u64, 32u64),
         .Smart => ("smart", "smart-preview", 67108864u64, 536870912u64, 128u64),
@@ -205,7 +264,7 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
     if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File && st.len <= limit && st.len > 0 {
         if (try std.sys.Fs.read(path)) is .Ok(hit) {
             let valid = match kind {
-                .Original => std.enc.hex_32(std.hash.blake3(hit)) == item.id,
+                .Original => std.enc.hex_32(std.hash.blake3(hit)) == content,
                 .Smart => if item.has_smart_preview { intact_hsp(hit) } else { hit.view_of().starts_with(b"\xff\xd8") },
                 .Thumb => heme.codecs.sniff_format(hit) is .Some,
             }
@@ -214,7 +273,7 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
     }
     let transfer = if kind == .Original { Transfer.Original } else { Transfer.Normal }
     let reply = fetch("$base/api/photos/${item.id}/$route", stop, transfer, "", limit)?
-    if kind == .Original && std.enc.hex_32(std.hash.blake3(reply.data)) != item.id {
+    if kind == .Original && std.enc.hex_32(std.hash.blake3(reply.data)) != content {
         fail bad("Original content ID mismatch")
     }
     // A concurrent edit can make the response newer than the requested revision.
@@ -228,9 +287,43 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
 
 priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource): Catalog
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+    fn auto_stack(client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, Transient } {
+        let body = "{\"client_id\":${std.json.encode(client)},\"threshold_secs\":2}"
+        let reply = fetch("$base/api/stacks/auto", stop.token(), .Normal, body)?
+        std.json.decode_bytes<soret.catalog.StackResult>(reply.data) ?? fail bad("Invalid auto-stack response")
+    }
+
+    fn import_path(path: str, upload: bool, cancel: std.tasks.CancelToken) -> soret.catalog.IngestReport fails { soret.catalog.Error, Transient } {
+        if !upload {
+            let body = "{\"path\":${std.json.encode(path)},\"recursive\":true}"
+            let reply = fetch("$base/api/import/folder", cancel, .Import, body)?
+            return std.json.decode_bytes<soret.catalog.IngestReport>(reply.data) ?? fail bad("Invalid import response")
+        }
+        let name = if (try path.rsplit_once("/")) is .Ok(pair) { pair.after.clone() } else { path.clone() }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail bad("Cannot read $path")
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 268435456) ?? fail bad("Choose a file of at most 256 MiB")
+        // /api/upload returns a PhotoRecord with status 200 for both inserts
+        // and duplicates. Check the content ID first, including trash restores.
+        let id = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+        let prior = fetch("$base/api/photos/$id",cancel,.Lookup)?
+        let existing = false
+        if prior.status == 200 {
+            let old = std.json.decode_bytes<soret.catalog.PhotoRecord>(prior.data) ?? fail bad("Invalid photo lookup")
+            existing = old.meta.id == id && !old.state.deleted
+        }
+        let req = http.ClientRequest.post("$base/api/upload?filename=${component(name)}")
+            .with_bytes_body(bytes.into_vec()).with_header("X-Soret-Client", "1") ?? fail bad("Invalid client header")
+        let reply = send(move req, cancel, .Import, 16777216)?
+        let photo = std.json.decode_bytes<soret.catalog.PhotoRecord>(reply.data) ?? fail bad("Invalid upload response")
+        if photo.meta.id != id { fail bad("Upload identity mismatch") }
+        if existing && reply.status == 200 { return soret.catalog.IngestReport { skipped: 1, photo_ids: [move id] } }
+        soret.catalog.IngestReport { added: 1, photo_ids: [move id] }
+    }
+
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, Transient } {
         let query = component(q.text)
-        let p = json<soret.catalog.Page>("$base/api/photos?q=$query&sort=${q.sort}&offset=${q.offset}&limit=${q.limit}", stop.token())?
+        let p = json<soret.catalog.Page>("$base/api/photos?q=$query&sort=${q.sort}&offset=${q.offset}&limit=${q.limit}&collapse_stacks=${q.collapse_stacks}", stop.token())?
         p.facets = json<soret.catalog.Facets>("$base/api/facets?q=$query", stop.token())?
         move p
     }

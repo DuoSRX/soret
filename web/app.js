@@ -1,9 +1,13 @@
-import { fetchPhoto, fetchFacets, fetchSync, importFolder, subscribeEvents, uploadFile } from './api.js';
-import { History } from './darkroom.js';
+import { compareDialog } from './compare.js';
+import { exportDialog } from './export.js';
+import { shiftCapture } from './dates.js';
+import { libraryGroups, quickFilters, terms, toggleFilter } from './filters.js';
+import { autoStack, CATALOG_OP_ID, photoId, fetchPhoto, fetchPhotos, fetchFacets, fetchSync, importFolder, subscribeEvents, uploadFile } from './api.js';
+import { applySettings, History, modules } from './darkroom.js';
 import { defaultRecipe } from './develop.js';
 import { kindOf, Outbox } from './outbox.js';
 import { PhotoGrid } from './grid.js';
-import { culling, Loupe } from './loupe.js';
+import { culling, cullingShortcut, Loupe } from './loupe.js';
 
 const $ = selector => document.querySelector(selector);
 const fmt = n => n.toLocaleString();
@@ -28,7 +32,8 @@ function error(reason, retry) {
   if (reason.name !== 'AbortError') notify(reason.message || 'Request failed', retry);
 }
 
-const summaryFields = { SetRating: 'rating', SetFlag: 'flag', SetColorLabel: 'color_label', SetDeleted: 'deleted' };
+const summaryFields = { SetTitle: 'title', SetCaption: 'caption', SetCapturedAt: 'captured_at',
+  SetStack: 'stack_id', SetStackCover: 'stack_cover', SetRating: 'rating', SetFlag: 'flag', SetColorLabel: 'color_label', SetDeleted: 'deleted' };
 function apply(target, name, value) {
   if (summaryFields[name]) target[summaryFields[name]] = value;
   else if (name === 'SetRecipe' && target.recipe) target.recipe = value;
@@ -51,6 +56,11 @@ function overlay(target, id = target.id) {
 
 const gridCulling = culling($('#selection .culling'), edit);
 const grid = new PhotoGrid($('#grid'), {
+  expand: id => {
+    if (!stackTerm(state.q)) state.previousQuery = state.q;
+    const includeDeleted = terms(state.q).some(term => /^deleted:(only|true|all)$/i.test(term));
+    runSearch('stack:' + id + (includeDeleted ? ' deleted:all' : ''));
+  },
   selection, count, overlay, pending: id => outbox?.pending(id).length, open: () => open('info'),
   stats: (mounted, urls, max) => {
     const text = `Mounted tiles: ${mounted}  |  ObjectURLs: ${urls}/${max}`;
@@ -61,7 +71,11 @@ const grid = new PhotoGrid($('#grid'), {
     else error(reason, retry);
   },
 });
+const waitForEdits = (ids, signal) => outbox.saved(ids, signal);
+const exportCurrent = exportDialog(waitForEdits);
+const compare = compareDialog({ edit: editMany, overlay, waitForEdits });
 const loupe = new Loupe({
+  settings, exportCurrent,
   edit, undo, trash, back, move, notify, error, overlay,
   current: () => grid.selectedId,
   choose: (index, id) => { if (grid.at(index)?.id === id) grid.select(index, grid.at(index)); },
@@ -99,9 +113,17 @@ function selection(photo) {
   $('#batch-actions').hidden = !grid.marked.size;
   $('#batch-actions').textContent = fmt(grid.marked.size) + ' selected ▾';
   $('#selection').hidden = !photo;
+  const multiple = grid.marked.size >= 2;
+  $('#stack-selected').hidden = $('#batch-export').hidden = !multiple;
+  $('#grid-copy').hidden = multiple;
+  $('#grid-copy').disabled = grid.detached || isTrash() || !!photo?.deleted;
+  $('#make-cover').disabled = !photo?.stack_id || grid.detached;
+  $('#unstack').disabled = !photo?.stack_id || grid.detached;
+  $('#grid-compare').disabled = !photo || grid.total < 2 || grid.marked.size > 2;
+  $('#loupe-compare').disabled = !photo || grid.total < 2 || !!loupe.crop;
   if (loupe.open) loupe.show(photo, grid.index, grid.total, grid.detached);
   if (!photo) return;
-  $('.selection-title strong').textContent = photo.filename;
+  $('.selection-title strong').textContent = [photo.filename, photo.copy_label].filter(Boolean).join(' · ');
   $('.selection-title span').textContent = [photo.model, photo.iso && 'ISO ' + photo.iso,
     `${photo.width} × ${photo.height}`].filter(Boolean).join('  ·  ');
   gridCulling(photo.id, photo);
@@ -147,6 +169,12 @@ const collections = [
   ['All photos', '', 'grid'], ['Picks', 'flag:pick', 'flag'],
   ['Rejected', 'flag:reject', 'reject'], ['Trash', 'deleted:only', 'trash'],
 ];
+const drawFilters = quickFilters(filter);
+const stackTerm = q => terms(q).find(term => /^stack:.+/i.test(term));
+function loadGrid() {
+  grid.search(state.q, state.sort, state.collapse && !stackTerm(state.q));
+}
+
 function runSearch(query) {
   clearTimeout(searchTimer);
   back();
@@ -154,24 +182,24 @@ function runSearch(query) {
   // Leave the caret and trailing space alone while composing another term.
   if (search.value !== query) search.value = query;
   state.q = query.trim();
+  drawFilters(state.q);
+  const expanded = !!stackTerm(state.q);
+  $('#stack-banner').hidden = !expanded;
+  $('#collapse-stacks').disabled = expanded;
+  $('#collapse-stacks').setAttribute('aria-pressed', !!state.collapse && !expanded);
+  if (!expanded) state.previousQuery = null;
   $('#heading').textContent = collections.find(([, q]) => q === state.q)?.[0]
     || (state.q.startsWith('similar:') ? 'Similar photos' : 'Search results');
   $('#count').textContent = '';
-  $('#raw').setAttribute('aria-pressed', /(^|\s)raw:true(\s|$)/i.test(state.q));
+  $('#raw').setAttribute('aria-pressed', terms(state.q).some(term => /^raw:true$/i.test(term)));
   $('#empty').hidden = true;
   if (!state.epoch) return; // The initial sync probe will load the current query.
-  grid.search(state.q, state.sort);
+  loadGrid();
   facets();
 }
 
 function filter(term) {
-  if (state.q === term) return runSearch('');
-  const key = term.split(':')[0];
-  const tokens = state.q.match(/(?:[^\s"]+|"(?:\\.|[^"\\])*")+/g) || [];
-  const current = tokens.includes(term);
-  const rest = tokens.filter(token => !token.toLowerCase().startsWith(key + ':'));
-  if (!current) rest.push(term);
-  runSearch(rest.join(' '));
+  runSearch(toggleFilter(search.value, term));
 }
 
 $('#raw').onclick = () => filter('raw:true');
@@ -260,6 +288,13 @@ const collectionButtons = collections.map(([label, q, icon], i) => {
   $('#collections').append(button);
   return button;
 });
+const drawLibrary = libraryGroups({
+  group, facetButton, filter, search: runSearch,
+  remove(name, query) {
+    outbox.add(CATALOG_OP_ID, 'DeleteSmartAlbum', name);
+    notify('Removed ' + name, () => outbox.add(CATALOG_OP_ID, 'SaveSmartAlbum', { name, query }), 'Undo');
+  },
+});
 const ratingGroup = group('Rating'), colorGroup = group('Color label');
 const ratings = [];
 for (let i = 5; i >= 0; i--) {
@@ -306,14 +341,15 @@ async function facets() {
       if (i < numbers.length) button.querySelector('small').textContent = fmt(numbers[i]);
       button.setAttribute('aria-pressed', state.q === collections[i][1]);
     });
-    const terms = new Set(state.q.split(/\s+/));
+    drawLibrary(all, state.q);
+    const active = new Set(terms(state.q));
     ratings.forEach((button, i) => {
       button.querySelector('small').textContent = fmt(data.ratings[i]);
-      button.setAttribute('aria-pressed', terms.has('stars:' + i));
+      button.setAttribute('aria-pressed', active.has('stars:' + i));
       if (i) button.setAttribute('aria-label', `${i} stars, ${data.ratings[i]} photos`);
     });
     for (const button of colors.children) {
-      button.setAttribute('aria-pressed', terms.has('color:' + button.dataset.color.toLowerCase()));
+      button.setAttribute('aria-pressed', active.has('color:' + button.dataset.color.toLowerCase()));
     }
     for (const [key, render] of Object.entries(lists)) render(data[key]);
   } catch (reason) {
@@ -345,13 +381,13 @@ function edit(id, name, value) {
   editMany(targets(id), name, value);
 }
 
-function editMany(ids, name, value) {
+function editMany(ids, name, value, after) {
   if (!ids.length || !state.epoch) return;
-  outbox.addMany(ids, name, value);
+  outbox.addMany(ids, name, value, after);
   grid.membershipChanged(ids, name);
   if (summaryFields[name]) grid.patchMany(new Set(ids), { [summaryFields[name]]: value });
   if (loupe.record && ids.includes(loupe.id)) {
-    apply(loupe.record.state, name, value);
+    apply(loupe.record.state, name, value instanceof Map ? value.get(loupe.id) : value);
     loupe.update();
   }
 }
@@ -379,43 +415,105 @@ async function undo(redo) {
   } catch (reason) { error(reason); }
 }
 
-async function copyRecipe() {
+function settings(mode) {
+  if (mode === 'quick-copy') return copyRecipe();
+  if (mode === 'quick-paste') return pasteRecipe();
+  const copy = mode === 'copy', develop = loupe.develop;
+  if (!copy && !develop.clipboard) return notify('Copy settings first');
+  const dialog = $('#settings'), form = dialog.querySelector('form');
+  const action = copy ? 'Copy' : 'Paste';
+  $('#settings-title').textContent = action + ' Settings';
+  $('#settings-apply').textContent = action;
+  $('#modules').replaceChildren();
+  const inputs = Object.entries(modules).map(([key, name]) => {
+    const label = document.createElement('label'), input = document.createElement('input');
+    label.className = 'check';
+    input.type = 'checkbox';
+    input.name = key;
+    input.disabled = !copy && !!develop.copyMask && !develop.copyMask[key];
+    input.checked = !input.disabled && (key !== 'crop' || (!copy && !!develop.copyMask?.crop));
+    label.append(input, name);
+    $('#modules').append(label);
+    return input;
+  });
+  const update = () => { $('#settings-apply').disabled = !inputs.some(input => input.checked); };
+  for (const all of [true, false]) {
+    $(all ? '#settings-all' : '#settings-none').onclick = () => {
+      for (const input of inputs) input.checked = all && !input.disabled;
+      update();
+    };
+  }
+  form.onchange = update;
+  update();
+  form.onsubmit = e => {
+    e.preventDefault();
+    const mask = Object.fromEntries(inputs.map(input => [input.name, input.checked && !input.disabled]));
+    dialog.close();
+    if (copy) copyRecipe(mask);
+    else pasteRecipe(mask);
+  };
+  dialog.showModal();
+}
+
+async function copyRecipe(mask = null) {
   const id = loupe.open ? loupe.id : grid.selectedId;
   if (!id) return;
-  if (loupe.record) return $('#copy').click();
   try {
-    loupe.develop.clipboard = structuredClone(await recipeFor(id));
+    const box = outbox;
+    const recipe = loupe.record?.state.recipe ?? await recipeFor(id);
+    if (box !== outbox) return;
+    loupe.develop.clipboard = structuredClone(recipe);
+    loupe.develop.copyMask = mask;
     $('#paste').disabled = false;
     notify('Recipe copied');
   } catch (reason) { error(reason); }
 }
 
 let pasting = false;
-async function pasteRecipe() {
+async function pasteRecipe(mask = loupe.develop.copyMask) {
   const recipe = loupe.develop.clipboard;
   if (!recipe) return notify('Copy a recipe first');
-  if (loupe.record) return $('#paste').click();
+  if (loupe.record) {
+    loupe.develop.recipe = mask ? applySettings(loupe.record.state.recipe, recipe, mask) : structuredClone(recipe);
+    return loupe.develop.save();
+  }
   if (pasting) return;
   const ids = targets(), box = outbox;
   pasting = true;
   try {
-    // Fetch previous recipes only for edited photos. Limit concurrent reads even
-    // when all cached pages are selected.
-    const previous = new Map(), selection = new Set(ids), neutral = defaultRecipe();
-    for (const { items } of grid.pages.values()) {
-      for (const p of items) {
-        if (selection.has(p.id) && !p.recipe_rev && !history.entries.has(p.id) && !outbox.pending(p.id).length) {
-          previous.set(p.id, neutral);
+    // Keep at most one page of destination recipes and unsent paste
+    // operations in memory, even for a range spanning the whole catalog.
+    const neutral = defaultRecipe();
+    for (let start = 0; start < ids.length; start += 200) {
+      const chunk = ids.slice(start, start + 200);
+      const previous = new Map();
+      // A zero revision can predate another client's crop. Only a full
+      // replacement can skip fetching the recipe used as the merge base.
+      if (!mask) {
+        const selection = new Set(chunk);
+        for (const { items, stale } of grid.pages.values()) {
+          if (stale) continue;
+          for (const p of items) {
+            if (selection.has(p.id) && !p.recipe_rev && !history.entries.has(p.id) && !outbox.pending(p.id).length) {
+              previous.set(p.id, neutral);
+            }
+          }
         }
       }
+      const missing = chunk.filter(id => !previous.has(id));
+      for (let i = 0; i < missing.length; i += 6) {
+        await Promise.all(missing.slice(i, i + 6).map(async id => previous.set(id, await recipeFor(id))));
+        if (box !== outbox) return;
+      }
+      const values = mask ? new Map() : recipe;
+      for (const id of chunk) {
+        const destination = previous.get(id);
+        history.remember(id, destination);
+        if (mask) values.set(id, applySettings(destination, recipe, mask));
+      }
+      editMany(chunk, 'SetRecipe', values);
+      if (start + chunk.length < ids.length) await box.saved(chunk);
     }
-    const missing = ids.filter(id => !previous.has(id));
-    for (let i = 0; i < missing.length; i += 6) {
-      await Promise.all(missing.slice(i, i + 6).map(async id => previous.set(id, await recipeFor(id))));
-      if (box !== outbox) return;
-    }
-    for (const id of ids) history.remember(id, previous.get(id));
-    editMany(ids, 'SetRecipe', recipe);
     notify('Recipe pasted to ' + fmt(ids.length));
   } catch (reason) { error(reason); }
   finally { pasting = false; }
@@ -425,7 +523,7 @@ const batch = $('#batch');
 $('#batch-actions').onclick = () => {
   $('#batch-title').textContent = fmt(grid.marked.size) + ' selected';
   $('#batch-trash').textContent = isTrash() ? 'Restore' : 'Trash';
-  $('#batch-paste').disabled = !loupe.develop.clipboard;
+  $('#batch-settings').disabled = $('#batch-paste').disabled = !loupe.develop.clipboard;
   batch.showModal();
 };
 batch.querySelector('form').onsubmit = e => {
@@ -436,10 +534,173 @@ batch.querySelector('form').onsubmit = e => {
   input.value = '';
   batch.close();
 };
+$('#batch-settings').onclick = () => { batch.close(); settings('paste'); };
 $('#batch-paste').onclick = () => { batch.close(); pasteRecipe(); };
 $('#batch-trash').onclick = () => { batch.close(); trash(grid.selectedId, !isTrash()); };
-function isTrash() { return /(?:^|\s)deleted:(?:true|only)(?:\s|$)/i.test(state.q); }
+function isTrash() { return terms(state.q).some(term => /^deleted:(true|only)$/i.test(term)); }
 
+
+function showCompare() {
+  if (loupe.crop || grid.rangeRequest || !grid.selectedId || grid.total < 2) return notify('Select two photos to compare');
+  if (!loupe.open && grid.marked.size) {
+    if (grid.marked.size !== 2) return notify('Select two photos to compare');
+    const [left, right] = grid.marked;
+    return compare(left, () => right);
+  }
+  compare(grid.selectedId, signal => grid.adjacent(signal));
+}
+
+for (const button of document.querySelectorAll('[data-pair]')) button.onclick = showCompare;
+function advance(active) {
+  state.advance = active;
+  for (const button of document.querySelectorAll('[data-advance]')) {
+    button.setAttribute('aria-pressed', active);
+    button.onclick = () => {
+      advance(!state.advance);
+      try { localStorage.setItem('soret.advance', state.advance); } catch {}
+    };
+  }
+}
+try { advance(localStorage.getItem('soret.advance') === 'true'); } catch { advance(false); }
+drawFilters(state.q);
+
+$('#collapse-stacks').onclick = () => {
+  state.collapse = !state.collapse;
+  runSearch(search.value);
+};
+$('#stack-back').onclick = () => runSearch(state.previousQuery ?? terms(state.q).filter(t => t !== stackTerm(state.q)).join(' '));
+$('#make-cover').onclick = async () => {
+  const photo = grid.selected, box = outbox;
+  if (!photo?.stack_id) return;
+  try {
+    const record = await fetchPhoto(photo.id, box.controller.signal);
+    if (box !== outbox || record.state.stack_id !== photo.stack_id) return;
+    editMany([photo.id], 'SetStackCover', true, record.state.updated_at_ms);
+  } catch (reason) { error(reason); }
+};
+$('#unstack').onclick = async () => {
+  const stack = grid.selected?.stack_id, box = outbox;
+  if (!stack) return;
+  try {
+    // The banner acts on the entire stack, including filtered, off-page
+    // and trashed members. Collect all IDs before changing membership.
+    const q = 'stack:' + JSON.stringify(stack) + ' deleted:all', ids = new Set();
+    for (;;) {
+      const { items, total } = await fetchPhotos({ q, offset: ids.size }, box.controller.signal);
+      if (box !== outbox) return;
+      for (const photo of items) {
+        if (photo.stack_id !== stack || ids.has(photo.id)) throw new Error('Stack changed. Please try again.');
+        ids.add(photo.id);
+      }
+      if (ids.size === total) break;
+      if (!items.length || ids.size > total) throw new Error('Stack changed. Please try again.');
+    }
+    editMany([...ids], 'SetStack', null);
+  } catch (reason) { error(reason); }
+};
+$('#stack-selected').onclick = () => {
+  const ids = targets();
+  if (ids.length < 2) return;
+  editMany(ids, 'SetStack', photoId());
+  grid.clearMarks();
+};
+$('#auto-stack').onclick = () => $('#bursts').showModal();
+$('#bursts form').onsubmit = async e => {
+  e.preventDefault();
+  const threshold = $('#threshold').valueAsNumber, button = $('#auto-stack'), box = outbox;
+  $('#bursts').close();
+  if (!box) return;
+  button.disabled = true;
+  try {
+    await box.saved([...box.queues.keys()]);
+    const result = await autoStack(threshold, box.controller.signal);
+    if (box !== outbox) return;
+    notify(fmt(result.photos_stacked) + ' photos grouped into ' + fmt(result.stacks_created) + ' stacks');
+    grid.refresh();
+  } catch (reason) { error(reason); }
+  finally { button.disabled = false; }
+};
+
+function naming(title, label, detail, value, action) {
+  const modal = $('#naming'), input = $('#name-input');
+  $('#naming-title').textContent = title;
+  $('#name-label').textContent = label;
+  $('#name-detail').textContent = detail;
+  input.value = value;
+  $('#name-apply').textContent = value ? 'Create copy' : 'Save';
+  modal.querySelector('form').onsubmit = e => {
+    e.preventDefault();
+    const name = input.value.trim();
+    if (!name) return;
+    modal.close();
+    action(name);
+  };
+  modal.showModal();
+  input.select();
+}
+$('#save-search').onclick = () => {
+  const query = search.value.trim();
+  if (!query || !outbox) return notify('Enter a search or choose a filter first');
+  if (query !== state.q) runSearch(query);
+  naming('Save Search', 'Smart album name', query, '', name => {
+    outbox.add(CATALOG_OP_ID, 'SaveSmartAlbum', { name, query });
+  });
+};
+for (const button of document.querySelectorAll('[data-copy]')) {
+  button.onclick = () => {
+    const source_id = loupe.open ? loupe.id : grid.selectedId;
+    if (!source_id) return;
+    naming('Create Virtual Copy', 'Copy label', grid.selected.filename, 'Copy 1', async copy_label => {
+      try {
+        const box = outbox;
+        await box.saved([source_id]);
+        if (box === outbox) box.add(photoId(), 'CreateVirtualCopy', { source_id, copy_label });
+      } catch (reason) { error(reason); }
+    });
+  };
+}
+
+let shifting = false;
+function shiftDate(ids) {
+  if (!ids.length) return;
+  if (shifting) return notify('A date shift is already in progress.');
+  const modal = $('#shift'), form = modal.querySelector('form');
+  form.reset();
+  $('#shift-title').textContent = ids.length > 1 ? 'Batch Shift Date/Time' : 'Shift Date/Time';
+  $('#shift-detail').textContent = 'Adjust capture time for ' + fmt(ids.length) + (ids.length > 1 ? ' photos' : ' photo');
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const seconds = $('#hours').valueAsNumber * 3600 + $('#minutes').valueAsNumber * 60 + $('#seconds').valueAsNumber;
+    modal.close();
+    if (!seconds || shifting) return;
+    shifting = true;
+    const box = outbox, values = new Map();
+    try {
+      // Resolve the effective timestamp for each target, including pending
+      // overrides and resets. Do not retain entire records for a large range.
+      for (let i = 0; i < ids.length; i += 6) {
+        await Promise.all(ids.slice(i, i + 6).map(async id => {
+          const record = await fetchPhoto(id, box.controller.signal);
+          overlay(record.state, id);
+          const shifted = shiftCapture(record.state.captured_at ?? record.meta.captured_at, seconds);
+          if (shifted) values.set(id, shifted);
+        }));
+        if (box !== outbox) return;
+      }
+      editMany([...values.keys()], 'SetCapturedAt', values);
+      notify('Shifted ' + fmt(values.size) + ' · Skipped ' + fmt(ids.length - values.size));
+    } catch (reason) { error(reason); }
+    finally { shifting = false; }
+  };
+  modal.showModal();
+}
+$('#batch-shift').onclick = () => { batch.close(); shiftDate(targets()); };
+$('#shift-date').onclick = () => shiftDate([loupe.id]);
+$('#batch-export').onclick = () => {
+  const ids = targets();
+  if (ids.length > 200) return notify('Select up to 200 photos per ZIP.');
+  if (ids.length) exportCurrent(null, null, ids);
+};
 
 function writeStatus(box) {
   $('#status').textContent = box.failed.size ? 'Unsaved edits' : box.queues.size ? 'Saving…' : '';
@@ -450,6 +711,9 @@ function writeStatus(box) {
 $('#write-retry button').onclick = () => outbox.flush();
 
 function settled(op, result) {
+  if (op.kind.CreateVirtualCopy && result.status === 'applied') {
+    notify('Virtual copy created', () => runSearch('virtual:true'), 'View copies');
+  }
   if (result.status === 'rejected') notify(result.error || 'Edit rejected');
   if (result.status === 'superseded') notify('A newer edit took precedence');
   if (loupe.id === op.photo_id && !outbox.pending(loupe.id).length) loupe.reload();
@@ -471,7 +735,7 @@ let dirty = new Set(), dirtyThrough = 0, reorder = false, refreshTimer, facetTim
 function invalidate(id, kind, seq = Infinity) {
   grid.membershipChanged([id], kind);
   dirtyThrough = Math.max(dirtyThrough, seq);
-  if (kind === 'SetDeleted' || kind === 'UpsertPhoto' || kind === 'CreateVirtualCopy' || state.q ||
+  if (['SetDeleted', 'UpsertPhoto', 'CreateVirtualCopy', 'SetCapturedAt', 'SetStack', 'SetStackCover'].includes(kind) || state.q ||
       (kind === 'SetRating' && state.sort === 'rating_desc')) reorder = true;
   if (!reorder) dirty.add(id);
   // Bound coalescing even if imports stream continuously.
@@ -504,7 +768,7 @@ async function start() {
     state.cursor = state.head = seq;
     outbox = new Outbox(epoch, { status: writeStatus, settled });
     $('#empty').hidden = true;
-    grid.search(state.q, state.sort);
+    loadGrid();
     facets();
     outbox.flush();
     unsubscribe = subscribeEvents(onEvent, () => {
@@ -525,6 +789,7 @@ function reset() {
   syncRequest = null;
   streamOpen = state.connected = retryWrites = false;
   connection();
+  for (const modal of document.querySelectorAll('dialog[open]')) modal.close();
   outbox.close();
   history.clear();
   back();
@@ -680,8 +945,13 @@ document.addEventListener('keydown', event => {
   if (document.querySelector('dialog[open]')) return; // Native dialog Escape and focus trapping.
   if (target.matches('input[type=range]')) {
     if (key.startsWith('arrow') || ['home', 'end', 'pageup', 'pagedown'].includes(key)) return;
-  } else if (target.matches('input, textarea, select, [contenteditable]')) {
+  } else if (target.closest('input, textarea, select, [contenteditable]')) {
     if (key === 'escape') { event.preventDefault(); target.blur(); }
+    return;
+  }
+  if (loupe.picking && key === 'escape') {
+    event.preventDefault();
+    loupe.eyedropper(false);
     return;
   }
   if (loupe.crop && (key === 'enter' || key === 'escape')) {
@@ -709,11 +979,14 @@ document.addEventListener('keydown', event => {
     arrowleft: () => move(-1), arrowright: () => move(1),
     arrowup: () => move(loupe.open ? -1 : -grid.columns),
     arrowdown: () => move(loupe.open ? 1 : grid.columns),
-    p: () => edit(id, 'SetFlag', 'Pick'), x: () => edit(id, 'SetFlag', 'Reject'), u: () => edit(id, 'SetFlag', 'None'),
     e: () => open('info'), enter: () => open('info'), ' ': () => open('info'), d: () => open('develop'),
     a: () => { if (event.shiftKey && loupe.open) loupe.auto('tone'); },
     g: back, escape: () => { if (small.matches) sidebar(false); if (loupe.open) back(); else grid.clearMarks(); },
-    c: () => { if (!loupe.open) open('develop'); if (loupe.open) loupe.toggleCrop(); },
+    i: () => { if (loupe.open) $('#overlay-info').click(); },
+    w: () => { if (loupe.open) loupe.eyedropper(); },
+    j: () => { if (loupe.open) loupe.toggleClipping(); },
+    v: () => { if (loupe.record && !loupe.crop && !loupe.develop.dragging) loupe.develop.toggleBW(); },
+    c: () => { if (event.shiftKey) return showCompare(); if (!loupe.open) open('develop'); if (loupe.open) loupe.toggleCrop(); },
     f: () => { if (loupe.open) loupe.toggleFilm(); },
     '|': () => { if (loupe.open) loupe.toggleSplit(); },
     '\\': () => { if (loupe.open) event.shiftKey ? loupe.toggleSplit() : loupe.compare(); },
@@ -721,13 +994,17 @@ document.addEventListener('keydown', event => {
     '?': () => $('#shortcuts').showModal(),
     delete: () => trash(id), backspace: () => trash(id),
   };
-  let action = actions[key];
-  if (/^[0-5]$/.test(key)) action = () => edit(id, 'SetRating', +key);
+  const cull = cullingShortcut(key);
+  let action = cull ? () => edit(id, ...cull) : actions[key];
   if (/^[6-9]$/.test(key)) action = () => edit(id, 'SetColorLabel', ['Red', 'Yellow', 'Green', 'Blue'][+key - 6]);
   if (event.shiftKey && (event.code === 'Digit9' || key === '9')) action = () => edit(id, 'SetColorLabel', 'Purple');
   if (!action) return;
   event.preventDefault();
-  if (!event.repeat || key.startsWith('arrow')) action();
+  if (!event.repeat || key.startsWith('arrow')) {
+    const advance = state.advance && id && cull && targets(id).length === 1;
+    action();
+    if (advance && grid.index + (grid.detached ? 0 : 1) < grid.total) move(1);
+  }
 });
 
 start();

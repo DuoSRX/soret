@@ -26,11 +26,18 @@ priv enum Job {
     Push(Vec<soret.catalog.SyncOp>),
     Thumbs(Vec<soret.catalog.PhotoSummary>),
     Render(soret.catalog.PhotoRecord, Mode, Viewport, bool),
-    Export(soret.catalog.PhotoRecord, Output),
+    Peer(PeerRequest), ReleasePeer,
+    Sample(str, Mode, Region, soret.catalog.Recipe, f32, f32),
+    Export(str, Option<soret.catalog.PhotoRecord>, Output),
+    Import(str, bool), AutoStack(str), Unstack(Vec<str>), Shift(Vec<str>, i64),
     PreparePaste(PasteRequest, Vec<str>),
 }
 
-priv struct Work { generation: u64, epoch: str, job: Job }
+priv struct Work {
+    generation: u64, epoch: str, job: Job,
+    // During a locked pan both panes must use the same gesture sample.
+    linked: Option<PeerRequest> = .None,
+}
 
 priv enum Done {
     Page(Cursor, Option<soret.catalog.Page>),
@@ -42,15 +49,18 @@ priv enum Done {
     Tiles(Vec<(str, Option<Pixels>)>, u64, str),
     Picture(str, Mode, Picture),
     Saved(str),
+    Peer(soret.catalog.PhotoRecord, Mode, Picture),
+    Refreshed(str), Shifted(Vec<(str,str)>, u64), Members(Vec<str>),
     Prepared(PasteRequest, Vec<Snapshot>),
 }
 
-priv enum Retry { None, Paste(PasteRequest, Vec<str>), Browse(bool), Open(str), Render(str, Mode) }
+priv enum Retry { None, Peer, Paste(PasteRequest, Vec<str>), Browse(bool), Open(str), Render(str, Mode) }
 
 priv struct Result {
     retry: Retry = .None,
     generation: u64,
     value: std.Result<Done, soret.catalog.Error>,
+    linked: Option<(Retry, std.Result<Done, soret.catalog.Error>)> = .None,
 }
 
 priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> str
@@ -60,7 +70,10 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> 
     }
     let bytes = Catalog.asset(soret.catalog.summary(r), .Original, epoch)?
     let (data, _) = try {
-        soret.ingest.export_full_resolution(bytes,r.state.recipe,FORMATS[opts.format],opts.quality,opts.edge)?
+        soret.ingest.export_with_options(bytes,r.state.recipe,soret.ingest.ExportOptions {
+            format: FORMATS[opts.format].clone(), quality: opts.quality, max_edge: opts.edge,
+            strip_gps: opts.strip_gps, strip_metadata: opts.strip_metadata,
+        })?
     } catch {
         heme.core.HemeError.InvalidParameter { detail } => fail bad(move detail),
         soret.catalog.Error.InvalidParameter { detail } => fail bad(move detail),
@@ -73,12 +86,23 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> 
     let parts = name.rsplit_once(".") ?? fail bad("Invalid filename")
     let path = "${opts.dir}/$name"
     let n = 1u64
-    while std.sys.Fs.exists(path) ?? fail bad("Cannot check $path") {
+    loop {
+        // Reserve exclusively, including against another exporting window.
+        match try std.sys.Fs.open(path,.CreateNew) {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                if (try std.sys.Fs.write_atomic(path,data)) is .Err {
+                    std.sys.Fs.remove(path) ?? ()
+                    fail bad("Cannot save $path")
+                }
+                if opts.editor != "" { trim(opts.dir,2147483648,7,path) ?? () }
+                return move path
+            },
+            .Err(err) => if err.kind != .Exists { fail bad("Cannot create $path") },
+        }
         n += 1
         path = "${opts.dir}/${parts.before} ($n).${parts.after}"
     }
-    std.sys.Fs.write_atomic(path, data) ?? fail bad("Cannot save $path")
-    move path
 }
 
 priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applied) -> str fails { soret.catalog.Error } {
@@ -160,10 +184,58 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             let pic = slot.render(mode, v, r.state.recipe, split) ?? fail bad("Could not render ${r.meta.filename}")
             .Picture(r.meta.id.clone(), mode, move pic)
         },
-        .Export(r, opts) => .Saved(export_image(r, work.epoch, opts)?),
+        .Peer(req) => {
+            let id = req.id.clone()
+            if id == "" {
+                let page = Catalog.page(req.adjacent)?
+                if page.items.is_empty() { fail bad("No adjacent photo") }
+                id = page.items[0].id.clone()
+            }
+            let r = if req.record is .Some(cached) { cached.clone() } else { Catalog.photo(id)? }
+            slot.load(soret.catalog.summary(r),req.mode,work.epoch)?
+            let pic = slot.render(req.mode,req.viewport,r.state.recipe) ?? fail bad("Cannot compare ${r.meta.filename}")
+            .Peer(move r,req.mode,move pic)
+        },
+        .ReleasePeer => { slot = Slot {}; .Released },
+        .Sample(id,mode,area,base,x,y) => {
+            if slot.id != id { fail bad("Photo changed. Sample again.") }
+            .Adjusted(id.clone(),false,base.clone(),slot.sample_wb(mode,area,base,x,y)?)
+        },
+        .Export(id,record,opts) => {
+            if stop.is_cancelled() { fail bad("Export cancelled") }
+            let r = if record is .Some(current) && current.meta.id == id { current.clone() } else { Catalog.photo(id)? }
+            if stop.is_cancelled() { fail bad("Export cancelled") }
+            .Saved(export_image(r, work.epoch, opts)?)
+        },
+        .Import(path,upload) => {
+            let report = Catalog.import_path(path,upload,stop)?
+            if upload && report.skipped == 1 && report.added == 0 && report.failed == 0 {
+                return .Refreshed("Skipped 1 (already in library)")
+            }
+            let detail = if report.errors.is_empty() { "" } else { " · ${report.errors[0]}" }
+            .Refreshed("Imported ${report.added}, skipped ${report.skipped+report.ignored}, failed ${report.failed}$detail")
+        },
+        .AutoStack(client) => {
+            let report = Catalog.auto_stack(client)?
+            .Refreshed("Created ${report.stacks_created} stacks with ${report.photos_stacked} photos")
+        },
+        .Unstack(ids) => .Members(stack_members(ids,stop)?),
+        .Shift(ids,seconds) => {
+            let dates: Vec<(str,str)> = []
+            for id in ids {
+                if stop.is_cancelled() { fail bad("Shift cancelled") }
+                let r = Catalog.photo(id)?
+                let date = soret.catalog.effective_capture(r) ?? continue
+                let shifted = soret.catalog.shift_iso_timestamp(date,seconds) ?? continue
+                dates.push((id.clone(),move shifted))
+            }
+            let skipped = ids.len()-dates.len()
+            .Shifted(move dates,skipped)
+        },
         .PreparePaste(req, missing) => {
             let previous: Vec<Snapshot> = []
             for id in missing {
+                if stop.is_cancelled() { fail bad("Paste cancelled") }
                 let r = Catalog.photo(id)?
                 previous.push(Snapshot { id: id.clone(), recipe: move r.state.recipe })
             }
@@ -180,6 +252,7 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Resu
     } catch {
         Transient { detail } => {
             let retry: Retry = match work.job {
+                .Peer(_) => .Peer,
                 .PreparePaste(req,ids) => Retry.Paste(req.clone(),ids.clone()),
                 .Browse(_, _, reload) => Retry.Browse(reload),
                 .Open(id) => .Open(id.clone()),
@@ -193,13 +266,32 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Resu
 }
 
 priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, stop: std.tasks.CancelToken)
-    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let slot = Slot {}
+    let peer = Slot {}
     while !stop.is_cancelled() {
         let work = jobs.recv() ?? return
         if stop.is_cancelled() { return }
-        let _ = results.try_send(run_job(mut slot, work, stop))
+        let result = dispatch(mut slot,mut peer,work,stop)
+        if work.job is .Export(_,_,opts) && opts.editor != "" && result.value is .Ok(.Saved(path)) && !stop.is_cancelled() {
+            let full = std.sys.Fs.resolve(path) ?? ""
+            if (try launch_editor(opts.editor,full)) is .Err(err) { result.value = .Err(err) }
+        }
+        let _ = results.try_send(move result)
     }
+}
+
+priv fn dispatch(mut slot: Slot, mut peer: Slot, work: Work, stop: std.tasks.CancelToken) -> Result
+    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    if work.job is .ReleasePixels { peer.release_pixels() }
+    if work.job is .Peer | .ReleasePeer { return run_job(mut peer,work,stop) }
+    let result = run_job(mut slot,work,stop)
+    if work.linked is .Some(req) && !stop.is_cancelled() {
+        let other = Work { job: .Peer(req.clone()), generation: work.generation, epoch: work.epoch.clone() }
+        let frame = run_job(mut peer,other,stop)
+        result.linked = .Some((move frame.retry,move frame.value))
+    }
+    move result
 }
 
 pub fn State.tile(s: State, key: str) -> Option<u64> {
@@ -208,7 +300,7 @@ pub fn State.tile(s: State, key: str) -> Option<u64> {
 }
 
 pub fn State.visible(s: State, key: str) -> bool {
-    if s.mode != .Grid && !s.film { return false }
+    if s.pair.active || s.mode != .Grid && !s.film { return false }
     for item in s.items { if tile_key(item) == key { return true } }
     false
 }
@@ -224,7 +316,14 @@ pub fn State.prune(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
             win.release_image(old.texture.handle)
         }
     }
+    if !s.pair.active || s.pair.record.meta.id == "" {
+        win.release_image(s.pair.texture.handle)
+        s.pair.texture = Texture {}
+        s.pair.clean = []
+    }
     if s.mode == .Grid || s.shown != s.id() {
+        s.clean = []
+        s.clean_original = []
         win.release_image(s.developed.handle)
         win.release_image(s.original.handle)
         s.developed = Texture {}
@@ -264,10 +363,19 @@ priv fn pending_batch(mut s: State, ms: u64) -> Vec<soret.catalog.SyncOp> {
     s.edits.slice(0,s.sending)
 }
 
+priv fn next_export(mut queue: ExportQueue) -> Job {
+    queue.in_flight = true
+    .Export(queue.ids[queue.index].clone(),queue.current.clone(),queue.opts.clone())
+}
+
 priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
+    if s.pair.release { s.pair.release = false; return .Some(.ReleasePeer) }
     if s.release_pixels {
         s.release_pixels = false
         return .Some(.ReleasePixels)
+    }
+    if std.mem.replace(mut s.sample,.None) is .Some((x,y)) && s.shown == s.id() && s.record.meta.id != "" {
+        return .Some(.Sample(s.id(),s.mode,s.area.clone(),s.record.state.recipe.clone(),x,y))
     }
     let recipe = !s.edits.is_empty() && s.edits[s.edits.len() - 1].kind is .SetRecipe
     if s.last_edit != s.serial {
@@ -288,7 +396,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     if s.reload && (s.edits.is_empty() || !verified || retrying || s.navigating) && ms >= s.browse_retry.after {
         s.reload = false
         s.sync = false
-        let q = Query { text: s.query.clone(), sort: SORTS[s.sort].clone(), offset: s.offset, limit: s.capacity() }
+        let q = s.query_page(s.offset,s.capacity())
         return .Some(.Browse(move q, s.cursor.clone(), true))
     }
     if s.open && !s.navigating && s.id() != "" && ms >= s.open_retry.after {
@@ -302,7 +410,17 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         s.render = false
         return .Some(.Render(s.render_record(), s.mode, s.viewport, s.split))
     }
-    if std.mem.replace(mut s.export, .None) is .Some((record, opts)) { return .Some(.Export(move record, move opts)) }
+    if s.pair.active && s.pair.pending && !s.navigating && ms >= s.pair.retry.after { return .Some(.Peer(s.peer_request())) }
+    if std.mem.replace(mut s.import_request,.None) is .Some((path,upload)) { return .Some(.Import(move path,upload)) }
+    if s.stacking && s.edits.is_empty() { s.stacking = false; return .Some(.AutoStack(s.client.clone())) }
+    if s.edits.is_empty() && !s.unstack.is_empty() { return .Some(.Unstack(std.mem.replace(mut s.unstack,[]))) }
+    if s.edits.is_empty() && std.mem.replace(mut s.shift,.None) is .Some((ids,delta)) {
+        s.shifting = true
+        return .Some(.Shift(move ids,delta))
+    }
+    let exporting = s.exports.index < s.exports.ids.len() && !s.exports.cancelling && !s.exports.in_flight
+        && (s.edits.is_empty() || s.exports.ids.len() == 1)
+    if exporting && s.exports.index == 0 { return .Some(next_export(mut s.exports)) }
     if ms >= s.paste_retry.after && std.mem.replace(mut s.paste_request, .None) is .Some((req, ids)) {
         s.preparing_paste = true
         return .Some(.PreparePaste(move req, move ids))
@@ -312,10 +430,10 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         s.sync = false
         s.keep_id = true
         s.target = s.selected
-        let q = Query { text: s.query.clone(), sort: SORTS[s.sort].clone(), offset: s.offset, limit: s.capacity() }
+        let q = s.query_page(s.offset,s.capacity())
         return .Some(.Browse(move q, s.cursor.clone(), false))
     }
-    if (s.mode == .Grid || s.film) && !s.navigating && ms >= s.thumb_retry.after {
+    if !s.pair.active && (s.mode == .Grid || s.film) && !s.navigating && ms >= s.thumb_retry.after {
         let missing: Vec<soret.catalog.PhotoSummary> = []
         for item in s.items {
             if s.tile(tile_key(item)) is .None { missing.push(item.clone()) }
@@ -323,6 +441,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         }
         if !missing.is_empty() { return .Some(.Thumbs(move missing)) }
     }
+    if exporting { return .Some(next_export(mut s.exports)) }
     .None
 }
 
@@ -330,13 +449,29 @@ pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
     if s.busy { return .None }
     let job = next_job(mut s, ms) ?? return .None
     s.busy = true
-    .Some(Work { job: move job, generation: s.generation, epoch: s.cursor.epoch.clone() })
+    let linked: Option<PeerRequest> = if job is .Render && s.pair.active && s.pair.locked
+        && s.pair.pending && s.pair.record.meta.id != "" && ms >= s.pair.retry.after {
+        .Some(s.peer_request())
+    } else { .None }
+    .Some(Work { job: move job, linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone() })
 }
 
 pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
     needs { ui.WindowHost } {
+    // Upload linked frames before the next window presentation. The peer
+    // cannot starve even when pointer moves outpace the sensor renderer.
+    let Result { generation, retry, value, linked } = move result
+    if linked is .Some((other,frame)) {
+        s.settle_one(mut win,Result { generation, retry: move other, value: move frame },ms)
+    }
+    s.settle_one(mut win,Result { generation, retry: move retry, value: move value },ms)
+}
+
+pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
+    needs { ui.WindowHost } {
     s.busy = false
     s.preparing_paste = false
+    s.shifting = false
     let current = result.generation == s.generation
     let value = match move result.value {
         .Err(err) => {
@@ -345,11 +480,18 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
                 .MissingPhoto => "Photo not found",
                 _ => "Catalog error",
             }
+            if s.exports.in_flight { s.complete_export("",detail); return }
             if s.sending > 0 {
                 s.push_retry.wait(ms, detail)
                 s.sending = 0
             } else {
                 match result.retry {
+                    .Peer => {
+                        if !s.pair.active { return }
+                        s.pair.pending = true
+                        s.pair.reload = true
+                        s.pair.retry.wait(ms,detail)
+                    },
                     .Paste(req,ids) => {
                         s.paste_request = .Some((req.clone(),ids.clone()))
                         detail = "Paste queued. Retrying when online. $detail"
@@ -390,6 +532,10 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
             if at.epoch != s.cursor.epoch {
                 if s.cursor.epoch != "" {
                     s.paste_request = .None
+                    s.exports = ExportQueue {}
+                    s.unstack.clear()
+                    s.shift = .None
+                    if s.pair.active { s.leave_pair() }
                     s.record = blank()
                     s.past.clear()
                     s.future.clear()
@@ -412,7 +558,7 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
             if s.record.state.recipe != r.state.recipe || s.record.meta.smart_preview_key != r.meta.smart_preview_key || s.shown != r.meta.id {
                 s.stale()
             }
-            s.record = move r
+            s.receive_record(move r)
             if s.crop_on_open { s.crop_on_open = false; s.start_crop() }
         },
         .EpochChanged(epoch) => {
@@ -467,7 +613,7 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
             // During a long drag, present completed frames for this photo while
             // the newest sample waits. Never rewind the requested coordinates.
             if mode != s.mode || id != s.id() { return }
-            if !upload(mut win, mut s.developed, move pic.developed) {
+            if !display(mut win, mut s.developed, mut s.clean, move pic.developed, s.clipping) {
                 s.notice = "Could not upload photo"
                 s.render_retry.wait(ms, s.notice)
                 s.render = true
@@ -484,10 +630,11 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
             s.engine = move pic.engine
             s.elapsed = pic.elapsed
             if pic.original is .Some(p) {
-                if !upload(mut win, mut s.original, move p) {
+                if !display(mut win, mut s.original, mut s.clean_original, move p, s.clipping) {
                     s.before = false
                     s.split_ready = false
                     win.release_image(s.original.handle)
+                    s.clean_original = []
                     s.original = Texture {}
                     s.notice = "Could not upload comparison"
                     s.render_retry.wait(ms, s.notice)
@@ -495,10 +642,34 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
                 }
             } else {
                 win.release_image(s.original.handle)
+                s.clean_original = []
                 s.original = Texture {}
             }
         },
         .Prepared(req, previous) => { s.paste_retry.clear(mut s.notice); s.finish_paste(req, previous) },
-        .Saved(path) => s.notice = "Saved $path",
+        .Peer(r,mode,pic) => {
+            if !s.pair.active || mode != s.mode || (s.pair.requested != "" && r.meta.id != s.pair.requested) { return }
+            if r.meta.id == s.id() { s.notice = "Choose a different second photo"; s.leave_pair(); return }
+            if !display(mut win,mut s.pair.texture,mut s.pair.clean,move pic.developed,s.clipping) {
+                s.notice = "Could not upload comparison"
+                return
+            }
+            s.pair.retry.clear(mut s.notice)
+            s.pair.requested = r.meta.id.clone()
+            for op in s.edits { if op.photo_id == r.meta.id { overlay_op(mut r.state,op.kind) } }
+            s.pair.record = move r
+            s.pair.area = pic.area
+            if current && mode == .Pixels {
+                s.pair.viewport.x = s.pair.area.x
+                s.pair.viewport.y = s.pair.area.y
+            }
+        },
+        .Saved(path) => s.complete_export(path,""),
+        .Refreshed(detail) => { s.notice = move detail; s.sync = true },
+        .Members(ids) => {
+            for id in ids { s.enqueue(id,.SetStack(.None)) }
+            s.notice = "Unstacked ${ids.len()} photos"
+        },
+        .Shifted(dates,skipped) => s.apply_shift(dates,skipped),
     }
 }

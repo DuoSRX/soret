@@ -4,8 +4,13 @@ import assert from 'node:assert/strict';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as api from '../api.js';
-import { aspect, centered, dragCrop, edges, History, interpolator, looks, movePoint, pointAt, polar } from '../darkroom.js';
-import { defaultRecipe } from '../develop.js';
+import {
+  applySettings, aspect, centered, clippingPixels, dragCrop, edges, History,
+  interpolator, looks, modules, movePoint, pointAt, polar,
+} from '../darkroom.js';
+import { shiftCapture } from '../dates.js';
+import { terms, toggleFilter } from '../filters.js';
+import { defaultRecipe, transformCrop } from '../develop.js';
 import { catalog, png } from './fixture.mjs';
 
 const { temp, base, start, stop } = await catalog();
@@ -18,7 +23,7 @@ globalThis.fetch = async (path, options) => {
 };
 
 async function assets() {
-  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/darkroom.js', '/thumbhash.js', '/wasm-client.js', '/wasm-worker.js', '/histogram.js'];
+  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/darkroom.js', '/thumbhash.js', '/wasm-client.js', '/wasm-worker.js', '/histogram.js', '/compare.js', '/export.js', '/filters.js', '/dates.js'];
   const loaded = new Set();
   async function check(path) {
     if (loaded.has(path)) return;
@@ -32,6 +37,7 @@ async function assets() {
       assert.match(body, /<script type="module" src="\/app.js">/);
       assert.match(body, /href="\/styles.css"/);
       assert.ok(body.includes(`<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; connect-src 'self'">`));
+      assert.doesNotMatch(body, /\son\w+=/i);
       await check('/styles.css');
       await check('/app.js');
     } else if (path.endsWith('.css')) assert.equal(mime, 'text/css');
@@ -46,7 +52,7 @@ async function assets() {
   await check('/');
   await check('/wasm-worker.js');
   assert.deepEqual([...loaded].sort(), required.sort());
-  console.log('PASS static assets: 13 HTTP 200, MIME types and module graph');
+  console.log('PASS static assets: 17 HTTP 200, MIME types and module graph');
 }
 
 async function jpeg(blob) {
@@ -127,6 +133,21 @@ async function verifyAuto(page) {
           'first', times[0].toFixed(2), 'ms, warm median', times.slice(1).sort((a,b) => a-b)[2].toFixed(2), 'ms');
       }
     }
+    const data = new TextEncoder().encode(JSON.stringify(recipe)), json = alloc(data.length);
+    bytes(json).set(data);
+    let usable = false;
+    for (const [x, y] of [[.5, .5], [.25, .75], [.75, .25]]) {
+      const size = e.soret_wb_eyedropper(proxy[0], n, ...json, x, y, ...out);
+      if (size === -1) continue;
+      assert.ok(size > 0);
+      const wasm = JSON.parse(new TextDecoder().decode(bytes(out).subarray(0, size)));
+      const server = await api.pickWB(id, recipe, x, y);
+      for (const k of ['temp', 'tint']) assert.ok(Math.abs(wasm[k] - server[k]) < .01);
+      usable = true;
+      break;
+    }
+    e.blood_free(...json);
+    assert.ok(usable, 'WB eyedropper ' + filename);
     assert.equal((await api.fetchPhoto(id)).state.recipe_rev, 0);
   }
   e.blood_free(...proxy);
@@ -160,6 +181,9 @@ async function outboxRegression() {
     box.addMany(ids, 'SetRecipe', recipe);
     box.addMany(['bad','good'], 'SetRating', 4);
     box.add('bad','SetRating', 3);
+    await assert.rejects(box.saved(['bad']), /413/);
+    await box.saved(ids);
+    assert.equal(box.waiters.size, 0);
     for (let i = 0; box.queues.size && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(box.queues.size, 0);
     assert.equal(done.length, ids.length + 3);
@@ -172,6 +196,111 @@ async function outboxRegression() {
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage);
     else delete globalThis.localStorage;
   }
+}
+
+async function everyday(id) {
+  const { operation, submitOps, CATALOG_OP_ID, photoId } = api;
+  const source_id = id, copy = photoId(), stack = photoId();
+  assert.match(copy, /^[a-f0-9]{64}$/);
+  assert.equal(CATALOG_OP_ID, '0'.repeat(64));
+  const query = 'virtual:true title:"Second version"';
+  const date = '2025-08-31T23:59:59.920-04:00';
+  const recipe = defaultRecipe();
+  recipe.color.bw = true;
+  recipe.detail.texture = 24;
+  recipe.crop.horizontal = 12;
+  const ops = [
+    operation(id, 'SetRecipe', recipe), operation(id, 'SetCapturedAt', date),
+    operation(copy, 'CreateVirtualCopy', { source_id, copy_label: 'Print' }),
+    operation(copy, 'SetTitle', 'Second version'), operation(copy, 'SetCaption', 'Alternate crop'),
+    operation(id, 'SetStack', stack), operation(copy, 'SetStack', stack), operation(copy, 'SetStackCover', true),
+    operation(CATALOG_OP_ID, 'SaveSmartAlbum', { name: 'Versions', query }),
+  ];
+  const batch = await submitOps(ops);
+  assert.ok(batch.results.every(r => r.status === 'applied'));
+  const albums = await api.fetchSmartAlbums();
+  assert.deepEqual(albums, [{ name: 'Versions', query }]);
+  const facets = await api.fetchFacets(query);
+  assert.deepEqual(facets.smart_albums, albums);
+  assert.deepEqual(facets.dates, [{ name: '2025-08', count: 1 }]);
+  const versions = await api.fetchPhotos({ q: query });
+  assert.equal(versions.total, 1);
+  assert.equal(versions.items[0].copy_label, 'Print');
+  assert.equal(versions.items[0].source_id, id);
+  assert.equal(versions.items[0].caption, 'Alternate crop');
+  assert.equal(versions.items[0].captured_at, date);
+  assert.deepEqual((await api.fetchPhoto(copy)).state.recipe, recipe);
+  const q = 'stack:' + stack;
+  assert.equal((await api.fetchPhotos({ q })).total, 2);
+  const page = await api.fetchPhotos({ q, collapse_stacks: true });
+  assert.equal(page.total, 1);
+  assert.equal(page.items[0].id, copy);
+  assert.equal(page.items[0].stack_count, 2);
+  await submitOps([operation(copy, 'SetStack', null), operation(copy, 'ResetRecipe'),
+    operation(CATALOG_OP_ID, 'DeleteSmartAlbum', 'Versions')]);
+  assert.equal((await api.fetchPhotos({ q })).total, 1);
+  assert.deepEqual(await api.fetchSmartAlbums(), []);
+  assert.deepEqual((await api.fetchPhoto(id)).state.recipe, recipe);
+  const auto = await api.autoStack();
+  assert.ok(Number.isInteger(auto.stacks_created) && Number.isInteger(auto.photos_stacked));
+  const options = { format: 'tiff', max_edge: 128, quality: 92, strip_gps: true, strip_metadata: false };
+  const tiff = await api.exportPhoto(copy, recipe, options);
+  assert.equal(tiff.type, 'image/tiff');
+  assert.match(Buffer.from(await tiff.arrayBuffer()).toString('ascii', 0, 2), /^(II|MM)$/);
+  const zip = await api.exportBatch([id, copy], { ...options, format: 'jpeg', strip_metadata: true });
+  assert.equal(zip.type, 'application/zip');
+  const data = Buffer.from(await zip.arrayBuffer());
+  assert.equal(data.readUInt32LE(), 0x04034b50);
+  assert.equal(data.readUInt16LE(data.length - 12), 2);
+  console.log('PASS Smart Albums, metadata, stacks, virtual copies, TIFF and batch ZIP');
+}
+
+function everydayMath() {
+  const from = defaultRecipe(), to = defaultRecipe();
+  from.tone.contrast = 50;
+  from.crop.left = .23;
+  from.detail.texture = 30;
+  from.detail.grain_amount = 41;
+  from.color.bw = true;
+  from.color.bw_mix.aqua = -18;
+  from.color.grade.balance = 56;
+  from.color.defringe_green = 29;
+  to.crop.top = .42;
+  to.detail.grain_roughness = 80;
+  const partial = applySettings(to, from, { tone: true, bw: true, detail: true });
+  assert.deepEqual(partial.crop, to.crop);
+  assert.equal(partial.tone.contrast, 50);
+  assert.equal(partial.detail.texture, 30);
+  assert.equal(partial.detail.grain_amount, 0);
+  assert.equal(partial.detail.grain_roughness, 80);
+  assert.equal(partial.color.bw_mix.aqua, -18);
+  assert.equal(partial.color.grade.balance, 0);
+  assert.equal(partial.color.defringe_green, 0);
+  partial.color.bw_mix.aqua = 0;
+  assert.equal(from.color.bw_mix.aqua, -18);
+  assert.deepEqual(applySettings(to, from, Object.fromEntries(Object.keys(modules).map(k => [k, true]))), from);
+  assert.equal(applySettings(to, from, { grain: true }).detail.texture, 0);
+  for (const rgb of [[255,0,0], [17,255,4], [0,2,255]]) {
+    assert.deepEqual([...clippingPixels(new Uint8ClampedArray([...rgb,255]))], [255,0,0,255]);
+  }
+  for (const rgb of [[0,0,0], [0,45,1], [4,0,3], [1,2,0]]) {
+    assert.deepEqual([...clippingPixels(new Uint8ClampedArray([...rgb,255]))], [0,0,255,255]);
+  }
+  assert.equal(clippingPixels(new Uint8ClampedArray([1,2,254,255]))[3], 0);
+  assert.equal(shiftCapture('2024:02:29 23:59:58', 2), '2024-03-01T00:00:00');
+  assert.equal(shiftCapture('2025-01-01T00:00:00.123-0500', -61), '2024-12-31T23:58:59.123-0500');
+  assert.equal(shiftCapture('2025-03-09T01:30:00+03:00', 3600), '2025-03-09T02:30:00+03:00');
+  assert.equal(shiftCapture('2025-02-29T15:00:00'), null);
+  assert.equal(shiftCapture(null), null);
+  assert.equal(toggleFilter('title:"flag:pick stars:2" rating:2', 'stars:>=4'), 'title:"flag:pick stars:2" stars:>=4');
+  assert.equal(toggleFilter('tag:"a b" flag:pick', 'flag:pick'), 'tag:"a b"');
+  assert.equal(toggleFilter('tag:"a b', 'flag:pick'), 'tag:"a b" flag:pick');
+  assert.equal(toggleFilter('title:"a \\"quoted\\" name', 'stars:3'), 'title:"a \\"quoted\\" name" stars:3');
+  assert.equal(toggleFilter('tag:"path\\', 'edited:true'), 'tag:"path\\\\" edited:true');
+  assert.equal(toggleFilter('title:"a\\\\" flag:reject', 'flag:pick'), 'title:"a\\\\" flag:pick');
+  assert.deepEqual(terms('one\ttwo\rthree\nfour five\u00a0six\u2003seven\v8'), ['one','two','three','four','five\u00a0six\u2003seven\v8']);
+  assert.equal(toggleFilter('title:hello\u00a0flag:pick', 'flag:pick'), 'title:hello\u00a0flag:pick flag:pick');
+  console.log('PASS selective masks, clipping pixels, capture shifts and compound filters');
 }
 
 async function exercise() {
@@ -207,6 +336,8 @@ async function exercise() {
   assert.deepEqual(Buffer.from(await original.arrayBuffer()), png(184));
   console.log('PASS binary upload, filename encoding and original download');
 
+  const wb = await api.pickWB(upload.meta.id, defaultRecipe(), .5, .5);
+  assert.ok(Number.isFinite(wb.temp) && Number.isFinite(wb.tint));
   await verifyAuto(page);
   const { id } = page.items[0];
   const record = await api.fetchPhoto(id);
@@ -329,10 +460,20 @@ async function exercise() {
   assert.deepEqual(received, ratings.map(op => op.op_id));
   assert.equal(cursor, largeBatch.seq);
   console.log('PASS SSE reconnect and 501 operations drained in pages of 500 and 1');
+  await everyday(upload.meta.id);
 }
 
 function darkroom() {
   const meta = { width: 6480, height: 4320 };
+  for (const [tool, horizontal, vertical] of [['flip_h', -24, -36], ['flip_v', 24, 36], ['cw', 36, 24], ['ccw', -36, -24]]) {
+    const crop = { ...defaultRecipe().crop, horizontal: 24, vertical: -36, distortion: 12, left: .3 };
+    transformCrop(crop, tool);
+    assert.deepEqual([crop.horizontal, crop.vertical], [horizontal, vertical]);
+    transformCrop(crop, 'reset');
+    assert.deepEqual(crop, { ...defaultRecipe().crop, distortion: 12 });
+    transformCrop(crop, tool);
+    assert.deepEqual([crop.horizontal, crop.vertical], [0, 0]);
+  }
   for (const turn of [0, 1, 2, 3]) {
     for (const name of ['', 'original', 1, 3/2, 2/3, 4/3, 4/5, 16/9]) {
       const ratio = aspect(meta, turn, name);
@@ -381,6 +522,7 @@ function darkroom() {
 
 try {
   darkroom();
+  everydayMath();
   await outboxRegression();
   await start();
   await exercise();

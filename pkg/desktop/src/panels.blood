@@ -4,10 +4,26 @@ priv fn select_button(mut v: ui.View<Msg>, label: str, active: bool, move msg: M
     v.button_box(label, label, .Fill, fixed(27.0), if active { t.on } else { t.button }, move msg)
 }
 
+// ui fields already claim printable, shifted and editing keys. Keep the
+// app-specific recipe chords from falling through to window shortcuts.
+priv fn field_shortcuts(mut v: ui.View<Msg>) {
+    for cmd in [true,false] {
+        let plain = ui.Mods { cmd, ctrl: !cmd }
+        for base in [65u32,97] {
+            v.on_key(.Char { ch: base+25 },plain,.FieldShortcut)
+            v.on_key(.Char { ch: base+24 },plain,.FieldShortcut)
+            for ch in [base+2,base+21,base+25] {
+                v.on_key(.Char { ch },ui.Mods { shift: true, ..plain },.FieldShortcut)
+            }
+        }
+    }
+}
+
 priv fn field(mut v: ui.View<Msg>, s: State, i: u64, hint: str, move submit: Msg) {
     let style = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 5.0, color: .Some(hex(TEXT)),
         pad: ui.Insets.xy(7.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     v.field("field$i", hint, s.fields[i], ui.FieldSpec { h: fixed(28.0), style }) { move text => Msg.Field(i, move text) }
+    field_shortcuts(mut v)
     v.on_key(.Enter, ui.Mods {}, move submit)
     v.on_key(.Escape, ui.Mods {}, .Blur)
 }
@@ -35,6 +51,9 @@ priv fn crop_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
         }
         let recipe = soret.catalog.Recipe { crop: s.draft.box }
         slider(mut v, .Angle, "Straighten", recipe, t)
+        slider(mut v, .Vertical, "Vertical", recipe, t)
+        slider(mut v, .Horizontal, "Horizontal", recipe, t)
+        slider(mut v, .Distortion, "Distortion", recipe, t)
         geometry(mut v, s, t)
         rule(mut v, "line", t)
         v.row("accept", ui.Box { gap: 5.0 }) { mut v =>
@@ -104,7 +123,17 @@ priv fn curve_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
 priv fn mixer_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     let labels = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]
     let colors = [CORAL, 0xff9e52, GOLD, GREEN, 0x66d6cd, 0x68a6ff, 0xad88f6, 0xed7ac9]
-    v.text("head", "HSL Mixer", t.title)
+    let mono = s.record.state.recipe.color.bw || s.preview_bw
+    v.row("mode",ui.Box { align: .Center }) { mut v =>
+        v.text("head",if mono { "B&W Channel Mixer" } else { "HSL Mixer" },t.title)
+        v.space()
+        v.button_box("bw","B&W   V",fixed(80.0),fixed(26.0),if mono { t.on } else { t.button },.Develop(.Bw))
+    }
+    if mono {
+        for i in 0..8u64 { slider(mut v,.Mix(i),labels[i],s.record.state.recipe,t) }
+        select_button(mut v,"Reset B&W Mix",false,.Develop(.ResetMix),t)
+        return
+    }
     for j in 0..2u64 {
         v.row_at("bands", j, ui.Box { gap: 4.0 }) { mut v =>
             for i in j*4..j*4+4 {
@@ -236,18 +265,95 @@ priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.text("help", "Click a name to remove it from this photo.", t.note)
 }
 
-priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.text("head", "Export Original with Edits", t.title)
-    v.row("formats", ui.Box { gap: 4.0 }) { mut v =>
-        let labels = ["JPEG", "PNG", "WebP", "AVIF", "JXL"]
-        for i in 0..5u64 { select_button(mut v, labels[i], s.format == i, .Format(i), t) }
+priv fn optics_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let r = s.record.state.recipe
+    v.text("head","Optics & Defringe",t.title)
+    v.row("correction",ui.Box { gap: 5.0 }) { mut v =>
+        select_button(mut v,"Lens Correction",r.optics.lens_correction,.Develop(.Lens),t)
+        select_button(mut v,"Remove CA",r.optics.remove_ca,.Develop(.Ca),t)
     }
-    v.text("quality", "Quality  ·  1–100", t.note)
-    field(mut v, s, 3, "92", .Blur)
-    v.text("edge", "Maximum edge in pixels  ·  Blank for full size", t.note)
-    field(mut v, s, 4, "Full resolution", .Blur)
+    v.text("hint","Lens corrections apply in 1:1 RAW and Export.",t.note)
+    slider(mut v,.Purple,"Purple",r,t)
+    slider(mut v,.Green,"Green",r,t)
+    slider(mut v,.Distortion,"Distortion",r,t)
+    rule(mut v,"line",t)
+    v.text("perspective","Perspective",t.title)
+    slider(mut v,.Vertical,"Vertical",r,t)
+    slider(mut v,.Horizontal,"Horizontal",r,t)
+    select_button(mut v,"Crop & Straighten",false,.Crop,t)
+}
+
+priv fn paste_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.text("head","Paste Modules",t.title)
+    for row in 0..5u64 {
+        v.row_at("modules",row,ui.Box { gap: 4.0 }) { mut v =>
+            for i in row*3..std.num.min(MODULES.len(),row*3+3) {
+                select_button(mut v,MODULES[i],s.modules[i],.Module(i),t)
+            }
+        }
+    }
+    let n = s.targets().len()
+    v.button_box("apply",if n > 1 { "Paste to $n photos" } else { "Paste selected modules" },.Fill,fixed(32.0),t.primary,.Selective)
+    v.text("help","Paste Recipe below always includes all modules.",t.note)
+}
+
+priv fn metadata_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.text("head","Metadata",t.title)
+    field(mut v,s,6,"Title",.Library(.Metadata))
+    field(mut v,s,7,"Caption",.Library(.Metadata))
+    select_button(mut v,"Save Title & Caption",false,.Library(.Metadata),t)
+    v.text("time","Shift Capture Time",t.title)
+    v.text_box("date",soret.catalog.effective_capture(s.record) ?? "No capture date",.Fill,fixed(16.0),t.note)
+    v.row("shift",ui.Box { gap: 4.0 }) { mut v =>
+        field(mut v,s,8,"± hours",.Library(.Shift))
+        field(mut v,s,9,"± minutes",.Library(.Shift))
+        let n = s.targets().len()
+        v.button_box("apply",if n > 1 { "Shift $n" } else { "Shift" },fixed(68.0),fixed(28.0),t.button,.Library(.Shift))
+    }
+    rule(mut v,"separator",t)
+}
+
+priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.text("head","Export with Edits",t.title)
+    for row in 0..2u64 {
+        v.row_at("formats",row,ui.Box { gap: 4.0 }) { mut v =>
+            let labels = ["JPEG","PNG","WebP","AVIF","JXL","TIFF (16-bit)"]
+            for i in row*3..row*3+3 { select_button(mut v,labels[i],s.format == i,.Format(i),t) }
+        }
+    }
+    v.row("labels",ui.Box { gap: 5.0 }) { mut v =>
+        v.text_box("quality","Quality  ·  1–100",.Fill,fixed(16.0),t.note)
+        v.text_box("edge","Maximum edge (px)",.Fill,fixed(16.0),t.note)
+    }
+    v.row("options",ui.Box { gap: 5.0 }) { mut v =>
+        field(mut v, s, 3, "92", .Blur)
+        field(mut v, s, 4, "Full resolution", .Blur)
+    }
     v.text("dir", "Output directory", t.note)
     field(mut v, s, 5, "Folder path", .Blur)
-    v.text_box("file", export_name(s.record.meta.filename, s.format), .Fill, fixed(20.0), t.body)
-    v.text("metadata", "Source EXIF is retained, including location.", t.note)
+    v.row("privacy",ui.Box { gap: 5.0 }) { mut v =>
+        v.button_box("gps",if s.strip_gps { "☑ Strip GPS" } else { "☐ Strip GPS" },fixed(104.0),fixed(27.0),
+            if s.strip_gps { t.on } else { t.button },.Deliver(.Gps))
+        select_button(mut v,if s.strip_metadata { "☑ Strip All Metadata" } else { "☐ Strip All Metadata" },s.strip_metadata,.Deliver(.Strip),t)
+    }
+    v.text_box("file",export_name(s.record.meta.filename,s.format),.Fill,fixed(17.0),t.note)
+    rule(mut v,"line",t)
+    v.text("editor","External Editor   ·   Full-size 16-bit TIFF",t.title)
+    v.row("edit-in",ui.Box { gap: 5.0 }) { mut v =>
+        field(mut v,s,13,"Application name",.Deliver(.EditIn))
+        v.button_box("open","Edit In…",fixed(78.0),fixed(28.0),t.button,.Deliver(.EditIn))
+    }
+    rule(mut v,"line2",t)
+    v.text("presets","Export Presets",t.title)
+    for i in 0..EXPORT_NAMES.len() { select_button(mut v,EXPORT_NAMES[i],false,.Deliver(.Preset(i)),t) }
+    v.row("save-preset",ui.Box { gap: 5.0 }) { mut v =>
+        field(mut v,s,12,"New export preset name",.Deliver(.Save))
+        v.button_box("save","Save",fixed(60.0),fixed(28.0),t.button,.Deliver(.Save))
+    }
+    for i in 0..s.export_presets.len() {
+        v.row_at("custom",i,ui.Box { gap: 5.0 }) { mut v =>
+            v.button_box("use",s.export_presets[i].name,.Fill,fixed(27.0),t.button,.Deliver(.Preset(i+EXPORT_NAMES.len())))
+            v.button_box("delete","Delete",fixed(60.0),fixed(27.0),t.button,.Deliver(.Delete(i)))
+        }
+    }
 }

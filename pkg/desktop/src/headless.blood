@@ -45,9 +45,11 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken) -> u8
     load_font(mut s, mut win)
     s.resize(ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0 })
     let slot = Slot {}
+    let peer = Slot {}
     while s.take_work(now_ms()) is .Some(work) {
-        let result = run_job(mut slot, work, stop)
+        let result = dispatch(mut slot, mut peer, work, stop)
         s.settle(mut win, move result, now_ms())
+        s.resize(ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0 })
         if s.notice != "" { fail bad(s.notice.clone()) }
         s.prune(mut win)
     }
@@ -56,6 +58,7 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken) -> u8
         for tile in s.tiles { if tile.texture.handle.is_none() { fail bad("Missing thumbnail texture") } }
         if s.tiles.len() != s.items.len() { fail bad("Incomplete grid") }
     } else {
+        if s.pair.active && s.pair.texture.handle.is_none() { fail bad("No comparison texture") }
         if s.developed.handle.is_none() { fail bad("No loupe texture") }
         std.sys.Stdio.eprintln("${s.record.meta.filename} ${s.engine} ${s.developed.w} × ${s.developed.h}, ${ms(s.elapsed)} ms")
     }

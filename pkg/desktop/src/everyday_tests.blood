@@ -1,0 +1,467 @@
+namespace soret.desktop
+
+test "compare chooses marked IDs and keeps pan aligned through swap, relock and independent ratings" {
+    let s = sample_state()
+    s.marked = ["a","c"]
+    s.apply(.Pair(.Toggle))
+    assert s.pair.active && s.pair.requested == "c" && s.mode == .Loupe && s.pair.locked
+    s.pair.record = fixture("c")
+    s.key(.Char { ch: 122 })
+    s.resize(ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0 })
+    assert s.mode == .Pixels && s.viewport.w == 1438 && s.pair.viewport.w == s.viewport.w
+    s.area = Region { source: heme.core.TileRect.from_size(80,60), x: 200, y: 300, max_x: 400, max_y: 600 }
+    s.pair.area = Region { source: heme.core.TileRect.from_size(80,60), x: 400, y: 150, max_x: 800, max_y: 300 }
+    s.apply(.Pair(.Drag(false,true,50.0,-30.0)))
+    assert s.viewport.x == 100 && s.viewport.y == 360 && s.pair.viewport.x == 200 && s.pair.viewport.y == 180
+    let frame = s.take_work(15) ?? fail bad("Missing compare frame")
+    assert frame.job is .Render && frame.linked is .Some(other) && other.viewport == s.pair.viewport
+    s.busy = false
+    s.apply(.Pair(.Lock))
+    s.apply(.Pair(.Drag(true,true,-500.0,500.0)))
+    assert s.viewport.x == 100 && s.pair.viewport.x == 800 && s.pair.viewport.y == 0
+    s.apply(.Pair(.Swap))
+    s.apply(.Pair(.Lock))
+    s.apply(.Pair(.Drag(true,true,50.0,-25.0)))
+    assert s.pair.swapped && s.viewport.x == 150 && s.viewport.y == 400
+    s.apply(.Pair(.Rate(true,5)))
+    s.apply(.Pair(.Flag(false,.Pick)))
+    assert s.pair.record.state.rating == 5 && s.record.state.rating == 0
+    assert s.record.state.flag == .Pick && s.pair.record.state.flag == .None
+    assert s.edits[0].photo_id == "c" && s.edits[1].photo_id == "a"
+    s.key(.Escape)
+    assert !s.pair.active && s.mode == .Grid && s.pair.release && s.release_pixels
+    s.marked.clear()
+    s.apply(.Pair(.Toggle))
+    assert s.pair.requested == "b"
+    let edge = sample_state()
+    edge.select(2)
+    edge.total = 4
+    edge.apply(.Pair(.Toggle))
+    assert edge.peer_request().adjacent.offset == 3 && edge.pair.requested == ""
+}
+
+test "auto advance targets the original ID for flags and stars, preserves batch culling" {
+    for mode in [Mode.Grid,Mode.Loupe] {
+        let s = sample_state()
+        s.mode = mode
+        s.key(.Char { ch: 97 })
+        s.key(.Char { ch: 112 })
+        assert s.id() == "b" && s.edits[0].photo_id == "a"
+        s.key(.Char { ch: 52 })
+        assert s.id() == "c" && s.edits[1].photo_id == "b"
+        s.key(.Char { ch: 120 })
+        assert s.id() == "c" && s.items[2].flag == .Reject
+        s.navigate(-1)
+        s.key(.Char { ch: 117 })
+        assert s.id() == "c" && s.edits[3].kind == .SetFlag(.None)
+    }
+    let b = sample_state()
+    b.marked = ["a","b"]
+    b.apply(.Advance)
+    b.apply(.Rate(0))
+    assert b.id() == "a" && b.edits.len() == 2
+}
+
+test "grid filters, date counts, stack membership and smart albums queue the intended catalog operations" {
+    let s = sample_state()
+    s.marked = ["a","b"]
+    s.apply(.Library(.Stack))
+    assert s.edits.len() == 4 && s.marked.is_empty()
+    assert s.edits[1].kind == .SetStackCover(true) && s.edits[3].kind == .SetStackCover(false)
+    let id = s.items[0].stack_id.clone() ?? fail bad("Missing stack")
+    assert s.items[1].stack_id == .Some(id.clone())
+    s.apply(.Library(.Cover))
+    s.apply(.Library(.Unstack))
+    assert s.edits[4].kind == .SetStackCover(true) && s.edits[5].kind == .SetStack(.None)
+    s.apply(.Library(.Collapse))
+    assert s.query_page(0,9).collapse_stacks
+    s.apply(.Library(.Expand(id.clone())))
+    assert !s.collapse && s.query == "stack:$id"
+    let months = [soret.catalog.Facet { name: "2026-12", count: 2 },soret.catalog.Facet { name: "2026-01", count: 7 },
+        soret.catalog.Facet { name: "2025-09", count: 10 }]
+    let tree = date_groups(months)
+    assert tree.len() == 2 && tree[0].year == "2026" && tree[0].count == 9 && tree[1].months.len() == 1
+    s.apply(.Search("date:2026-12"))
+    s.apply(.Field(10,"December"))
+    s.apply(.Library(.Save))
+    s.apply(.Library(.Remove("December")))
+    assert s.edits[6].photo_id == soret.catalog.CATALOG_OP_ID
+    assert s.edits[6].kind == .SaveSmartAlbum { name: "December", query: "date:2026-12" }
+    assert s.edits[7].kind == .DeleteSmartAlbum("December")
+}
+
+test "eyedropper uses the resident preview or 1:1 tile and clipping leaves source pixels intact" {
+    let clean: Vec<u8> = [13,255,20,128,0,0,0,255,254,0,1,255,255,7,3,255,0,0,255,255]
+    let marked = clipping_pixels(clean)
+    assert marked[0] == 255 && marked[1] == 0 && marked[3] == 128 && marked[6] == 255
+    assert marked[8] == 254 && marked[13] == 0 && marked[16] == 255 && clean[0] == 13
+    let s = sample_state()
+    s.key(.Char { ch: 106 })
+    assert s.clipping && !s.render && s.edits.is_empty()
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(64,64,.F32,.LinearSrgb,.Rgb)?)?
+    for i in 0..2048u64 {
+        image.tile.f32_data[3*i] = 0.22
+        image.tile.f32_data[3*i+1] = 0.19
+        image.tile.f32_data[3*i+2] = 0.15
+    }
+    let base = look(1)
+    let slot = Slot { id: "a", preview: .Some(image.clone()) }
+    let r = slot.sample_wb(.Loupe,Region {},base,0.5,0.25)?
+    assert r.wb != base.wb && r.tone == base.tone && r.color == base.color
+    assert (try slot.sample_wb(.Loupe,Region {},base,0.5,0.75)) is .Err
+    let area = Region { source: image.meta.bounds() }
+    slot.tile = .Some(SourceTile { rect: area.source, optics: base.optics, image: move image })
+    assert slot.sample_wb(.Pixels,area,base,0.5,0.25)? == r
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        s.record.state.recipe = base.clone()
+        s.settle(mut win,Result { generation: s.generation, value: .Ok(.Adjusted("a",false,base.clone(),move r)) },10)
+        assert s.past.len() == 1
+        s.undo(false)
+        assert s.record.state.recipe == base
+    }
+}
+
+test "B&W mixer, grade, texture, optics, grain and perspective roundtrip valid adjustments" {
+    let s = sample_state()
+    s.record.state.recipe = look(1)
+    let grade = s.record.state.recipe.color.grade
+    s.key(.Char { ch: 118 })
+    assert s.record.state.recipe.color.bw
+    for i in 0..8u64 {
+        s.apply(.Set(.Mix(i),i.to_f32()*20.0-80.0))
+        assert Param.Mix(i).value(s.record.state.recipe) == i.to_f32()*20.0-80.0
+    }
+    s.apply(.Develop(.ResetMix))
+    assert s.record.state.recipe.color.bw_mix == soret.catalog.BwMix {} && s.record.state.recipe.color.grade == grade
+    for p in [Param.Texture,.Grain,.Size,.Roughness,.Purple,.Green,.Vertical,.Horizontal,.Distortion] {
+        s.apply(.Set(p,-120.0))
+        assert p.value(s.record.state.recipe) == p.bounds().0
+        s.apply(.Set(p,130.0))
+        assert p.value(s.record.state.recipe) == 100.0
+    }
+    for i in 0..WB_NAMES.len() {
+        s.apply(.Develop(.Wb(i)))
+        assert wb_index(s.record.state.recipe.wb) == i
+    }
+    s.apply(.Develop(.Lens))
+    s.apply(.Develop(.Ca))
+    let options = soret.ingest.raw_lens_options(s.record.state.recipe)
+    assert !options.chromatic_aberration && !options.distortion
+    s.start_crop()
+    s.apply(.Set(.Horizontal,-40.0))
+    assert s.render_record().state.recipe.crop.horizontal == -40.0
+    s.end_crop(true)
+    assert s.record.state.recipe.crop.horizontal == -40.0
+    s.record.state.recipe.validate()?
+}
+
+test "selective paste snapshots its mask for off-page destinations and preserves per-photo crop and grain" {
+    let s = sample_state()
+    let src = look(1)
+    src.crop.turns = 3
+    src.detail.grain_amount = 85.0
+    src.color.bw = true
+    s.clipboard = .Some(src.clone())
+    s.apply(.Module(10))
+    s.record.state.recipe.crop.turns = 2
+    s.apply(.Selective)
+    assert s.record.state.recipe.crop.turns == 2 && s.record.state.recipe.color.bw
+    assert s.record.state.recipe.detail.grain_amount == 0.0
+    s.marked = ["a","d"]
+    s.apply(.Selective)
+    let .Some((req,missing)) = std.mem.replace(mut s.paste_request,.None) else { fail bad("Expected off-page target") }
+    assert missing.len() == 1 && missing[0] == "d"
+    s.apply(.Module(12))
+    let other = soret.catalog.Recipe {}
+    other.crop.turns = 1
+    other.detail.grain_amount = 12.0
+    s.finish_paste(req,[Snapshot { id: "d", recipe: move other }])
+    assert s.edits[s.edits.len()-1].kind is .SetRecipe(r) && r.crop.turns == 1 && r.detail.grain_amount == 12.0 && r.color.bw
+    s.marked.clear()
+    s.apply(.Paste)
+    assert s.record.state.recipe == src
+}
+
+test "native compare, eyedropper, info, clipping and focused metadata fields route input" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 67 }, mods: ui.Mods { shift: true } })
+    assert s.pair.active && s.mode == .Loupe
+    s.pair.record = fixture("b")
+    let star = panel_rect(scene,["root","pair","peer","cull","star4"])
+    assert star.w > 0.0
+    route(mut scene,mut s,mut shell,.Down { x: star.x+5.0, y: star.y+5.0 })
+    route(mut scene,mut s,mut shell,.Up { x: star.x+5.0, y: star.y+5.0 })
+    assert s.items[1].rating == 4 && s.record.state.rating == 0
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 67 }, mods: ui.Mods { shift: true } })
+    assert !s.pair.active
+    s.shown = "a"
+    s.render = false
+    let slot = ui.ExternalSlot.new(1) ?? fail bad("Missing image slot")
+    s.developed = Texture { handle: ui.ImageId.external(slot), w: 640, h: 480 }
+    for ch in [105u32,106,119] { route(mut scene,mut s,mut shell,.Key { key: .Char { ch } }) }
+    assert s.info && s.eye && s.clipping && !s.render
+    let img = panel_rect(scene,["root","body","center","loupe","art","frame","image"])
+    let x = img.x + img.w*0.25
+    let y = img.y + img.h*0.4
+    route(mut scene,mut s,mut shell,.Down { x,y })
+    route(mut scene,mut s,mut shell,.Up { x,y })
+    assert !s.eye && s.sample is .Some((u,v)) && std.f32.abs(u-0.25) < 0.001 && std.f32.abs(v-0.4) < 0.001
+    s.panel = 5
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let title = panel_rect(scene,["root","body","rack","panel5","field6"])
+    assert title.w > 100.0
+    route(mut scene,mut s,mut shell,.Down { x: title.x+5.0,y: title.y+5.0 })
+    route(mut scene,mut s,mut shell,.Up { x: title.x+5.0,y: title.y+5.0 })
+    for ch in [119u32,118,97,106,105,112,53] { route(mut scene,mut s,mut shell,.Key { key: .Char { ch } }) }
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 67 }, mods: ui.Mods { shift: true } })
+    assert s.fields[6] == "wvajip5C" && !s.eye && !s.advance && s.clipping && s.info && !s.pair.active
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 67 }, mods: ui.Mods { cmd: true, shift: true } })
+    assert s.edits.len() == 1 && s.clipboard is .None
+    route(mut scene,mut s,mut shell,.Key { key: .Enter })
+    assert s.record.state.title == "wvajip5C" && scene.focused().is_none()
+}
+
+test "stack badge, expand and quick pills are real scene targets at the minimum window size" {
+    let s = sample_state()
+    s.items[0].stack_id = .Some("burst")
+    s.items[0].stack_count = 4
+    s.items[0].source_id = .Some("master")
+    s.collapse = true
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let grid = ui.Id.root().child("root").child("body").child("center").child("grid")
+    let tile = grid.child("row").index(0).child("a").child("photo")
+    let rect = scene.rect_of(tile.child("stack").child("count")) ?? fail bad("Missing badge")
+    assert rect.h == 25.0
+    route(mut scene,mut s,mut shell,.Down { x: rect.x+6.0,y: rect.y+6.0 })
+    route(mut scene,mut s,mut shell,.Up { x: rect.x+6.0,y: rect.y+6.0 })
+    assert s.query == "stack:burst" && !s.collapse
+    let pill = scene.rect_of(grid.child("filters").child("Edited")) ?? fail bad("Missing edit filter")
+    route(mut scene,mut s,mut shell,.Down { x: pill.x+10.0,y: pill.y+5.0 })
+    route(mut scene,mut s,mut shell,.Up { x: pill.x+10.0,y: pill.y+5.0 })
+    assert s.query == "edited:true"
+}
+
+test "export presets merge, strip flags persist, external editor arguments stay separate and safe" {
+    provide { std.sys.MemFs() } {
+        let s = sample_state()
+        s.restore("prefs")
+        s.fields[5] = "~/Pictures"
+        s.home = "/Users/test"
+        s.apply(.Deliver(.Preset(0)))
+        assert s.fields[3] == "85" && s.fields[4] == "2048" && s.strip_gps && !s.strip_metadata
+        s.apply(.Deliver(.Preset(1)))
+        assert s.fields[4] == "" && s.fields[3] == "95" && !s.strip_gps
+        s.apply(.Deliver(.Preset(2)))
+        assert FORMATS[s.format] == "tiff" && s.fields[4] == ""
+        s.apply(.Deliver(.Gps))
+        s.apply(.Deliver(.Strip))
+        s.fields[12] = "Private TIFF"
+        s.apply(.Deliver(.Save))
+        s.checkpoint(1)?
+        let b = sample_state()
+        b.restore("prefs")
+        b.apply(.Deliver(.Preset(3)))
+        assert b.strip_gps && b.strip_metadata && b.format == 5
+        b.apply(.Deliver(.Delete(0)))
+        b.checkpoint(2)?
+        s.restore("prefs")
+        assert s.export_presets.is_empty()
+        s.marked = ["a","b"]
+        s.apply(.Export)
+        assert s.exports.opts.dir == "/Users/test/Pictures" && s.exports.opts.strip_metadata && s.exports.opts.strip_gps
+        s.complete_export("","no space")
+        assert s.notice.contains("2 / 2")
+        s.complete_export("/ok","")
+        assert s.notice.contains("1 / 2") && s.notice.contains("no space")
+        s.apply(.Deliver(.EditIn))
+        assert s.exports.ids.len() == 1 && s.exports.opts.editor == "Preview" && s.exports.opts.format == 5
+        assert s.exports.opts.edge == 0 && s.exports.opts.dir == "prefs/edit-in"
+    }
+    let cmd = editor_command("Affinity Photo 2","/tmp/my photo.tiff")?
+    assert cmd.program == "/usr/bin/open" && cmd.args.len() == 3 && cmd.args[0] == "-a"
+    assert cmd.args[1] == "Affinity Photo 2" && cmd.args[2] == "/tmp/my photo.tiff"
+    for app in ["", "-n", "../bad", "a\nb"] { assert (try editor_command(app,"/ok.tiff")) is .Err }
+    for path in ["../file.tiff", "-bad", "/file.jpg", "/tmp/../a.tiff"] { assert (try editor_command("Preview",path)) is .Err }
+}
+
+test "standalone import, virtual copy, metadata and batch TIFF export use the open catalog" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let slot = Slot {}
+            let s = State { client: "editor", home: "photos", reload: false, sync: false }
+            std.sys.Fs.make_dir_all("photos")?
+            std.sys.Fs.write_atomic("photos/test.jpg",example()?)?
+            s.apply(.Library(.ImportBar))
+            s.apply(.Field(11,"~/test.jpg"))
+            s.apply(.Library(.Import(false)))
+            let work = s.take_work(1) ?? fail bad("No import")
+            assert work.job is .Import(path,false) && path == "photos/test.jpg"
+            s.settle(mut win,run_job(mut slot,work,stop.token()),2)
+            assert s.notice.contains("Imported 1") && s.sync
+            assert Catalog.import_path("photos",false,stop.token())?.skipped == 1
+            let page = Catalog.page(Query {})?
+            let id = page.items[0].id.clone()
+            s.browse(move page)
+            s.receive_record(Catalog.photo(id)?)
+            s.apply(.Field(6,"First light"))
+            s.apply(.Field(7,"A quiet winter morning"))
+            s.apply(.Library(.Metadata))
+            s.edit(.SetCapturedAt(.Some("2025-01-01T00:15:30-05:00")))
+            s.edit(.SetRecipe(look(1)))
+            s.apply(.Library(.Virtual))
+            s.issue_copy()
+            let copy = s.edits[s.edits.len()-1].photo_id.clone()
+            assert soret.catalog.valid_id(copy) && copy != id
+            s.stamp_edits(now_ms())
+            assert Catalog.push(s.edits,"")?.applied.len() == 5
+            s.edits.clear()
+            let master = Catalog.photo(id)?
+            let virtual = Catalog.photo(copy)?
+            assert master.state.title == "First light" && master.state.caption == "A quiet winter morning"
+            assert virtual.meta.source_id == .Some(id.clone()) && virtual.state.recipe == master.state.recipe
+            s.browse(Catalog.page(Query {})?)
+            s.receive_record(Catalog.photo(s.id())?)
+            s.apply(.MarkAll)
+            s.fields[8] = "-1"
+            s.fields[9] = "+15"
+            s.apply(.Library(.Shift))
+            s.open = false
+            let shift = s.take_work(now_ms()) ?? fail bad("Missing shift")
+            assert shift.job is .Shift(ids,delta) && ids.len() == 2 && delta == -2700
+            s.settle(mut win,run_job(mut slot,shift,stop.token()),now_ms())
+            assert s.edits.len() == 2
+            s.stamp_edits(now_ms())
+            assert Catalog.push(s.edits,"")?.applied.len() == 2
+            s.edits.clear()
+            for key in [id.clone(),copy.clone()] {
+                assert soret.catalog.effective_capture(Catalog.photo(key)?) == .Some("2024-12-31T23:30:30-05:00")
+            }
+            s.apply(.Deliver(.Preset(2)))
+            s.apply(.Deliver(.Gps))
+            s.apply(.Deliver(.Strip))
+            s.fields[5] = "out"
+            s.apply(.Export)
+            s.marked.clear()
+            s.sync = false
+            for item in s.items { s.tiles.push(Tile { key: tile_key(item),texture: Texture {} }) }
+            for i in 0..2u64 {
+                let export = s.take_work(now_ms()) ?? fail bad("Missing export")
+                assert export.job is .Export(_,_,opts) && opts.strip_metadata && opts.strip_gps
+                s.settle(mut win,run_job(mut slot,export,stop.token()),now_ms())
+                if i == 0 { assert s.notice.contains("2 / 2") }
+            }
+            assert s.notice.contains("Exported 2") && s.exports.ids.is_empty()
+            for file in ["out/test.tiff","out/test (2).tiff"] {
+                let img = heme.codecs.decode_image_parallel(std.sys.Fs.read(file)?,heme.codecs.DecodeOptions {})?
+                assert img.image.meta.format == .U16 && img.image.meta.width == 80 && img.metadata.exif.is_empty()
+            }
+        }
+    }
+}
+
+test "auto stack honors covers and collapse on real catalog pages, then unstack and save a date search" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
+            for i in 0..3u64 {
+                let meta = soret.catalog.PhotoMeta { id: std.enc.hex_32(std.hash.blake3("photo-$i")), filename: "$i.jpg",
+                    model: "Sony", width: 80, height: 48, captured_at: .Some("2025-03-01T02:00:0$i"),
+                    original_key: "originals/$i.jpg", preview_key: "previews/$i.jpg", thumb_key: "thumbs/$i.jpg" }
+                assert soret.catalog.Library.ingest(meta,b"source",b"preview",b"thumb",b"")?
+            }
+            let s = State { client: "desktop" }
+            let result = Catalog.auto_stack(s.client)?
+            assert result.stacks_created == 1 && result.photos_stacked == 3
+            s.apply(.Library(.Collapse))
+            let page = Catalog.page(s.query_page(0,9))?
+            assert page.total == 1 && page.items[0].stack_count == 3 && page.items[0].stack_cover
+            let stack = page.items[0].stack_id.clone() ?? fail bad("No stack")
+            s.apply(.Library(.Expand(stack)))
+            s.browse(Catalog.page(s.query_page(0,9))?)
+            assert s.items.len() == 3 && s.facets.dates[0].count == 3
+            s.receive_record(Catalog.photo(s.id())?)
+            s.apply(.Library(.Cover))
+            s.fields[10] = "March"
+            s.query = "date:2025-03"
+            s.apply(.Library(.Save))
+            s.stamp_edits(now_ms()+100)
+            assert Catalog.push(s.edits,"")?.applied.len() == 2
+            s.edits.clear()
+            let collapsed = Catalog.page(Query { collapse_stacks: true })?
+            assert collapsed.items[0].id == s.id() && collapsed.facets.smart_albums[0].query == s.query
+            s.apply(.Library(.Unstack))
+            s.apply(.Library(.Remove("March")))
+            s.stamp_edits(now_ms()+200)
+            assert Catalog.push(s.edits,"")?.applied.len() == 2
+            let after = Catalog.page(Query { collapse_stacks: true })?
+            assert after.total == 2 && after.facets.smart_albums.is_empty()
+        }
+    }
+}
+
+test "RAW sensor cache keys include both optical switches" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let slot = Slot { sensor: .Some(synthetic_frame()) }
+        let v = Viewport { w: 60, h: 40 }
+        let r = soret.catalog.Recipe {}
+        assert slot.render(.Pixels,v,r)?.engine == "1:1 RAW"
+        assert slot.render(.Pixels,v,r)?.engine == "1:1 RAW cached"
+        r.optics.remove_ca = false
+        assert slot.render(.Pixels,v,r)?.engine == "1:1 RAW"
+        r.optics.lens_correction = false
+        assert slot.render(.Pixels,v,r)?.engine == "1:1 RAW"
+        assert slot.tile is .Some(tile) && tile.optics == r.optics
+    }
+}
+
+test "locked RAW drag dispatches two cached slots and releases the comparison on exit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
+            let win = ui.Window.open(320.0,240.0,"Compare",.Dark,mode)
+            defer win.close()
+            let s = sample_state()
+            s.apply(.Pair(.Toggle))
+            s.switch_mode(.Pixels)
+            s.pair.record = fixture("b")
+            s.pair.reload = false
+            s.viewport = Viewport { w: 51, h: 68 }
+            s.pair.viewport = s.viewport
+            let primary = Slot { id: "a", sensor: .Some(synthetic_frame()) }
+            let peer = Slot { id: "b", sensor: .Some(synthetic_frame()) }
+            let work = s.take_work(10) ?? fail bad("Missing paired load")
+            s.settle(mut win,dispatch(mut primary,mut peer,work,stop.token()),10)
+            assert !s.clean.is_empty() && s.clean == s.pair.clean && s.area == s.pair.area
+            s.apply(.Pair(.Drag(true,true,8.0,10.0)))
+            let pan = s.take_work(20) ?? fail bad("Missing pan")
+            assert pan.linked is .Some
+            s.settle(mut win,dispatch(mut primary,mut peer,pan,stop.token()),20)
+            assert s.area == s.pair.area && s.area.x == 10 && s.area.y == 17 && s.clean == s.pair.clean
+            s.apply(.Clipping)
+            assert s.refresh_clipping(mut win) && !s.render && !s.pair.pending
+            s.apply(.Clipping)
+            assert s.refresh_clipping(mut win) && !s.render && s.clean == s.pair.clean
+            s.apply(.Pair(.Toggle))
+            let release = s.take_work(25) ?? fail bad("Missing release")
+            s.settle(mut win,dispatch(mut primary,mut peer,release,stop.token()),25)
+            s.prune(mut win)
+            assert peer.sensor is .None && primary.sensor is .Some && s.pair.texture.handle.is_none() && s.pair.clean.is_empty()
+        }
+    }
+}

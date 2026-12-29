@@ -1,7 +1,7 @@
 namespace soret.desktop
 
 priv const LOOKS: [str; 6] = ["Natural Punch", "Warm Film", "Cool Matte", "High-Contrast B&W", "Portrait Soft", "Landscape Clarity"]
-priv const FORMATS: [str; 5] = ["jpeg", "png", "webp", "avif", "jxl"]
+priv const FORMATS: [str; 6] = ["jpeg", "png", "webp", "avif", "jxl", "tiff"]
 
 @derive(std.Json, Eq)
 priv struct Preset { name: str, recipe: soret.catalog.Recipe }
@@ -11,10 +11,18 @@ priv struct Output {
     quality: u8 = 92,
     edge: u32 = 0,
     dir: str,
+    strip_gps: bool = false,
+    strip_metadata: bool = false,
+    editor: str = "",
 }
 
 priv struct Snapshot { id: str, recipe: soret.catalog.Recipe }
-priv struct PasteRequest { ids: Vec<str>, recipe: soret.catalog.Recipe }
+priv struct PasteRequest {
+    mask: soret.catalog.RecipeMask,
+    ids: Vec<str>,
+    recipe: soret.catalog.Recipe,
+    loaded: Option<Snapshot> = .None,
+}
 
 priv fn look(i: u64) -> soret.catalog.Recipe {
     let r = soret.catalog.Recipe {}
@@ -34,7 +42,7 @@ priv fn look(i: u64) -> soret.catalog.Recipe {
             r.curves.master = [soret.catalog.CurvePoint { x: 0.0, y: 0.08 },
                 soret.catalog.CurvePoint { x: 0.55, y: 0.55 }, soret.catalog.CurvePoint { x: 1.0, y: 0.96 }]
         },
-        3 => { r.color.saturation = -100.0; r.tone.contrast = 36.0; r.tone.blacks = -18.0 },
+        3 => { r.color.bw = true; r.tone.contrast = 36.0; r.tone.blacks = -18.0 },
         4 => {
             r.detail.clarity = -18.0
             r.tone.shadows = 20.0
@@ -46,7 +54,7 @@ priv fn look(i: u64) -> soret.catalog.Recipe {
     move r
 }
 
-priv fn output(fields: [str; 6], format: u64) -> Output fails { soret.catalog.Error } {
+priv fn output(fields: [str], format: u64) -> Output fails { soret.catalog.Error } {
     let quality = std.num.parse_u64(fields[3]) ?? fail bad("Quality must be 1–100")
     let edge = if fields[4] == "" { 0u64 } else { std.num.parse_u64(fields[4]) ?? fail bad("Enter a pixel count") }
     if quality < 1 || quality > 100 { fail bad("Quality must be 1–100") }
@@ -135,42 +143,60 @@ pub fn State.batch(mut s: State, move kind: soret.catalog.SyncOpKind) {
     if kind is .SetDeleted { s.marked.clear() }
 }
 
-pub fn State.paste(mut s: State) {
+pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.RecipeMask {}) {
     if s.navigating || s.id() == "" || s.paste_request is .Some || s.preparing_paste { return }
+    if !(mask.wb || mask.tone || mask.curves || mask.color || mask.bw || mask.hsl || mask.grade
+        || mask.defringe || mask.denoise || mask.detail || mask.grain || mask.optics || mask.crop) {
+        s.notice = "Choose at least one adjustment to paste"
+        return
+    }
     let .Some(recipe) = s.clipboard else { s.notice = "Copy a recipe first"; return }
     let ids = s.targets()
     if ids.len() == 1 && s.record.meta.id == ids[0] {
-        s.edit(.SetRecipe(recipe.clone()))
+        s.edit(.SetRecipe(s.record.state.recipe.apply_masked(recipe, mask)))
         return
     }
-    // Off-page targets also need a read to preserve undo history.
+    // A grid summary can lag the catalog, even at revision zero. Keep the
+    // loaded recipe in case the selection moves while the worker reads.
     let missing: Vec<str> = []
-    for id in ids {
-        if !s.items.any({ p => p.id == id && p.recipe_rev == 0 }) { missing.push(id.clone()) }
+    let request = PasteRequest { mask, ids: move ids, recipe: recipe.clone() }
+    for id in request.ids {
+        if id == s.record.meta.id {
+            request.loaded = .Some(Snapshot { id: id.clone(), recipe: s.record.state.recipe.clone() })
+        } else { missing.push(id.clone()) }
     }
-    let request = PasteRequest { ids: move ids, recipe: recipe.clone() }
-    if missing.is_empty() { s.finish_paste(request, []) }
-    else { s.paste_request = .Some((move request, move missing)) }
+    s.paste_request = .Some((move request, move missing))
 }
 
 pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapshot]) {
+    let originals: Vec<Snapshot> = []
     for id in request.ids {
-        let old = soret.catalog.Recipe {}
-        for item in previous { if item.id == id { old = item.recipe.clone() } }
+        let original: Option<soret.catalog.Recipe> = .None
+        if request.loaded is .Some(item) && item.id == id { original = .Some(item.recipe.clone()) }
+        for item in previous { if item.id == id { original = .Some(item.recipe.clone()); break } }
+        let old = original ?? { s.notice = "Could not read all paste targets"; return }
         for op in s.edits {
             if op.photo_id != id { continue }
             if op.kind is .SetRecipe(r) { old = r.clone() }
             if op.kind is .ResetRecipe { old = soret.catalog.Recipe {} }
         }
         if id == s.record.meta.id { old = s.record.state.recipe.clone() }
-        s.remember(id, old)
-        s.enqueue(id, .SetRecipe(request.recipe.clone()))
+        originals.push(Snapshot { id: id.clone(), recipe: move old })
+    }
+    for item in originals {
+        s.remember(item.id, item.recipe)
+        s.enqueue(item.id, .SetRecipe(item.recipe.apply_masked(request.recipe, request.mask)))
     }
     s.notice = "Pasted recipe to ${request.ids.len()} photos"
 }
 
 priv fn overlay_op(mut state: soret.catalog.PhotoState, kind: soret.catalog.SyncOpKind) {
     match kind {
+        .SetTitle(text) => state.title = text.clone(),
+        .SetCaption(text) => state.caption = text.clone(),
+        .SetCapturedAt(date) => state.captured_at = date.clone(),
+        .SetStack(stack) => { state.stack_id = stack.clone(); state.stack_cover = false },
+        .SetStackCover(cover) => state.stack_cover = cover,
         .SetRating(n) => state.rating = n,
         .SetColorLabel(c) => state.color_label = c,
         .SetFlag(f) => state.flag = f,
@@ -262,6 +288,7 @@ priv fn State.load_file(mut s: State, path: str, presets: bool) needs { std.sys.
 pub fn State.restore(mut s: State, cache: str) needs { std.sys.Fs } {
     s.cache = cache.clone()
     s.presets.clear()
+    s.export_presets = restore_exports("$cache/export-presets.json",mut s.notice) ?? { s.notice = "Could not read or isolate export-presets.json"; [] }
     s.persisted = Set.new<str>()
     if (try s.load_file("$cache/presets.json",true)) is .Err { s.notice = "Could not read or isolate presets.json" }
     if s.server == "" { return }
@@ -284,6 +311,8 @@ pub fn State.verify_epoch(mut s: State, actual: str) {
 }
 
 pub fn State.checkpoint(mut s: State, ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try s.save_presets()) is .Err { s.notice = "Cannot save presets.json" }
+    if (try s.save_exports()) is .Err { s.notice = "Cannot save export-presets.json" }
     if s.outbox_dirty && s.server != "" {
         s.stamp_edits(ms)
         std.sys.Fs.make_dir_all(s.cache)?
@@ -321,6 +350,9 @@ pub fn State.checkpoint(mut s: State, ms: u64) needs { std.sys.Fs } fails { std.
         for op in s.edits { s.persisted.insert(op.op_id.clone()) }
         s.outbox_dirty = false
     }
+}
+
+priv fn State.save_presets(mut s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !s.preset_changes.is_empty() {
         std.sys.Fs.make_dir_all(s.cache)?
         let path = "${s.cache}/presets.json"

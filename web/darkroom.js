@@ -133,7 +133,7 @@ export const looks = {
     r.wb.temp = -12; r.tone.contrast = -10; r.color.saturation = -12;
     r.curves.master = [{ x: 0, y: .08 }, { x: .55, y: .55 }, { x: 1, y: .96 }];
   },
-  'High-Contrast B&W': r => { r.color.saturation = -100; r.tone.contrast = 36; r.tone.blacks = -18; },
+  'High-Contrast B&W': r => { r.color.bw = true; r.tone.contrast = 36; r.tone.blacks = -18; },
   'Portrait Soft': r => { r.detail.clarity = -18; r.tone.shadows = 20; r.wb.temp = 6; r.color.hsl.orange.luminance = 10; },
   'Landscape Clarity': r => { r.detail.clarity = 25; r.detail.dehaze = 12; r.color.vibrance = 28; r.tone.highlights = -30; },
 };
@@ -187,4 +187,45 @@ export function wheelRGB(x, y) {
       lo = c;
     } else hi = c;
   }
+}
+
+export const modules = {
+  wb: 'White Balance', tone: 'Tone', curves: 'Curves', color: 'Color', bw: 'B&W Mix',
+  hsl: 'HSL', grade: 'Color Grading', defringe: 'Defringe', denoise: 'Denoise',
+  detail: 'Detail & Texture', grain: 'Grain', optics: 'Optics', crop: 'Crop & Transform',
+};
+
+// Mirror catalog.Recipe.apply_masked. Color and Detail each contain several
+// independent modules. Always start from the individual destination recipe.
+export function applySettings(destination, source, mask) {
+  const out = structuredClone(destination);
+  for (const key of ['wb', 'tone', 'curves', 'denoise', 'optics', 'crop']) {
+    if (mask[key]) out[key] = structuredClone(source[key]);
+  }
+  const color = {
+    color: ['vibrance', 'saturation', 'lut_strength'], bw: ['bw', 'bw_mix'],
+    hsl: ['hsl'], grade: ['grade'], defringe: ['defringe_purple', 'defringe_green'],
+  };
+  for (const [module, keys] of Object.entries(color)) {
+    if (mask[module]) for (const key of keys) out.color[key] = structuredClone(source.color[key]);
+  }
+  for (const [key, value] of Object.entries(source.detail)) {
+    if (key.startsWith('grain_') ? mask.grain : mask.detail) out.detail[key] = value;
+  }
+  return out;
+}
+
+// The buffer belongs to the transparent warning layer, never the live frame.
+export function clippingPixels(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    if (r === 255 || g === 255 || b === 255) {
+      data[i] = 255;
+      data[i + 1] = data[i + 2] = 0;
+    } else if (!r || !g || !b) {
+      data[i] = data[i + 1] = 0;
+      data[i + 2] = 255;
+    } else data[i + 3] = 0;
+  }
+  return data;
 }

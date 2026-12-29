@@ -158,6 +158,9 @@ test "grid ranges and toggles submit a single batch with membership, culling, pa
     s.apply(.Color(.Blue))
     s.clipboard = .Some(look(1))
     s.apply(.Paste)
+    let .Some((req,ids)) = std.mem.replace(mut s.paste_request,.None) else { fail bad("Missing paste read") }
+    assert ids.len() == 2
+    s.finish_paste(req,[Snapshot { id: "b",recipe: soret.catalog.Recipe {} },Snapshot { id: "c",recipe: soret.catalog.Recipe {} }])
     assert s.past.len() == 3 && s.record.state.recipe == look(1)
     s.apply(.Delete)
     assert s.marked.is_empty() && s.edits.len() == 18
@@ -426,7 +429,7 @@ test "offline paste retries without starving browse and preserves off-page targe
         s.open = false
         let w = s.take_work(100) ?? fail bad("Missing paste job")
         let .PreparePaste(req,ids) = w.job else { fail bad("Expected paste") }
-        assert ids.len() == 2
+        assert ids.len() == 3
         s.settle(mut win,Result { generation: 0, retry: .Paste(req.clone(),ids.clone()),value: .Err(bad("Offline")) },110)
         assert s.paste_request is .Some && s.notice.contains("queued")
         s.apply(.Rate(4))
@@ -441,7 +444,9 @@ test "offline paste retries without starving browse and preserves off-page targe
         s.settle(mut win,Result { generation: 0,value: .Ok(.Record(fixture(s.id()))) },140)
         assert s.record.state.rating == 4
         assert s.take_work(361) is .Some(job) && job.job is .PreparePaste
-        s.settle(mut win,Result { generation: 0,value: .Ok(.Prepared(req.clone(),[])) },365)
+        let previous: Vec<Snapshot> = []
+        for id in ids { previous.push(Snapshot { id: id.clone(),recipe: soret.catalog.Recipe {} }) }
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Prepared(req.clone(),move previous)) },365)
         assert s.edits.len() == 6 && s.record.state.recipe == look(1)
         s.apply(.Search("flag:pick"))
         assert s.marked.is_empty()

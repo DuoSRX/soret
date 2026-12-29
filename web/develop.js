@@ -1,5 +1,8 @@
 import { aspect, centered, clamp, constrainCrop, cropSpace, edges, identity, interpolator, looks, movePoint, pointAt, polar, wheelRGB } from './darkroom.js';
-import { exportPhoto } from './api.js';
+const whiteBalances = {
+  'As Shot': [0, 0], Daylight: [5, 0], Cloudy: [18, 4], Shade: [32, 6],
+  Tungsten: [-45, -4], Fluorescent: [-18, 22], Flash: [10, 2],
+};
 
 // [wire key, label, minimum, maximum, step]. Unspecified ranges are signed.
 const groups = [
@@ -10,16 +13,21 @@ const groups = [
   ]],
   ['color', 'Color', [['vibrance', 'Vibrance'], ['saturation', 'Saturation']]],
   ['detail', 'Detail', [
-    ['clarity', 'Clarity'], ['dehaze', 'Dehaze'], ['sharpen_amount', 'Sharpen', 0, 150],
+    ['texture', 'Texture'], ['clarity', 'Clarity'], ['dehaze', 'Dehaze'], ['sharpen_amount', 'Sharpen', 0, 150],
     ['sharpen_radius', 'Radius', .5, 3, .1], ['sharpen_masking', 'Masking', 0], ['vignette', 'Vignette'],
   ]],
+  ['detail', 'Grain', [
+    ['grain_amount', 'Amount', 0], ['grain_size', 'Size', 0], ['grain_roughness', 'Roughness', 0],
+  ]],
+  ['color', 'Defringe & optics', [['defringe_purple', 'Purple', 0], ['defringe_green', 'Green', 0]]],
   ['denoise', 'Denoise', [['luma', 'Luma', 0], ['luma_detail', 'Detail', 0], ['chroma', 'Chroma', 0]]],
   ['crop', 'Transform & crop', [
+    ['vertical', 'Vertical'], ['horizontal', 'Horizontal'],
     ['angle_deg', 'Straighten', -45, 45, .1], ['left', 'Left', 0, 1, .001],
     ['top', 'Top', 0, 1, .001], ['right', 'Right', 0, 1, .001], ['bottom', 'Bottom', 0, 1, .001],
   ]],
 ];
-const cropDefaults = { ...edges, turns: 0, angle_deg: 0, flip_h: false, flip_v: false, vertical: 0, horizontal: 0, distortion: 0 };
+const framingDefaults = { ...edges, turns: 0, angle_deg: 0, flip_h: false, flip_v: false, vertical: 0, horizontal: 0 };
 const defaults = defaultRecipe();
 
 // Mirror Recipe v1, including defaults for fields without a slider.
@@ -41,25 +49,26 @@ export function defaultRecipe() {
     detail: { clarity: 0, dehaze: 0, sharpen_amount: 0, sharpen_radius: 1, sharpen_masking: 0, vignette: 0,
       texture: 0, grain_amount: 0, grain_size: 25, grain_roughness: 50 },
     optics: { lens_correction: true, remove_ca: true },
-    crop: { ...cropDefaults },
+    crop: { ...framingDefaults, distortion: 0 },
   };
 }
 
 export function transformCrop(c, tool) {
-  const { left, top, right, bottom } = c;
+  const { left, top, right, bottom, horizontal, vertical } = c;
   if (tool === 'flip_h' || tool === 'flip_v') c.angle_deg = -c.angle_deg || 0;
   if (tool === 'cw' || tool === 'ccw') {
     // The server turns first, then mirrors. One reflection reverses rotation.
     const mirrored = Boolean(c.flip_h) !== Boolean(c.flip_v);
     c.turns = (c.turns + ((tool === 'cw') !== mirrored ? 1 : 3)) % 4;
+    // Keystone axes follow the displayed frame, even after a reflection.
     Object.assign(c, tool === 'cw'
-      ? { left: 1 - bottom, top: left, right: 1 - top, bottom: right }
-      : { left: top, top: 1 - right, right: bottom, bottom: 1 - left });
+      ? { left: 1 - bottom, top: left, right: 1 - top, bottom: right, horizontal: -vertical || 0, vertical: horizontal }
+      : { left: top, top: 1 - right, right: bottom, bottom: 1 - left, horizontal: vertical, vertical: -horizontal || 0 });
   } else if (tool === 'flip_h') {
-    Object.assign(c, { flip_h: !c.flip_h, left: 1 - right, right: 1 - left });
+    Object.assign(c, { flip_h: !c.flip_h, left: 1 - right, right: 1 - left, horizontal: -horizontal || 0 });
   } else if (tool === 'flip_v') {
-    Object.assign(c, { flip_v: !c.flip_v, top: 1 - bottom, bottom: 1 - top });
-  } else if (tool === 'reset') Object.assign(c, cropDefaults);
+    Object.assign(c, { flip_v: !c.flip_v, top: 1 - bottom, bottom: 1 - top, vertical: -vertical || 0 });
+  } else if (tool === 'reset') Object.assign(c, framingDefaults);
 }
 
 // Custom presets live outside the catalog. Reject damaged or incompatible
@@ -82,7 +91,8 @@ function validPreset(r) {
     }
   }
   const grade = r.color.grade;
-  return Object.values(r.color.hsl).every(b => Object.values(b).every(v => Math.abs(v) <= 100)) &&
+  return Math.abs(r.crop.distortion) <= 100 && Object.values(r.color.bw_mix).every(v => Math.abs(v) <= 100) &&
+    Object.values(r.color.hsl).every(b => Object.values(b).every(v => Math.abs(v) <= 100)) &&
     [grade.shadows, grade.midtones, grade.highlights].every(w => w.hue_deg >= 0 && w.hue_deg <= 360 &&
       w.saturation >= 0 && w.saturation <= 100 && Math.abs(w.luminance) <= 100) &&
     grade.blending >= 0 && grade.blending <= 100 && Math.abs(grade.balance) <= 100;
@@ -92,7 +102,7 @@ export class Develop {
   controls = [];
   get dragging() { return Boolean(this.dragPhotoId); }
 
-  constructor(root, { preview, commit, notify, finished, crop, undo, auto }) {
+  constructor(root, { preview, commit, notify, finished, crop, undo, auto, pick, clip, settings, exportCurrent }) {
     this.root = root;
     this.preview = preview;
     this.commit = commit;
@@ -101,27 +111,25 @@ export class Develop {
     root.innerHTML = `
       <div class="develop-header">
         <div class="engine-bar"><span id="engine">Loading…</span>
-          <button id="full-export"><svg><use href="#i-download"/></svg><span>Full-Res Export</span></button>
-        </div>
+          <button id="full-export"><svg><use href="#i-download"/></svg><span>Export…</span></button>
+          <button id="clipping" aria-pressed="false" title="Show clipped shadows in blue and highlights in red (J)">Clipping</button></div>
         <div class="scope">
           <canvas id="histogram" width="768" height="216" role="img" aria-label="RGB and luma histogram"></canvas>
           <i id="clip-shadows" title="Shadow clipping"></i><i id="clip-highlights" title="Highlight clipping"></i>
         </div>
         <div class="recipe-bar"><button id="undo-edit" title="Undo">↶</button><button id="redo-edit" title="Redo">↷</button><button id="copy">Copy recipe</button><button id="paste" disabled>Paste</button><button id="reset">Reset all</button></div>
       </div>`;
-    this.exportControls(notify);
+    root.querySelector('#clipping').onclick = clip;
+    root.querySelector('#full-export').onclick = () => exportCurrent(this.meta, structuredClone(this.recipe));
+    root.insertAdjacentHTML('beforeend', `<div class="panel-actions selective">
+      <button id="copy-settings">Copy Settings…</button><button id="paste-settings">Paste Settings…</button></div>`);
+    root.querySelector('#copy-settings').onclick = () => settings('copy');
+    root.querySelector('#paste-settings').onclick = () => settings('paste');
     this.presets(notify);
     root.querySelector('#undo-edit').onclick = () => undo(false);
     root.querySelector('#redo-edit').onclick = () => undo(true);
-    root.querySelector('#copy').onclick = () => {
-      this.clipboard = structuredClone(this.recipe);
-      root.querySelector('#paste').disabled = false;
-      notify('Recipe copied');
-    };
-    root.querySelector('#paste').onclick = () => {
-      this.recipe = structuredClone(this.clipboard);
-      this.save();
-    };
+    root.querySelector('#copy').onclick = () => settings('quick-copy');
+    root.querySelector('#paste').onclick = () => settings('quick-paste');
     root.querySelector('#reset').onclick = () => {
       const id = this.dragPhotoId || this.meta.id;
       this.dragPhotoId = null;
@@ -135,6 +143,8 @@ export class Develop {
       group.open = true;
       group.innerHTML = `<summary>${title}</summary>`;
       if (section === 'crop') this.transforms(group);
+      if (section === 'wb') this.whiteBalance(group, pick);
+      if (title === 'Defringe & optics') this.optics(group);
       if (section === 'tone' || section === 'wb') {
         const button = document.createElement('button');
         button.className = 'auto';
@@ -147,7 +157,7 @@ export class Develop {
       for (const spec of sliders) this.slider(group, section, ...spec);
       root.append(group);
       if (section === 'tone') this.curves();
-      if (section === 'color') { this.mixer(); this.grading(); }
+      if (title === 'Color') { this.blackWhite(group); this.mixer(); this.grading(); }
     }
   }
 
@@ -330,6 +340,72 @@ export class Develop {
     group.querySelector('#reset-curve').onclick = () => { points().length = 0; selected = -1; this.save(); };
   }
 
+  whiteBalance(group, pick) {
+    group.insertAdjacentHTML('beforeend', `<div class="preset-row">
+      <select id="wb-preset" aria-label="White balance preset"><option disabled>Custom</option></select>
+      <button id="eyedropper" aria-pressed="false" title="Sample a neutral area (W)">Eyedropper</button></div>`);
+    const select = group.querySelector('select');
+    for (const name of Object.keys(whiteBalances)) select.add(new Option(name));
+    select.onchange = () => {
+      const [temp, tint] = whiteBalances[select.value];
+      this.recipe.wb = { temp, tint };
+      this.save();
+      select.blur();
+    };
+    group.querySelector('#eyedropper').onclick = pick;
+    this.syncWB = () => {
+      const { temp, tint } = this.recipe.wb;
+      select.value = Object.keys(whiteBalances).find(k => whiteBalances[k][0] === temp && whiteBalances[k][1] === tint) || 'Custom';
+    };
+    this.controls.push(this.syncWB);
+  }
+
+  blackWhite(group) {
+    const toggle = document.createElement('button');
+    toggle.id = 'bw';
+    toggle.className = 'auto';
+    toggle.textContent = 'B&W';
+    toggle.title = 'Black & white (V)';
+    toggle.onclick = e => { e.preventDefault(); this.toggleBW(); };
+    group.querySelector('summary').append(toggle);
+    const mix = this.panel('B&W channel mixer', 'bw-mixer', '');
+    for (const key of Object.keys(defaults.color.bw_mix)) {
+      this.slider(mix, r => r.color.bw_mix, key, key, -100, 100, 1, 'bw-');
+    }
+    mix.insertAdjacentHTML('beforeend', '<button id="reset-bw">Reset B&W Mix</button>');
+    mix.querySelector('button').onclick = () => {
+      this.recipe.color.bw_mix = defaultRecipe().color.bw_mix;
+      this.save();
+    };
+    this.controls.push(() => {
+      toggle.setAttribute('aria-pressed', this.recipe.color.bw);
+      mix.hidden = !this.recipe.color.bw;
+      this.root.classList.toggle('monochrome', this.recipe.color.bw);
+    });
+  }
+
+  toggleBW() {
+    this.recipe.color.bw = !this.recipe.color.bw;
+    this.save();
+  }
+
+  optics(group) {
+    for (const [key, name] of [['lens_correction', 'Lens correction'], ['remove_ca', 'Remove chromatic aberration']]) {
+      const label = document.createElement('label');
+      label.className = 'check';
+      label.innerHTML = `<input type="checkbox" id="s-${key}">${name}`;
+      const input = label.firstElementChild;
+      input.onchange = () => {
+        this.recipe.optics[key] = input.checked;
+        this.save();
+        input.blur();
+      };
+      this.controls.push(() => { input.checked = this.recipe.optics[key]; });
+      group.append(label);
+    }
+    this.slider(group, r => r.crop, 'distortion', 'Distortion');
+  }
+
   mixer() {
     const group = this.panel('HSL mixer', 'mixer', `
       <div class="segments"></div><div class="sliders"></div><button>Reset mixer</button>`);
@@ -382,46 +458,6 @@ export class Develop {
       this.recipe.color.grade = defaultRecipe().color.grade;
       this.save();
     };
-  }
-
-
-  exportControls(notify) {
-    const dialog = document.querySelector('#export');
-    const button = this.root.querySelector('#full-export');
-    const format = dialog.querySelector('#export-format');
-    const quality = dialog.querySelector('#export-quality');
-    format.onchange = () => { quality.disabled = format.value === 'png'; };
-    button.onclick = () => {
-      const { id, filename, mime } = this.meta;
-      const recipe = structuredClone(this.recipe);
-      dialog.querySelector('#export-name').textContent = filename +
-        (mime === 'image/x-adobe-dng' ? ' · Embedded DNG preview' : '');
-      dialog.showModal();
-      dialog.querySelector('form').onsubmit = async event => {
-        event.preventDefault();
-        const type = format.value;
-        const ext = type === 'jpeg' ? 'jpg' : type;
-        dialog.close();
-        button.disabled = true;
-        const label = button.querySelector('span');
-        label.textContent = 'Exporting…';
-        try {
-          const blob = await exportPhoto(id, recipe, type, quality.disabled ? 92 : quality.valueAsNumber);
-          const link = document.createElement('a');
-          link.download = filename.replace(/\.[^.]*$/, '') + '.' + ext;
-          link.href = URL.createObjectURL(blob);
-          // Firefox consumes the URL asynchronously after the click.
-          try { link.click(); }
-          finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
-        } catch (error) {
-          notify('Export failed. ' + error.message);
-        } finally {
-          label.textContent = 'Full-Res Export';
-          button.disabled = false;
-        }
-      };
-    };
-    dialog.onclose = () => { dialog.querySelector('form').onsubmit = null; };
   }
 
   transforms(group) {
@@ -489,7 +525,7 @@ export class Develop {
       if (key === 'top') value = Math.max(0, Math.min(value, c.bottom - .001));
       if (key === 'right') value = Math.min(1, Math.max(value, c.left + .001));
       if (key === 'bottom') value = Math.min(1, Math.max(value, c.top + .001));
-      if (section === 'crop') {
+      if (section === 'crop' && (key in edges || key === 'angle_deg')) {
         const box = key === 'angle_deg' ? (this.angleStart ??= cropSpace(c, this.meta, true)) : c;
         const changed = { ...box, [key]: value };
         const overlay = key === 'angle_deg' ? changed : cropSpace(changed, this.meta, true);
@@ -497,6 +533,7 @@ export class Develop {
         this.redraw();
       } else {
         sectionOf(this.recipe)[key] = value;
+        if (section === 'wb') this.syncWB();
         redraw();
       }
       this.preview(this.dragPhotoId, this.recipe);
@@ -504,7 +541,7 @@ export class Develop {
     input.onchange = input.onpointerup = input.onpointercancel = input.onblur = () => this.finishDrag();
     row.ondblclick = event => {
       event.preventDefault();
-      if (section === 'crop') {
+      if (section === 'crop' && (key in edges || key === 'angle_deg')) {
         input.value = neutral;
         input.oninput();
       } else sectionOf(this.recipe)[key] = neutral;

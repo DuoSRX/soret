@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|crop|split|grade] [--export-dir DIR] [--headless-render OUT.png]"
+priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png]"
 
 priv struct Config {
     server: str = "",
@@ -13,6 +13,8 @@ priv struct Config {
     crop: bool = false,
     split: bool = false,
     grade: bool = false,
+    view: str = "",
+    editor: str = "Preview",
     mode: Mode = .Grid,
 }
 
@@ -39,14 +41,17 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             "--data" => c.data = value.clone(),
             "--import" => c.input = value.clone(),
             "--cache" => c.cache = value.clone(),
+            "--external-editor" => c.editor = value.clone(),
             "--export-dir" => c.export_dir = value.clone(),
             "--headless-render" => c.out = value.clone(),
             "--view" => {
+                c.view = value.clone()
                 c.crop = value == "crop"
                 c.split = value == "split"
                 c.grade = value == "grade"
                 c.mode = match value {
-                    "grid" => .Grid, "loupe" | "crop" | "split" | "grade" => .Loupe, "loupe1to1" => .Pixels,
+                    "grid" => .Grid, "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "clipping" | "bw" => .Loupe,
+                    "loupe1to1" | "compare1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
                 }
             },
@@ -73,7 +78,7 @@ priv fn load_font(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000 }
 
 priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>)
-    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process } {
     let jobs = std.sync.Channel.new<Work>(1)
     let results = std.sync.Channel.new<Result>(1)
     let events = std.sync.Channel.new<bool>(8)
@@ -92,6 +97,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
             ({ _id, s, mut v => draw(s, mut v) }), ({ mut s, move msg, mut cmds => s.update(move msg, mut cmds) })) {
             let changed = !ready
             let ms = now_ms()
+            if s.copy_source != "" { s.issue_copy(); changed = true }
             while events.try_recv() is .Ok(connected) {
                 s.live = connected
                 if connected { s.sync = true; s.push_retry.after = 0 }
@@ -105,7 +111,8 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                         s.settle(mut win, move result, ms)
                         changed = true
                     }
-                    if changed || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut win) }
+                    if s.refresh_clipping(mut win) { changed = true }
+                    if changed || s.pair.release || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut win) }
                 }
             }
             if !s.dragging && (try s.checkpoint(ms)) is .Err(err) {
@@ -159,12 +166,21 @@ priv fn flush(mut s: State, ms: u64) -> str needs {
 
 priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
     ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
-    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env,
+    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
     let s = State { server: c.server.clone(), mode: c.mode, client: "desktop-${std.text.to_hex(token)}" }
     s.home = std.sys.Env.var_non_empty("HOME") ?? ""
     s.fields[5] = c.export_dir.clone()
+    s.fields[13] = c.editor.clone()
+    s.info = c.view == "info"
+    s.clipping = c.view == "clipping"
+    s.compare_on_open = c.view == "compare" || c.view == "compare1to1"
+    if c.view == "bw" {
+        s.panel = 2
+        if c.out == "" { fail bad("Use --headless-render with the B&W preview") }
+        s.preview_bw = true
+    }
     s.split = c.split
     if c.grade { s.panel = 3 }
     s.crop_on_open = c.crop
@@ -173,6 +189,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     drive(mut s, stop, mut runner)
+    s.flush_metadata()
     // A failed local save must never prevent the last network attempt.
     // If either request fails, checkpoint the original IDs before reporting it.
     let message = try {
@@ -188,7 +205,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
 
 priv fn launch(move c: Config) -> u8 needs {
     ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
-    std.sys.Random, std.sys.Stdio, std.sys.Env,
+    std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
@@ -205,7 +222,7 @@ priv fn launch(move c: Config) -> u8 needs {
         if c.input != "" {
             let dir = std.sys.Fs.stat(c.input)?.kind == .Dir
             let opts = soret.ingest.Options { restore_deleted: !c.positional }
-            let report = if dir { soret.ingest.ingest_folder(c.input, true, opts) } else { soret.ingest.ingest_file(c.input, opts) }
+            let report = if dir { import_folder(c.input, stop.token(), opts) } else { soret.ingest.ingest_file(c.input, opts) }
             std.sys.Stdio.eprintln("Imported ${report.added}, skipped ${report.skipped}, failed ${report.failed}")
             for issue in report.errors { std.sys.Stdio.eprintln(issue) }
             if report.storage_errors > 0 || (!dir && report.added + report.skipped == 0) { fail bad("Import failed") }

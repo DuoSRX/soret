@@ -1,0 +1,429 @@
+namespace soret.desktop
+
+test "stale zero revision paste reads real crops and preserves undo across selection changes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
+            for i in 0..2u64 {
+                let meta = soret.catalog.PhotoMeta { id: std.enc.hex_32(std.hash.blake3("photo-$i")), filename: "$i.jpg",
+                    width: 80, height: 48, original_key: "originals/$i.jpg", preview_key: "previews/$i.jpg", thumb_key: "thumbs/$i.jpg" }
+                assert soret.catalog.Library.ingest(meta,b"source",b"preview",b"thumb",b"")?
+            }
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let slot = Slot {}
+            let s = State { client: "paste",reload: false,sync: false }
+            s.browse(Catalog.page(Query {})?)
+            s.receive_record(Catalog.photo(s.id())?)
+            s.open = false
+            let first = s.id()
+            let other = s.items[1].id.clone()
+            let old = look(3)
+            old.crop = soret.catalog.Crop { left: 0.125, right: 0.75, turns: 1, vertical: 60.0 }
+            let op = soret.catalog.SyncOp { op_id: "other-1", client_id: "other", timestamp_ms: now_ms(),
+                photo_id: other.clone(),kind: .SetRecipe(old.clone()) }
+            assert Catalog.push([op],"")?.applied.len() == 1 && s.items[1].recipe_rev == 0
+            s.clipboard = .Some(look(1))
+            s.apply(.MarkAll)
+            s.apply(.Selective)
+            let work = s.take_work(1) ?? fail bad("Missing paste")
+            assert work.job is .PreparePaste(_,ids) && ids.len() == 1 && ids[0] == other
+            s.select(1)
+            s.settle(mut win,run_job(mut slot,work,stop.token()),2)
+            assert s.edits.len() == 2 && s.past.len() == 2 && s.past[0].id == first
+            assert s.past[1].id == other && s.past[1].recipe == old
+            let .SetRecipe(pasted) = s.edits[1].kind else { fail bad("No destination recipe") }
+            assert pasted.crop == old.crop && pasted.wb == look(1).wb
+            let r = Catalog.photo(other)?
+            r.state.recipe = pasted.clone()
+            s.receive_record(move r)
+            s.undo(false)
+            assert s.record.state.recipe == old
+        }
+    }
+}
+
+test "an empty selective mask queues no reads, edits or history" {
+    let s = sample_state()
+    s.clipboard = .Some(look(2))
+    s.modules = [false; 13]
+    for batch in [false,true] {
+        if batch { s.apply(.MarkAll) }
+        s.apply(.Selective)
+        assert s.notice.contains("at least one") && s.edits.is_empty() && s.past.is_empty() && s.paste_request is .None
+    }
+}
+
+test "batch export yields to sync and thumbnails and cancels before starting more files" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.fields[5] = "out"
+        s.apply(.MarkAll)
+        s.apply(.Export)
+        assert s.take_work(1) is .Some(w) && w.job is .Export("a",_,_)
+        s.sync = true
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Saved("a.jpg")) },2)
+        assert s.take_work(3) is .Some(w) && w.job is .Browse(_,_,false)
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Page(Cursor {},.None)) },4)
+        assert s.take_work(5) is .Some(w) && w.job is .Thumbs
+        let tiles: Vec<(str,Option<Pixels>)> = []
+        for item in s.items { tiles.push((tile_key(item),.None)) }
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Tiles(move tiles,0,"")) },6)
+        assert s.take_work(7) is .Some(w) && w.job is .Export("b",_,_)
+        let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let cancel = panel_rect(scene,["root","body","center","strip","cancel-export"])
+        assert cancel.w > 90.0
+        route(mut scene,mut s,mut shell,.Down { x: cancel.x+8.0,y: cancel.y+8.0 })
+        route(mut scene,mut s,mut shell,.Up { x: cancel.x+8.0,y: cancel.y+8.0 })
+        assert s.exports.cancelling
+        s.apply(.Export)
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Saved("b.jpg")) },8)
+        assert s.take_work(9) is .None && s.exports.ids.is_empty() && s.notice.contains("cancelled")
+        s.apply(.Export)
+        s.apply(.Deliver(.Cancel))
+        assert s.take_work(10) is .None && s.exports.ids.is_empty()
+    }
+}
+
+test "long imports have a full header budget and cancelled workers leave remaining files alone" {
+    let timeout = timeout_for(.Import)
+    assert timeout.headers_ms == 1800000 && timeout.total_ms == 0
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            std.sys.Fs.make_dir_all("in/sub")?
+            std.sys.Fs.write_atomic("in/sub/image.jpg",example()?)?
+            std.sys.Fs.write_atomic("in/other.jpg",example()?)?
+            std.sys.Fs.write_atomic("in/.hidden.jpg",example()?)?
+            stop.cancel()
+            assert import_folder("in",stop.token()).photo_ids.is_empty() && Catalog.page(Query {})?.total == 0
+            let slot = Slot {}
+            let work = Work { generation: 0, epoch: "", job: .Export("a",.Some(fixture("a")),Output { dir: "out" }) }
+            assert run_job(mut slot,work,stop.token()).value is .Err(.InvalidParameter { detail: "Export cancelled" })
+            let live = std.tasks.CancelSource.new()
+            defer live.close()
+            let report = Catalog.import_path("in",false,live.token())?
+            assert report.added == 1 && report.skipped == 1 && report.photo_ids.len() == 2
+        }
+    }
+}
+
+test "corrupt export presets are isolated and both preset files can be saved independently" {
+    provide { std.sys.MemFs() } {
+        let s = sample_state()
+        let path = "cache/export-presets.json"
+        std.sys.Fs.make_dir_all("cache")?
+        std.sys.Fs.write_atomic(path,b"[{\"name\":\"truncated\"")?
+        s.restore("cache")
+        assert s.export_presets.is_empty() && s.notice.contains("corrupt") && std.sys.Fs.exists("$path.corrupt")?
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.write_atomic(path,b"[{\"name\":\"ok\"},{\"name\":true},false,{\"name\":\"invalid\",\"quality\":110}]")?
+        s.restore("cache")
+        assert s.export_presets.len() == 1 && s.export_presets[0].name == "ok" && s.notice.contains("invalid")
+        s.fields[5] = "out"
+        s.fields[12] = "Print"
+        s.apply(.Deliver(.Save))
+        s.fields[2] = "Look"
+        s.apply(.SavePreset)
+        std.sys.Fs.write_atomic(path,b"[")?
+        s.checkpoint(1)?
+        assert std.sys.Fs.exists("$path.1.corrupt")? && s.preset_changes.is_empty() && s.export_changes.is_empty()
+        let b = sample_state()
+        b.restore("cache")
+        assert b.presets.len() == 1 && b.export_presets.len() == 1 && b.export_presets[0].name == "Print"
+        std.sys.Fs.write_atomic("cache/presets.json",b"[")?
+        s.fields[2] = "Second"
+        s.apply(.SavePreset)
+        s.fields[12] = "Archive"
+        s.apply(.Deliver(.Save))
+        s.checkpoint(2)?
+        assert !s.preset_changes.is_empty() && s.export_changes.is_empty() && s.notice.contains("presets.json")
+        b.restore("cache")
+        assert b.export_presets.len() == 2
+        s.checkpoint(3)?
+        assert s.preset_changes.is_empty()
+    }
+}
+
+test "Before and Split disarm eyedropper and clear queued samples" {
+    let s = sample_state()
+    s.mode = .Loupe
+    s.shown = "a"
+    s.record.state.recipe.crop.left = 0.2
+    s.apply(.Eye)
+    s.apply(.Compare)
+    s.apply(.Sample(0.3,0.5))
+    assert s.before && !s.eye && s.sample is .None
+    s.apply(.Eye)
+    assert s.eye && !s.before
+    s.apply(.Split)
+    assert s.split && !s.eye
+    s.apply(.Eye)
+    assert s.eye && !s.split
+    s.render = false
+    s.apply(.Sample(0.3,0.5))
+    assert s.sample is .Some
+    s.apply(.Compare)
+    assert s.sample is .None
+}
+
+test "keystone corrections mirror and turn with every developed pixel" {
+    provide { std.tasks.PoolTasks } {
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(120,80)?)?
+        for y in 0..80u64 {
+            for x in 0..120u64 {
+                let i = (y*120+x)*3
+                image.tile.u8_data[i] = (x*2).to_u8()
+                image.tile.u8_data[i+1] = (y*3).to_u8()
+                image.tile.u8_data[i+2] = (x+y).to_u8()
+            }
+        }
+        let r = soret.catalog.Recipe { crop: soret.catalog.Crop { vertical: 60.0,horizontal: 60.0 } }
+        let original = develop(image,r,0)?
+        for tool in [Transform.Horizontal,.Vertical,.Cw,.Ccw] {
+            let next = r.clone()
+            next.crop = transform(r.crop,tool)
+            let changed = develop(image,next,0)?
+            let turned = tool is .Cw | .Ccw
+            assert changed.w == (if turned { original.h } else { original.w })
+            assert changed.h == (if turned { original.w } else { original.h })
+            for y in 0..80u64 {
+                for x in 0..120u64 {
+                    let dest = match tool {
+                        .Horizontal => y*120+119-x,
+                        .Vertical => (79-y)*120+x,
+                        .Cw => x*80+79-y,
+                        .Ccw => (119-x)*80+y,
+                    }
+                    for ch in 0..3u64 {
+                        assert difference(original.rgba[(y*120+x)*4+ch],changed.rgba[dest*4+ch]) <= 1.0
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "capture shift is submitted once across repeated clicks and worker latency" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.fields[8] = "1"
+        s.apply(.Library(.Shift))
+        assert s.fields[8] == ""
+        s.fields[8] = "2"
+        s.apply(.Library(.Shift))
+        assert s.take_work(1) is .Some(w) && w.job is .Shift(_,3600) && s.shifting
+        s.apply(.Library(.Shift))
+        assert s.shift is .None
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Shifted([("a","2025-10-05T11:00:00")],0)) },2)
+        assert s.edits.len() == 1 && !s.shifting && s.shift is .None && s.fields[8] == "2"
+    }
+}
+
+test "focused search and metadata fields intercept both undo and redo chords" {
+    for search in [true,false] {
+        let s = sample_state()
+        s.panel = 5
+        s.edit(.SetRecipe(look(1)))
+        s.edit(.SetRecipe(look(2)))
+        s.undo(false)
+        let serial = s.serial
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let field = if search { panel_rect(scene,["root","header","search","query"]) }
+            else { panel_rect(scene,["root","body","rack","panel5","field6"]) }
+        assert field.w > 50.0
+        route(mut scene,mut s,mut shell,.Down { x: field.x+8.0,y: field.y+8.0 })
+        route(mut scene,mut s,mut shell,.Up { x: field.x+8.0,y: field.y+8.0 })
+        assert !scene.focused().is_none()
+        for cmd in [true,false] {
+            for base in [65u32,97] {
+                for (ch,shift) in [(base+25,false),(base+24,false),(base+25,true)] {
+                    route(mut scene,mut s,mut shell,.Key { key: .Char { ch }, mods: ui.Mods { cmd,ctrl: !cmd,shift } })
+                    assert s.serial == serial && s.record.state.recipe == look(1)
+                }
+            }
+        }
+    }
+}
+
+test "smart albums wait for the first remote epoch without losing the name or pending edits" {
+    let s = State { server: "http://server",query: "stars:>=4",save_bar: true }
+    s.fields[10] = "Keepers"
+    s.apply(.Library(.Save))
+    s.apply(.Library(.Remove("Old")))
+    assert s.edits.is_empty() && s.fields[10] == "Keepers" && s.save_bar && s.notice.contains("Connecting")
+    s.cursor.epoch = "epoch"
+    s.apply(.Library(.Save))
+    s.apply(.Library(.Remove("Old")))
+    assert s.edits.len() == 2 && s.outbox_epoch == "epoch"
+    s.verify_epoch("epoch")
+    assert s.edits.len() == 2 && s.stale_pending is .None
+}
+
+test "compare blocks hidden curve deletion by key or command" {
+    let s = sample_state()
+    s.panel = 1
+    s.record.state.recipe = look(2)
+    s.point = .Some(1)
+    s.apply(.Pair(.Toggle))
+    s.key(.Backspace)
+    s.key(.Delete)
+    s.apply(.DeletePoint)
+    assert s.record.state.recipe == look(2) && s.edits.is_empty() && s.point == .Some(1)
+}
+
+test "remote folder paths are sent literally while local files and folders expand home" {
+    let s = State { home: "/Users/me", server: "http://server" }
+    s.fields[11] = "  ~/Photos  "
+    s.apply(.Library(.Import(false)))
+    assert s.import_request is .Some(("~/Photos",false))
+    s.apply(.Library(.Import(true)))
+    assert s.import_request is .Some(("/Users/me/Photos",true))
+    s.server = ""
+    s.apply(.Library(.Import(false)))
+    assert s.import_request is .Some(("/Users/me/Photos",false))
+}
+
+test "compare click moves the keyboard target and Swap follows the focused photo in both zoom modes" {
+    for mode in [Mode.Loupe,Mode.Pixels] {
+        let s = sample_state()
+        s.mode = mode
+        s.enter_pair()
+        s.pair.record = fixture("b")
+        s.pair.record.state.recipe = look(3)
+        let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        for pane in ["peer","main"] {
+            let art = panel_rect(scene,["root","pair",pane.clone(),"art"])
+            assert art.w > 500.0
+            route(mut scene,mut s,mut shell,.Down { x: art.x+35.0,y: art.y+35.0 })
+            route(mut scene,mut s,mut shell,.Up { x: art.x+35.0,y: art.y+35.0 })
+            assert s.pair.focus_peer == (pane == "peer")
+            let swap = panel_rect(scene,["root","pair-tools","swap"])
+            route(mut scene,mut s,mut shell,.Down { x: swap.x+8.0,y: swap.y+8.0 })
+            route(mut scene,mut s,mut shell,.Up { x: swap.x+8.0,y: swap.y+8.0 })
+            assert s.pair.swapped == (pane == "peer")
+            route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 67 },mods: ui.Mods { cmd: true,shift: true } })
+            assert s.clipboard is .Some(recipe) && recipe == (if pane == "peer" { look(3) } else { soret.catalog.Recipe {} })
+            for ch in [53u32,112,54] { route(mut scene,mut s,mut shell,.Key { key: .Char { ch } }) }
+        }
+        assert s.edits.len() == 6
+        for i in 0..3u64 { assert s.edits[i].photo_id == "b" && s.edits[3+i].photo_id == "a" }
+    }
+}
+
+test "collapsed unstack resolves hidden members even when a search shows just the cover" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let slot = Slot {}
+            for i in 0..3u64 {
+                let meta = soret.catalog.PhotoMeta { id: std.enc.hex_32(std.hash.blake3("photo-$i")), filename: "$i.jpg",
+                    model: "Sony", width: 80, height: 48, captured_at: .Some("2025-03-01T02:00:0$i"),
+                    original_key: "originals/$i.jpg", preview_key: "previews/$i.jpg", thumb_key: "thumbs/$i.jpg" }
+                assert soret.catalog.Library.ingest(meta,b"source",b"preview",b"thumb",b"")?
+            }
+            assert Catalog.auto_stack("test")?.photos_stacked == 3
+            let s = State { client: "unstack",collapse: true,query: "1.jpg",reload: false,sync: false }
+            s.browse(Catalog.page(s.query_page(0,9))?)
+            assert s.items.len() == 1 && s.items[0].stack_count == 3
+            s.receive_record(Catalog.photo(s.id())?)
+            s.open = false
+            s.apply(.Library(.Unstack))
+            let work = s.take_work(1) ?? fail bad("Missing stack lookup")
+            assert work.job is .Unstack
+            s.settle(mut win,run_job(mut slot,work,stop.token()),2)
+            assert s.edits.len() == 3
+            s.stamp_edits(now_ms()+200)
+            assert Catalog.push(s.edits,"")?.applied.len() == 3
+            let page = Catalog.page(Query { collapse_stacks: true })?
+            assert page.total == 3
+            for item in page.items { assert item.stack_id is .None && !item.stack_cover }
+        }
+    }
+}
+
+test "title and caption drafts follow the old photo through live refresh, navigation and an empty search" {
+    let s = sample_state()
+    s.apply(.Field(6,"First"))
+    s.apply(.Field(7,"Quiet morning"))
+    s.receive_record(fixture("a"))
+    assert s.edits.is_empty() && s.fields[6] == "First"
+    s.apply(.Select(1,false))
+    assert s.edits.len() == 2 && s.edits[0].photo_id == "a" && s.edits[1].photo_id == "a"
+    assert s.edits[0].kind == .SetTitle("First") && s.edits[1].kind == .SetCaption("Quiet morning")
+    assert s.fields[6] == "" && s.fields[7] == ""
+    s.receive_record(fixture("b"))
+    s.apply(.Field(6,"Second"))
+    s.apply(.Search("absent"))
+    s.browse(sample_page([],0))
+    assert s.edits.len() == 3 && s.edits[2].photo_id == "b" && s.edits[2].kind == .SetTitle("Second")
+}
+
+test "a failed clipping upload stays pending for retry" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.clean = [0u8,0,0,255]
+        s.developed.w = 1
+        s.developed.h = 1
+        s.apply(.Clipping)
+        assert s.refresh_clipping(mut win) && !s.uploaded_clipping && s.notice.contains("upload")
+        s.apply(.Clipping)
+        assert s.refresh_clipping(mut win) && !s.uploaded_clipping
+        s.clean.clear()
+        assert s.refresh_clipping(mut win) && !s.clipping_retry && s.notice == ""
+    }
+}
+
+test "Edit In keeps at most eight cached TIFFs and leaves other files alone" {
+    provide { std.sys.MemFs() } {
+        let dir = "cache/edit-in"
+        std.sys.Fs.make_dir_all(dir)?
+        let current = "$dir/current.tiff"
+        std.sys.Fs.write_atomic(current,b"open")?
+        for i in 0..12u64 { std.sys.Fs.write_atomic("$dir/$i.tiff",b"old")? }
+        std.sys.Fs.write_atomic("$dir/notes.txt",b"keep")?
+        trim(dir,2147483648,7,current)?
+        assert std.sys.Fs.exists(current)? && std.sys.Fs.exists("$dir/notes.txt")?
+        assert std.sys.Fs.list(dir)?.len() == 9
+    }
+}
+
+test "minimum window reserves a single line for live sync and exposes new shortcuts" {
+    let s = sample_state()
+    s.server = "http://local"
+    s.live = true
+    s.cursor.seq = 12345678
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let link = panel_rect(scene,["root","header","status","link","state"])
+    assert link.w >= 130.0 && link.h == 18.0 && link.x+link.w <= 1180.0
+    for key in ["develop","view","pair"] {
+        let hint = panel_rect(scene,["root","body","library","hints",key.clone()])
+        assert hint.w > 0.0 && hint.y+hint.h <= 720.0
+    }
+    s.enter_pair()
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let button = panel_rect(scene,["root","header","views","compare"])
+    assert button.w == 72.0 && button.h == 26.0
+}

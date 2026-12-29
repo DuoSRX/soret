@@ -1,0 +1,106 @@
+namespace soret.desktop
+
+priv const WB_NAMES: [str; 7] = ["As Shot", "Daylight", "Cloudy", "Shade", "Tungsten", "Fluorescent", "Flash"]
+priv const MODULES: [str; 13] = ["WB","Tone","Curves","Color","B&W","HSL","Grade","Defringe","Denoise","Detail","Grain","Optics","Crop"]
+
+priv fn module_mask(m: [bool; 13]) -> soret.catalog.RecipeMask {
+    soret.catalog.RecipeMask {
+        wb: m[0], tone: m[1], curves: m[2], color: m[3], bw: m[4], hsl: m[5], grade: m[6],
+        defringe: m[7], denoise: m[8], detail: m[9], grain: m[10], optics: m[11], crop: m[12],
+    }
+}
+
+// These are offsets relative to the camera balance, like the two WB sliders.
+priv fn balance(i: u64) -> soret.catalog.WhiteBalance {
+    let temp = [0.0f32, 6.0, 14.0, 24.0, -36.0, -18.0, 10.0]
+    let tint = [0.0f32, 0.0, 2.0, 4.0, 0.0, 20.0, 3.0]
+    soret.catalog.WhiteBalance { temp: temp[i], tint: tint[i] }
+}
+
+priv fn wb_index(wb: soret.catalog.WhiteBalance) -> u64 {
+    for i in 0..WB_NAMES.len() { if wb == balance(i) { return i } }
+    WB_NAMES.len()
+}
+
+@derive(Copy)
+priv enum Adjustment { Wb(u64), Bw, ResetMix, Lens, Ca }
+
+pub fn State.adjust(mut s: State, action: Adjustment) {
+    if s.navigating || s.record.meta.id == "" { return }
+    let r = s.record.state.recipe.clone()
+    match action {
+        .Wb(i) => { s.eye = false; r.wb = balance(i) },
+        .Bw => r.color.bw = !r.color.bw,
+        .ResetMix => r.color.bw_mix = soret.catalog.BwMix {},
+        .Lens => r.optics.lens_correction = !r.optics.lens_correction,
+        .Ca => r.optics.remove_ca = !r.optics.remove_ca,
+    }
+    if s.mode == .Grid { s.switch_mode(.Loupe) }
+    s.edit(.SetRecipe(move r))
+}
+
+pub fn Slot.sample_wb(slot: Slot, mode: Mode, area: Region, base: soret.catalog.Recipe, x: f32, y: f32)
+    -> soret.catalog.Recipe fails { soret.catalog.Error } {
+    let edits = soret.ingest.edits(base)
+    let wb = if mode == .Pixels && slot.tile is .Some(tile) && tile.rect == area.source && tile.optics == base.optics {
+        let r = base.clone()
+        r.crop = area.crop
+        try heme.develop.wb_from_patch(tile.image, x, y, soret.ingest.edits(r))
+    } else if mode == .Loupe && slot.preview is .Some(image) {
+        try heme.develop.wb_from_patch(image, x, y, edits)
+    } else { fail bad("Wait for the photo to finish loading and sample again") }
+    let .Ok(value) = wb else { fail bad("Unusable WB patch. Try a neutral area with no clipping.") }
+    let next = base.clone()
+    next.wb = soret.catalog.WhiteBalance { temp: value.temp, tint: value.tint }
+    move next
+}
+
+priv fn clipping_pixels(clean: [u8]) -> Vec<u8> {
+    let data = clean.to_vec()
+    for i in 0..data.len()/4 {
+        let j = i*4
+        if data[j] == 255 || data[j+1] == 255 || data[j+2] == 255 {
+            data[j] = 255
+            data[j+1] = 0
+            data[j+2] = 0
+        } else if data[j] == 0 && data[j+1] == 0 && data[j+2] == 0 { data[j+2] = 255 }
+    }
+    move data
+}
+
+// Only the current image, its before view and the second compare pane keep
+// clean RGBA. Switching the warning overlay never queues development.
+priv fn redisplay(mut win: ui.Window, mut tex: Texture, clean: [u8], clipping: bool) -> bool needs { ui.WindowHost } {
+    if clean.is_empty() { return true }
+    let handle = if clipping { win.replace_image(tex.handle, clipping_pixels(clean), tex.w.to_u64(), tex.h.to_u64()) }
+        else { win.replace_image(tex.handle, clean, tex.w.to_u64(), tex.h.to_u64()) }
+    if handle.is_none() { return false }
+    tex.handle = handle
+    true
+}
+
+priv fn display(mut win: ui.Window, mut tex: Texture, mut clean: Vec<u8>, move px: Pixels, clipping: bool) -> bool
+    needs { ui.WindowHost } {
+    let next = Texture { handle: tex.handle, w: px.w, h: px.h, hist: move px.histogram }
+    if !redisplay(mut win, mut next, px.rgba, clipping) { return false }
+    clean = move px.rgba
+    tex = move next
+    true
+}
+
+pub fn State.refresh_clipping(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.uploaded_clipping == s.clipping && !s.clipping_retry { return false }
+    if !redisplay(mut win, mut s.developed, s.clean, s.clipping)
+        || !redisplay(mut win, mut s.original, s.clean_original, s.clipping)
+        || !redisplay(mut win, mut s.pair.texture, s.pair.clean, s.clipping) {
+        s.notice = "Could not upload clipping overlay"
+        // A previous pane may already have changed. Even if the user toggles
+        // back, retry all panes before considering the textures synchronized.
+        s.clipping_retry = true
+        return true
+    }
+    if s.notice == "Could not upload clipping overlay" { s.notice = "" }
+    s.uploaded_clipping = s.clipping
+    s.clipping_retry = false
+    true
+}

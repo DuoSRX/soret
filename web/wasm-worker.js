@@ -80,7 +80,7 @@ async function prepare(url) {
   return data;
 }
 
-function auto(recipe, mode) {
+function meter(recipe, mode, x, y) {
   const bytes = utf8.encode(JSON.stringify(recipe));
   const src = allocate(bytes.length);
   try {
@@ -89,7 +89,10 @@ function auto(recipe, mode) {
     for (let i = 0; i < 2; i++) {
       const out = allocate(capacity);
       try {
-        const n = wasm.soret_auto_proxy(...proxy, ...src, mode === 'tone' ? 1 : 2, ...out);
+        const n = mode === 'pick' ? wasm.soret_wb_eyedropper(...proxy, ...src, x, y, ...out)
+          : wasm.soret_auto_proxy(...proxy, ...src, mode === 'tone' ? 1 : 2, ...out);
+        // A clipped patch is a normal result. Keep the proxy for another try.
+        if (mode === 'pick' && n === -1) return { unusable: true };
         if (n === -2) { capacity = new DataView(wasm.memory.buffer).getUint32(out[0], true); continue; }
         if (n <= 0 || n > capacity) throw new Error('Auto failed');
         return JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, out[0], n)));
@@ -99,9 +102,9 @@ function auto(recipe, mode) {
   } finally { wasm.blood_free(...src); }
 }
 
-self.onmessage = async ({ data: { token, url, recipe, mode } }) => {
+self.onmessage = async ({ data: { token, url, recipe, mode, x, y } }) => {
   try {
-    const result = url ? await prepare(url) : mode ? auto(recipe, mode)
+    const result = url ? await prepare(url) : mode ? meter(recipe, mode, x, y)
       : call(wasm.soret_develop_proxy_rgba, utf8.encode(JSON.stringify(recipe)), pixels * 4, false);
     self.postMessage({ token, result }, result.rgba ? [result.rgba.buffer] : []);
   } catch (error) {

@@ -1,0 +1,157 @@
+namespace soret.desktop
+
+priv enum LibraryAction {
+    Collapse, Expand(str), Stack, Unstack, Cover, AutoStack, Year(str),
+    SaveBar, Save, Remove(str), Virtual, Metadata, Shift, ImportBar, Import(bool),
+}
+
+pub fn State.cull(mut s: State, move kind: soret.catalog.SyncOpKind) {
+    if s.navigating || s.id() == "" { return }
+    if s.pair.active {
+        let id = if s.pair.focus_peer { s.pair.record.meta.id.clone() } else { s.id() }
+        if id != "" { s.enqueue(id,move kind) }
+        return
+    }
+    let advance = s.advance && !s.cropping && (s.mode != .Grid || s.marked.len() <= 1)
+    s.batch(move kind)
+    if advance {
+        if s.mode == .Grid { s.marked.clear(); s.anchor = "" }
+        s.navigate(1)
+    }
+}
+
+pub fn State.issue_copy(mut s: State) needs { std.sys.Random } {
+    if s.copy_source == "" { return }
+    let source = std.mem.replace(mut s.copy_source, "")
+    let bytes = std.sys.Random.bytes(32) ?? { s.notice = "Cannot generate virtual copy ID"; return }
+    s.enqueue(std.text.to_hex(bytes), .CreateVirtualCopy { source_id: move source, copy_label: "Virtual Copy" })
+    s.notice = "Virtual copy created"
+}
+
+// Resolve each selected cover independently of filters and page boundaries.
+priv fn stack_members(ids: [str], stop: std.tasks.CancelToken) -> Vec<str>
+    needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    let members: Vec<str> = []
+    let seen = Set.new<str>()
+    for id in ids {
+        if stop.is_cancelled() { fail bad("Unstack cancelled") }
+        let record = Catalog.photo(id)?
+        let stack = record.state.stack_id ?? continue
+        if seen.contains(stack) { continue }
+        seen.insert(stack.clone())
+        let offset = 0u64
+        loop {
+            if stop.is_cancelled() { fail bad("Unstack cancelled") }
+            let page = Catalog.page(Query { text: "stack:$stack deleted:all", offset, limit: 500 })?
+            for item in page.items {
+                if item.stack_id is .Some(key) && key == stack { members.push(item.id.clone()) }
+            }
+            offset += page.items.len()
+            if offset >= page.total { break }
+            if page.items.is_empty() { fail bad("Could not load the entire stack") }
+        }
+    }
+    move members
+}
+
+priv fn signed_field(text: str) -> Option<i64> {
+    let value = text.trim()
+    if value == "" { return .Some(0) }
+    let n = std.num.parse_i64(value.strip_prefix("+") ?? value.clone()) ?? return .None
+    if n < -1000000 || n > 1000000 { return .None }
+    .Some(n)
+}
+
+pub fn State.library_action(mut s: State, move action: LibraryAction) {
+    if s.navigating && (action is .Stack | .Unstack | .Cover | .Virtual | .Metadata | .Shift) { return }
+    if s.server != "" && s.cursor.epoch == "" && (action is .Save | .Remove) {
+        s.notice = "Connecting to catalog… try again once connected"
+        return
+    }
+    match move action {
+        .Collapse => {
+            s.collapse = !s.collapse
+            s.marked.clear()
+            s.anchor = ""
+            s.offset = 0
+            s.refresh(false, 0)
+        },
+        .Expand(id) => { s.collapse = false; s.apply(.Search("stack:$id")) },
+        .Year(y) => s.year = if s.year == y { "" } else { move y },
+        .Stack => {
+            if s.marked.len() < 2 { s.notice = "Select at least two photos to stack"; return }
+            let stack = "${s.client}-${s.serial}"
+            let cover = s.id()
+            for id in s.marked.clone() {
+                s.enqueue(id, .SetStack(.Some(stack.clone())))
+                s.enqueue(id, .SetStackCover(id == cover))
+            }
+            s.marked.clear()
+        },
+        .Unstack => {
+            if s.id() == "" { return }
+            if s.collapse {
+                s.unstack = s.targets()
+                s.notice = "Loading stack members…"
+            } else { s.batch(.SetStack(.None)) }
+            s.marked.clear()
+        },
+        .Cover => if s.record.state.stack_id is .Some { s.edit(.SetStackCover(true)) },
+        .AutoStack => { s.stacking = true; s.notice = "Looking for bursts…" },
+        .SaveBar => { s.save_bar = !s.save_bar; s.import_bar = false },
+        .ImportBar => { s.import_bar = !s.import_bar; s.save_bar = false },
+        .Save => {
+            let name = s.fields[10].trim()
+            if name == "" || s.query.trim() == "" { s.notice = "Enter a search and a smart album name"; return }
+            s.enqueue(soret.catalog.CATALOG_OP_ID, .SaveSmartAlbum { name: move name, query: s.query.clone() })
+            s.fields[10] = ""
+            s.save_bar = false
+        },
+        .Remove(name) => s.enqueue(soret.catalog.CATALOG_OP_ID, .DeleteSmartAlbum(move name)),
+        .Virtual => s.copy_source = s.id(),
+        .Metadata => s.flush_metadata(),
+        .Shift => {
+            if s.id() == "" || s.shift is .Some || s.shifting { return }
+            let h = signed_field(s.fields[8]) ?? { s.notice = "Enter signed whole hours"; return }
+            let m = signed_field(s.fields[9]) ?? { s.notice = "Enter signed whole minutes"; return }
+            let seconds = h*3600 + m*60
+            if seconds == 0 { s.notice = "Enter a nonzero time shift"; return }
+            s.shift = .Some((s.targets(), seconds))
+            s.fields[8] = ""
+            s.fields[9] = ""
+            s.notice = "Checking capture dates…"
+        },
+        .Import(upload) => {
+            let path = s.fields[11].trim()
+            if upload || s.server == "" { path = expand_home(path,s.home) }
+            if path == "" { s.notice = "Enter a path to import"; return }
+            s.import_request = .Some((move path, upload))
+            s.import_bar = false
+            s.notice = "Importing…"
+        },
+    }
+}
+
+pub fn State.flush_metadata(mut s: State) {
+    let id = s.record.meta.id.clone()
+    if id == "" { return }
+    if s.record.state.title != s.fields[6] { s.enqueue(id,.SetTitle(s.fields[6].clone())) }
+    if s.record.state.caption != s.fields[7] { s.enqueue(id,.SetCaption(s.fields[7].clone())) }
+}
+
+pub fn State.receive_record(mut s: State, move record: soret.catalog.PhotoRecord) {
+    if s.record.meta.id != record.meta.id { s.flush_metadata() }
+    // A live sync should not discard a draft in either metadata field.
+    if s.record.meta.id != record.meta.id || s.fields[6] == s.record.state.title { s.fields[6] = record.state.title.clone() }
+    if s.record.meta.id != record.meta.id || s.fields[7] == s.record.state.caption { s.fields[7] = record.state.caption.clone() }
+    s.record = move record
+}
+
+pub fn State.apply_shift(mut s: State, dates: [(str, str)], skipped: u64) {
+    for (id, date) in dates { s.enqueue(id, .SetCapturedAt(.Some(date.clone()))) }
+    s.notice = "Shifted ${dates.len()} capture dates, skipped $skipped"
+}
+
+pub fn State.query_page(s: State, offset: u64, limit: u64) -> Query {
+    Query { text: s.query.clone(), sort: SORTS[s.sort].clone(), offset, limit, collapse_stacks: s.collapse }
+}

@@ -1,0 +1,121 @@
+namespace soret.desktop
+
+priv struct YearGroup { year: str, count: u64, months: Vec<soret.catalog.Facet> }
+
+priv fn date_groups(dates: [soret.catalog.Facet]) -> Vec<YearGroup> {
+    // Catalog facets are already in descending YYYY-MM order.
+    let groups: Vec<YearGroup> = []
+    for f in dates {
+        let pair = f.name.split_once("-") ?? continue
+        if pair.before.len() != 4 || pair.after.len() != 2 { continue }
+        if groups.is_empty() || groups[groups.len()-1].year != pair.before {
+            groups.push(YearGroup { year: pair.before.clone(), count: 0, months: [] })
+        }
+        let i = groups.len()-1
+        groups[i].count += f.count
+        groups[i].months.push(f.clone())
+    }
+    move groups
+}
+
+priv fn smart_dates(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.col("smart",ui.Box { gap: 3.0 }) { mut v =>
+        section(mut v,"title","SMART ALBUMS",t)
+        if s.facets.smart_albums.is_empty() { v.text("none","    Use Save Search to add one",t.note) }
+        for i in 0..s.facets.smart_albums.len() {
+            let item = s.facets.smart_albums[i]
+            v.row_at("smart",i,ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                filter(mut v,"apply",item.name,"",s.query == item.query,item.query,"",t)
+                v.button_box("delete","×",fixed(24.0),fixed(24.0),t.button,.Library(.Remove(item.name.clone())))
+                v.describe(0,"Delete ${item.name}")
+            }
+        }
+    }
+    rule(mut v,"date-line",t)
+    v.col("dates",ui.Box { gap: 2.0 }) { mut v =>
+        section(mut v,"title","DATES",t)
+        let names = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+        let years = date_groups(s.facets.dates)
+        if years.is_empty() { v.text("none","    No dated photos",t.note) }
+        for group in years {
+            let year = group.year
+            let open = s.year == year
+            v.row(year,ui.Box { align: .Center, gap: 3.0 }) { mut v =>
+                v.button_box("expand",if open { "⌄" } else { "›" },fixed(24.0),fixed(24.0),t.button,.Library(.Year(year.clone())))
+                filter(mut v,"year",year,"",s.query == "date:$year","date:$year","${group.count}",t)
+            }
+            if open {
+                for month in group.months {
+                    let pair = month.name.split_once("-") ?? continue
+                    let n = std.num.parse_u64(pair.after) ?? continue
+                    if n < 1 || n > 12 { continue }
+                    let q = "date:${month.name}"
+                    filter(mut v,month.name,"       ${names[n-1]}","",s.query == q,q,"${month.count}",t)
+                }
+            }
+        }
+    }
+}
+
+priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
+    if s.import_bar {
+        v.row("import",ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            field(mut v,s,11,if s.server == "" { "File or folder path" } else { "Server folder or local file path" },.Library(.Import(false)))
+            v.button_box("go",if s.server == "" { "Import" } else { "Server Folder" },fixed(94.0),fixed(28.0),t.primary,.Library(.Import(false)))
+            if s.server != "" {
+                v.button_box("upload","Upload File",fixed(86.0),fixed(28.0),t.button,.Library(.Import(true)))
+            }
+        }
+        return
+    }
+    if s.save_bar {
+        v.row("save",ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            field(mut v,s,10,"Smart album name",.Library(.Save))
+            v.button_box("save","Save",fixed(56.0),fixed(28.0),t.primary,.Library(.Save))
+        }
+        return
+    }
+    let search = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 6.0, border_w: 1.0, border: .Some(hex(LINE)) })
+    v.row("search", ui.Box { h: fixed(31.0), style: search, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        symbol(mut v, "icon", "magnifyingglass", 13.0, t.note)
+        let style = v.style(ui.Style { bg: .Some(hex(CANVAS)), color: .Some(hex(TEXT)),
+            pad: ui.Insets.xy(3.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        v.field("query", "Search photos    lens:600mm   stars:>=4", s.query,
+            ui.FieldSpec { h: fixed(26.0), style }) { move text => Msg.Search(move text) }
+        field_shortcuts(mut v)
+        v.on_key(.Enter, ui.Mods {}, .Blur)
+        v.on_key(.Escape, ui.Mods {}, .Search(""))
+    }
+}
+
+priv fn grid_filters(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.row("filters", ui.Box { h: fixed(27.0), align: .Center, gap: 5.0 }) { mut v =>
+        let labels = ["Picks","4★+","Edited","Virtual"]
+        let queries = ["flag:pick","stars:>=4","edited:true","virtual:true"]
+        for i in 0..4u64 {
+            let on = s.query == queries[i]
+            select_button(mut v,labels[i],on,.Search(if on { "" } else { queries[i].clone() }),t)
+        }
+        v.button_box("collapse","Collapse Stacks",fixed(112.0),fixed(27.0),if s.collapse { t.on } else { t.button },.Library(.Collapse))
+        v.button_box("auto-stack","Auto-Stack",fixed(88.0),fixed(27.0),t.button,.Library(.AutoStack))
+    }
+}
+
+priv fn info_overlay(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
+    let m = s.record.meta
+    let title = s.record.state.title
+    let date = soret.catalog.effective_capture(s.record) ?? "Unknown capture date"
+    let style = v.style(ui.Style { bg: .Some(hex(0x0a0b0d,0.79)), radius: 7.0, clip_children: true })
+    let size = fit(s.developed,l.w-36.0,l.h-36.0,if s.mode == .Pixels { l.scale } else { 0.0 })
+    let x = std.f32.min((l.w-size.w)/2.0+12.0,l.w-470.0)
+    let y = std.f32.max(16.0,(l.h+size.h)/2.0-140.0)
+    v.col("info",at(std.f32.max(16.0,x),y)) { mut v =>
+        v.col("panel",ui.Box { w: fixed(std.f32.min(454.0,l.w-32.0)), gap: 5.0, pad: ui.Insets.xy(14.0,10.0), style }) { mut v =>
+            v.text_box("file",m.filename,.Fill,fixed(17.0),t.title)
+            if title != "" { v.text_box("title",title,.Fill,fixed(16.0),t.body) }
+            v.text_box("camera","${m.make} ${m.model}     ${m.lens}",.Fill,fixed(16.0),t.body)
+            v.text_box("exposure",exif(m,true),.Fill,fixed(16.0),t.number)
+            v.text_box("date",date,.Fill,fixed(16.0),t.note)
+        }
+    }
+}

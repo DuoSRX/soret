@@ -42,6 +42,11 @@ export class LocalDeveloper {
     });
   }
 
+  async pickWB(recipe, x, y) {
+    if (!await this.ready) return null;
+    return this.#send({ recipe, mode: 'pick', x, y });
+  }
+
   async auto(recipe, mode) {
     if (!await this.ready) return null;
     return this.#send({ recipe, mode });

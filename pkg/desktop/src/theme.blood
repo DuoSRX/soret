@@ -58,7 +58,7 @@ priv fn theme(mut v: ui.View<Msg>, face: u8) -> Theme {
         on: v.style(ui.Style { bg: .Some(hex(0x48282e)), color: .Some(hex(0xff9693)),
             hover_bg: .Some(hex(0x583136)), ..button }),
         primary: v.style(ui.Style { bg: .Some(hex(ACCENT)), hover_bg: .Some(hex(0xe65757)),
-            color: .Some(hex(0xffffff)), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center), pad: ui.Insets.xy(0.0, 8.0), ..button }),
+            color: .Some(hex(0xffffff)), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center), pad: ui.Insets.xy(0.0, 4.0), ..button }),
     }
 }
 
@@ -90,8 +90,8 @@ priv fn emblem(mut v: ui.View<Msg>) {
 }
 
 priv fn header(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.row("header", ui.Box { h: fixed(HEADER_H), style: t.panel, align: .Center, gap: 16.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
-        v.row("brand", ui.Box { w: fixed(186.0), align: .Center, gap: 9.0 }) { mut v =>
+    v.row("header", ui.Box { h: fixed(HEADER_H), style: t.panel, align: .Center, gap: 9.0, pad: ui.Insets.xy(15.0, 0.0) }) { mut v =>
+        v.row("brand", ui.Box { w: fixed(162.0), align: .Center, gap: 9.0 }) { mut v =>
             emblem(mut v)
             v.text("name", "Soret", ink(mut v, TEXT, 19.0, ui.FACE_SEMIBOLD))
             v.space()
@@ -104,7 +104,7 @@ priv fn header(mut v: ui.View<Msg>, s: State, t: Theme) {
         let group = fill(mut v, CANVAS, 7.0)
         v.row("views", ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets.xy(3.0, 3.0), style: group }) { mut v =>
             let modes = [Mode.Grid, Mode.Loupe, Mode.Pixels]
-            let labels = ["Grid", "Loupe", "1:1 RAW"]
+            let labels = ["Grid", if s.pair.active { "Fit" } else { "Loupe" }, "1:1 RAW"]
             for i in 0..3u64 {
                 let active = modes[i] == s.mode
                 let st = v.style(ui.Style { radius: 5.0, bg: .Some(hex(if active { CONTROL } else { CANVAS })),
@@ -112,26 +112,34 @@ priv fn header(mut v: ui.View<Msg>, s: State, t: Theme) {
                     font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center) })
                 v.button_box(labels[i], labels[i], fixed(if i == 2 { 76.0 } else { 65.0 }), fixed(26.0), st, .Mode(modes[i]))
             }
+            v.button_box("compare","Compare",fixed(72.0),fixed(26.0),if s.pair.active { t.primary } else { t.button },.Pair(.Toggle))
         }
-        let search = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 6.0, border_w: 1.0, border: .Some(hex(LINE)) })
-        v.row("search", ui.Box { h: fixed(31.0), style: search, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-            symbol(mut v, "icon", "magnifyingglass", 13.0, t.note)
-            let field = v.style(ui.Style { bg: .Some(hex(CANVAS)), color: .Some(hex(TEXT)),
-                pad: ui.Insets.xy(3.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-            v.field("query", "Search photos    lens:600mm   iso:>=3200   stars:>=4   flag:pick", s.query,
-                ui.FieldSpec { h: fixed(26.0), style: field }) { move text => Msg.Search(move text) }
-            // The field owns typing/editing keys ahead of global View.key bindings.
-            v.on_key(.Enter, ui.Mods {}, .Blur)
-            v.on_key(.Escape, ui.Mods {}, .Search(""))
+        if s.pair.active {
+            v.space()
+        } else {
+            search_bar(mut v,s,t)
+            if !s.import_bar {
+                v.button_box("save-search",if s.save_bar { "Cancel" } else { "Save Search" },fixed(86.0),fixed(29.0),t.button,.Library(.SaveBar))
+            }
+            if !s.save_bar {
+                v.button_box("import-toggle",if s.import_bar { "Cancel" } else { "Import…" },fixed(72.0),fixed(29.0),t.button,.Library(.ImportBar))
+            }
+            if !s.import_bar && !s.save_bar {
+                v.button_box("sort", SORT_NAMES[s.sort], fixed(74.0), fixed(29.0), t.button, .Sort)
+                v.button_box("advance","Auto-Advance",fixed(102.0),fixed(29.0),if s.advance { t.on } else { t.button },.Advance)
+            }
         }
-        v.button_box("sort", SORT_NAMES[s.sort], fixed(86.0), fixed(30.0), t.button, .Sort)
-        v.row("status", ui.Box { w: fixed(284.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        let wide = v.vp().w >= 1350.0
+        let digits = "${s.cursor.seq}".len().to_f32()
+        let link_w = if s.live && s.server != "" { std.f32.max(110.0,84.0+8.0*digits) } else { 100.0 }
+        v.row("status", ui.Box { w: fixed(if wide { link_w+166.0 } else { link_w }), align: .Center, justify: .SpaceBetween }) { mut v =>
             let local = s.server == ""
             let status = if local { "Local" } else if s.live { "Live · seq #${s.cursor.seq}" } else { "Connecting…" }
-            v.row("link", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            v.row("link", ui.Box { w: fixed(link_w), align: .Center, gap: 7.0 }) { mut v =>
                 dot(mut v, "lamp", if local || s.live { GREEN } else { GOLD }, 6.0)
-                v.text("state", status, t.body)
+                v.text_box("state",status,.Fill,fixed(18.0),t.body)
             }
+            if !wide { return }
             let timing = if s.engine == "" { if s.busy { "Loading…" } else { "${s.total} photos" } }
                 else { "${s.engine}  ·  ${ms(s.elapsed)} ms" }
             v.row("timing", ui.Box { w: .Hug, pad: ui.Insets.xy(11.0, 6.0), style: fill(mut v, CONTROL, 12.0) }) { mut v =>

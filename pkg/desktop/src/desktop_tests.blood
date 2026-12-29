@@ -147,6 +147,32 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     closing.cache = cache.clone()
                     closing.checkpoint(now_ms())?
                     assert read_pending(outbox_file(cache,url))?.edits.is_empty()
+                    // The desktop uploads explicit local files and sends server folders by path.
+                    std.sys.Fs.make_dir_all("$root/incoming")?
+                    std.sys.Fs.write_atomic("$root/incoming/a file.jpg",bytes)?
+                    let restored = Catalog.import_path("$root/incoming/a file.jpg",true,stop.token())?
+                    assert restored.added == 1 && restored.photo_ids[0] == item.id
+                    let repeat = Work { generation: 0, epoch: at.epoch.clone(), job: .Import("$root/incoming/a file.jpg",true) }
+                    assert perform(mut slot,repeat,stop.token())? is .Refreshed("Skipped 1 (already in library)")
+                    assert Catalog.import_path("$root/incoming",false,stop.token())?.skipped == 1
+                    assert Catalog.auto_stack("desktop")?.stacks_created == 0
+                    closing.apply(.Library(.Virtual))
+                    closing.issue_copy()
+                    let copy_id = closing.edits[0].photo_id.clone()
+                    closing.stamp_edits(now_ms()+500)
+                    assert Catalog.push(closing.edits,at.epoch)?.applied.len() == 1
+                    let copies = Catalog.page(Query { text: "virtual:true", collapse_stacks: true })?
+                    assert copies.total == 1 && copies.items[0].id == copy_id
+                    assert copies.items[0].source_id == .Some(item.id.clone())
+                    let key = cache_key(url,item,.Original,at.epoch)
+                    assert cache_key(url,copies.items[0],.Original,at.epoch) == key
+                    std.sys.Fs.remove("$cache/originals/$key.soret")?
+                    assert Catalog.asset(copies.items[0],.Original,at.epoch)? == bytes
+                    let fresh_image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(16,16)?)?
+                    let fresh = heme.codecs.encode_png(fresh_image,heme.codecs.ImageMetadata.empty(),heme.codecs.EncodeOptions {})?
+                    std.sys.Fs.write_atomic("$root/incoming/new.png",fresh)?
+                    let inserted = Catalog.import_path("$root/incoming/new.png",true,stop.token())?
+                    assert inserted.added == 1 && inserted.skipped == 0 && inserted.photo_ids[0] != item.id
                 }
             }
         })?

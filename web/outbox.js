@@ -12,9 +12,11 @@ export class Outbox {
   sending = new Set();
   failed = new Set();
   retry = new Set();
+  waiters = new Set();
   controller = new AbortController();
 
   constructor(epoch, events) {
+    this.epoch = epoch;
     this.prefix = 'soret.outbox.' + epoch + '.';
     this.events = events;
     try {
@@ -57,9 +59,10 @@ export class Outbox {
 
   add(id, name, value) { this.addMany([id], name, value); }
 
-  addMany(ids, name, value) {
+  addMany(ids, name, value, after = 0) {
     const ops = ids.map(id => {
-      const op = operation(id, name, value, this.pending(id).at(-1)?.timestamp_ms);
+      const latest = Math.max(after, this.pending(id).at(-1)?.timestamp_ms ?? 0);
+      const op = operation(id, name, value instanceof Map ? value.get(id) : value, latest);
       this.queue(op);
       try { localStorage.setItem(this.prefix + op.op_id, JSON.stringify(op)); }
       catch { this.memoryOnly = true; }
@@ -68,6 +71,30 @@ export class Outbox {
     this.group(ops);
     this.events.status(this);
     this.pump();
+  }
+
+  // Virtual copies and batch exports snapshot saved edits on the server.
+  saved(ids, signal) {
+    const cancel = signal ? AbortSignal.any([this.controller.signal, signal]) : this.controller.signal;
+    const targets = new Set(ids.filter(id => this.queues.has(id)));
+    return new Promise((resolve, reject) => {
+      const check = (ops, results) => {
+        const rejected = ops?.findIndex((op, i) => targets.has(op.photo_id) && results?.[i]?.status === 'rejected');
+        for (const id of targets) if (!this.queues.has(id)) targets.delete(id);
+        if (cancel.aborted) reject(cancel.reason);
+        else if (rejected >= 0) reject(new Error(results[rejected].error || 'Edit rejected'));
+        else if (!targets.size) resolve();
+        else if (this.failed.size && (!this.sending.size || [...targets].some(id => this.failed.has(id)))) {
+          reject(new Error('Retry unsaved edits first.'));
+        } else return;
+        cancel.removeEventListener('abort', abort);
+        this.waiters.delete(check);
+      };
+      const abort = () => check();
+      this.waiters.add(check);
+      cancel.addEventListener('abort', abort);
+      check();
+    });
   }
 
   flush() {
@@ -91,7 +118,7 @@ export class Outbox {
     const { signal } = this.controller;
     let batch;
     try {
-      batch = await submitOps(ops, AbortSignal.any([signal, AbortSignal.timeout(45000)]));
+      batch = await submitOps(ops, AbortSignal.any([signal, AbortSignal.timeout(45000)]), this.epoch);
     } catch (error) {
       batch = error.data; // All-rejected batches still carry a final result on HTTP 400.
       if (!batch?.results && [400, 413, 422].includes(error.status)) {
@@ -129,6 +156,7 @@ export class Outbox {
     if (!this.queues.size) this.memoryOnly = false;
     this.events.status(this);
     this.pump();
+    for (const check of this.waiters) check(ops, batch?.results);
   }
 
   close() { this.controller.abort(); }

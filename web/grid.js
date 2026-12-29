@@ -56,6 +56,8 @@ class Tile {
     this.name = this.el.querySelector('.tile-name');
     this.exif = this.el.querySelector('.tile-exif');
     this.rating = this.el.querySelector('.tile-rating');
+    this.stack = this.el.querySelector('.stack-count');
+    this.copy = this.el.querySelector('.copy-badge');
   }
 
   detach(cache) {
@@ -97,6 +99,13 @@ class Tile {
     this.el.classList.toggle('edited', recipe_rev > 0);
     this.el.setAttribute('aria-label', `${filename}, ${rating} stars, flag ${flag}, label ${color_label}`);
     this.name.textContent = filename;
+    this.stack.hidden = !photo.stack_id || (photo.stack_count ?? 0) < 2;
+    this.stack.querySelector('b').textContent = photo.stack_count || '';
+    this.stack.title = 'Open stack of ' + photo.stack_count + (photo.stack_cover ? ' · Cover' : '');
+    this.stack.setAttribute('aria-label', this.stack.title);
+    this.stack.classList.toggle('cover', !!photo.stack_cover);
+    this.copy.hidden = !photo.source_id;
+    this.copy.querySelector('span').textContent = photo.copy_label;
     this.exif.textContent = [model, iso && 'ISO ' + iso, `${width} × ${height}`].filter(Boolean).join(' · ');
     this.rating.textContent = '★'.repeat(rating);
   }
@@ -148,12 +157,16 @@ export class PhotoGrid {
       if (!tile) return;
       const index = +tile.dataset.index;
       const photo = this.tiles.get(index)?.photo;
+      if (photo?.stack_id && e.target.closest('.stack-count')) {
+        callbacks.expand(photo.stack_id);
+        return;
+      }
       if (photo && (e.shiftKey || e.ctrlKey || e.metaKey)) this.mark(index, photo, e.shiftKey);
       else this.select(index, photo);
       root.focus({ preventScroll: true });
     });
     root.addEventListener('dblclick', e => {
-      if (e.target.closest('.tile')) callbacks.open();
+      if (e.target.closest('.tile') && !e.target.closest('.stack-count')) callbacks.open();
     });
     new ResizeObserver(() => this.resize()).observe(root);
     this.resize();
@@ -164,6 +177,16 @@ export class PhotoGrid {
   get logicalTop() { return this.root.scrollTop * this.scale; }
 
   at(index) { return this.pages.get(pageOf(index))?.items[index % PAGE]; }
+
+  async adjacent(signal) {
+    const index = this.index + (this.detached ? 0 : 1);
+    const offset = index < this.total ? index : this.index - 1;
+    const cached = this.at(offset);
+    if (cached) return cached.id;
+    const page = await fetchPhotos({ q: this.q, sort: this.sort, collapse_stacks: this.collapse_stacks,
+      offset, limit: 1 }, signal);
+    return page.items[0]?.id;
+  }
 
   resize(size = this.size) {
     this.size = size;
@@ -196,7 +219,8 @@ export class PhotoGrid {
     this.scale = scale;
   }
 
-  search(q, sort) {
+  search(q, sort, collapse_stacks = false) {
+    this.collapse_stacks = collapse_stacks;
     this.cancelRange();
     this.invalid.clear();
     this.cancelPages();
@@ -259,7 +283,7 @@ export class PhotoGrid {
     const request = { controller: new AbortController(), dirtyThrough: 0 };
     const { signal } = request.controller;
     this.requests.set(page, request);
-    fetchPhotos({ q: this.q, sort: this.sort, offset: page * PAGE, limit: PAGE }, signal)
+    fetchPhotos({ q: this.q, sort: this.sort, collapse_stacks: this.collapse_stacks, offset: page * PAGE, limit: PAGE }, signal)
       .then(data => {
         if (signal.aborted) return;
         this.pages.delete(page);
@@ -315,14 +339,17 @@ export class PhotoGrid {
   patch(id, fields) { this.patchMany(new Set([id]), fields); }
 
   patchMany(ids, fields) {
+    const patch = photo => {
+      for (const [key, value] of Object.entries(fields)) photo[key] = value instanceof Map ? value.get(photo.id) : value;
+    };
     for (const { items } of this.pages.values()) {
-      for (const photo of items) if (ids.has(photo.id)) Object.assign(photo, fields);
+      for (const photo of items) if (ids.has(photo.id)) patch(photo);
     }
     for (const tile of this.tiles.values()) {
       if (ids.has(tile.photo?.id)) tile.bind(tile.photo, this.cache);
     }
     if (ids.has(this.selectedId)) {
-      Object.assign(this.selected, fields);
+      patch(this.selected);
       this.events.selection(this.selected);
     }
     this.pump();
@@ -342,8 +369,9 @@ export class PhotoGrid {
   // Invalidate only marks whose membership this edit can change. A fresh
   // server page can confirm that a photo still matches a compound query.
   membershipChanged(ids, kind) {
-    const key = { SetFlag: 'flag', SetRating: 'stars|rating', SetColorLabel: 'color' }[kind];
-    const metadata = this.q && ['UpsertPhoto', 'RemoveTag', 'RemoveFromAlbum'].includes(kind);
+    const key = { SetFlag: 'flag', SetRating: 'stars|rating', SetColorLabel: 'color', SetStack: 'stack',
+      SetCapturedAt: 'date', SetRecipe: 'edited', ResetRecipe: 'edited' }[kind];
+    const metadata = this.q && ['UpsertPhoto', 'RemoveTag', 'RemoveFromAlbum', 'SetTitle', 'SetCaption'].includes(kind);
     if (!metadata && kind !== 'SetDeleted' && (!key || !new RegExp('(?:^|\\s)(?:' + key + '):', 'i').test(this.q))) return;
     this.cancelRange();
     let changed = false;
@@ -379,7 +407,7 @@ export class PhotoGrid {
           // A range within one displayed page has a complete ID snapshot.
           // Keep it synchronous so an immediate Ctrl-click toggles that range.
           if (!data || (data.stale && pageOf(start) !== pageOf(end))) data = await fetchPhotos({
-            q: this.q, sort: this.sort, offset: page * PAGE, limit: PAGE,
+            q: this.q, sort: this.sort, collapse_stacks: this.collapse_stacks, offset: page * PAGE, limit: PAGE,
           }, request.signal);
           if (request.signal.aborted) return;
           for (let i = Math.max(data.offset, start); i <= Math.min(end, data.offset+PAGE-1); i++) {

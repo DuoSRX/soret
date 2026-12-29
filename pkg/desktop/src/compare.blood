@@ -1,0 +1,191 @@
+namespace soret.desktop
+
+@derive(Copy)
+priv enum PairAction { Toggle, Lock, Swap, Focus(bool), Drag(bool, bool, f32, f32), Flag(bool, soret.catalog.Flag), Rate(bool, u8) }
+
+priv struct Pair {
+    active: bool = false,
+    swapped: bool = false,
+    focus_peer: bool = false,
+    locked: bool = true,
+    pending: bool = false,
+    release: bool = false,
+    reload: bool = false,
+    requested: str = "",
+    record: soret.catalog.PhotoRecord = blank(),
+    texture: Texture = Texture {},
+    clean: Vec<u8> = [],
+    area: Region = Region {},
+    viewport: Viewport = Viewport {},
+    retry: Backoff = Backoff {},
+}
+
+priv struct PeerRequest {
+    id: str,
+    adjacent: Query,
+    record: Option<soret.catalog.PhotoRecord>,
+    mode: Mode,
+    viewport: Viewport,
+}
+
+pub fn State.enter_pair(mut s: State) {
+    if s.navigating || s.id() == "" || s.total < 2 && s.marked.len() != 2 {
+        s.notice = "Choose two photos to compare"
+        return
+    }
+    let other = ""
+    if s.marked.len() == 2 && s.marked.contains(s.id()) {
+        for id in s.marked { if id != s.id() { other = id.clone() } }
+    } else if s.selected+1 < s.items.len() { other = s.items[s.selected+1].id.clone() }
+    else if s.offset+s.selected+1 >= s.total && s.selected > 0 { other = s.items[s.selected-1].id.clone() }
+    if s.mode == .Grid { s.switch_mode(.Loupe) }
+    s.before = false
+    s.split = false
+    s.eye = false
+    s.sample = .None
+    s.pair.active = true
+    s.pair.requested = move other
+    s.pair.swapped = false
+    s.pair.focus_peer = false
+    s.pair.viewport = Viewport { w: s.viewport.w, h: s.viewport.h }
+    s.pair.record = blank()
+    s.pair.area = Region {}
+    s.pair.reload = true
+    s.pair.retry = Backoff {}
+    s.center()
+}
+
+pub fn State.leave_pair(mut s: State) {
+    s.pair.active = false
+    s.pair.release = true
+    s.pair.pending = false
+    s.pair.record = blank()
+    s.pair.area = Region {}
+    s.center()
+}
+
+pub fn State.peer_request(mut s: State) -> PeerRequest {
+    let pos = s.offset+s.selected
+    let adj = if pos+1 < s.total { pos+1 } else { pos.saturating_sub(1) }
+    let record: Option<soret.catalog.PhotoRecord> = if s.pair.reload || s.pair.record.meta.id == "" { .None } else { .Some(s.pair.record.clone()) }
+    s.pair.pending = false
+    s.pair.reload = false
+    PeerRequest { id: s.pair.requested.clone(), adjacent: s.query_page(adj,1), record: move record,
+        mode: s.mode, viewport: s.pair.viewport }
+}
+
+// Map the pan range, not the sensor dimensions. Both panes can reach
+// their edges even when crops or orientations differ.
+priv fn matched_axis(value: i64, limit: i64, other: i64) -> i64 {
+    if value < 0 || limit == 0 { return other/2 }
+    (value*other+limit/2)/limit
+}
+
+priv fn matched_view(v: Viewport, area: Region, other: Region) -> Viewport {
+    Viewport { x: matched_axis(v.x,area.max_x,other.max_x), y: matched_axis(v.y,area.max_y,other.max_y), ..v }
+}
+
+pub fn State.pair_pan(mut s: State, peer: bool, x: i64, y: i64) {
+    let area = if peer { s.pair.area } else { s.area }
+    if area.source.is_empty() { return }
+    let v = Viewport { x: std.num.clamp(x,0i64,area.max_x), y: std.num.clamp(y,0i64,area.max_y), ..s.viewport }
+    if !peer || s.pair.locked {
+        let next = if peer { matched_view(v,area,s.area) } else { v }
+        if next != s.viewport { s.viewport = next; s.render = true; s.generation += 1 }
+    }
+    if peer || s.pair.locked {
+        let next = if peer { v } else { matched_view(v,area,s.pair.area) }
+        if next != s.pair.viewport { s.pair.viewport = next; s.pair.pending = true; s.generation += 1 }
+    }
+}
+
+pub fn State.pair_action(mut s: State, move action: PairAction) {
+    match move action {
+        .Toggle => if s.pair.active { s.leave_pair() } else { s.enter_pair() },
+        .Lock => {
+            s.pair.locked = !s.pair.locked
+            if s.pair.locked {
+                let area = if s.pair.focus_peer { s.pair.area } else { s.area }
+                s.pair_pan(s.pair.focus_peer,area.x,area.y)
+            }
+        },
+        .Focus(peer) => s.pair.focus_peer = peer,
+        .Swap => s.pair.swapped = !s.pair.swapped,
+        .Drag(peer,start,dx,dy) => {
+            s.pair.focus_peer = peer
+            if s.mode != .Pixels { return }
+            let area = if peer { s.pair.area } else { s.area }
+            if start {
+                s.drag_x = if area.source.is_empty() { -1 } else { area.x }
+                s.drag_y = area.y
+            }
+            if s.drag_x < 0 { return }
+            s.pair_pan(peer, s.drag_x-std.f32.round(dx*s.bounds.scale).to_i64(),
+                s.drag_y-std.f32.round(dy*s.bounds.scale).to_i64())
+        },
+        .Flag(peer,flag) => {
+            s.pair.focus_peer = peer
+            s.cull(.SetFlag(flag))
+        },
+        .Rate(peer,rating) => {
+            s.pair.focus_peer = peer
+            s.cull(.SetRating(rating))
+        },
+    }
+}
+
+priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32, h: f32) {
+    let r = if peer { s.pair.record } else { s.record }
+    let tex = if peer { s.pair.texture } else { s.developed }
+    let zoom = s.mode == .Pixels
+    let focused = s.pair.focus_peer == peer
+    v.col(if peer { "peer" } else { "main" }, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
+        let art = v.style(ui.Style { clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(CORAL)) })
+        v.row("art", ui.Box { h: .Fill, align: .Center, justify: .Center, style: art }) { mut v =>
+            if r.meta.id != "" && !tex.handle.is_none() && (peer || s.shown == r.meta.id) {
+                let size = fit(tex,w-24.0,h-68.0,if zoom { s.bounds.scale } else { 0.0 })
+                v.image("photo",size,tex.handle)
+            } else { v.text("loading","Developing…",t.note) }
+        }
+        if zoom {
+            v.on_drag { ev =>
+                if ev.kind is .Cancel | .End { return .None }
+                .Some(Msg.Pair(.Drag(peer,ev.kind == .Start,ev.x-ev.start_x,ev.y-ev.start_y)))
+            }
+        } else { v.on_click(.Pair(.Focus(peer))) }
+        v.row("cull", ui.Box { h: fixed(44.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(12.0,0.0), style: t.panel }) { mut v =>
+            dot(mut v,"target",if focused { CORAL } else { LINE },8.0)
+            v.text_box("name",r.meta.filename,.Fill,fixed(18.0),t.title)
+            v.on_click(.Pair(.Focus(peer)))
+            let labels = ["Pick","Clear","Reject"]
+            let flags = [soret.catalog.Flag.Pick,.None,.Reject]
+            for i in 0..3u64 {
+                v.button_box(labels[i],labels[i],fixed(54.0),fixed(26.0),
+                    if r.state.flag == flags[i] { t.on } else { t.button },.Pair(.Flag(peer,flags[i])))
+            }
+            for i in 0..6u64 {
+                let color = if i > 0 && i <= r.state.rating.to_u64() { GOLD } else { MUTED }
+                let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hex(CONTROL)), radius: 4.0,
+                    color: .Some(hex(color)), font: ui.Font.aligned(16.0,ui.FACE_REGULAR,.Center), pad: ui.Insets.zero() })
+                v.button_box("star$i",if i == 0 { "0" } else { "★" },fixed(21.0),fixed(26.0),
+                    style,.Pair(.Rate(peer,i.to_u8())))
+            }
+        }
+    }
+}
+
+priv fn compare_view(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, h: f32) {
+    v.row("pair", ui.Box { h: fixed(h), gap: 2.0 }) { mut v =>
+        for peer in [s.pair.swapped,!s.pair.swapped] { compare_pane(mut v,s,t,peer,(w-2.0)/2.0,h) }
+    }
+    v.row("pair-tools",ui.Box { h: fixed(STRIP_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+        let side = if s.pair.focus_peer == s.pair.swapped { "Left" } else { "Right" }
+        v.text_box("status",if s.notice == "" { "$side active   ·   Click to focus   ·   Z for Fit / 1:1   ·   Drag to pan" } else { s.notice.clone() },.Fill,fixed(18.0),t.body)
+        cancel_button(mut v,s,t)
+        v.button_box("swap","Swap",fixed(70.0),fixed(28.0),t.button,.Pair(.Swap))
+        v.button_box("lock",if s.pair.locked { "Pan locked" } else { "Pan unlocked" },fixed(110.0),fixed(28.0),
+            if s.pair.locked { t.on } else { t.button },.Pair(.Lock))
+        v.button_box("clip","Clipping",fixed(80.0),fixed(28.0),if s.clipping { t.on } else { t.button },.Clipping)
+        v.button_box("done","Done",fixed(74.0),fixed(28.0),t.primary,.Pair(.Toggle))
+    }
+}

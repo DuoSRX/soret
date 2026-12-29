@@ -11,6 +11,8 @@ priv fn transform(c: soret.catalog.Crop, tool: Transform) -> soret.catalog.Crop 
             // Turns precede reflections in the developer. Exactly one mirror
             // reverses the sense of a visible quarter turn.
             let cw = tool == .Cw
+            out.horizontal = if cw && c.vertical != 0.0 { -c.vertical } else { c.vertical }
+            out.vertical = if !cw && c.horizontal != 0.0 { -c.horizontal } else { c.horizontal }
             out.turns = (c.turns + (if cw != (c.flip_h != c.flip_v) { 1u8 } else { 3u8 })) % 4
             out.left = if cw { 1.0 - c.bottom } else { c.top }
             out.top = if cw { c.left } else { 1.0 - c.right }
@@ -18,11 +20,13 @@ priv fn transform(c: soret.catalog.Crop, tool: Transform) -> soret.catalog.Crop 
             out.bottom = if cw { c.right } else { 1.0 - c.left }
         },
         .Horizontal => {
+            if c.horizontal != 0.0 { out.horizontal = -c.horizontal }
             out.flip_h = !c.flip_h
             out.left = 1.0 - c.right
             out.right = 1.0 - c.left
         },
         .Vertical => {
+            if c.vertical != 0.0 { out.vertical = -c.vertical }
             out.flip_v = !c.flip_v
             out.top = 1.0 - c.bottom
             out.bottom = 1.0 - c.top
@@ -35,6 +39,7 @@ priv fn transform(c: soret.catalog.Crop, tool: Transform) -> soret.catalog.Crop 
 pub enum Param {
     Temp, Tint, Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance, Saturation,
     Clarity, Dehaze, Sharpen, Luma, Chroma, Vignette, Radius, Masking, LumaDetail,
+    Texture, Grain, Size, Roughness, Purple, Green, Distortion, Vertical, Horizontal, Mix(u64),
     Hue(u64), Sat(u64), Light(u64), GradeLight(u64), Balance, Blending, Angle,
 }
 
@@ -54,13 +59,21 @@ pub fn Param.bounds(p: Param) -> (f32, f32) {
         .Sharpen => (0.0, 150.0),
         .Radius => (0.5, 3.0),
         .Angle => (-45.0, 45.0),
-        .Luma | .Chroma | .LumaDetail | .Masking | .Blending => (0.0, 100.0),
+        .Grain | .Size | .Roughness | .Purple | .Green | .Luma | .Chroma | .LumaDetail | .Masking | .Blending => (0.0, 100.0),
         _ => (-100.0, 100.0),
     }
 }
 
 pub fn Param.value(p: Param, r: soret.catalog.Recipe) -> f32 {
     match p {
+        .Texture => r.detail.texture, .Grain => r.detail.grain_amount, .Size => r.detail.grain_size,
+        .Roughness => r.detail.grain_roughness, .Purple => r.color.defringe_purple, .Green => r.color.defringe_green,
+        .Distortion => r.crop.distortion, .Vertical => r.crop.vertical, .Horizontal => r.crop.horizontal,
+        .Mix(i) => {
+            let b = r.color.bw_mix
+            let bands = [b.red, b.orange, b.yellow, b.green, b.aqua, b.blue, b.purple, b.magenta]
+            bands[i]
+        },
         .Temp => r.wb.temp, .Tint => r.wb.tint,
         .Exposure => r.tone.exposure_ev, .Contrast => r.tone.contrast,
         .Highlights => r.tone.highlights, .Shadows => r.tone.shadows,
@@ -87,6 +100,14 @@ priv fn set_param(p: Param, mut r: soret.catalog.Recipe, raw: f32) {
     let clamped = std.f32.clamp(raw, lo, hi)
     let v = std.f32.round(clamped / p.step()) * p.step()
     match p {
+        .Texture => r.detail.texture = v, .Grain => r.detail.grain_amount = v, .Size => r.detail.grain_size = v,
+        .Roughness => r.detail.grain_roughness = v, .Purple => r.color.defringe_purple = v, .Green => r.color.defringe_green = v,
+        .Distortion => r.crop.distortion = v, .Vertical => r.crop.vertical = v, .Horizontal => r.crop.horizontal = v,
+        .Mix(i) => match i {
+            0 => r.color.bw_mix.red = v, 1 => r.color.bw_mix.orange = v, 2 => r.color.bw_mix.yellow = v,
+            3 => r.color.bw_mix.green = v, 4 => r.color.bw_mix.aqua = v, 5 => r.color.bw_mix.blue = v,
+            6 => r.color.bw_mix.purple = v, _ => r.color.bw_mix.magenta = v,
+        },
         .Temp => r.wb.temp = v, .Tint => r.wb.tint = v,
         .Exposure => r.tone.exposure_ev = v, .Contrast => r.tone.contrast = v,
         .Highlights => r.tone.highlights = v, .Shadows => r.tone.shadows = v,
@@ -118,6 +139,8 @@ priv const FILTERS: [str; 6] = ["", "flag:pick", "flag:reject", "raw:true", "sta
 priv const FILTER_NAMES: [str; 6] = ["All Photos", "Picks", "Rejects", "RAW Only", "4★ +", "Trash"]
 
 priv enum Msg {
+    Library(LibraryAction), Pair(PairAction), Develop(Adjustment), Deliver(Delivery),
+    FieldShortcut, Info, Clipping, Advance, Eye, Sample(f32, f32), Module(u64), Selective,
     Auto(bool), Mode(Mode), ToggleRail, Search(str), Sort, Select(u64, bool), Move(i64), Scroll(f32),
     Key(ui.KeyIn), Drag(bool, f32, f32), Compare, Blur, Slide(Param, f32), Set(Param, f32), Geometry(Transform),
     Mark(u64, bool), MarkAll, Undo(bool), Copy, Paste, Split, Wipe(f32), Film,
@@ -146,6 +169,8 @@ priv fn shortcut(key: ui.KeyIn, mode: Mode, cols: u64) -> Option<Msg> {
                 101 | 100 => .Some(.Mode(.Loupe)), 103 => .Some(.Mode(.Grid)),
                 122 => .Some(.Mode(if mode == .Pixels { .Loupe } else { .Pixels })),
                 92 => .Some(.Compare), 124 => .Some(.Split),
+                105 => .Some(.Info), 106 => .Some(.Clipping), 119 => .Some(.Eye),
+                118 => .Some(.Develop(.Bw)), 97 => .Some(.Advance),
                 99 => .Some(.Crop), 102 => .Some(.Film),
                 _ => .None,
             }

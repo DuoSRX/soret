@@ -100,6 +100,8 @@ async function launch() {
       const { text, stackTrace } = response.exceptionDetails;
       throw new Error(text + '\n' + stackTrace.callFrames.map(f => f.functionName + ':' + f.lineNumber).join('\n'));
     }
+    const errors = await send('script.evaluate', { target: { context }, expression: 'JSON.stringify(test.failures)', awaitPromise: false });
+    assert.equal(errors.result.value, '[]', fn.name + ' browser errors');
     console.log('PASS', response.result.value);
   };
   const navigate = (suffix = '') => send('browsingContext.navigate', { context, url: base + '/' + suffix, wait: 'complete' });
@@ -174,6 +176,7 @@ function instrument() {
           }
           t.frames.push({ time: performance.now(), clipped: histogram.clipped_highlights });
         } else if (data.result.tone) t.autoResult = data.result;
+        else if ('temp' in data.result || data.result.unusable) t.pick = data.result;
         else this.proxy = t.proxy = { ...data.result, ms: performance.now() - start };
       });
     }
@@ -191,6 +194,9 @@ function instrument() {
       super.terminate();
     }
   };
+  addEventListener('securitypolicyviolation', event => t.failures.push('CSP: ' + event.violatedDirective + ' ' + event.blockedURI));
+  const consoleError = console.error;
+  console.error = (...args) => { t.failures.push(args.join(' ')); consoleError.apply(console, args); };
   addEventListener('error', e => t.failures.push(e.message));
   addEventListener('unhandledrejection', e => t.failures.push(String(e.reason)));
   window.EventSource = class extends EventSource {
@@ -201,18 +207,22 @@ function instrument() {
     t.source.dispatchEvent(new Event('error'));
     t.source.dispatchEvent(new MessageEvent('connected', { data: JSON.stringify({ seq }) }));
   };
-  t.externalEdit = async () => {
+  t.externalEdit = async (photo_id = '2'.padStart(64, '0'), kind = { SetDeleted: { 0: false } }, timestamp_ms = Date.now()) => {
     const op = {
-      op_id: crypto.randomUUID(), client_id: 'fixture', timestamp_ms: Date.now(),
-      photo_id: '2'.padStart(64, '0'), kind: { SetDeleted: { 0: false } },
+      op_id: crypto.randomUUID(), client_id: 'fixture', timestamp_ms, photo_id, kind,
     };
     const res = await nativeFetch('/api/ops', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ops: [op] }),
     });
     check(res.ok, 'external edit rejected');
-    return (await res.json()).seq;
+    const result = await res.json();
+    check(result.results[0].status === 'applied', 'external edit did not apply');
+    return result.seq;
   };
   window.fetch = async (path, options = {}) => {
+    if (path.endsWith('/wb-pick')) t.serverPick = JSON.parse(options.body);
+    if (path === '/api/export/batch') t.batchOptions = JSON.parse(options.body);
+    if (path === '/api/stacks/auto') t.stackOptions = JSON.parse(options.body);
     if (path.endsWith('/auto')) t.autoCalls = (t.autoCalls || 0) + 1;
     if (path.startsWith('/api/sync?')) {
       check(options.signal instanceof AbortSignal && lastDeadline === 30000, 'missing sync timeout');
@@ -944,8 +954,43 @@ async function geometryPixels() {
       await saved();
     }
   }
+  $('[data-tool="reset"]').click();
+  input('#s-vertical', 60, true);
+  await saved();
+  const base = await frame(() => input('#s-horizontal', 60, true), f => f.crop.horizontal === 60 && f.crop.vertical === 60);
+  await saved();
+  const { width: w, height: h } = base;
+  for (const [tool, inverse, map] of [
+    ['flip_h', 'flip_h', (x, y) => [w-1-x, y]],
+    ['flip_v', 'flip_v', (x, y) => [x, h-1-y]],
+    ['cw', 'ccw', (x, y) => [h-1-y, x]],
+    ['ccw', 'cw', (x, y) => [y, w-1-x]],
+  ]) {
+    const turn = tool === 'cw' || tool === 'ccw';
+    const result = await frame(() => $('[data-tool="' + tool + '"]').click(),
+      f => turn ? f.crop.turns === (tool === 'cw' ? 1 : 3) : f.crop[tool]);
+    check(result.width === (turn ? h : w) && result.height === (turn ? w : h), 'keystone dimensions ' + tool);
+    let worst = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const [u, v] = map(x, y);
+      for (let ch = 0; ch < 3; ch++) {
+        const delta = Math.abs(base.rgba[4*(y*w+x)+ch] - result.rgba[4*(v*result.width+u)+ch]);
+        worst = Math.max(worst, delta);
+      }
+    }
+    check(worst <= 1, 'keystone ' + tool + ' max error ' + worst + '/255');
+    $('[data-tool="' + inverse + '"]').click();
+    await saved();
+  }
+  input('#s-distortion', 17, true);
+  key('c');
+  $('#crop-reset').click();
+  key('Enter');
+  await saved();
+  check($('#s-distortion').value === '17' && $('#s-vertical').value === '0' && $('#s-horizontal').value === '0',
+    'crop reset changed distortion or retained perspective');
   key('g');
-  return 'Wasm rendered pixels and both flips at 4.5°, 10° and 30°, draft protection and crop re-entry';
+  return 'Wasm pixels for keystone flips and turns (≤1/255), straightening, draft protection and crop reset';
 }
 
 async function gradingPixels() {
@@ -1180,8 +1225,12 @@ async function darkroom() {
   key('p');
   await saved();
   check(test.batches.at(-1).length === 3 && test.batches.at(-1).every(op => op.kind.SetFlag[0] === 'Pick'), 'batch pick');
+  $('#advance').click();
   key('4');
   await saved();
+  check(selected() === 3 && $('#batch-actions').textContent.includes('3 selected') &&
+    test.batches.at(-1).length === 3, 'Auto-Advance cleared a batch selection');
+  $('#advance').click();
   key('8');
   await saved();
   chord('v', true);
@@ -1241,6 +1290,8 @@ try {
   await navigate('?thumb');
   await run(recoveryAndTrash);
   await run(virtualScroll);
+  await navigate('?fallback-pick');
+  await run(fallbackPick);
   await copyFile(new URL('../soret.wasm', import.meta.url), join(web, 'soret.wasm'));
   const upload = (name, body) => fetch(base + '/api/upload?filename=' + name, {
     method: 'POST', body, headers: { 'X-Soret-Client': '1' },
@@ -1266,6 +1317,18 @@ try {
   }
   await navigate('?copy');
   await run(virtualCopyEvent);
+  await navigate('?everyday');
+  await run(browsing);
+  await run(stackAndDate);
+  await run(developTools);
+  await run(delivery);
+  await run(virtualEdit);
+  await navigate('?preferences');
+  await run(preferences);
+  await run(unusablePick);
+  await navigate('?stale');
+  await run(stalePasteAndTrash);
+  console.log('PASS zero console errors, uncaught exceptions, unhandled rejections or CSP violations');
 } finally {
   socket?.close();
   if (browser?.pid && browser.exitCode === null && browser.signalCode === null) {
@@ -1275,4 +1338,558 @@ try {
   }
   await stop();
   await rm(temp, { recursive: true, force: true });
+}
+
+async function fallbackPick() {
+  const { $, check, key, ready, inspecting, until, search, saved, input } = test;
+  await ready();
+  search('frame-087784.png');
+  await until(() => $('#count').textContent === '1', 'fallback target');
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent === 'Server' && $('#preview').naturalWidth, 'server preview');
+  const sample = () => {
+    const rect = $('#preview').getBoundingClientRect();
+    $('#stage').dispatchEvent(new PointerEvent('pointerdown', { button: 0,
+      clientX: rect.left + rect.width * .6, clientY: rect.top + rect.height * .4 }));
+  };
+  const width = $('#preview').naturalWidth;
+  input('#s-left', .25, true);
+  key('w');
+  sample();
+  check(!test.serverPick && !$('#pick-hint').hidden, 'sampled the previous crop mid-render');
+  key('Escape');
+  await saved();
+  await until(() => $('#preview').naturalWidth === width * .75, 'cropped preview');
+  $('#compare').click();
+  await until(() => $('#preview').naturalWidth === width, 'uncropped Before');
+  const writes = test.posts.length;
+  key('w');
+  sample();
+  check(!test.serverPick && !$('#pick-hint').hidden, 'eyedropper sampled Before');
+  await until(() => $('#preview').naturalWidth === width * .75, 'After restored');
+  sample();
+  await until(() => test.serverPick && test.posts.length > writes, 'HTTP white balance');
+  await saved();
+  check(Math.abs(test.serverPick.x - .6) < .01 && Math.abs(test.serverPick.y - .4) < .01 &&
+    test.serverPick.recipe.crop.left === .25 && test.posts.length === writes + 1 && test.posts.at(-1).kind.SetRecipe,
+    'wrong WB server coordinates or undo grouping');
+  key('g');
+  return 'WB eyedropper ignores stale and Before frames, then samples the cropped HTTP preview';
+}
+
+async function browsing() {
+  const { $, check, ready, search, until, key, saved, inspecting } = test;
+  await ready();
+  const q = test.pairQuery = 'frame-0880 model:"Camera 25"';
+  $('#sort').value = 'name_asc';
+  $('#sort').dispatchEvent(new Event('change'));
+  const select = test.selectPair = () => {
+    $('#photo-0').click();
+    $('#photo-1').dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true }));
+  };
+  const two = test.two = () => until(() => $('#count').textContent === '2' && $('#photo-1 .tile-name')?.textContent, 'two camera frames');
+  search(q);
+  await two();
+  select();
+  check(!$('#batch-export').hidden, 'missing batch tools');
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'C', shiftKey: true, bubbles: true }));
+  await until(() => $('#pair').open && [...document.querySelectorAll('#pair img')].filter(img => img.naturalWidth).length === 2, 'compare images');
+  const [left, right] = document.querySelectorAll('.pair-pane');
+  const a = left.querySelector('img'), b = right.querySelector('img');
+  key('x');
+  key('3');
+  check(left.querySelector('.flag [data-color=Reject]').getAttribute('aria-pressed') === 'true' &&
+    left.querySelector('.rating [data-color="3"]').getAttribute('aria-pressed') === 'true', 'default compare shortcuts');
+  left.querySelector('.pair-frame').focus();
+  right.querySelector('.pair-frame').focus();
+  key('p');
+  key('5');
+  check(right.querySelector('.flag [data-color=Pick]').getAttribute('aria-pressed') === 'true' &&
+    right.querySelector('.rating [data-color="5"]').getAttribute('aria-pressed') === 'true', 'focused compare shortcuts');
+  key('u');
+  key('0');
+  check(right.querySelector('.flag [data-color=None]').getAttribute('aria-pressed') === 'true' &&
+    right.querySelector('.rating [data-color="0"]').getAttribute('aria-pressed') === 'true', 'clear compare flag/rating');
+  await saved();
+  left.querySelector('[data-zoom="1"]').click();
+  check(a.width === a.naturalWidth && a.width === b.width, '100% zoom');
+  right.querySelector('[data-zoom="2"]').click();
+  check(a.width === a.naturalWidth * 2 && a.width === b.width, 'locked 200% zoom');
+  const frame = left.querySelector('.pair-frame'), origin = a.style.transform;
+  for (const [type, x] of [['pointerdown', 100], ['pointermove', 144], ['pointerup', 144]]) {
+    frame.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: 125, pointerId: 5, button: 0 }));
+  }
+  check(a.style.transform !== origin && a.style.transform === b.style.transform, 'locked pan ' + a.style.transform);
+  // A portrait pane has no horizontal travel, but must retain the shared
+  // horizontal center when the next drag is purely vertical.
+  const portrait = document.createElement('canvas');
+  portrait.width = 100;
+  portrait.height = 1000;
+  b.src = portrait.toDataURL();
+  await until(() => b.naturalWidth === 100 && b.width === 200, 'portrait pane');
+  const panX = () => new DOMMatrix(getComputedStyle(a).transform).m41;
+  const panned = panX();
+  for (const [type, y] of [['pointerdown', 100], ['pointermove', 122], ['pointerup', 122]]) {
+    right.querySelector('.pair-frame').dispatchEvent(new PointerEvent(type, { clientX: 125, clientY: y, pointerId: 6, button: 0 }));
+  }
+  check(panned > 0 && panX() === panned, 'portrait drag reset landscape pan');
+  $('#pair-lock').click();
+  left.querySelector('[data-zoom="0"]').click();
+  check(a.width !== b.width, 'independent zoom');
+  $('#pair-swap').click();
+  check($('#panes').firstElementChild === right, 'swap');
+  left.querySelector('.flag [data-color=Pick]').click();
+  right.querySelector('.flag [data-color=Reject]').click();
+  left.querySelector('.rating [data-color="4"]').click();
+  await saved();
+  const records = test.getPair = async () => (await (await test.nativeFetch('/api/photos?' +
+    new URLSearchParams({ q, sort: 'name_asc' }))).json()).items.filter(p => !p.source_id);
+  const photos = await records();
+  check(photos[0].flag === 'Pick' && photos[0].rating === 4 && photos[1].flag === 'Reject' && photos[1].rating === 0,
+    'compare edits leaked across selection ' + JSON.stringify(photos));
+  $('#pair [data-close]').click();
+  $('#photo-0').click();
+  $('#advance').click();
+  key('5');
+  await saved();
+  await until(() => $('#selection strong').textContent === photos[1].filename, 'grid auto-advance');
+  $('#photo-0').click();
+  key('e');
+  await inspecting();
+  $('#loupe-compare').click();
+  await until(() => $('#panes .pair-pane:last-child strong')?.textContent === photos[1].filename, 'Loupe compare next');
+  $('#pair [data-close]').click();
+  key('p');
+  await saved();
+  await until(() => $('#viewer-name').textContent === photos[1].filename, 'Loupe auto-advance');
+  $('#loupe-advance').click();
+  key('g');
+  const pill = test.pill = term => $('[data-filter="' + term + '"]').click();
+  pill('stars:>=3');
+  pill('stars:>=4');
+  pill('flag:pick');
+  await until(() => $('#count').textContent === '1', 'compound filter');
+  const composed = q + ' stars:>=4 flag:pick';
+  check($('#search').value === composed, 'clobbered quoted query ' + $('#search').value);
+  $('#save-search').click();
+  const n = test.posts.length;
+  key('x');
+  check(test.posts.length === n && $('#naming').open, 'shortcut leaked from naming dialog');
+  $('#name-input').value = 'Shortlist';
+  $('#name-apply').click();
+  await saved();
+  await until(() => $('#smart-albums button span')?.textContent === 'Shortlist', 'saved Smart Album');
+  check(test.posts.at(-1).photo_id === '0'.repeat(64), 'wrong smart album target');
+  search(q);
+  await two();
+  $('#smart-albums button').click();
+  await until(() => $('#count').textContent === '1' && $('#search').value === composed, 'smart album query');
+  $('#smart-albums button:last-child').click();
+  await saved();
+  await until(() => !$('#smart-albums button'), 'deleted Smart Album');
+  pill('color:purple');
+  pill('edited:true');
+  pill('virtual:true');
+  check($('#search').value === composed + ' color:purple edited:true virtual:true', 'composing quick filters');
+  return 'Compare locked pan/zoom, unlock, swap, independent culling, Grid/Loupe advance, filters and Smart Albums';
+}
+
+async function stackAndDate() {
+  const { $, check, key, until, saved, search, input, inspecting, two, getPair, selectPair, pairQuery } = test;
+  search(pairQuery);
+  await two();
+  $('#photo-0').click();
+  key('e');
+  await inspecting();
+  const n = test.posts.length;
+  for (const field of ['#title', '#caption', '#captured-at']) {
+    $(field).focus();
+    for (const k of ['x','p','5','w','v','j','g','i']) key(k);
+    $(field).blur();
+  }
+  check(!$('#loupe').hidden && test.posts.length === n && $('#hud').hidden && $('#pick-hint').hidden, 'metadata shortcut leak');
+  input('#title', 'Evening sequence', true);
+  input('#caption', 'First exposure', true);
+  const date = $('#captured-at');
+  date.focus();
+  input('#captured-at', '2025-08-31T23:59:55', true);
+  input('#captured-at', '2025-08-31T23:59:56', true);
+  input('#captured-at', '2025-08-31T23:59:57', true);
+  check(!test.stored().some(op => op.kind.SetCapturedAt), 'date steps queued intermediate edits');
+  key('Enter');
+  date.dispatchEvent(new FocusEvent('blur'));
+  await saved();
+  check(test.posts.slice(n).filter(op => op.kind.SetCapturedAt).length === 1, 'Enter must commit the date once');
+  key('i');
+  check(!$('#hud').hidden && $('#hud').textContent.includes('Evening sequence') &&
+    $('#hud').textContent.includes('2025-08-31 23:59:57') && $('#hud').textContent.includes('Camera 25'), 'HUD ' + $('#hud').textContent);
+  key('i');
+  $('#next').click();
+  await inspecting();
+  date.focus();
+  input('#captured-at', '2025-08-31T23:59:59', true);
+  date.blur();
+  // Headless Firefox can change activeElement without delivering focus events.
+  date.dispatchEvent(new FocusEvent('blur'));
+  await saved();
+  key('g');
+  const photos = await getPair();
+  check(photos[0].title === 'Evening sequence' && photos[0].caption === 'First exposure' &&
+    photos[1].captured_at === '2025-08-31T23:59:59', 'saved metadata');
+  await until(() => $('#dates [title="date:2025-08"] small')?.textContent === '2', 'August facet');
+  $('#dates [title="2025"]').click();
+  await two();
+  check($('#search').value.endsWith('date:2025'), 'year query');
+  $('#dates [title="date:2025-08"]').click();
+  await two();
+  check($('#search').value === pairQuery + ' date:2025-08', 'month query');
+  search(pairQuery);
+  await two();
+  selectPair();
+  $('#batch-actions').click();
+  $('#batch-shift').click();
+  $('#hours').value = '1';
+  $('#minutes').value = '-59';
+  $('#seconds').value = '-55';
+  $('#shift form').requestSubmit();
+  $('#batch-actions').click();
+  $('#batch-shift').click();
+  check(!$('#shift').open, 'overlapping date shift allowed');
+  await until(async () => (await getPair())[0].captured_at === '2025-09-01T00:00:02', 'batch shift');
+  await saved();
+  check((await getPair())[1].captured_at === '2025-09-01T00:00:04', 'batch shifts preserve deltas');
+  $('#auto-stack').click();
+  check($('#threshold').value === '2', 'default burst gap');
+  $('#threshold').value = '3';
+  $('#bursts form').requestSubmit();
+  await until(() => $('#photo-1 .stack-count b')?.textContent === '2', 'auto-stack badge');
+  check(test.stackOptions.threshold_secs === 3 && test.stackOptions.client_id, 'stack request');
+  $('#collapse-stacks').click();
+  await until(() => $('#count').textContent === '1' && $('#photo-0 .stack-count.cover'), 'collapsed cover');
+  check($('#photo-0 .tile-name').textContent === photos[0].filename, 'initial highest-rated cover');
+  $('#photo-0 .stack-count').click();
+  await two();
+  check(!$('#stack-banner').hidden && $('#search').value.startsWith('stack:'), 'stack expansion');
+  const future = Date.now() + 60000;
+  const member = (await getPair())[1];
+  await test.externalEdit(member.id, { SetStack: { 0: member.stack_id } }, future);
+  $('#photo-1').click();
+  $('#make-cover').click();
+  await until(() => test.posts.at(-1)?.kind.SetStackCover, 'make cover submitted');
+  check(test.posts.at(-1).timestamp_ms > future, 'cover must beat clock-skewed membership');
+  await saved();
+  $('#stack-back').click();
+  await until(() => $('#count').textContent === '1' && $('#photo-0 .tile-name')?.textContent === photos[1].filename, 'new cover');
+  check($('#search').value === pairQuery, 'lost original filter');
+  $('#photo-0 .stack-count').click();
+  await two();
+  $('#photo-1').click();
+  check($('#batch-actions').hidden, 'unstack fixture should have a single active photo');
+  $('#unstack').click();
+  await until(() => test.posts.at(-1)?.kind.SetStack, 'unstack submitted');
+  await saved();
+  check(test.batches.at(-1).length === 2 && test.batches.at(-1).every(op => op.kind.SetStack[0] === null),
+    'banner did not unstack all members');
+  $('#stack-back').click();
+  await two();
+  check((await getPair()).every(p => !p.stack_id), 'unstack');
+  $('#collapse-stacks').click();
+  await two();
+  selectPair();
+  $('#stack-selected').click();
+  await saved();
+  await until(() => $('#photo-1 .stack-count b')?.textContent === '2', 'manual stack');
+  return 'Editor keyboard guards, Title/Caption/Date, HUD, year/month filters, time shift and burst stack lifecycle';
+}
+
+async function developTools() {
+  const { $, key, check, saved, input, until, inspecting, selectPair, nativeFetch, getPair } = test;
+  const current = test.record = async id => (await nativeFetch('/api/photos/' + id)).json();
+  const [first, second] = await getPair();
+  $('#photo-0').click();
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent.startsWith('WASM') && $('#preview').naturalWidth, 'Wasm preview');
+  const layer = $('#clip-layer'), worker = test.workers.at(-1);
+  const n = worker.recipes.length, renders = test.renders.length;
+  key('j');
+  check(!layer.hidden && layer.width === 512 && worker.recipes.length === n && test.renders.length === renders, 'clipping rendered again');
+  input('#s-exposure_ev', 5);
+  await until(() => !$('#live-preview').hidden, 'live exposure');
+  const pixel = () => [...layer.getContext('2d').getImageData(50, 50, 1, 1).data];
+  check(pixel().join() === '255,0,0,255', 'live clipped highlight ' + pixel());
+  input('#s-exposure_ev', 0, true);
+  await until(() => pixel()[3] === 0, 'live overlay cleared');
+  key('j');
+  check(layer.hidden, 'clipping layer remained');
+  input('#wb-preset', 'Cloudy', true);
+  await saved();
+  check($('#s-temp').value === '18' && $('#s-tint').value === '4', 'WB preset');
+  const writes = test.posts.length;
+  key('w');
+  check(getComputedStyle($('#stage')).cursor === 'crosshair', 'no eyedropper cursor');
+  const rect = ($('#live-preview').hidden ? $('#preview') : $('#live-preview')).getBoundingClientRect();
+  $('#stage').dispatchEvent(new PointerEvent('pointerdown', { button: 0,
+    clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 }));
+  await until(() => test.pick && test.posts.length > writes, 'Wasm WB pick');
+  await saved();
+  const wb = (await current(first.id)).state.recipe.wb;
+  check(!test.serverPick && test.posts.length === writes + 1 && wb.temp === test.pick.temp && wb.tint === test.pick.tint, 'WB undo grouping');
+  $('#undo-edit').click();
+  await saved();
+  check($('#s-temp').value === '18' && $('#s-tint').value === '4', 'WB undo');
+  key('v');
+  check(!$('#bw-mixer').hidden && document.querySelectorAll('#bw-mixer input').length === 8, 'B&W mode');
+  input('#s-bw-blue', -10, true);
+  $('#reset-bw').click();
+  check($('#s-bw-blue').value === '0', 'B&W reset');
+  for (const [k, value] of Object.entries({
+    'bw-orange': -25, contrast: 22, texture: 35, grain_amount: 19, grain_size: 26, grain_roughness: 64,
+    defringe_green: 18, defringe_purple: 20, vertical: 24, horizontal: -16, distortion: 12, balance: 11,
+  })) input('#s-' + k, value, true);
+  $('#s-lens_correction').click();
+  $('#s-remove_ca').click();
+  await saved();
+  const from = (await current(first.id)).state.recipe;
+  check(from.color.bw && from.color.bw_mix.orange === -25 && from.color.grade.balance === 11 && from.detail.texture === 35 &&
+    from.detail.grain_amount === 19 && from.detail.grain_size === 26 && from.detail.grain_roughness === 64 &&
+    from.crop.vertical === 24 && from.crop.horizontal === -16 && from.crop.distortion === 12 &&
+    from.color.defringe_green === 18 && from.color.defringe_purple === 20 &&
+    !from.optics.lens_correction && !from.optics.remove_ca, 'saved develop controls ' + JSON.stringify(from));
+  $('#copy-settings').click();
+  check(!$('#modules [name=crop]').checked, 'crop opted in by default');
+  $('#settings-none').click();
+  $('#modules [name=crop]').click();
+  $('#settings-apply').click();
+  $('#paste-settings').click();
+  check($('#modules [name=crop]').checked && $('#modules [name=tone]').disabled &&
+    !$('#settings-apply').disabled, 'crop-only copy left no pasteable settings checked');
+  $('#settings [data-close]').click();
+  $('#copy-settings').click();
+  $('#settings-none').click();
+  $('#modules [name=tone]').click();
+  $('#settings-apply').click();
+  $('#next').click();
+  await inspecting();
+  input('#s-left', .2, true);
+  await saved();
+  $('#paste-settings').click();
+  check($('#modules [name=crop]').disabled && $('#modules [name=tone]').checked, 'copy choices were lost');
+  $('#settings-apply').click();
+  await saved();
+  const to = (await current(second.id)).state.recipe;
+  check(to.crop.left === .2 && to.tone.contrast === 22 && !to.color.bw && to.detail.texture === 0, 'single selective paste');
+  input('#s-contrast', 37, true);
+  await saved();
+  $('#copy').click();
+  key('g');
+  selectPair();
+  $('#batch-actions').click();
+  $('#batch-settings').click();
+  $('#settings-none').click();
+  $('#modules [name=tone]').click();
+  const before = test.posts.length;
+  $('#settings-apply').click();
+  await until(() => test.posts.length > before, 'batch selective settings');
+  await saved();
+  const after = (await current(first.id)).state.recipe;
+  check(test.batches.at(-1).length === 2 && after.crop.vertical === 24 && after.crop.left === 0 &&
+    after.tone.contrast === 37 && after.color.bw && (await current(second.id)).state.recipe.crop.left === .2,
+    'batch paste replaced destination settings');
+  return 'Wasm WB click and Undo, clipping during drags, B&W and grading, optics, grain, perspective and masked single/batch paste';
+}
+
+async function delivery() {
+  const { $, check, until, input, selectPair, key, saved, sleep } = test;
+  const urls = new Map(), create = URL.createObjectURL.bind(URL), click = HTMLAnchorElement.prototype.click;
+  URL.createObjectURL = blob => { const url = create(blob); urls.set(url, blob); return url; };
+  let download;
+  HTMLAnchorElement.prototype.click = function () { download = { name: this.download, blob: urls.get(this.href) }; };
+  try {
+    selectPair();
+    // A cancelled export must not run against a half-saved batch.
+    test.holdWrite = true;
+    key('8');
+    $('#batch-export').click();
+    $('#download').click();
+    await until(() => $('#export-status').textContent.includes('Waiting'), 'export waits for queue');
+    $('#export [data-close]').click();
+    await sleep(60);
+    test.holdWrite = false;
+    await saved();
+    check(!test.batchOptions && !download, 'cancelled export reached the server');
+    $('#batch-export').click();
+    check($('#export').open && $('#export-format [value=tiff]').textContent === '16-bit TIFF', 'TIFF format missing');
+    input('#export-preset', 'Print 16-bit TIFF', true);
+    check($('#export-format').value === 'tiff' && $('#export-quality').disabled, 'TIFF preset');
+    input('#export-edge', 'custom', true);
+    $('#edge-pixels').value = '256';
+    $('#strip-gps').click();
+    $('#strip-metadata').click();
+    check($('#strip-gps').disabled, 'strip all metadata must include GPS');
+    $('#strip-metadata').click();
+    const name = $('#export-preset-name'), remove = $('#delete-export-preset');
+    name.focus();
+    name.value = 'Temporary';
+    check(!key('Enter') && $('#export').open && !$('#download').disabled && !test.batchOptions &&
+      $('#export-preset').value === 'Temporary' && !name.value && !remove.disabled, 'Enter should only save a preset');
+    remove.click();
+    check(remove.disabled && $('#export-preset').value === 'Custom' &&
+      !localStorage.getItem('soret.export-presets.v1').includes('Temporary'), 'custom preset deletion');
+    name.value = 'Private TIFF';
+    $('#save-export-preset').click();
+    check($('#export-preset').value === 'Private TIFF', 'custom export preset');
+    input('#export-preset', 'Web 2048px JPEG 85 (No GPS)', true);
+    check(remove.disabled && $('#export-quality').value === '85' && $('#strip-gps').checked &&
+      $('#export-edge').value === '2048', 'Web preset');
+    input('#export-preset', 'Private TIFF', true);
+    $('#download').click();
+    check(!$('#export progress').hidden && $('#download').disabled, 'no export progress');
+    await until(() => download || $('#export-status').textContent.includes('failed'), 'ZIP');
+    check(download?.name === 'soret-export.zip' && download.blob.type === 'application/zip', 'ZIP ' + $('#export-status').textContent);
+    const data = new DataView(await download.blob.arrayBuffer());
+    check(data.getUint32(0, true) === 0x04034b50 && data.getUint16(data.byteLength - 12, true) === 2, 'invalid ZIP entries');
+    const body = test.batchOptions;
+    check(body.strip_gps && !body.strip_metadata && body.max_edge === 256 && body.photo_ids.length === 2 && body.format === 'tiff', 'wrong ZIP settings');
+    await until(() => !$('#export').open, 'export closed');
+  } finally {
+    HTMLAnchorElement.prototype.click = click;
+    URL.createObjectURL = create;
+  }
+  return 'Built-in/custom export presets, 16-bit TIFF, custom max edge, strip GPS, progress and two-entry ZIP download';
+}
+
+async function virtualEdit() {
+  const { $, check, key, until, saved, input, inspecting, getPair, record, search } = test;
+  const [first] = await getPair();
+  $('#photo-0').click();
+  $('#grid-copy').click();
+  $('#name-input').value = 'Monochrome';
+  $('#name-apply').click();
+  await until(() => test.posts.at(-1)?.kind.CreateVirtualCopy, 'copy submit');
+  await saved();
+  const op = test.posts.at(-1);
+  check(/^[a-f0-9]{64}$/.test(op.photo_id) && op.kind.CreateVirtualCopy.source_id === first.id, 'bad virtual copy payload');
+  search('virtual:true ' + first.filename);
+  await until(() => $('#count').textContent === '1' && $('#photo-0 .copy-badge span')?.textContent === 'Monochrome', 'VC badge');
+  check(!$('#photo-0 .copy-badge').hidden, 'VC badge hidden');
+  key('d');
+  await inspecting();
+  check($('#s-contrast').value === '37' && $('#bw').getAttribute('aria-pressed') === 'true', 'VC did not inherit settings');
+  input('#s-contrast', -48, true);
+  await saved();
+  check((await record(first.id)).state.recipe.tone.contrast === 37 &&
+    (await record(op.photo_id)).state.recipe.tone.contrast === -48, 'master edited with copy');
+  key('g');
+  $('#advance').click();
+  return 'VC label, random target, inherited recipe and independent development';
+}
+
+async function preferences() {
+  const { $, check, ready } = test;
+  await ready();
+  check($('#advance').getAttribute('aria-pressed') === 'true', 'auto-advance did not persist');
+  $('#advance').click();
+  check(JSON.parse(localStorage.getItem('soret.export-presets.v1'))[0].strip_gps === true, 'export preference did not persist');
+  return 'Auto-Advance and export preferences survive reload';
+}
+
+async function unusablePick() {
+  const { $, check, key, search, until, inspecting, nativeFetch } = test;
+  const patch = document.createElement('canvas');
+  patch.width = 240;
+  patch.height = 120;
+  const ctx = patch.getContext('2d');
+  ctx.fillRect(0, 0, 120, 120);
+  ctx.fillStyle = 'white';
+  ctx.fillRect(120, 0, 120, 120);
+  const upload = await nativeFetch('/api/upload?filename=extremes.png', {
+    method: 'POST', headers: { 'X-Soret-Client': '1' }, body: await new Promise(resolve => patch.toBlob(resolve)),
+  });
+  check(upload.ok, 'clipped patch upload');
+  search('extremes.png');
+  await until(() => $('#count').textContent === '1', 'clipped sample');
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent.startsWith('WASM') && $('#preview').naturalWidth, 'sample preview');
+  $('#clipping').click();
+  const layer = $('#clip-layer'), pixels = layer.getContext('2d');
+  check([...pixels.getImageData(40, 40, 1, 1).data].join() === '0,0,255,255' &&
+    [...pixels.getImageData(200, 40, 1, 1).data].join() === '255,0,0,255', 'shadow and highlight pixels');
+  key('|');
+  const split = $('#split-image'), warnings = $('#split-clip-layer');
+  await until(() => !warnings.hidden && warnings.width === split.width, 'Before clipping warnings');
+  check(warnings.style.clipPath && warnings.style.clipPath === split.style.clipPath &&
+    [...warnings.getContext('2d').getImageData(40, 40, 1, 1).data].join() === '0,0,255,255', 'Before shadow warning');
+  key('j');
+  check(layer.hidden && warnings.hidden, 'split clipping toggle');
+  key('j');
+  check(!layer.hidden && !warnings.hidden, 'split clipping restore');
+  key('|');
+  check(warnings.hidden && !warnings.width, 'Before warning layer retained');
+  const before = test.posts.length;
+  $('#eyedropper').click();
+  const rect = $('#preview').getBoundingClientRect();
+  $('#stage').dispatchEvent(new PointerEvent('pointerdown', { button: 0,
+    clientX: rect.left + rect.width * .75, clientY: rect.top + rect.height * .5 }));
+  await until(() => test.pick?.unusable && $('#toast span').textContent.includes('clipped'), 'unusable WB patch notice');
+  check(test.posts.length === before && !test.workers.at(-1).closed && !test.serverPick, 'unusable patch changed edits or engine');
+  key('g');
+  return 'Crushed shadows in blue, clipped highlights in red, unusable sample leaves recipe and worker intact';
+}
+
+async function stalePasteAndTrash() {
+  const { $, check, key, ready, search, until, saved, inspecting, nativeFetch, externalEdit } = test;
+  await ready();
+  // Keep the loaded page at revision zero while a second client crops a
+  // previously untouched destination. No local history or pending edits.
+  test.source.close();
+  const q = 'frame-09440';
+  search(q);
+  await until(() => $('#count').textContent === '10' && $('#photo-1 .tile-name')?.textContent, 'fresh targets');
+  const { items } = await (await nativeFetch('/api/photos?q=' + q)).json();
+  const [first, second] = items;
+  const record = async id => (await nativeFetch('/api/photos/' + id)).json();
+  check(second.recipe_rev === 0 && !$('#photo-1').classList.contains('edited'), 'expected a neutral grid summary');
+  $('#photo-0').click();
+  key('d');
+  await inspecting();
+  $('#copy-settings').click();
+  $('#settings-none').click();
+  $('#modules [name=tone]').click();
+  $('#settings-apply').click();
+  key('g');
+  const recipe = (await record(second.id)).state.recipe;
+  recipe.crop.left = .25;
+  recipe.tone.contrast = 45;
+  await externalEdit(second.id, { SetRecipe: { 0: recipe } });
+  $('#photo-1').dispatchEvent(new MouseEvent('click', { shiftKey: true, bubbles: true }));
+  $('#batch-actions').click();
+  $('#batch-paste').click();
+  await until(() => test.batches.at(-1)?.length === 2, 'paste to stale page');
+  await saved();
+  const after = (await record(second.id)).state.recipe;
+  check(after.crop.left === .25 && after.tone.contrast === 0, 'selective paste erased the remote crop');
+
+  const stack = crypto.randomUUID();
+  await externalEdit(first.id, { SetStack: { 0: stack } });
+  await externalEdit(second.id, { SetStack: { 0: stack } });
+  await externalEdit(second.id, { SetDeleted: { 0: true } });
+  search(first.filename);
+  await until(() => $('#count').textContent === '1' && $('#photo-0 .stack-count b')?.textContent === '1', 'single visible member');
+  check($('#photo-0 .stack-count').hidden, 'singleton stack badge');
+  search(q + ' deleted:only');
+  await until(() => $('#count').textContent === '1' && $('#photo-0 .stack-count b')?.textContent === '2', 'trashed member');
+  $('#photo-0 .stack-count').click();
+  await until(() => $('#count').textContent === '2', 'expanded stack from Trash');
+  check($('#search').value.includes('deleted:all'), 'trashed member omitted from expanded stack');
+  search('stack:' + stack + ' ' + first.filename);
+  await until(() => $('#count').textContent === '1' && !$('#unstack').disabled, 'filtered stack');
+  $('#unstack').click();
+  await until(() => test.posts.at(-1)?.kind.SetStack, 'unstack filtered results');
+  await saved();
+  check(!(await record(first.id)).state.stack_id && !(await record(second.id)).state.stack_id,
+    'unstack left a filtered or trashed member behind');
+  return 'Zero-revision selective paste preserves remote crops, singleton badges, Trash expansion and filtered unstack';
 }
