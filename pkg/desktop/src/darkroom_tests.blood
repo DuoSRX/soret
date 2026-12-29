@@ -507,12 +507,13 @@ test "straightened overlay and Apply sample the same source pixels and flips mir
             for i in 0..bounded.rgba.len()/4 { assert bounded.rgba[4*i] == 0 }
             // Panning a straightened 1:1 tile must match the same region of
             // the full render, including the corners where a tile needs padding.
-            let slot = Slot { full: .Some(img.clone()) }
+            let slot = Slot { source: rgb_source(img.clone()) }
+            defer slot.close()
             for c in [stored,transform(stored,.Horizontal),transform(stored,.Cw)] {
                 let zoom = soret.catalog.Recipe { crop: c }
                 let reference = develop(img,zoom,0)?
                 for pos in [0i64,9999] {
-                    let frame = slot.render(.Pixels,Viewport { w: 123,h: 83,x: pos,y: pos },zoom,true)?
+                    let frame = slot.render(.Pixels,Viewport { w: 123,h: 83,x: pos,y: pos },zoom,RenderFlags { split: true })?
                     assert frame.split && frame.developed.w == 123 && frame.developed.h == 83
                     for j in 0..83u64 {
                         for k in 0..123u64 {
@@ -607,6 +608,7 @@ test "worker Auto Tone and WB are undoable, redoable and sent as recipes" {
                 img.tile.f32_data[3*k+2] = 0.09
             }
             let slot = Slot { id: "a", preview: .Some(move img) }
+            defer slot.close()
             let s = sample_state()
             for wb in [false,true] {
                 let base = s.record.state.recipe.clone()
@@ -654,7 +656,8 @@ test "same-photo refresh preserves queued Auto, no-op edits skip undo, and 1:1 A
                 preview.tile.f32_data[3*k+1] = 0.10
                 preview.tile.f32_data[3*k+2] = 0.02
             }
-            let slot = Slot { id: "a", preview: .Some(move preview), full: .Some(move full) }
+            let slot = Slot { id: "a", preview: .Some(move preview), source: rgb_source(move full) }
+            defer slot.close()
             let win = ui.Window.headless(.Dark)
             let s2 = sample_state()
             s2.mode = .Pixels
@@ -662,7 +665,7 @@ test "same-photo refresh preserves queued Auto, no-op edits skip undo, and 1:1 A
             let job = s2.take_work(10) ?? fail bad("Missing Auto WB")
             assert job.job is .Auto
             s2.settle(mut win,run_job(mut slot,job,stop.token()),11)
-            assert slot.full is .Some
+            assert slot.source is .Some
             assert s2.notice.contains("No neutral reference")
         }
     }

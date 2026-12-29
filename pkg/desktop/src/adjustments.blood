@@ -43,10 +43,12 @@ pub fn State.adjust(mut s: State, action: Adjustment) {
 pub fn Slot.sample_wb(slot: Slot, mode: Mode, area: Region, base: soret.catalog.Recipe, x: f32, y: f32)
     -> soret.catalog.Recipe fails { soret.catalog.Error } {
     let edits = soret.ingest.edits(base)
-    let wb = if mode == .Pixels && slot.tile is .Some(tile) && tile.rect == area.source && tile.optics == base.optics {
+    let wb = if mode == .Pixels && slot.tile is .Some(tile) && tile.rect.contains_rect(area.source) && tile.optics == base.optics {
         edits.crop = soret.ingest.develop_crop(area.crop)
-        if area.warp_window is .Some(window) {
-            let input = raster_tile(tile.image, window) ?? fail bad("Could not read the WB patch")
+        let rect = source_rect(tile,area.source)
+        if area.warp_window is .Some(w) { rect = heme.core.TileRect { x: rect.x+w.x,y: rect.y+w.y,..w } }
+        if rect != tile.image.meta.bounds() {
+            let input = raster_tile(tile.image,rect) ?? fail bad("Could not read the WB patch")
             try heme.develop.wb_from_patch(input, x, y, edits)
         } else { try heme.develop.wb_from_patch(tile.image, x, y, edits) }
     } else if mode == .Loupe && slot.preview is .Some(image) {

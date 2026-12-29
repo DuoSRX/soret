@@ -1,0 +1,364 @@
+namespace soret.desktop
+
+@timeout(ms: 180000)
+test "61 MP Retina pan pipeline timings for the visible 1800 by 1632 viewport" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["DSC07311.ARW","DSC01459.ARW"] {
+            let path = "/Users/xavier/Desktop/raws/$name"
+            if !std.sys.Fs.exists(path)? { continue }
+            let bytes = std.sys.Fs.read(path)?
+            let start = std.sys.Clock.now()
+            let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions { preserve_exif: false })?
+            let slot = Slot { id: name.clone(), source: raw_source(move frame) }
+            defer slot.close()
+            std.sys.Stdio.eprintln("$name decode=${ms(std.sys.Clock.now()-start)} ms")
+            for edited in [false,true] {
+                let r = soret.catalog.Recipe {}
+                if edited { r.detail.clarity = 25.0; r.detail.sharpen_amount = 40.0 }
+                let v = Viewport { w: 1800, h: 1632, x: 1000, y: 1000 }
+                let settle: Vec<u64> = []
+                let ticks: Vec<u64> = []
+                let pans: Vec<u64> = []
+                for i in 0..5u64 {
+                    v.x = if (i%2 == 0) != edited { 1000 } else { 3200 }
+                    let draft = slot.render(.Pixels,v,r,RenderFlags { interactive: true })?
+                    assert draft.engine == "1:1 RAW draft"
+                    let begin = std.sys.Clock.now()
+                    let pic = slot.render(.Pixels,v,r)?
+                    settle.push(std.sys.Clock.now()-begin)
+                    assert pic.engine == "1:1 RAW" && !pic.interactive && pic.warm
+                    assert pic.developed.w == v.w && pic.developed.h == v.h && pic.area == draft.area
+                    assert slot.tile is .Some(t) && t.rect == pic.area.source && t.method == .Rcd
+                    assert pic.original is .None && slot.before is .None && slot.pan_cache is .None
+                }
+                // Complete the idle phase outside both foreground timings.
+                warm_test_slot(mut slot)?
+                for i in 0..9u64 {
+                    v.x += if i%2 == 0 { 64 } else { -64 }
+                    let begin = std.sys.Clock.now()
+                    let hit = slot.render(.Pixels,v,r,RenderFlags { interactive: true })?
+                    pans.push(std.sys.Clock.now()-begin)
+                    assert hit.engine == "1:1 RAW cached" && hit.developed.histogram == heme.develop.Histogram {}
+                    assert slot.pan_cache is .Some(cache) && cache.window.w == v.w+768
+                }
+                for i in 0..7u64 {
+                    r.tone.exposure_ev = (i+1).to_f32()*0.05
+                    let begin = std.sys.Clock.now()
+                    let pic = slot.render(.Pixels,v,r)?
+                    ticks.push(std.sys.Clock.now()-begin)
+                    assert pic.engine == "1:1 RAW cached" && pic.developed.w == v.w && pic.developed.h == v.h
+                    assert slot.pan_cache is .None && pic.warm && pic.developed.histogram != heme.develop.Histogram {}
+                }
+                settle.sort()
+                ticks.sort()
+                pans.sort()
+                std.sys.Stdio.eprintln("$name edited=$edited median ms settle=${ms(settle[2])} tick=${ms(ticks[3])} pan=${ms(pans[4])} (ns $settle $ticks $pans)")
+            }
+        }
+    }
+}
+
+test "a cached pan preserves exact visible pixels, histogram, eyedropper and a lazily requested Before" {
+    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let frame = synthetic_frame(728,1064,true)
+        let slot = Slot { id: "a",source: raw_source(frame.clone()) }
+        defer slot.close()
+        let v = Viewport { w: 117,h: 89,x: 103,y: 104 }
+        let r = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.5 },
+            crop: soret.catalog.Crop { left: 0.05,top: 0.11,right: 0.98,bottom: 0.95,turns: 1,flip_h: true } }
+        let first = slot.render(.Pixels,v,r)?
+        assert first.original is .None && slot.before is .None
+        warm_test_slot(mut slot)?
+        v.x += 33
+        v.y += 92
+        let exact = raw_region(frame.probe,r.crop,v)
+        let src = sensor_tile(frame,exact.source,r)?
+        let reference = develop(src,soret.catalog.Recipe { crop: exact.crop,..r.clone() },0)?
+        let hit = slot.render(.Pixels,v,r,RenderFlags { interactive: true })?
+        assert hit.area == exact && hit.developed.rgba == reference.rgba
+        assert hit.developed.histogram == heme.develop.Histogram {} && hit.original is .None
+        let done = slot.render(.Pixels,v,r,RenderFlags { need_before: true })?
+        assert done.original is .Some(before) && before.rgba != done.developed.rgba
+        assert done.developed.rgba == reference.rgba && done.developed.histogram == reference.histogram
+        let other = Slot { id: "a",tile: .Some(SourceTile { optics: r.optics,rect: exact.source,image: move src }) }
+        defer other.close()
+        assert (try slot.sample_wb(.Pixels,exact,r,0.33,0.71)) == (try other.sample_wb(.Pixels,exact,r,0.33,0.71))
+        r.tone.exposure_ev = -1.0
+        let edit = slot.render(.Pixels,v,r)?
+        assert edit.original is .None && edit.engine == "1:1 RAW cached" && edit.developed.rgba != done.developed.rgba
+        slot.release_pixels()
+        assert slot.before is .None && slot.pan_cache is .None
+    }
+}
+
+test "overscan respects crop and budget, draft demosaic never survives a settled frame" {
+    let visible = heme.core.TileRect { x: 0,y: 20,w: 3900,h: 3000 }
+    let window = pan_window(visible,Region { max_x: 3700,max_y: 1900 },384)
+    assert window.contains_rect(visible) && window.area() <= 12000000 && window.x == 0 && window.y >= 0
+    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let slot = Slot { id: "a",source: raw_source(synthetic_frame(728,1408,true)) }
+        defer slot.close()
+        let v = Viewport { w: 128,h: 64,x: 0,y: 0 }
+        let r = soret.catalog.Recipe {}
+        let one = slot.render(.Pixels,v,r)?
+        assert slot.pan_cache is .None && slot.tile is .Some(t) && t.rect == one.area.source
+        warm_test_slot(mut slot)?
+        assert slot.pan_cache is .Some(c) && c.window.w == 512 && c.window.h == 448
+        v.x = 620
+        let draft = slot.render(.Pixels,v,r,RenderFlags { interactive: true })?
+        assert draft.interactive && draft.area.x != one.area.x && slot.tile is .Some(t) && t.method == .Bilinear
+        let final = slot.render(.Pixels,v,r)?
+        assert !final.interactive && final.area == draft.area && slot.tile is .Some(t) && t.method == .Rcd
+        assert slot.pan_cache is .None && slot.tile is .Some(t) && t.rect == final.area.source
+        warm_test_slot(mut slot)?
+        assert slot.pan_cache is .Some(c) && c.window.w == 896 && c.window.h == 448
+        assert final.developed.histogram != heme.develop.Histogram {}
+    }
+}
+
+test "pan end and keyboard idle supersede in-flight drafts, including a locked peer" {
+    for pair in [false,true] {
+        let s = sample_state()
+        s.mode = .Pixels
+        if pair { s.enter_pair(); s.pair.record = fixture("b"); s.pair.reload = false }
+        s.area = Region { x: 50,y: 60,max_x: 500,max_y: 500,source: heme.core.TileRect.from_size(100,100) }
+        s.pair.area = s.area.clone()
+        s.apply(.Drag(true,-10.0,-12.0))
+        let drag = s.take_work(100) ?? fail bad("Expected drag")
+        assert drag.job is .Render(_,_,_,flags) && flags.interactive && !flags.need_before
+        if pair { assert drag.linked is .Some(p) && p.interactive }
+        assert s.take_work(500) is .None && s.panning
+        s.apply(.EndPan)
+        assert s.render && !s.panning && s.generation > drag.generation
+        s.busy = false
+        let rest = s.take_work(501) ?? fail bad("Expected settle")
+        assert rest.job is .Render(_,_,_,flags) && !flags.interactive
+        if pair { assert rest.linked is .Some(p) && !p.interactive }
+        s.busy = false
+        s.key(.Right)
+        assert s.take_work(510) is .Some(job) && job.job is .Render(_,_,_,flags) && flags.interactive
+        s.busy = false
+        assert s.take_work(629) is .None && s.panning
+        assert s.take_work(630) is .Some(job) && job.job is .Render(_,_,_,flags) && !flags.interactive
+    }
+}
+
+test "Before and Split request neutral pixels only when used" {
+    let s = sample_state()
+    s.mode = .Loupe
+    s.record.state.recipe = look(1)
+    for msg in [Msg.Compare,.Split] {
+        s.apply(msg.clone())
+        let job = next_job(mut s,0) ?? fail bad("Missing comparison job")
+        assert job is .Render(_,_,_,flags) && flags.need_before && flags.split == s.split
+        s.apply(msg.clone())
+        s.stale()
+        assert next_job(mut s,0) is .Some(.Render(_,_,_,flags)) && !flags.need_before
+    }
+}
+
+test "overlapping sensor strips are identical to a fresh render across both axes and quality changes" {
+    provide { std.tasks.PoolTasks } {
+        let frame = synthetic_frame(426,628)
+        let r = soret.catalog.Recipe {}
+        let center = heme.core.TileRect { x: 170,y: 104,w: 184,h: 144 }
+        for method in [heme.raw.DemosaicMethod.Bilinear,.Rcd] {
+            let tile = SourceTile { method,rect: center,optics: r.optics,image: sensor_tile(frame,center,r,method)? }
+            let cache = Option.Some(move tile)
+            for (dx,dy) in [(35i64,0i64),(0,21),(-27,16),(16,-12),(-17,-13)] {
+                let rect = heme.core.TileRect { x: center.x+dx,y: center.y+dy,..center }
+                assert pan_sensor(frame,rect,r,method,cache)? == sensor_tile(frame,rect,r,method)?
+            }
+            assert pan_sensor(frame,center,r,.Rcd,cache)? == sensor_tile(frame,center,r,.Rcd)?
+        }
+    }
+}
+
+test "cached pan keeps the exact spot expansion, mask overlay and visible crop" {
+    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let frame = synthetic_frame(648,1032)
+        let slot = Slot { id: "a",source: raw_source(frame.clone()) }
+        defer slot.close()
+        let v = Viewport { w: 160,h: 116,x: 401,y: 250 }
+        let r = soret.catalog.Recipe {
+            spots: [soret.catalog.Spot { mode: .Clone,x: 0.5,y: 0.5,src_x: 0.34,src_y: 0.42,radius: 0.035 }],
+            masks: [soret.catalog.Mask {
+                components: [soret.catalog.MaskComponent { shape: .Radial { cx: 0.52,cy: 0.48,rx: 0.05,ry: 0.07 } }],
+                adjustments: soret.catalog.MaskAdjustments { exposure_ev: 0.5 },
+            }],
+        }
+        let _ = slot.render(.Pixels,v,r)?
+        warm_test_slot(mut slot)?
+        v.x += 41
+        v.y += 19
+        let pic = slot.render(.Pixels,v,r,RenderFlags { interactive: true },.Some(0))?
+        let exact = raw_region(frame.probe,r.crop,v)
+        let edits = soret.ingest.edits(r)
+        expand_region(mut exact,mut edits)
+        assert exact.source.w > v.w && pic.area == exact && pic.engine == "1:1 RAW cached"
+        edits.crop = soret.ingest.develop_crop(exact.crop)
+        let src = sensor_tile(frame,exact.source,r)?
+        let .Some((_,overlay)) = pic.overlay else { fail bad("Missing ruby") }
+        assert overlay.rgba == tile_overlay(src,edits,exact,0)?.rgba
+        assert pic.developed.rgba == render_region(src,mut edits,exact,false)?.rgba
+    }
+}
+
+priv fn warm_test_slot(mut slot: Slot) needs { std.tasks.Tasks } fails { soret.catalog.Error } {
+    let active = std.sync.Atomic.new(1u64)
+    let requests = std.sync.Channel.new<WarmRequest>(2)
+    let ready = std.sync.Channel.new<WarmedPan>(2)
+    defer std.sync.Channel.release(move ready)
+    slot.queue_warm(requests,1,false)
+    std.sync.Channel.close(requests)
+    scope {
+        let task = fork { warm_worker(requests,ready,active) }
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.close_drain(move requests) { move request => release_warm(move request) }
+    let .Ok(pan) = ready.try_recv() else { fail bad("No warmed pixels") }
+    slot.install_pan(move pan,1)
+}
+
+test "entering Split, Eye, Spots, Masks or Before mid drag forces exact RAW and refreshes the histogram" {
+    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+        for ch in [124u32,87,81,77,92] {
+            let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            let s = local_state()
+            s.mode = .Pixels
+            s.viewport = Viewport { x: 10,y: 11,w: 100,h: 80 }
+            let slot = Slot { id: "a",source: raw_source(synthetic_frame(308,456)) }
+            defer slot.close()
+            let first = slot.render(.Pixels,s.viewport,s.record.state.recipe)?
+            s.area = move first.area
+            let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+            route(mut scene,mut s,mut shell,.Down { x: 490.0,y: 300.0 })
+            route(mut scene,mut s,mut shell,.Move { x: 410.0,y: 288.0 })
+            assert s.pan_drag && s.panning
+            let work = s.take_work(10) ?? fail bad("Missing drag frame")
+            let .Render(r,mode,v,flags) = work.job else { fail bad("Missing drag render") }
+            let draft = slot.render(mode,v,r.state.recipe,flags)?
+            assert draft.engine == "1:1 RAW draft" && draft.developed.histogram == heme.develop.Histogram {}
+            route(mut scene,mut s,mut shell,.Key { key: .Char { ch },mods: ui.Mods { shift: ch == 124 } })
+            assert !s.pan_drag && !s.panning && s.render && s.generation > work.generation
+            assert s.split || s.eye || s.local_mode() || s.before
+            s.busy = false
+            let settle = s.take_work(20) ?? fail bad("Missing exact frame")
+            let .Render(record,zoom,pos,options) = settle.job else { fail bad("Missing settle render") }
+            let exact = slot.render(zoom,pos,record.state.recipe,options)?
+            assert !exact.interactive && exact.area == draft.area && exact.engine == "1:1 RAW"
+            assert slot.tile is .Some(tile) && tile.method == .Rcd && tile.rect == exact.area.source
+            assert exact.developed.histogram != heme.develop.Histogram {}
+            route(mut scene,mut s,mut shell,.Up { x: 410.0,y: 288.0 })
+            assert !s.panning && !s.pan_drag && !s.render
+        }
+    }
+}
+
+test "Compare, crop, view changes and photo navigation end captured pans" {
+    for msg in [Msg.Pair(.Toggle),.Crop,.Mode(.Loupe),.Mode(.Grid),.Move(1),.Search("new")] {
+        let s = local_state()
+        s.mode = .Pixels
+        s.area = Region { x: 10,y: 20,max_x: 250,max_y: 300,source: heme.core.TileRect.from_size(100,100) }
+        s.apply(.Drag(true,-5.0,-8.0))
+        assert s.pan_drag
+        s.apply(msg.clone())
+        assert !s.pan_drag && !s.panning && s.drag_x < 0 && s.drag_y < 0
+    }
+}
+
+test "vignette and grain use the visible bounds on a warmed hit, a draft and a fresh settle" {
+    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let frame = synthetic_frame(488,1040)
+        for (vignette,grain) in [(-60.0f32,50.0f32),(-60.0,0.0),(0.0,50.0)] {
+            let slot = Slot { id: "a",source: raw_source(frame.clone()) }
+            defer slot.close()
+            let v = Viewport { x: 10,y: 44,w: 119,h: 87 }
+            let r = soret.catalog.Recipe {}
+            let _ = slot.render(.Pixels,v,r)?
+            warm_test_slot(mut slot)?
+            r.detail.vignette = vignette
+            r.detail.grain_amount = grain
+            v.x += 25
+            let hit = slot.render(.Pixels,v,r,RenderFlags { interactive: true })?
+            assert hit.engine == "1:1 RAW cached" && slot.pan_cache is .None && slot.warm is .None
+            let fresh = Slot { id: "a",source: raw_source(frame.clone()) }
+            defer fresh.close()
+            let reference = fresh.render(.Pixels,v,r)?
+            assert hit.developed.rgba == reference.developed.rgba && !reference.warm
+            let done = slot.render(.Pixels,v,r)?
+            assert done.developed.rgba == reference.developed.rgba && done.developed.histogram == reference.developed.histogram
+            assert !done.warm && slot.warm is .None && slot.pan_cache is .None
+            v.x = 700
+            let draft = slot.render(.Pixels,v,r,RenderFlags { interactive: true })?
+            assert draft.engine == "1:1 RAW draft" && slot.tile is .Some(t) && t.rect == draft.area.source
+            let linear = sensor_tile(frame,draft.area.source,r,.Bilinear)?
+            assert draft.developed.rgba == develop(linear,r,0)?.rgba && slot.pan_cache is .None
+            let final = slot.render(.Pixels,v,r)?
+            assert final.developed.rgba == fresh.render(.Pixels,v,r)?.developed.rgba
+            assert slot.tile is .Some(t) && t.rect == final.area.source && !final.warm
+        }
+    }
+}
+
+test "idle overscan runs only after presentation and yields to newer work" {
+    let s = local_state()
+    s.mode = .Pixels
+    s.warm_at = .Some((s.generation,100))
+    assert s.take_work(99) is .None
+    s.dragging = true
+    assert s.take_work(110) is .None
+    s.dragging = false
+    assert s.take_work(111) is .Some(w) && w.job is .WarmPan && !s.busy
+    assert s.take_work(112) is .None
+    for msg in [Msg.Set(.Exposure,0.5),.Drag(true,-30.0,0.0),.Mode(.Loupe),.Mode(.Grid)] {
+        let state = local_state()
+        state.mode = .Pixels
+        state.area = Region { x: 10,y: 20,max_x: 250,max_y: 300,source: heme.core.TileRect.from_size(100,100) }
+        state.warm_at = .Some((state.generation,100))
+        state.apply(msg.clone())
+        assert state.take_work(101) is .Some(job) && !(job.job is .WarmPan)
+        state.busy = false
+        assert !(state.take_work(102) is .Some(job) && job.job is .WarmPan)
+    }
+    for sync in [true,false] {
+        let state = local_state()
+        state.mode = .Pixels
+        state.warm_at = .Some((state.generation,100))
+        state.sync = sync
+        state.reload = !sync
+        assert state.take_work(101) is .Some(job) && job.job is .Browse
+    }
+}
+
+test "warps never warm and cancelled or late warm results cannot replace a newer viewport" {
+    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let slot = Slot { id: "a",source: raw_source(synthetic_frame(308,640)) }
+        defer slot.close()
+        let v = Viewport { x: 100,y: 90,w: 100,h: 70 }
+        let r = soret.catalog.Recipe {}
+        for p in [Param.Angle,.Vertical,.Horizontal,.Distortion] {
+            r.crop = soret.catalog.Crop {}
+            set_param(p,mut r,2.0)
+            let pic = slot.render(.Pixels,v,r)?
+            assert !pic.warm && slot.warm is .None && slot.pan_cache is .None
+        }
+        r.crop = soret.catalog.Crop {}
+        assert !can_overscan(Region { warp_window: .Some(heme.core.TileRect.from_size(100,70)) },r)
+        let active = std.sync.Atomic.new(7u64)
+        let _ = slot.render(.Pixels,v,r)?
+        let cancelled = slot.take_warm(6,false) ?? fail bad("Expected old plan")
+        assert warm_pan(move cancelled,active) is .None
+        let _ = slot.render(.Pixels,v,r)?
+        let request = slot.take_warm(7,false) ?? fail bad("Missing plan")
+        let late = warm_pan(move request,active) ?? fail bad("Missing warm result")
+        v.x += 50
+        r.tone.exposure_ev = 0.5
+        let newer = slot.render(.Pixels,v,r)?
+        slot.install_pan(move late,8)
+        assert slot.tile is .Some(tile) && tile.rect == newer.area.source && slot.pan_cache is .None
+        assert slot.warm is .Some(plan) && plan.recipe == r && plan.area == newer.area
+    }
+}

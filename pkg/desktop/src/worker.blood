@@ -20,12 +20,12 @@ pub fn Backoff.clear(mut b: Backoff, mut notice: str) {
 
 priv enum Job {
     Auto(soret.catalog.PhotoRecord, bool),
-    ReleasePixels,
+    ReleasePixels, WarmPan,
     Browse(Query, Cursor, bool),
     Open(str),
     Push(Vec<soret.catalog.SyncOp>),
     Thumbs(Vec<soret.catalog.PhotoSummary>),
-    Render(soret.catalog.PhotoRecord, Mode, Viewport, bool),
+    Render(soret.catalog.PhotoRecord, Mode, Viewport, RenderFlags),
     Peer(PeerRequest), ReleasePeer,
     Pick(soret.catalog.PhotoSummary,Mode,Region,soret.catalog.Recipe,Pick),
     Sample(str, Mode, Region, soret.catalog.Recipe, f32, f32),
@@ -129,6 +129,7 @@ priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applie
 priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
     needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
     match work.job {
+        .WarmPan => .Released,
         .ReleasePixels => {
             slot.release_pixels()
             .Released
@@ -137,7 +138,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             let at = cursor.clone()
             let changed = pull(mut at)?
             if !changed && !force { return .Page(move at, .None) }
-            if at.epoch != cursor.epoch { slot = Slot {} }
+            if at.epoch != cursor.epoch { slot.select("") }
             let page = Catalog.page(q)?
             if page.items.is_empty() { slot.select("") }
             .Page(move at, .Some(move page))
@@ -182,9 +183,9 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             }
             .Tiles(move tiles, std.sys.Clock.now() - start, move retry)
         },
-        .Render(r, mode, v, split) => {
+        .Render(r, mode, v, flags) => {
             slot.load(soret.catalog.summary(r), mode, work.epoch)?
-            let pic = slot.render(mode, v, r.state.recipe, split, work.ruby) ?? fail bad("Could not render ${r.meta.filename}")
+            let pic = slot.render(mode, v, r.state.recipe, flags, work.ruby) ?? fail bad("Could not render ${r.meta.filename}")
             .Picture(r.meta.id.clone(), mode, move pic)
         },
         .Peer(req) => {
@@ -196,10 +197,10 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             }
             let r = if req.record is .Some(cached) { cached.clone() } else { Catalog.photo(id)? }
             slot.load(soret.catalog.summary(r),req.mode,work.epoch)?
-            let pic = slot.render(req.mode,req.viewport,r.state.recipe) ?? fail bad("Cannot compare ${r.meta.filename}")
+            let pic = slot.render(req.mode,req.viewport,r.state.recipe,RenderFlags { interactive: req.interactive }) ?? fail bad("Cannot compare ${r.meta.filename}")
             .Peer(move r,req.mode,move pic)
         },
-        .ReleasePeer => { slot = Slot {}; .Released },
+        .ReleasePeer => { slot.select(""); .Released },
         .Pick(item,mode,area,base,pick) => {
             let (x,y) = slot.pick_for(item,work.epoch,mode,area,base,pick)?
             .Picked(item.id.clone(),base.clone(),pick,x,y)
@@ -275,17 +276,43 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Resu
 priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, stop: std.tasks.CancelToken)
     needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let slot = Slot {}
+    defer slot.close()
     let peer = Slot {}
-    while !stop.is_cancelled() {
-        let work = jobs.recv() ?? return
-        if stop.is_cancelled() { return }
-        let result = dispatch(mut slot,mut peer,work,stop)
-        if work.job is .Export(_,_,opts) && opts.editor != "" && result.value is .Ok(.Saved(path)) && !stop.is_cancelled() {
-            let full = std.sys.Fs.resolve(path) ?? ""
-            if (try launch_editor(opts.editor,full)) is .Err(err) { result.value = .Err(err) }
+    defer peer.close()
+    let requests = std.sync.Channel.new<WarmRequest>(2)
+    let ready = std.sync.Channel.new<WarmedPan>(2)
+    let active = std.sync.Atomic.new(0u64)
+    scope {
+        let task = fork { warm_worker(requests,ready,active) }
+        while !stop.is_cancelled() {
+            let work = jobs.recv() ?? break
+            if stop.is_cancelled() { break }
+            // Adopt only completed caches from the last idle interval. New
+            // foreground work never waits for a demosaic or develop to finish.
+            let ticket = active.load(.Acquire)
+            while ready.try_recv() is .Ok(pan) {
+                if pan.peer { peer.install_pan(move pan,ticket) }
+                else { slot.install_pan(move pan,ticket) }
+            }
+            if work.job is .WarmPan {
+                slot.queue_warm(requests,ticket,false)
+                peer.queue_warm(requests,ticket,true)
+                continue
+            }
+            active.store(ticket+1,.Release)
+            let result = dispatch(mut slot,mut peer,work,stop)
+            if work.job is .Export(_,_,opts) && opts.editor != "" && result.value is .Ok(.Saved(path)) && !stop.is_cancelled() {
+                let full = std.sys.Fs.resolve(path) ?? ""
+                if (try launch_editor(opts.editor,full)) is .Err(err) { result.value = .Err(err) }
+            }
+            let _ = results.try_send(move result)
         }
-        let _ = results.try_send(move result)
+        active.store(std.u64.MAX,.Release)
+        std.sync.Channel.close(requests)
+        std.tasks.Task.join_ok(move task)
     }
+    std.sync.Channel.close_drain(move requests) { move request => release_warm(move request) }
+    std.sync.Channel.release(move ready)
 }
 
 priv fn dispatch(mut slot: Slot, mut peer: Slot, work: Work, stop: std.tasks.CancelToken) -> Result
@@ -401,10 +428,14 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     let render = s.render && s.mode != .Grid && s.record.meta.id != ""
         && !s.navigating && ms >= s.render_retry.after
     // A stale browse must not defeat the debounce or preempt a drag frame.
-    if render && recipe && (s.dragging || ms < s.save_at) {
+    if render && (s.slider_press is .Some || recipe && (s.dragging || ms < s.save_at)) {
         s.render = false
-        return .Some(.Render(s.render_record(), s.mode, s.viewport, s.split))
+        return .Some(.Render(s.render_record(), s.mode, s.viewport,
+            RenderFlags { split: s.split,need_before: s.before || s.split,interactive: s.panning }))
     }
+    // A live catalog refresh must not commit or replace the first half of
+    // a double-click before the matching reset can discard it.
+    if s.slider_press is .Some { return .None }
     let verified = s.server == "" || s.cursor.epoch != "" && s.cursor.epoch == s.outbox_epoch
     let ready = !s.edits.is_empty() && verified && ms >= s.push_retry.after && (!recipe || !s.dragging && ms >= s.save_at)
     let retrying = s.push_retry.message != ""
@@ -424,7 +455,8 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     }
     if render {
         s.render = false
-        return .Some(.Render(s.render_record(), s.mode, s.viewport, s.split))
+        return .Some(.Render(s.render_record(), s.mode, s.viewport,
+            RenderFlags { split: s.split,need_before: s.before || s.split,interactive: s.panning }))
     }
     if s.pair.active && s.pair.pending && !s.navigating && ms >= s.pair.retry.after { return .Some(.Peer(s.peer_request())) }
     if std.mem.replace(mut s.import_request,.None) is .Some((path,upload)) { return .Some(.Import(move path,upload)) }
@@ -458,13 +490,30 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         if !missing.is_empty() { return .Some(.Thumbs(move missing)) }
     }
     if exporting { return .Some(next_export(mut s.exports)) }
+    if s.warm_at is .Some((generation,after)) {
+        if s.mode != .Pixels || generation != s.generation || s.panning || s.pan_drag {
+            s.warm_at = .None
+        } else if ms >= after && !s.dragging && !s.navigating && !s.render && !s.pair.pending
+            && !s.open && !s.reload && !s.sync && s.edits.is_empty() {
+            s.warm_at = .None
+            return .Some(.WarmPan)
+        }
+    }
     .None
 }
 
 pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
+    if s.slider_press is .Some {
+        if s.slider_deadline == 0 { s.slider_deadline = ms+400 }
+        else if ms > s.slider_deadline { s.commit_slider() }
+    }
+    if s.panning && !s.pan_drag {
+        if s.pan_deadline == 0 { s.pan_deadline = ms+120 }
+        else if ms >= s.pan_deadline { s.end_pan() }
+    }
     if s.busy { return .None }
     let job = next_job(mut s, ms) ?? return .None
-    s.busy = true
+    s.busy = !(job is .WarmPan)
     let linked: Option<PeerRequest> = if job is .Render && s.pair.active && s.pair.locked
         && s.pair.pending && s.pair.record.meta.id != "" && ms >= s.pair.retry.after {
         .Some(s.peer_request())
@@ -551,7 +600,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         .Released => {},
         .Page(at, page) => {
             s.browse_retry.clear(mut s.notice)
-            if !current {
+            if !current || s.slider_press is .Some {
                 s.reload = true
                 return
             }
@@ -579,6 +628,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         },
         .Record(r) => {
             if r.meta.id != s.id() || s.navigating { return }
+            if s.slider_press is .Some { s.open = true; return }
             s.open_retry.clear(mut s.notice)
             for op in s.edits {
                 if op.photo_id == r.meta.id { overlay_op(mut r.state, op.kind) }
@@ -644,6 +694,8 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             // During a long drag, present completed frames for this photo while
             // the newest sample waits. Never rewind the requested coordinates.
             if mode != s.mode || id != s.id() { return }
+            // Retain the last measured histogram until the exact resting slice arrives.
+            if pic.interactive { pic.developed.histogram = s.developed.hist.clone() }
             if !display(mut win, mut s.developed, mut s.clean, move pic.developed, s.clipping) {
                 s.notice = "Could not upload photo"
                 s.render_retry.wait(ms, s.notice)
@@ -651,6 +703,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 return
             }
             s.render_retry.clear(mut s.notice)
+            if current && pic.warm { s.warm_at = .Some((s.generation,ms+80)) }
             s.shown = move id
             s.local.overlay_for = .None
             if pic.overlay is .Some((i,px)) && s.ruby_index() == .Some(i) {
@@ -662,7 +715,9 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             s.engine = move pic.engine
             s.elapsed = pic.elapsed
             if pic.original is .Some(p) {
-                if !display(mut win, mut s.original, mut s.clean_original, move p, s.clipping) {
+                let original = move p
+                if pic.interactive { original.histogram = s.original.hist.clone() }
+                if !display(mut win, mut s.original, mut s.clean_original, move original, s.clipping) {
                     s.before = false
                     s.split_ready = false
                     win.release_image(s.original.handle)
@@ -682,11 +737,13 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         .Peer(r,mode,pic) => {
             if !s.pair.active || mode != s.mode || (s.pair.requested != "" && r.meta.id != s.pair.requested) { return }
             if r.meta.id == s.id() { s.notice = "Choose a different second photo"; s.leave_pair(); return }
+            if pic.interactive { pic.developed.histogram = s.pair.texture.hist.clone() }
             if !display(mut win,mut s.pair.texture,mut s.pair.clean,move pic.developed,s.clipping) {
                 s.notice = "Could not upload comparison"
                 return
             }
             s.pair.retry.clear(mut s.notice)
+            if current && pic.warm { s.warm_at = .Some((s.generation,ms+80)) }
             s.pair.requested = r.meta.id.clone()
             for op in s.edits { if op.photo_id == r.meta.id { overlay_op(mut r.state,op.kind) } }
             s.pair.record = move r

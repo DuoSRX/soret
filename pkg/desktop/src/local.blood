@@ -79,7 +79,10 @@ pub fn State.leave_local(mut s: State) {
 
 priv fn State.enter_local(mut s: State, panel: u64) {
     if s.navigating || s.id() == "" || s.pair.active { return }
-    if s.panel == panel { s.leave_local(); return }
+    s.end_pan()
+    let hidden = !s.inspector
+    s.show_inspector()
+    if s.panel == panel { if !hidden { s.leave_local() }; return }
     s.leave_local()
     s.end_crop(false)
     s.crop_on_open = false

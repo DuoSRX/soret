@@ -1,0 +1,51 @@
+namespace soret.desktop
+
+@derive(Copy)
+pub struct WindowZoom {
+    capture: bool = false,
+    pending: bool = false,
+    first: Option<ui.Rect> = .None,
+    restore: Option<ui.Rect> = .None,
+}
+
+// Both APIs report native screen coordinates. Compare the top edge using
+// the display's convention, and pass the native origin through unchanged.
+priv fn near_frame(a: ui.Rect, b: ui.Rect, top_left: bool, tolerance: f32 = 6.0) -> bool {
+    let top = if top_left { a.y-b.y } else { (a.y+a.h)-(b.y+b.h) }
+    std.f32.abs(a.x-b.x) <= tolerance && std.f32.abs(top) <= tolerance && std.f32.abs(a.y-b.y) <= tolerance
+        && std.f32.abs(a.w-b.w) <= tolerance && std.f32.abs(a.h-b.h) <= tolerance
+}
+
+pub fn WindowZoom.target(mut z: WindowZoom, frame: ui.Rect, visible: ui.Rect, full: ui.Rect,
+    top_left: bool) -> Option<ui.Rect> {
+    let from = std.mem.replace(mut z.first,.None) ?? frame
+    // Leave native full screen alone, while still allowing restore when an
+    // auto-hidden Dock and menu bar make the usable visible rect equal full.
+    let distinct = !near_frame(visible,full,top_left,2.0)
+    if distinct && (near_frame(frame,full,top_left,2.0) || near_frame(from,full,top_left,2.0)) { return .None }
+    if near_frame(from,visible,top_left) { return std.mem.replace(mut z.restore,.None) }
+    z.restore = .Some(from)
+    .Some(visible)
+}
+
+pub fn WindowZoom.apply_window(mut z: WindowZoom, mut win: ui.Window, info: ui.WindowInfo) -> ui.WindowInfo
+    needs { ui.WindowHost } {
+    let capture = std.mem.replace(mut z.capture,false)
+    let pending = std.mem.replace(mut z.pending,false)
+    let (x,y) = win.panel_origin() ?? return info
+    let frame = ui.Rect.new(x,y,info.w,info.h)
+    // UiMetalView also forwards mouseDown to AppKit. Decide from the first
+    // press so an intervening native zoom cannot invert the second press.
+    if capture { z.first = .Some(frame) }
+    if !pending { return info }
+    let display = win.window_display() ?? return info
+    let visible = display.visible_rect()
+    if visible.w <= 0.0 || visible.h <= 0.0 { return info }
+    let target = z.target(frame,visible,display.frame_rect(),display.top_left_origin()) ?? return info
+    let w = std.f32.round(target.w)
+    let h = std.f32.round(target.h)
+    // set_logical_size preserves the top edge on macOS, moving the origin.
+    win.set_logical_size(w.to_u32(),h.to_u32())
+    let _ = win.set_panel_origin(target.x,target.y)
+    ui.WindowInfo { w,h,..info }
+}

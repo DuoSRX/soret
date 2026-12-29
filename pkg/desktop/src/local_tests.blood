@@ -100,6 +100,7 @@ test "local spot placement runs on cached linear pixels, selects, drags, re-pick
             let stop = std.tasks.CancelSource.new()
             defer stop.close()
             let slot = Slot { id: "a",preview: .Some(test_linear()?) }
+            defer slot.close()
             let s = local_state()
             s.apply(.Local(.Spots))
             press(mut s,320.0,240.0)
@@ -362,7 +363,8 @@ test "local color re-pick meters the active mask input on both Fit and panned ti
         s.apply(.Local(.Adjust(.Exposure,-3.0,false)))
         s.apply(.Local(.Create(.Color)))
         s.apply(.Local(.Adjust(.Saturation,-100.0,false)))
-        let slot = Slot { id: "a",preview: .Some(test_linear()?),full: .Some(test_linear()?) }
+        let slot = Slot { id: "a",preview: .Some(test_linear()?),source: rgb_source(test_linear()?) }
+        defer slot.close()
         let v = Viewport { w: 42,h: 28,x: 5,y: 11 }
         for zoom in [false,true] {
             s.mode = if zoom { .Pixels } else { .Loupe }
@@ -397,6 +399,7 @@ test "local worker renders ruby on the GPU and releases it on toggle, tool exit,
             let win = ui.Window.open(320.0,240.0,"Ruby",.Dark,window)
             defer win.close()
             let slot = Slot { id: "a",preview: .Some(test_linear()?) }
+            defer slot.close()
             for exit in 0..5u64 {
                 let s = sample_state()
                 s.apply(.Local(.Masks))
@@ -433,7 +436,8 @@ test "local worker renders ruby on the GPU and releases it on toggle, tool exit,
 
 test "local RAW samples and ruby match the displayed tile across crop, quarter turn, expansion and warp" {
     provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
-        let slot = Slot { id: "a",sensor: .Some(synthetic_frame(320,256,true)) }
+        let slot = Slot { id: "a",source: raw_source(synthetic_frame(320,256,true)) }
+        defer slot.close()
         let v = Viewport { w: 80,h: 60,x: 40,y: 76 }
         for warp in [false,true] {
             let s = local_state()
@@ -454,7 +458,7 @@ test "local RAW samples and ruby match the displayed tile across crop, quarter t
             s.apply(.Local(.Masks))
             s.apply(.Local(.Create(.Radial)))
             s.apply(.Local(.Adjust(.Texture,12.0,false)))
-            let edited = slot.render(.Pixels,v,s.record.state.recipe,false,s.ruby_index())?
+            let edited = slot.render(.Pixels,v,s.record.state.recipe,RenderFlags {},s.ruby_index())?
             assert edited.area.warp_window.is_some() == warp
             let .Some((_,px)) = edited.overlay else { fail bad("No RAW overlay") }
             assert px.w == edited.developed.w && px.h == edited.developed.h && px.w == v.w && px.h == v.h
@@ -497,8 +501,8 @@ test "local native scene at minimum size routes direct spot, mask and slider ges
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     assert panel_rect(scene,["root","body","center","strip","spots"]).w == 0.0
     assert panel_rect(scene,["root","body","center","strip","masks"]).w == 0.0
-    let spots = panel_rect(scene,["root","body","rack","panels","local","Spots   Q"])
-    assert spots.w > 100.0
+    let spots = panel_rect(scene,["root","body","rack","panels","primary","Spots"])
+    assert spots.w > 48.0
     pointer_drag(mut scene,mut s,mut shell,spots.x+10.0,spots.y+10.0,0.0,0.0)
     let box = panel_rect(scene,["root","body","center","loupe","art","frame","local"])
     let cx = box.x+box.w/2.0
@@ -510,7 +514,7 @@ test "local native scene at minimum size routes direct spot, mask and slider ges
     let slider = panel_rect(scene,["root","body","rack","panel9","Opacity","control","hit"])
     pointer_drag(mut scene,mut s,mut shell,slider.x+120.0,slider.y+10.0,-75.0,0.0)
     assert s.current_spot().opacity < 40.0 && s.past.len() == 3 && !s.dragging
-    let masks = panel_rect(scene,["root","body","rack","panels","local","Masks   M"])
+    let masks = panel_rect(scene,["root","body","rack","panels","primary","Masks"])
     pointer_drag(mut scene,mut s,mut shell,masks.x+10.0,masks.y+12.0,0.0,0.0)
     let row = ui.Id.root().child("root").child("body").child("rack").child("panel10").child("new").child("shapes").index(0)
     let linear = scene.rect_of(row.child("Linear")) ?? fail bad("Missing Linear")
@@ -667,7 +671,8 @@ test "local RAW Auto Source loads and retains the full preview for oversized and
             let page = Catalog.page(Query {})?
             let item = page.items[0]
             let record = Catalog.photo(item.id)?
-            let slot = Slot { id: item.id.clone(),sensor: .Some(synthetic_frame(248,408,true)) }
+            let slot = Slot { id: item.id.clone(),source: raw_source(synthetic_frame(248,408,true)) }
+            defer slot.close()
             let v = Viewport { w: 100,h: 72,x: 150,y: 84 }
             let recipe = soret.catalog.Recipe {}
             let frame = slot.render(.Pixels,v,recipe)?
@@ -686,7 +691,7 @@ test "local RAW Auto Source loads and retains the full preview for oversized and
                 let dx = (u-spot.x)*area.full.w.to_f32()
                 let dy = (w-spot.y)*area.full.h.to_f32()
                 assert std.f32.sqrt(dx*dx+dy*dy)+0.001 >= 2.2*spot.radius*area.full.h.to_f32()
-                assert slot.sensor is .Some && slot.tile is .Some(tile) && tile.rect == area.source
+                assert slot.source is .Some && slot.tile is .Some(tile) && tile.rect.contains_rect(area.source)
                 if spot.radius > 0.1 { soret.catalog.BlobStore.delete(record.meta.preview_key)? }
             }
             assert slot.render(.Pixels,v,recipe)?.engine == "1:1 RAW cached"
@@ -771,7 +776,8 @@ priv fn ruby_at(px: Pixels, pin: ui.canvas.Pt) -> u8 {
 
 test "local off-center RAW gradient handles follow ruby coverage through pan, rotation, expansion and keystone" {
     provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
-        let slot = Slot { id: "a",sensor: .Some(synthetic_frame(648,808,true)) }
+        let slot = Slot { id: "a",source: raw_source(synthetic_frame(648,808,true)) }
+        defer slot.close()
         let v = Viewport { w: 160,h: 116,x: 91,y: 331 }
         let size = ui.Size { w: v.w.to_f32(),h: v.h.to_f32() }
         for warp in [false,true] {
@@ -786,7 +792,7 @@ test "local off-center RAW gradient handles follow ruby coverage through pan, ro
             let gradient = soret.catalog.MaskShape.Linear { x0: a.x,y0: a.y,x1: b.x,y1: b.y }
             r.masks.push(soret.catalog.Mask { components: [soret.catalog.MaskComponent { shape: gradient.clone() }],
                 adjustments: soret.catalog.MaskAdjustments { texture: 20.0 } })
-            let pic = slot.render(.Pixels,v,r,false,.Some(0))?
+            let pic = slot.render(.Pixels,v,r,RenderFlags {},.Some(0))?
             assert pic.area.source.area() > s.area.source.area() && pic.area.warp_window.is_some() == warp
             let .Some((_,px)) = pic.overlay else { fail bad("Expected linear ruby") }
             assert px.w == v.w && px.h == v.h
@@ -806,7 +812,7 @@ test "local off-center RAW gradient handles follow ruby coverage through pan, ro
             let ellipse = Ellipse { cx: c.x,cy: c.y,rx: 0.03,ry: 0.024,angle: 22.0 }
             let shape = soret.catalog.MaskShape.Radial { cx: c.x,cy: c.y,rx: ellipse.rx,ry: ellipse.ry,angle_deg: ellipse.angle }
             r.masks[0].components[0].shape = shape.clone()
-            let radial = slot.render(.Pixels,v,r,false,.Some(0))?
+            let radial = slot.render(.Pixels,v,r,RenderFlags {},.Some(0))?
             let .Some((_,ruby)) = radial.overlay else { fail bad("Expected radial ruby") }
             let center = ellipse.point(p,size,0.0,0.0)
             let edge = ellipse.point(p,size,1.0,0.0)
@@ -833,12 +839,12 @@ test "local Loupe status fits export progress, cancel and notices at the minimum
             let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
             let label = if exporting { "progress" } else { "notice" }
             let status = panel_rect(scene,["root","body","center","status",label])
-            assert status.w >= 490.0 && status.h == 18.0 && status.y >= 656.0 && status.y+status.h <= 688.0
+            assert status.w >= 490.0 && status.h == 18.0 && status.y >= 668.0 && status.y+status.h <= 692.0
             let cancel = panel_rect(scene,["root","body","center","status","cancel-export"])
             if exporting { assert cancel.w == 102.0 && cancel.x >= status.x+status.w }
             let spots = panel_rect(scene,["root","body","center","strip","spots"])
             let masks = panel_rect(scene,["root","body","center","strip","masks"])
-            assert (spots.w == 48.0 && masks.w == 50.0) == (width >= 1280.0)
+            assert spots.w == 0.0 && masks.w == 0.0
             for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
                 if f.rect.y >= 656.0 && f.rect.x >= RAIL_W && f.rect.x < width-RACK_W {
                     assert !(f.rule is .ContentOverflow | .ClipSlice | .SiblingOverlap)

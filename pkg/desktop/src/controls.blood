@@ -141,7 +141,9 @@ priv const FILTER_NAMES: [str; 6] = ["All Photos", "Picks", "Rejects", "RAW Only
 priv enum Msg {
     Local(LocalAction),
     Library(LibraryAction), Pair(PairAction), Develop(Adjustment), Deliver(Delivery),
-    FieldShortcut, Info, Clipping, Advance, Eye, Sample(f32, f32), Module(u64), Selective,
+    FieldShortcut, FieldTab(ui.Id), Info, Clipping, Advance, Eye, Sample(f32, f32), Module(u64), Selective,
+    SliderSample(Slider,f32), SliderReset(Slider,f32),
+    Header(bool), EndPan, ToggleInspector, TogglePanes, Hints,
     Auto(bool), Mode(Mode), ToggleRail, Search(str), Sort, Select(u64, bool), Move(i64), Scroll(f32),
     Key(ui.KeyIn), Drag(bool, f32, f32), Compare, Blur, Slide(Param, f32), Set(Param, f32), Geometry(Transform),
     Mark(u64, bool), MarkAll, Undo(bool), Copy, Paste, Split, Wipe(f32), Film,

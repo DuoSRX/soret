@@ -13,6 +13,7 @@ test "stale zero revision paste reads real crops and preserves undo across selec
             defer stop.close()
             let win = ui.Window.headless(.Dark)
             let slot = Slot {}
+            defer slot.close()
             let s = State { client: "paste",reload: false,sync: false }
             s.browse(Catalog.page(Query {})?)
             s.receive_record(Catalog.photo(s.id())?)
@@ -105,6 +106,7 @@ test "long imports have a full header budget and cancelled workers leave remaini
             stop.cancel()
             assert import_folder("in",stop.token()).photo_ids.is_empty() && Catalog.page(Query {})?.total == 0
             let slot = Slot {}
+            defer slot.close()
             let work = Work { generation: 0, epoch: "", job: .Export("a",.Some(fixture("a")),Output { dir: "out" }) }
             assert run_job(mut slot,work,stop.token()).value is .Err(.InvalidParameter { detail: "Export cancelled" })
             let live = std.tasks.CancelSource.new()
@@ -333,6 +335,7 @@ test "collapsed unstack resolves hidden members even when a search shows just th
             defer stop.close()
             let win = ui.Window.headless(.Dark)
             let slot = Slot {}
+            defer slot.close()
             for i in 0..3u64 {
                 let meta = soret.catalog.PhotoMeta { id: std.enc.hex_32(std.hash.blake3("photo-$i")), filename: "$i.jpg",
                     model: "Sony", width: 80, height: 48, captured_at: .Some("2025-03-01T02:00:0$i"),
@@ -416,7 +419,11 @@ test "minimum window reserves a single line for live sync and exposes new shortc
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let link = panel_rect(scene,["root","header","status","link","state"])
-    assert link.w >= 130.0 && link.h == 18.0 && link.x+link.w <= 1180.0
+    assert link.w >= 16.0 && link.h == 18.0 && link.x+link.w <= 1180.0
+    assert panel_rect(scene,["root","body","library","hints"]).w == 0.0
+    let toggle = panel_rect(scene,["root","body","library","shortcuts"])
+    pointer_drag(mut scene,mut s,mut shell,toggle.x+10.0,toggle.y+8.0,0.0,0.0)
+    assert s.hints
     for key in ["develop","view","pair"] {
         let hint = panel_rect(scene,["root","body","library","hints",key.clone()])
         assert hint.w > 0.0 && hint.y+hint.h <= 720.0
@@ -425,5 +432,5 @@ test "minimum window reserves a single line for live sync and exposes new shortc
     scene.invalidate()
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let button = panel_rect(scene,["root","header","views","compare"])
-    assert button.w == 72.0 && button.h == 26.0
+    assert button.w == 72.0 && button.h == 28.0
 }

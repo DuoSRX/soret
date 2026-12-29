@@ -26,6 +26,7 @@ priv struct PeerRequest {
     record: Option<soret.catalog.PhotoRecord>,
     mode: Mode,
     viewport: Viewport,
+    interactive: bool,
 }
 
 pub fn State.enter_pair(mut s: State) {
@@ -72,7 +73,7 @@ pub fn State.peer_request(mut s: State) -> PeerRequest {
     s.pair.pending = false
     s.pair.reload = false
     PeerRequest { id: s.pair.requested.clone(), adjacent: s.query_page(adj,1), record: move record,
-        mode: s.mode, viewport: s.pair.viewport }
+        mode: s.mode, viewport: s.pair.viewport, interactive: s.panning }
 }
 
 // Map the pan range, not the sensor dimensions. Both panes can reach
@@ -121,8 +122,8 @@ pub fn State.pair_action(mut s: State, move action: PairAction) {
                 s.drag_y = area.y
             }
             if s.drag_x < 0 { return }
-            s.pair_pan(peer, s.drag_x-std.f32.round(dx*s.bounds.scale).to_i64(),
-                s.drag_y-std.f32.round(dy*s.bounds.scale).to_i64())
+            s.pan(s.drag_x-std.f32.round(dx*s.bounds.scale).to_i64(),
+                s.drag_y-std.f32.round(dy*s.bounds.scale).to_i64(),true)
         },
         .Flag(peer,flag) => {
             s.pair.focus_peer = peer
@@ -141,7 +142,7 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
     let zoom = s.mode == .Pixels
     let focused = s.pair.focus_peer == peer
     v.col(if peer { "peer" } else { "main" }, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
-        let art = v.style(ui.Style { clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(CORAL)) })
+        let art = v.style(ui.Style { bg: .Some(hex(CANVAS)),clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(CORAL,0.86)) })
         v.row("art", ui.Box { h: .Fill, align: .Center, justify: .Center, style: art }) { mut v =>
             if r.meta.id != "" && !tex.handle.is_none() && (peer || s.shown == r.meta.id) {
                 let size = fit(tex,w-24.0,h-68.0,if zoom { s.bounds.scale } else { 0.0 })
@@ -150,7 +151,7 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
         }
         if zoom {
             v.on_drag { ev =>
-                if ev.kind is .Cancel | .End { return .None }
+                if ev.kind is .Cancel | .End { return .Some(Msg.EndPan) }
                 .Some(Msg.Pair(.Drag(peer,ev.kind == .Start,ev.x-ev.start_x,ev.y-ev.start_y)))
             }
         } else { v.on_click(.Pair(.Focus(peer))) }
@@ -176,10 +177,11 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
 }
 
 priv fn compare_view(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, h: f32) {
-    v.row("pair", ui.Box { h: fixed(h), gap: 2.0 }) { mut v =>
+    v.row("pair", ui.Box { h: fixed(h), gap: 2.0,style: t.rule }) { mut v =>
         for peer in [s.pair.swapped,!s.pair.swapped] { compare_pane(mut v,s,t,peer,(w-2.0)/2.0,h) }
     }
-    v.row("pair-tools",ui.Box { h: fixed(STRIP_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+    rule(mut v,"pair-line",t)
+    v.row("pair-tools",ui.Box { style: t.panel,h: fixed(STRIP_H-t.pixel), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
         let side = if s.pair.focus_peer == s.pair.swapped { "Left" } else { "Right" }
         let omitted = s.area.omitted_spots + s.pair.area.omitted_spots
         let status = if s.notice != "" { s.notice.clone() }

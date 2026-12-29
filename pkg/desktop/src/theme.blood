@@ -1,9 +1,10 @@
 namespace soret.desktop
 
-priv const CANVAS: u32 = 0x101113
-priv const PANEL: u32 = 0x16181c
-priv const CONTROL: u32 = 0x22262e
-priv const LINE: u32 = 0x30343c
+priv const CANVAS: u32 = 0x0e0f12
+priv const PANEL: u32 = 0x16181d
+priv const CONTROL: u32 = 0x21252d
+priv const LINE: u32 = 0x242730
+priv const HOVER: u32 = 0x2c323e
 priv const TEXT: u32 = 0xe6e8ec
 priv const MUTED: u32 = 0x9ca4b1
 priv const ACCENT: u32 = 0xd94848
@@ -39,30 +40,30 @@ priv fn label_color(c: soret.catalog.ColorLabel) -> u32 {
 
 @derive(Copy)
 priv struct Theme {
-    ground: ui.StyleId, panel: ui.StyleId, rule: ui.StyleId,
+    pixel: f32, ground: ui.StyleId, panel: ui.StyleId, rule: ui.StyleId,
     body: ui.StyleId, note: ui.StyleId, title: ui.StyleId, caption: ui.StyleId,
     value: ui.StyleId, number: ui.StyleId, button: ui.StyleId, on: ui.StyleId, primary: ui.StyleId,
 }
 
-priv fn theme(mut v: ui.View<Msg>, face: u8) -> Theme {
+priv fn theme(mut v: ui.View<Msg>, face: u8, scale: f32) -> Theme {
     let button = ui.Style {
-        bg: .Some(hex(CONTROL)), hover_bg: .Some(hex(0x333945)), color: .Some(hex(TEXT)),
+        bg: .Some(hex(CONTROL)), hover_bg: .Some(hex(HOVER)), color: .Some(hex(TEXT)),
         font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), radius: 5.0, pad: ui.Insets.xy(0.0, 5.0),
     }
     Theme {
-        ground: fill(mut v, CANVAS), panel: fill(mut v, PANEL), rule: fill(mut v, LINE),
+        pixel: 1.0/std.f32.max(scale,1.0), ground: fill(mut v, CANVAS), panel: fill(mut v, PANEL), rule: fill(mut v, LINE),
         body: ink(mut v, TEXT, 12.0), note: ink(mut v, MUTED, 11.5),
         title: ink(mut v, TEXT, 13.0, ui.FACE_SEMIBOLD), caption: ink(mut v, MUTED, 10.5, ui.FACE_SEMIBOLD),
         number: ink(mut v, TEXT, 14.0, face), value: ink(mut v, TEXT, 13.5, face, .Right),
         button: v.style(button),
-        on: v.style(ui.Style { bg: .Some(hex(0x48282e)), color: .Some(hex(0xff9693)),
-            hover_bg: .Some(hex(0x583136)), ..button }),
+        on: v.style(ui.Style { bg: .Some(hex(0x332a31)), color: .Some(hex(0xffaaa5)),
+            hover_bg: .Some(hex(0x44323b)), ..button }),
         primary: v.style(ui.Style { bg: .Some(hex(ACCENT)), hover_bg: .Some(hex(0xe65757)),
             color: .Some(hex(0xffffff)), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center), pad: ui.Insets.xy(0.0, 4.0), ..button }),
     }
 }
 
-priv fn rule(mut v: ui.View<Msg>, key: str, t: Theme) { v.rect(key, ui.Box { h: fixed(1.0), style: t.rule }) }
+priv fn rule(mut v: ui.View<Msg>, key: str, t: Theme) { v.rect(key, ui.Box { h: fixed(t.pixel), style: t.rule }) }
 
 priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, style: ui.StyleId) {
     v.icon_styled(key, name, ui.Size { w: size, h: size }, ui.IconSpec { weight: 1 }, style)
@@ -74,14 +75,14 @@ priv fn dot(mut v: ui.View<Msg>, key: str, color: u32, size: f32) {
 }
 
 priv fn emblem(mut v: ui.View<Msg>) {
-    v.canvas_static("aperture", ui.Size { w: 30.0, h: 30.0 }) { mut c =>
-        let ctr = ui.canvas.Pt.new(15.0, 15.0)
+    v.canvas_static("aperture", ui.Size { w: 22.0, h: 22.0 }) { mut c =>
+        let ctr = ui.canvas.Pt.new(11.0, 11.0)
         for i in 0..6u64 {
             let a = i.to_f32() * std.f32.PI / 3.0
-            let p = ui.canvas.Pt.new(14.5, 0.8).rotate(ctr, a)
-            let q = ui.canvas.Pt.new(26.4, 7.7).rotate(ctr, a)
-            let r = ui.canvas.Pt.new(16.9, 9.9).rotate(ctr, a)
-            let s = ui.canvas.Pt.new(4.7, 7.3).rotate(ctr, a)
+            let p = ui.canvas.Pt.new(10.6, 0.6).rotate(ctr, a)
+            let q = ui.canvas.Pt.new(19.4, 5.6).rotate(ctr, a)
+            let r = ui.canvas.Pt.new(12.4, 7.3).rotate(ctr, a)
+            let s = ui.canvas.Pt.new(3.5, 5.4).rotate(ctr, a)
             let color = hex(if i < 3 { CORAL } else { ACCENT })
             c.tri_solid(p, q, r, color, 0)
             c.tri_solid(p, r, s, color, 0)
@@ -89,63 +90,80 @@ priv fn emblem(mut v: ui.View<Msg>) {
     }
 }
 
+priv fn segment(mut v: ui.View<Msg>, active: bool, size: f32 = 12.0) -> ui.StyleId {
+    v.style(ui.Style { radius: 6.0, bg: .Some(hex(if active { 0x343944 } else { CANVAS })),
+        hover_bg: .Some(hex(HOVER)), pad: ui.Insets.xy(0.0,6.0), color: .Some(hex(if active { TEXT } else { MUTED })),
+        font: ui.Font.aligned(size,if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },.Center) })
+}
+
+priv fn sidebar_button(mut v: ui.View<Msg>, left: bool, shown: bool, t: Theme) {
+    let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(hex(HOVER)), bg: .Some(hex(PANEL)) })
+    v.row(if left { "library" } else { "inspector" },ui.Box { w: fixed(30.0),h: fixed(28.0),
+        align: .Center,justify: .Center,style }) { mut v =>
+        symbol(mut v,"glyph",if left { "sidebar.left" } else { "sidebar.right" },17.0,if shown { t.body } else { t.note })
+    }
+    v.on_click(if left { Msg.ToggleRail } else { Msg.ToggleInspector })
+    v.describe(0,if left { "Toggle library" } else { "Toggle inspector" })
+}
+
 priv fn header(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.row("header", ui.Box { h: fixed(HEADER_H), style: t.panel, align: .Center, gap: 9.0, pad: ui.Insets.xy(15.0, 0.0) }) { mut v =>
-        v.row("brand", ui.Box { w: fixed(162.0), align: .Center, gap: 9.0 }) { mut v =>
+    let leading = if std.os.macos() { 82.0f32 } else { 12.0f32 }
+    let wide = v.vp().w >= 1300.0
+    v.row("header",ui.Box { h: fixed(HEADER_H-t.pixel), style: t.panel, align: .Center,
+        gap: if wide { 10.0 } else { 7.0 }, pad: ui.Insets { left: leading,right: 12.0 } }) { mut v =>
+        if !s.pair.active { sidebar_button(mut v,true,s.rail,t) }
+        v.row("brand",ui.Box { w: fixed(91.0),align: .Center,gap: 7.0 }) { mut v =>
             emblem(mut v)
-            v.text("name", "Soret", ink(mut v, TEXT, 19.0, ui.FACE_SEMIBOLD))
-            v.space()
-            v.row("toggle", ui.Box.fixed(28.0, 30.0).with_align(.Center).with_justify(.Center)) { mut v =>
-                symbol(mut v, "side", "sidebar.left", 16.0, t.note)
-            }
-            v.on_click(.ToggleRail)
-            v.describe(0, "Toggle library")
+            v.text("name","Soret",ink(mut v,TEXT,15.0,ui.FACE_SEMIBOLD))
         }
-        let group = fill(mut v, CANVAS, 7.0)
-        v.row("views", ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets.xy(3.0, 3.0), style: group }) { mut v =>
-            let modes = [Mode.Grid, Mode.Loupe, Mode.Pixels]
-            let labels = ["Grid", if s.pair.active { "Fit" } else { "Loupe" }, "1:1 RAW"]
+        v.row("views",ui.Box { w: .Hug,gap: 1.0,pad: ui.Insets.xy(3.0,3.0),style: fill(mut v,CANVAS,9.0) }) { mut v =>
+            let modes = [Mode.Grid,Mode.Loupe,Mode.Pixels]
+            let labels = ["Grid",if s.pair.active { "Fit" } else { "Loupe" },"1:1"]
+            let widths = [52.0f32,62.0,46.0]
             for i in 0..3u64 {
-                let active = modes[i] == s.mode
-                let st = v.style(ui.Style { radius: 5.0, bg: .Some(hex(if active { CONTROL } else { CANVAS })),
-                    hover_bg: .Some(hex(LINE)), pad: ui.Insets.zero(), color: .Some(hex(if active { TEXT } else { MUTED })),
-                    font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center) })
-                v.button_box(labels[i], labels[i], fixed(if i == 2 { 76.0 } else { 65.0 }), fixed(26.0), st, .Mode(modes[i]))
+                let style = segment(mut v,modes[i] == s.mode)
+                v.button_box(labels[i],labels[i],fixed(widths[i]),fixed(28.0),style,.Mode(modes[i]))
             }
-            v.button_box("compare","Compare",fixed(72.0),fixed(26.0),if s.pair.active { t.primary } else { t.button },.Pair(.Toggle))
+            v.button_box("compare","Compare",fixed(72.0),fixed(28.0),segment(mut v,s.pair.active),.Pair(.Toggle))
         }
-        if s.pair.active {
-            v.space()
-        } else {
+        // Only this full-height empty region is a zoom target. The transparent
+        // titlebar still handles window dragging and the traffic lights.
+        v.spacer("drag",.Fill,.Fill)
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Left,clicks } { return .Send(Msg.Header(clicks == 2)) }
+            .Pass
+        }
+        if !s.pair.active {
             search_bar(mut v,s,t)
-            if !s.import_bar {
-                v.button_box("save-search",if s.save_bar { "Cancel" } else { "Save Search" },fixed(86.0),fixed(29.0),t.button,.Library(.SaveBar))
-            }
-            if !s.save_bar {
-                v.button_box("import-toggle",if s.import_bar { "Cancel" } else { "Import…" },fixed(72.0),fixed(29.0),t.button,.Library(.ImportBar))
+            if !s.import_bar && (s.query != "" || s.save_bar) {
+                v.button_box("save-search",if s.save_bar { "Cancel" } else { "Save" },fixed(56.0),fixed(28.0),t.button,.Library(.SaveBar))
             }
             if !s.import_bar && !s.save_bar {
-                v.button_box("sort", SORT_NAMES[s.sort], fixed(74.0), fixed(29.0), t.button, .Sort)
-                v.button_box("advance","Auto-Advance",fixed(102.0),fixed(29.0),if s.advance { t.on } else { t.button },.Advance)
+                v.button_box("sort",SORT_NAMES[s.sort],fixed(70.0),fixed(28.0),t.button,.Sort)
+            }
+            if !s.save_bar {
+                v.button_box("import-toggle",if s.import_bar { "Cancel" } else { "Import…" },fixed(70.0),fixed(28.0),t.button,.Library(.ImportBar))
+            }
+            if !s.import_bar && !s.save_bar {
+                let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),radius: 6.0 })
+                v.row("advance",ui.Box { w: fixed(108.0),h: fixed(28.0),gap: 6.0,align: .Center,justify: .Center,style }) { mut v =>
+                    dot(mut v,"state",if s.advance { GREEN } else { 0x525965 },5.0)
+                    v.text("label","Auto-Advance",if s.advance { t.body } else { t.note })
+                }
+                v.on_click(.Advance)
+                v.describe(0,"Toggle Auto-Advance")
             }
         }
-        let wide = v.vp().w >= 1350.0
-        let digits = "${s.cursor.seq}".len().to_f32()
-        let link_w = if s.live && s.server != "" { std.f32.max(110.0,84.0+8.0*digits) } else { 100.0 }
-        v.row("status", ui.Box { w: fixed(if wide { link_w+166.0 } else { link_w }), align: .Center, justify: .SpaceBetween }) { mut v =>
-            let local = s.server == ""
-            let status = if local { "Local" } else if s.live { "Live · seq #${s.cursor.seq}" } else { "Connecting…" }
-            v.row("link", ui.Box { w: fixed(link_w), align: .Center, gap: 7.0 }) { mut v =>
-                dot(mut v, "lamp", if local || s.live { GREEN } else { GOLD }, 6.0)
-                v.text_box("state",status,.Fill,fixed(18.0),t.body)
+        let local = s.server == ""
+        let label = if local { "Local" } else if s.live { "Live" } else { "Connecting…" }
+        v.row("status",ui.Box { w: fixed(if local || s.live { 60.0 } else { 90.0 }),align: .Center }) { mut v =>
+            v.row("link",ui.Box { align: .Center,gap: 6.0,justify: .Center }) { mut v =>
+                dot(mut v,"lamp",if local || s.live { GREEN } else { GOLD },5.0)
+                v.text_box("state",label,.Hug,fixed(18.0),t.note)
             }
-            if !wide { return }
-            let engine = if s.engine == "1:1 RAW cached" { "RAW cached" } else { s.engine.clone() }
-            let timing = if s.engine == "" { if s.busy { "Loading…" } else { "${s.total} photos" } }
-                else { "$engine  ·  ${ms(s.elapsed)} ms" }
-            v.row("timing", ui.Box { w: .Hug, pad: ui.Insets.xy(11.0, 6.0), style: fill(mut v, CONTROL, 12.0) }) { mut v =>
-                v.text("time", timing, t.number)
-            }
+            if s.live && !local { v.describe(0,"Live, sequence ${s.cursor.seq}") }
         }
+        if !s.pair.active { sidebar_button(mut v,false,s.inspector,t) }
     }
+    rule(mut v,"header-line",t)
 }

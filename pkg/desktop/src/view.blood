@@ -1,15 +1,15 @@
 namespace soret.desktop
 
 priv fn section(mut v: ui.View<Msg>, key: str, title: str, t: Theme) {
-    v.row(key, ui.Box { h: fixed(34.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+    v.row(key, ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         v.text("title", title, t.caption)
     }
 }
 
 priv fn filter(mut v: ui.View<Msg>, key: str, name: str, icon: str, on: bool, query: str, count: str, t: Theme) {
-    let style = v.style(ui.Style { bg: .Some(hex(if on { 0x382328 } else { PANEL })),
+    let style = v.style(ui.Style { bg: .Some(hex(if on { 0x2c262e } else { PANEL })),
         hover_bg: .Some(hex(CONTROL)), radius: 5.0, clip_children: true })
-    v.row(key, ui.Box { h: fixed(33.0), style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+    v.row(key, ui.Box { h: fixed(32.0), style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         if icon != "" {
             symbol(mut v, "glyph", icon, 14.0, if on { ink(mut v, CORAL, 12.0) } else { t.note })
         }
@@ -32,8 +32,8 @@ priv fn facets(mut v: ui.View<Msg>, s: State, key: str, title: str, list: [soret
 }
 
 priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.col("library", ui.Box { w: fixed(RAIL_W), h: .Fill, style: t.panel }) { mut v =>
-        v.scroll("filters", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0, 10.0), gap: 10.0 }) { mut v =>
+    v.col("library", ui.Box { w: fixed(RAIL_W-t.pixel), h: .Fill, style: t.panel }) { mut v =>
+        v.scroll("filters", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0, 10.0), gap: 8.0 }) { mut v =>
             v.col("quick", ui.Box { gap: 2.0 }) { mut v =>
                 section(mut v, "section", "LIBRARY", t)
                 let icons = ["square.grid.2x2", "flag", "xmark.circle", "camera.aperture", "star", "trash"]
@@ -58,8 +58,19 @@ priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
             facets(mut v, s, "lens", "LENSES", s.facets.lenses, t)
         }
         rule(mut v, "end", t)
-        v.col("hints", ui.Box { pad: ui.Insets.xy(20.0, 15.0), gap: 7.0 }) { mut v =>
-            v.text("keys", "SHORTCUTS", t.caption)
+        let style = v.style(ui.Style { hover_bg: .Some(hex(CONTROL)) })
+        v.row("shortcuts",ui.Box { h: fixed(42.0),pad: ui.Insets.xy(20.0,0.0),gap: 9.0,align: .Center,style }) { mut v =>
+            symbol(mut v,"glyph","keyboard",15.0,t.note)
+            v.text("keys","Shortcuts",t.body)
+            v.space()
+            symbol(mut v,"expand",if s.hints { "chevron.down" } else { "chevron.right" },11.0,t.note)
+        }
+        v.on_click(.Hints)
+        if !s.hints { return }
+        v.col("hints", ui.Box { pad: ui.Insets { left: 20.0,right: 10.0,bottom: 15.0 },gap: 7.0 }) { mut v =>
+            v.text("panes","Tab  or  ⌘ / Ctrl + \\   Both panes",t.note)
+            v.text("sides","⌘ / Ctrl   [  Library    ]  Inspector",t.note)
+            v.text("reset","Double-click slider to reset",t.note)
             v.text("cull", "P  Pick     X  Reject     U  Clear", t.note)
             v.text("rate", "0–5  Rating      6–9  Label", t.note)
             v.text("zoom", "Z  1:1     \\  Before     G  Grid", t.note)
@@ -82,8 +93,8 @@ priv fn fit(texture: Texture, w: f32, h: f32, scale: f32) -> ui.Size {
 priv fn iso_label(iso: Option<u32>) -> str { if iso is .Some(n) { "ISO $n" } else { "" } }
 
 priv fn chip(mut v: ui.View<Msg>, word: str, t: Theme) {
-    let style = v.style(ui.Style { bg: .Some(hex(0x101113, 0.84)), radius: 4.0 })
-    v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 4.0), style }) { mut v =>
+    let style = v.style(ui.Style { bg: .Some(hex(CANVAS, 0.80)), radius: 14.0 })
+    v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(10.0, 5.0), style }) { mut v =>
         v.text("label", word, t.body)
     }
 }
@@ -229,8 +240,8 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
         if s.shown != "" && !s.cropping {
             if s.info { info_overlay(mut v,s,t,l) }
             v.col("hud", at(16.0, 15.0)) { mut v =>
-                let label = if zoom { "1:1   ·   (${s.area.x}, ${s.area.y})   ·   ${ms(s.elapsed)} ms" }
-                    else { "Fit   ·   ${s.developed.w} × ${s.developed.h}" }
+                let label = if zoom { "1:1  ·  (${s.area.x}, ${s.area.y})  ·  ${ms(s.elapsed)} ms" }
+                    else { "Fit  ·  ${s.developed.w} × ${s.developed.h}  ·  ${ms(s.elapsed)} ms" }
                 chip(mut v, if s.eye { "White balance   ·   Click a neutral area    Esc to cancel" } else { label }, t)
                 if zoom && s.record.state.recipe.detail.dehaze != 0.0 {
                     v.text("dehaze", "Dehaze is shown in Fit and Export only", t.note)
@@ -240,12 +251,14 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                 }
             }
             if s.split { v.col("split", at(l.w - 150.0, 15.0)) { mut v => chip(mut v, "BEFORE  |  AFTER", t) } }
-            if s.before { v.col("before", at(l.w - 90.0, 15.0)) { mut v => chip(mut v, "BEFORE", t) } }
+            if s.before && !s.original.handle.is_none() {
+                v.col("before", at(l.w - 90.0, 15.0)) { mut v => chip(mut v, "BEFORE", t) }
+            }
         }
     }
     if zoom && !s.split && !s.eye && !s.local_mode() {
         v.on_drag { ev =>
-            if ev.kind is .Cancel | .End { return .None }
+            if ev.kind is .Cancel | .End { return .Some(Msg.EndPan) }
             .Some(Msg.Drag(ev.kind == .Start, ev.x - ev.start_x, ev.y - ev.start_y))
         }
     }
@@ -267,7 +280,7 @@ priv fn exif(m: soret.catalog.PhotoMeta, compact: bool = false) -> str {
 
 priv fn cancel_button(mut v: ui.View<Msg>, s: State, t: Theme) {
     if s.exports.ids.len() > 1 && !s.exports.cancelling {
-        v.button_box("cancel-export","Cancel Export",fixed(102.0),fixed(27.0),t.on,.Deliver(.Cancel))
+        v.button_box("cancel-export","Cancel Export",fixed(102.0),fixed(23.0),t.on,.Deliver(.Cancel))
     }
 }
 
@@ -287,55 +300,66 @@ priv fn strip(mut v: ui.View<Msg>, s: State, t: Theme) {
     let m = s.record.meta
     let status = s.exports.cancelling || !s.exports.ids.is_empty() || s.notice != ""
     let separate = status && s.mode != .Grid
-    let wide = v.vp().w >= 1280.0
-    let pad = ui.Insets.xy(18.0,0.0)
+    let wide = v.vp().w >= 1280.0 || !s.inspector || !s.rail
+    let pad = ui.Insets.xy(12.0,0.0)
+    rule(mut v,"strip-line",t)
     if separate {
-        v.row("status",ui.Box { h: fixed(32.0),style: t.panel,align: .Center,gap: 6.0,pad }) { mut v =>
+        v.row("status",ui.Box { h: fixed(24.0),style: t.panel,align: .Center,gap: 6.0,pad }) { mut v =>
             strip_status(mut v,s,t)
             cancel_button(mut v,s,t)
         }
     }
-    v.row("strip", ui.Box { h: fixed(if separate { STRIP_H-32.0 } else { STRIP_H }), style: t.panel,
+    v.row("strip", ui.Box { h: fixed(STRIP_H-t.pixel-(if separate { 24.0 } else { 0.0 })), style: t.panel,
         align: .Center, gap: if s.mode == .Grid { 12.0 } else { 6.0 }, pad }) { mut v =>
-        v.col("metadata", ui.Box { gap: 5.0 }) { mut v =>
+        v.col("metadata", ui.Box { gap: 2.0 }) { mut v =>
             if status {
                 if !separate { strip_status(mut v,s,t) }
             } else if m.id != "" {
                 v.row("top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                    v.text("file", m.filename, t.title)
+                    v.text_box("file",m.filename,fixed(125.0),fixed(17.0),t.title)
                     let camera = "${m.make} ${m.model}"
-                    v.text_box("lens", if wide || s.mode == .Grid { "$camera     ${m.lens}" } else { camera }, .Fill, fixed(15.0), t.note)
+                    v.text_box("lens", if wide || s.mode == .Grid { "$camera  ·  ${m.lens}" } else { camera }, .Fill, fixed(15.0), t.note)
                 }
             }
-            if m.id != "" { v.text_box("exif", exif(m,s.mode != .Grid), .Fill, fixed(17.0), t.number) }
+            if m.id != "" && !separate {
+                let details = if !wide && s.mode != .Grid { "${iso_label(m.iso)}  ·  ${m.width} × ${m.height}" } else { exif(m,true) }
+                v.text_box("exif",details,.Fill,fixed(17.0),t.note)
+            }
         }
         if !separate { cancel_button(mut v,s,t) }
+        let pill = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),color: .Some(hex(TEXT)),
+            font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Center),radius: 12.0,pad: ui.Insets.xy(0.0,5.0) })
+        let on = v.style(ui.Style { bg: .Some(hex(0x373e49)),hover_bg: .Some(hex(0x444c5a)),color: .Some(hex(TEXT)),
+            font: ui.Font.aligned(12.0,ui.FACE_SEMIBOLD,.Center),radius: 12.0,pad: ui.Insets.xy(0.0,5.0) })
         if s.mode != .Grid {
-            v.button_box("info","Info",fixed(42.0),fixed(27.0),if s.info { t.on } else { t.button },.Info)
-            v.button_box("film", "Film", fixed(44.0), fixed(27.0), if s.film { t.on } else { t.button }, .Film)
+            v.button_box("info","Info",fixed(42.0),fixed(27.0),if s.info { on } else { pill },.Info)
+            v.button_box("film", "Film", fixed(44.0), fixed(27.0), if s.film { on } else { pill }, .Film)
         }
         if s.mode != .Grid && !s.cropping {
-            if wide {
-                v.button_box("spots","Spots",fixed(48.0),fixed(27.0),if s.panel == SPOTS { t.on } else { t.button },.Local(.Spots))
-                v.button_box("masks","Masks",fixed(50.0),fixed(27.0),if s.panel == MASKS { t.on } else { t.button },.Local(.Masks))
+            if wide && !s.inspector {
+                v.button_box("spots","Spots",fixed(48.0),fixed(27.0),if s.panel == SPOTS { on } else { pill },.Local(.Spots))
+                v.button_box("masks","Masks",fixed(50.0),fixed(27.0),if s.panel == MASKS { on } else { pill },.Local(.Masks))
             }
-            v.button_box("split", "Split", fixed(47.0), fixed(27.0), if s.split { t.on } else { t.button }, .Split)
+            v.button_box("split", "Split", fixed(47.0), fixed(27.0), if s.split { on } else { pill }, .Split)
             v.button_box("compare", if s.before { "After" } else { "Before" }, fixed(60.0), fixed(27.0),
-                if s.before { t.on } else { t.button }, .Compare)
+                if s.before { on } else { pill }, .Compare)
         }
+        if s.mode != .Grid && wide { v.spacer("stepper-gap",fixed(12.0),fixed(1.0)) }
         v.row("navigation", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
-            v.button_box("previous", "‹", fixed(29.0), fixed(27.0), t.button, .Move(-1))
+            let arrows = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),color: .Some(hex(TEXT)),
+                font: ui.Font.aligned(17.0,ui.FACE_MEDIUM,.Center),radius: 8.0,pad: ui.Insets.xy(0.0,2.0) })
+            v.button_box("previous","‹",fixed(29.0),fixed(27.0),arrows,.Move(-1))
             let pos = if s.items.is_empty() { 0u64 } else { s.offset + s.selected + 1 }
             v.text("position", if s.pinned != "" { "Pinned" } else { "$pos / ${s.total}" }, t.number)
-            v.button_box("next", "›", fixed(29.0), fixed(27.0), t.button, .Move(1))
+            v.button_box("next","›",fixed(29.0),fixed(27.0),arrows,.Move(1))
         }
     }
 }
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let vp = v.vp()
-    let l = layout(vp.w, vp.h, s.bounds.scale, s.rail)
-    let t = theme(mut v, s.numerals)
+    let l = layout(vp.w, vp.h, s.bounds.scale, s.rail,s.inspector)
+    let t = theme(mut v, s.numerals,l.scale)
     for k in [ui.KeyIn.Left, .Right, .Up, .Down, .Enter, .Escape, .Backspace, .Delete] { v.key(k, ui.Mods {}, .Key(k)) }
     for ch in [81u32,113,77,109,79,111,72,104,91,93,65,97,73,105,74,106,86,118,87,119,48,49,50,51,52,53,54,55,56,57,92,67,68,69,70,71,80,85,88,90,99,100,101,102,103,112,117,120,122,124] {
         let k = ui.KeyIn.Char { ch }
@@ -344,8 +368,12 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     for ch in [67u32,99] { v.key(.Char { ch }, ui.Mods { shift: true }, .Pair(.Toggle)) }
     for ch in [65u32,97] { v.key(.Char { ch }, ui.Mods { shift: true }, .Auto(false)) }
     for ch in [92u32,124] { v.key(.Char { ch }, ui.Mods { shift: true }, .Split) }
+    v.key(.Tab,ui.Mods {},.TogglePanes)
     for cmd in [true, false] {
         let plain = ui.Mods { cmd, ctrl: !cmd }
+        v.key(.Char { ch: 91 },plain,.ToggleRail)
+        v.key(.Char { ch: 93 },plain,.ToggleInspector)
+        v.key(.Char { ch: 92 },plain,.TogglePanes)
         let shift = ui.Mods { shift: true, ..plain }
         for base in [65u32,97] {
             v.key(.Char { ch: base }, plain, .MarkAll)
@@ -360,7 +388,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         header(mut v, s, t)
         if s.pair.active { compare_view(mut v,s,t,vp.w,l.h); return }
         v.row("body", ui.Box { h: .Fill }) { mut v =>
-            if s.rail { library(mut v, s, t) }
+            if s.rail {
+                library(mut v,s,t)
+                v.rect("library-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
+            }
             v.col("center", ui.Box { w: fixed(l.w), h: .Fill }) { mut v =>
                 if s.items.is_empty() && s.pinned == "" {
                     v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -373,7 +404,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 }
                 strip(mut v, s, t)
             }
-            inspector(mut v, s, t)
+            if s.inspector {
+                v.rect("rack-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
+                inspector(mut v,s,t)
+            }
         }
     }
 }

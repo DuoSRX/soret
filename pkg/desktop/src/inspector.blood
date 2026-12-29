@@ -86,10 +86,10 @@ priv fn culling(mut v: ui.View<Msg>, s: State, t: Theme) {
     }
 }
 
-@derive(Copy)
-priv enum Slider { Global(Param), Local(LocalParam) }
+@derive(Copy, Eq)
+pub enum Slider { Global(Param), Local(LocalParam) }
 
-priv fn Slider.message(p: Slider, value: f32, drag: bool = false) -> Msg {
+pub fn Slider.message(p: Slider, value: f32, drag: bool = false) -> Msg {
     match p {
         .Global(key) => if drag { .Slide(key,value) } else { .Set(key,value) },
         .Local(key) => .Local(.Adjust(key,value,drag)),
@@ -104,37 +104,52 @@ priv fn slider_row(mut v: ui.View<Msg>, p: Slider, label: str, value: f32, neutr
     let (lo,hi) = bounds
     let x = std.f32.round(144.0 * (value - lo) / (hi - lo))
     let zero = std.f32.round(144.0 * (neutral - lo) / (hi - lo))
-    v.row(label, ui.Box { h: fixed(23.0), align: .Center }) { mut v =>
-        v.text_box("label", label, fixed(83.0), .Hug, t.body)
-        v.stack("control", ui.Box.fixed(154.0, 23.0)) { mut v =>
+    v.row(label, ui.Box { h: fixed(26.0), align: .Center }) { mut v =>
+        v.text_box("label", label, fixed(83.0), .Fill, t.body)
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 { return .Send(p.message(neutral)) }
+            .Pass
+        }
+        v.stack("control", ui.Box.fixed(155.0, 26.0)) { mut v =>
             let id = v.scope_id().child("hit")
             let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0) })
             v.button_box("hit", label, .Fill, .Fill, clear, p.message(value + step))
+            // A consumed second Down captures its Up, bypassing both the
+            // drag start and the button's keyboard activation message.
+            v.on_input { move ev =>
+                if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 {
+                    return .Send(Msg.SliderReset(p,neutral))
+                }
+                .Pass
+            }
             v.on_drag { ev =>
                 if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
-                let ratio = std.f32.clamp((ev.x - ev.rect.x - 5.0) / 144.0, 0.0, 1.0)
-                .Some(p.message(lo + (hi - lo) * ratio,true))
+                let ratio = std.f32.clamp((ev.x - ev.rect.x - 5.5) / 144.0, 0.0, 1.0)
+                .Some(Msg.SliderSample(p,lo + (hi - lo) * ratio))
             }
             v.on_key(.Left, ui.Mods {}, p.message(value - step))
             v.on_key(.Right, ui.Mods {}, p.message(value + step))
             v.on_key(.Backspace, ui.Mods {}, p.message(neutral))
             v.stack("track", ui.Box.fill()) { mut v =>
                 v.decorative()
-                let track = fill(mut v, 0x414652, 1.0)
-                let live = fill(mut v, ACCENT, 1.0)
-                let knob = v.style(ui.Style { bg: .Some(hex(if value == neutral { 0xbec5ce } else { TEXT })),
+                let track = fill(mut v, 0x383e49, 1.5)
+                let live = fill(mut v, 0xd56768, 1.5)
+                let knob = v.style(ui.Style { bg: .Some(hex(if value == neutral { 0xc8cdd5 } else { TEXT })),
                     corners: .Circle, focus_for: id })
-                v.col("base", at(5.0, 10.5)) { mut v => v.rect("line", ui.Box.fixed(144.0, 2.0).with_style(track)) }
+                v.col("base", at(5.5, 11.5)) { mut v => v.rect("line", ui.Box.fixed(144.0, 3.0).with_style(track)) }
                 if x != zero {
-                    v.col("amount", at(5.0 + std.f32.min(x, zero), 10.5)) { mut v =>
-                        v.rect("line", ui.Box.fixed(std.f32.abs(x - zero), 2.0).with_style(live))
+                    v.col("amount", at(5.5 + std.f32.min(x, zero), 11.5)) { mut v =>
+                        v.rect("line", ui.Box.fixed(std.f32.abs(x - zero), 3.0).with_style(live))
                     }
                 }
-                v.col("handle", at(x, 6.5)) { mut v => v.rect("thumb", ui.Box.fixed(10.0, 10.0).with_style(knob)) }
+                v.col("neutral",at(5.0+zero,9.0)) { mut v =>
+                    v.rect("tick",ui.Box.fixed(1.0,8.0).with_style(fill(mut v,0x848d9a)))
+                }
+                v.col("handle", at(x, 7.5)) { mut v => v.rect("thumb", ui.Box.fixed(11.0, 11.0).with_style(knob)) }
             }
         }
         let text = std.text.fmt_f64_fixed(value.to_f64(), if step < 0.1 { 2 } else if step < 1.0 { 1 } else { 0 })
-        v.text_box("readout", if p is .Global(.Angle) | .Local(.Angle) { "$text°" } else { text }, .Fill, .Hug, t.value)
+        v.text_box("readout", if p is .Global(.Angle) | .Local(.Angle) { "$text°" } else { text }, .Fill, .Fill, t.value)
         v.on_click(p.message(neutral))
     }
 }
@@ -142,7 +157,7 @@ priv fn slider_row(mut v: ui.View<Msg>, p: Slider, label: str, value: f32, neutr
 priv fn module(mut v: ui.View<Msg>, title: str, start: u64, end: u64, s: State, t: Theme) {
     v.col(title, ui.Box { gap: 0.0 }) { mut v =>
         rule(mut v, "line", t)
-        v.row("head", ui.Box { h: fixed(26.0), align: .Center }) { mut v =>
+        v.row("head", ui.Box { h: fixed(32.0), align: .Center }) { mut v =>
             v.text("title", title, t.title)
             if start == 0 || start == 2 {
                 v.space()
@@ -163,25 +178,38 @@ priv fn module(mut v: ui.View<Msg>, title: str, start: u64, end: u64, s: State, 
 }
 
 priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.col("rack", ui.Box { w: fixed(RACK_W), h: .Fill, style: t.panel }) { mut v =>
+    v.col("rack", ui.Box { w: fixed(RACK_W-t.pixel), h: .Fill, style: t.panel }) { mut v =>
         if s.cropping { crop_panel(mut v, s, t); return }
-        v.col("panels", ui.Box { pad: ui.Insets.xy(18.0, 10.0), gap: 5.0 }) { mut v =>
-            v.row("local", ui.Box { gap: 4.0 }) { mut v =>
-                select_button(mut v,"Spots   Q",s.panel == SPOTS,.Local(.Spots),t)
-                select_button(mut v,"Masks   M",s.panel == MASKS,.Local(.Masks),t)
+        let editing = s.panel <= 4 || s.panel == 8
+        v.col("panels",ui.Box { pad: ui.Insets.xy(12.0,10.0),gap: 6.0 }) { mut v =>
+            let group = fill(mut v,CANVAS,9.0)
+            v.row("primary",ui.Box { style: group,pad: ui.Insets.xy(3.0,3.0),gap: 1.0 }) { mut v =>
+                let names = ["Edit","Spots","Masks","Info","Export"]
+                let panels = [0u64,SPOTS,MASKS,5,6]
+                for i in 0..names.len() {
+                    let active = if i == 0 { editing } else { s.panel == panels[i] }
+                    let msg: Msg = match i {
+                        1 => .Local(.Spots), 2 => .Local(.Masks), _ => .Panel(panels[i]),
+                    }
+                    v.button_box(names[i],names[i],.Fill,fixed(28.0),segment(mut v,active),move msg)
+                }
             }
-            let names = ["Basic", "Curves", "Mixer", "Grade", "Presets", "Info", "Export", "Paste…", "Optics"]
-            for row in 0..2u64 {
-                v.row_at("row", row, ui.Box { gap: 4.0 }) { mut v =>
-                    let tabs = [0u64,1,2,3,4,5,8,7]
-                    for i in row*4..row*4+4 {
-                        let tab = tabs[i]
-                        select_button(mut v, names[tab], s.panel == tab, .Panel(tab), t)
+            if editing {
+                v.row("edit",ui.Box { gap: 1.0 }) { mut v =>
+                    let labels = ["Basic","Curves","Mixer","Grade","Optics","Presets"]
+                    let tabs = [0u64,1,2,3,8,4]
+                    for i in 0..tabs.len() {
+                        let on = s.panel == tabs[i]
+                        let style = v.style(ui.Style { bg: .Some(hex(if on { CONTROL } else { PANEL })),
+                            color: .Some(hex(if on { TEXT } else { MUTED })),hover_bg: .Some(hex(HOVER)),
+                            radius: 5.0,pad: ui.Insets.xy(0.0,5.0),font: ui.Font.aligned(11.0,ui.FACE_MEDIUM,.Center) })
+                        v.button_box(labels[i],labels[i],.Fill,fixed(24.0),style,.Panel(tabs[i]))
                     }
                 }
             }
         }
-        v.scroll(if s.panel == 0 { "controls" } else { "panel${s.panel}" }, ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+        rule(mut v,"tab-line",t)
+        v.scroll(if s.panel == 0 { "controls" } else { "panel${s.panel}" }, ui.Box { h: .Fill, gap: if v.vp().h < 800.0 { 9.5 } else { 8.0 }, pad: ui.Insets { left: 18.0-t.pixel,right: 18.0,top: 10.0,bottom: 14.0 } }) { mut v =>
             if s.panel == SPOTS { spot_panel(mut v,s,t); return }
             if s.panel == MASKS { mask_panel(mut v,s,t); return }
             if s.mode == .Grid && s.selected < s.items.len() && s.tile(tile_key(s.items[s.selected])) is .Some(i) {
@@ -212,7 +240,7 @@ priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
                 2 => mixer_panel(mut v, s, t),
                 3 => grade_panel(mut v, s, t),
                 4 => presets_panel(mut v, s, t),
-                5 => { metadata_panel(mut v,s,t); membership_panel(mut v, s, t) },
+                5 => metadata_panel(mut v,s,t),
                 7 => paste_panel(mut v,s,t),
                 8 => optics_panel(mut v,s,t),
                 _ => export_panel(mut v, s, t),
@@ -227,9 +255,10 @@ priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
                 v.button_box("virtual","Virtual Copy",fixed(92.0),fixed(27.0),t.button,.Library(.Virtual))
             }
             v.row("clipboard", ui.Box { gap: 5.0 }) { mut v =>
-                v.button_box("copy", "Copy Recipe", .Fill, fixed(32.0), t.button, .Copy)
-                v.button_box("paste", "Paste Recipe", .Fill, fixed(32.0), t.button, .Paste)
-                v.button_box("export", if s.panel == 6 && s.marked.len() > 1 { "Export ${s.marked.len()}" } else if s.panel == 6 { "Export" } else { "Export…" }, fixed(100.0), fixed(32.0), t.primary,
+                v.button_box("copy", "Copy", .Fill, fixed(28.0), t.button, .Copy)
+                v.button_box("paste", "Paste", .Fill, fixed(28.0), t.button, .Paste)
+                v.button_box("selective","Paste…",.Fill,fixed(28.0),if s.panel == 7 { t.on } else { t.button },.Panel(7))
+                v.button_box("export", if s.panel == 6 && s.marked.len() > 1 { "Export ${s.marked.len()}" } else if s.panel == 6 { "Export" } else { "Export…" }, fixed(83.0), fixed(28.0), t.primary,
                     if s.panel == 6 { Msg.Export } else { Msg.Panel(6) })
             }
         }

@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png]"
+priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
 
 priv struct Config {
     server: str = "",
@@ -9,6 +9,7 @@ priv struct Config {
     positional: bool = false,
     cache: str = "",
     out: str = "",
+    size_pt: ui.Size = ui.Size { w: WINDOW_W,h: WINDOW_H },
     export_dir: str = "",
     crop: bool = false,
     split: bool = false,
@@ -44,6 +45,13 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             "--external-editor" => c.editor = value.clone(),
             "--export-dir" => c.export_dir = value.clone(),
             "--headless-render" => c.out = value.clone(),
+            "--headless-size" => {
+                let dims = value.split_once("x") ?? fail bad("Expected WIDTHxHEIGHT")
+                let w = std.num.parse_u64(dims.before) ?? fail bad("Invalid width")
+                let h = std.num.parse_u64(dims.after) ?? fail bad("Invalid height")
+                if w < 1180 || h < 720 || w > 4096 || h > 2160 { fail bad("Expected 1180x720 to 4096x2160 points") }
+                c.size_pt = ui.Size { w: w.to_f32(),h: h.to_f32() }
+            },
             "--view" => {
                 c.view = value.clone()
                 c.crop = value == "crop"
@@ -80,7 +88,8 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64
 
 priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>)
     needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process } {
-    let jobs = std.sync.Channel.new<Work>(1)
+    // Leave room for a foreground request immediately after a fire-and-forget warm.
+    let jobs = std.sync.Channel.new<Work>(2)
     let results = std.sync.Channel.new<Result>(1)
     let events = std.sync.Channel.new<bool>(8)
     let base = s.server.clone()
@@ -90,6 +99,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
         let listener = fork { listen(base, stop.token(), events) }
         let spec = ui.app.WindowSpec {
             kind: .Standard {
+                toolbar: .Unified { sidebar_w: 0.0 },
                 initial_size: ui.app.Size { w: WINDOW_W, h: WINDOW_H },
                 min: .Some(ui.app.Size { w: 1180.0, h: 720.0 }),
             }, capacity: 4096,
@@ -107,7 +117,10 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
             if runner.window(ui.app.MAIN) is .Some(info) {
                 ready = runner.with_window(ui.app.MAIN) { mut win =>
                     if !ready { load_font(mut s, mut win) }
-                    s.resize(info)
+                    if s.zoom.capture || s.zoom.pending {
+                        s.resize(s.zoom.apply_window(mut win,info))
+                        changed = true
+                    } else { s.resize(info) }
                     if results.try_recv() is .Ok(result) {
                         s.settle(mut win, move result, ms)
                         changed = true
@@ -121,10 +134,12 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                 changed = true
             }
             if s.take_work(ms) is .Some(work) {
+                if !(work.job is .WarmPan) { changed = true }
                 let _ = jobs.try_send(move work)
-                changed = true
             }
-            runner.set_idle_wait_ms(if s.busy { 4 } else if !s.edits.is_empty() { 25 } else if base != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+            let pending = !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
+            runner.set_idle_wait_ms(if s.busy { 4 } else if s.panning { 12 } else if pending { 25 }
+                else if base != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
             if changed { runner.invalidate(ui.app.MAIN) }
         }
         stop.cancel()
@@ -189,11 +204,12 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
     if c.view == "masks" || c.view == "masks1to1" || c.view == "linear" || c.view == "radial" || c.view == "radial1to1" {
         s.panel = MASKS
     }
-    if c.out != "" { return headless(mut s, c.out, stop.token(), c.view)? }
+    if c.out != "" { return headless(mut s, c.out, stop.token(), c.view,c.size_pt)? }
     s.restore(c.cache)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     drive(mut s, stop, mut runner)
+    s.commit_slider()
     s.commit_name()
     s.flush_metadata()
     // A failed local save must never prevent the last network attempt.

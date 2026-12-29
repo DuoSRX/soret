@@ -135,13 +135,21 @@ pub fn Slot.pick(slot: Slot, mode: Mode, area: Region, base: soret.catalog.Recip
     -> (f32,f32) needs { std.tasks.Tasks } fails { soret.catalog.Error } {
     if mode == .Pixels && needs_full_frame(area,pick) {
         if slot.preview is .Some(img) { return sample_image(img,Region {},base,pick)? }
-        if slot.full is .Some(img) {
-            let proxy = soret.ingest.linear_proxy(img,false) ?? fail bad("Cannot prepare spot source")
-            return sample_image(proxy,Region {},base,pick)?
+        if slot.source is .Some(source) {
+            let proxy: Option<heme.core.RasterImage> = source.with { src =>
+                if src is .Rgb(img) { return try soret.ingest.linear_proxy(img,false) }
+                .None
+            }
+            let .Some(img) = proxy else { fail bad("Cannot prepare spot source") }
+            return sample_image(img,Region {},base,pick)?
         }
         fail bad("Load the Fit preview to find a spot source")
     }
-    if mode == .Pixels && slot.tile is .Some(tile) && tile.rect == area.source && tile.optics == base.optics {
+    if mode == .Pixels && slot.tile is .Some(tile) && tile.rect.contains_rect(area.source) && tile.optics == base.optics {
+        if tile.rect != area.source {
+            let img = raster_tile(tile.image,source_rect(tile,area.source)) ?? fail bad("Could not read the local patch")
+            return sample_image(img,area,base,pick)?
+        }
         return sample_image(tile.image,area,base,pick)?
     }
     if mode == .Loupe && slot.preview is .Some(img) { return sample_image(img,Region {},base,pick)? }
@@ -152,7 +160,7 @@ pub fn Slot.pick_for(mut slot: Slot, item: soret.catalog.PhotoSummary, epoch: st
     base: soret.catalog.Recipe, pick: Pick)
     -> (f32,f32) needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
     if slot.id != item.id { fail bad("Photo changed. Sample again.") }
-    if mode == .Pixels && slot.sensor is .Some && needs_full_frame(area,pick) {
+    if mode == .Pixels && needs_full_frame(area,pick) && slot.source is .Some(source) && source.with({ src => src is .Raw }) {
         slot.load_preview(item,epoch)?
     }
     slot.pick(mode,area,base,pick)?

@@ -6,9 +6,22 @@ priv fn select_button(mut v: ui.View<Msg>, label: str, active: bool, move msg: M
 
 // ui fields already claim printable, shifted and editing keys. Keep the
 // app-specific recipe chords from falling through to window shortcuts.
-priv fn field_shortcuts(mut v: ui.View<Msg>) {
+priv fn field_shortcuts(mut v: ui.View<Msg>, id: ui.Id = ui.Id.none(), order: [ui.Id] = []) {
+    // Owned bindings precede both the window Tab shortcut and ui's default
+    // traversal (which also visits buttons between these fields).
+    let next = Msg.Blur
+    let prev = Msg.Blur
+    for i in 0..order.len() {
+        if order[i] != id { continue }
+        next = .FieldTab(order[(i+1)%order.len()])
+        prev = .FieldTab(order[(i+order.len()-1)%order.len()])
+        break
+    }
+    v.on_key(.Tab,ui.Mods {},move next)
+    v.on_key(.Tab,ui.Mods { shift: true },move prev)
     for cmd in [true,false] {
         let plain = ui.Mods { cmd, ctrl: !cmd }
+        for ch in [91u32,92,93] { v.on_key(.Char { ch },plain,.FieldShortcut) }
         for base in [65u32,97] {
             v.on_key(.Char { ch: base+25 },plain,.FieldShortcut)
             v.on_key(.Char { ch: base+24 },plain,.FieldShortcut)
@@ -19,11 +32,11 @@ priv fn field_shortcuts(mut v: ui.View<Msg>) {
     }
 }
 
-priv fn field(mut v: ui.View<Msg>, s: State, i: u64, hint: str, move submit: Msg) {
+priv fn field(mut v: ui.View<Msg>, s: State, i: u64, hint: str, move submit: Msg, order: [ui.Id] = []) {
     let style = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 5.0, color: .Some(hex(TEXT)),
         pad: ui.Insets.xy(7.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     v.field("field$i", hint, s.fields[i], ui.FieldSpec { h: fixed(28.0), style }) { move text => Msg.Field(i, move text) }
-    field_shortcuts(mut v)
+    field_shortcuts(mut v,v.scope_id().child("field$i"),order)
     v.on_key(.Enter, ui.Mods {}, move submit)
     v.on_key(.Escape, ui.Mods {}, .Blur)
 }
@@ -245,7 +258,7 @@ priv fn presets_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     }
 }
 
-priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme, order: [ui.Id]) {
     for i in 0..2u64 {
         let album = i == 1
         let list = if album { s.record.state.albums } else { s.record.state.tags }
@@ -253,7 +266,7 @@ priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
             v.text("head", if album { "Albums" } else { "Tags" }, t.title)
             v.row("name", ui.Box { gap: 5.0 }) { mut v =>
                 let add = Msg.Membership(album, true, s.fields[i].clone())
-                field(mut v, s, i, if album { "Add to album" } else { "Add tag" }, add.clone())
+                field(mut v, s, i, if album { "Add to album" } else { "Add tag" }, add.clone(), order)
                 v.button_box("add", "Add", fixed(60.0), fixed(28.0), t.primary, move add)
             }
             for k in 0..list.len() {
@@ -298,22 +311,31 @@ priv fn paste_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
 }
 
 priv fn metadata_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let root = v.scope_id()
+    let shift = root.child("shift")
+    let order = [root.child("field6"),root.child("field7"),shift.child("field8"),shift.child("field9"),
+        v.id_at("membership",0).child("name").child("field0"),v.id_at("membership",1).child("name").child("field1")]
     v.text("head","Metadata",t.title)
-    field(mut v,s,6,"Title",.Library(.Metadata))
-    field(mut v,s,7,"Caption",.Library(.Metadata))
+    field(mut v,s,6,"Title",.Library(.Metadata),order)
+    field(mut v,s,7,"Caption",.Library(.Metadata),order)
     select_button(mut v,"Save Title & Caption",false,.Library(.Metadata),t)
     v.text("time","Shift Capture Time",t.title)
     v.text_box("date",soret.catalog.effective_capture(s.record) ?? "No capture date",.Fill,fixed(16.0),t.note)
     v.row("shift",ui.Box { gap: 4.0 }) { mut v =>
-        field(mut v,s,8,"± hours",.Library(.Shift))
-        field(mut v,s,9,"± minutes",.Library(.Shift))
+        field(mut v,s,8,"± hours",.Library(.Shift),order)
+        field(mut v,s,9,"± minutes",.Library(.Shift),order)
         let n = s.targets().len()
         v.button_box("apply",if n > 1 { "Shift $n" } else { "Shift" },fixed(68.0),fixed(28.0),t.button,.Library(.Shift))
     }
     rule(mut v,"separator",t)
+    membership_panel(mut v,s,t,order)
 }
 
 priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let root = v.scope_id()
+    let options = root.child("options")
+    let order = [options.child("field3"),options.child("field4"),root.child("field5"),
+        root.child("edit-in").child("field13"),root.child("save-preset").child("field12")]
     v.text("head","Export with Edits",t.title)
     for row in 0..2u64 {
         v.row_at("formats",row,ui.Box { gap: 4.0 }) { mut v =>
@@ -326,11 +348,11 @@ priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
         v.text_box("edge","Maximum edge (px)",.Fill,fixed(16.0),t.note)
     }
     v.row("options",ui.Box { gap: 5.0 }) { mut v =>
-        field(mut v, s, 3, "92", .Blur)
-        field(mut v, s, 4, "Full resolution", .Blur)
+        field(mut v, s, 3, "92", .Blur,order)
+        field(mut v, s, 4, "Full resolution", .Blur,order)
     }
     v.text("dir", "Output directory", t.note)
-    field(mut v, s, 5, "Folder path", .Blur)
+    field(mut v, s, 5, "Folder path", .Blur,order)
     v.row("privacy",ui.Box { gap: 5.0 }) { mut v =>
         v.button_box("gps",if s.strip_gps { "☑ Strip GPS" } else { "☐ Strip GPS" },fixed(104.0),fixed(27.0),
             if s.strip_gps { t.on } else { t.button },.Deliver(.Gps))
@@ -340,14 +362,14 @@ priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     rule(mut v,"line",t)
     v.text("editor","External Editor   ·   Full-size 16-bit TIFF",t.title)
     v.row("edit-in",ui.Box { gap: 5.0 }) { mut v =>
-        field(mut v,s,13,"Application name",.Deliver(.EditIn))
+        field(mut v,s,13,"Application name",.Deliver(.EditIn),order)
         v.button_box("open","Edit In…",fixed(78.0),fixed(28.0),t.button,.Deliver(.EditIn))
     }
     rule(mut v,"line2",t)
     v.text("presets","Export Presets",t.title)
     for i in 0..EXPORT_NAMES.len() { select_button(mut v,EXPORT_NAMES[i],false,.Deliver(.Preset(i)),t) }
     v.row("save-preset",ui.Box { gap: 5.0 }) { mut v =>
-        field(mut v,s,12,"New export preset name",.Deliver(.Save))
+        field(mut v,s,12,"New export preset name",.Deliver(.Save),order)
         v.button_box("save","Save",fixed(60.0),fixed(28.0),t.button,.Deliver(.Save))
     }
     for i in 0..s.export_presets.len() {

@@ -21,7 +21,7 @@ priv fn date_groups(dates: [soret.catalog.Facet]) -> Vec<YearGroup> {
 priv fn smart_dates(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.col("smart",ui.Box { gap: 3.0 }) { mut v =>
         section(mut v,"title","SMART ALBUMS",t)
-        if s.facets.smart_albums.is_empty() { v.text("none","    Use Save Search to add one",t.note) }
+        if s.facets.smart_albums.is_empty() { v.text("none","    Save a search to add one",t.note) }
         for i in 0..s.facets.smart_albums.len() {
             let item = s.facets.smart_albums[i]
             v.row_at("smart",i,ui.Box { gap: 4.0, align: .Center }) { mut v =>
@@ -59,7 +59,7 @@ priv fn smart_dates(mut v: ui.View<Msg>, s: State, t: Theme) {
 
 priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
     if s.import_bar {
-        v.row("import",ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        v.row("import",ui.Box { w: fixed(470.0),gap: 5.0, align: .Center }) { mut v =>
             field(mut v,s,11,if s.server == "" { "File or folder path" } else { "Server folder or local file path" },.Library(.Import(false)))
             v.button_box("go",if s.server == "" { "Import" } else { "Server Folder" },fixed(94.0),fixed(28.0),t.primary,.Library(.Import(false)))
             if s.server != "" {
@@ -69,18 +69,18 @@ priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
         return
     }
     if s.save_bar {
-        v.row("save",ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        v.row("save",ui.Box { w: fixed(270.0),gap: 5.0, align: .Center }) { mut v =>
             field(mut v,s,10,"Smart album name",.Library(.Save))
             v.button_box("save","Save",fixed(56.0),fixed(28.0),t.primary,.Library(.Save))
         }
         return
     }
-    let search = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 6.0, border_w: 1.0, border: .Some(hex(LINE)) })
-    v.row("search", ui.Box { h: fixed(31.0), style: search, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+    let search = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 8.0, border_w: t.pixel, border: .Some(hex(LINE)) })
+    v.row("search", ui.Box { w: fixed(if v.vp().w >= 1300.0 { 238.0 } else { 166.0 }), h: fixed(29.0), style: search, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         symbol(mut v, "icon", "magnifyingglass", 13.0, t.note)
         let style = v.style(ui.Style { bg: .Some(hex(CANVAS)), color: .Some(hex(TEXT)),
             pad: ui.Insets.xy(3.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-        v.field("query", "Search photos    lens:600mm   stars:>=4", s.query,
+        v.field("query", "Search photos", s.query,
             ui.FieldSpec { h: fixed(26.0), style }) { move text => Msg.Search(move text) }
         field_shortcuts(mut v)
         v.on_key(.Enter, ui.Mods {}, .Blur)

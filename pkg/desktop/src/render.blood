@@ -202,10 +202,11 @@ priv fn expand_region(mut area: Region, mut r: heme.develop.Recipe) {
         top: (y + c.top*h)/th, bottom: (y + c.bottom*h)/th, ..c }
 }
 
-priv fn sensor_tile(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: soret.catalog.Recipe = soret.catalog.Recipe {}) -> heme.core.RasterImage
+priv fn sensor_tile(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: soret.catalog.Recipe = soret.catalog.Recipe {},
+    method: heme.raw.DemosaicMethod = .Rcd) -> heme.core.RasterImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     heme.raw.render_rect_parallel(frame, rect, heme.raw.RenderOptions {
-        demosaic: .Rcd, wb: .AsShot, highlights: .Blend, output_space: .LinearDisplayP3,
+        demosaic: method, wb: .AsShot, highlights: .Blend, output_space: .LinearDisplayP3,
         output_format: .F32, apply_crop: true, auto_orient: true,
         lens_corrections: soret.ingest.raw_lens_options(recipe),
     })?
@@ -229,12 +230,13 @@ priv fn develop_window(img: heme.core.RasterImage, mut r: heme.develop.Recipe, w
         denoise: std.mem.replace(mut r.denoise, heme.develop.Denoise {}),
         spots: std.mem.replace(mut r.spots, []), masks: std.mem.replace(mut r.masks, []),
     }
+    let histogram = options.compute_histogram
     options.output_space = img.meta.color_space.to_linear()
     options.output_format = .F32
     options.compute_histogram = false
     let output = heme.develop.process_parallel(img, local, options)?
     let input = raster_tile(output.image,window)?
-    let developed = develop_pixels(input,r,heme.develop.RenderOptions { output_space: .Srgb })?
+    let developed = develop_pixels(input,r,heme.develop.RenderOptions { output_space: .Srgb, compute_histogram: histogram })?
     // The subsequent ruby pass needs the same edits, including any spots
     // retained by the tile planner. Restore them without cloning brush paths.
     r.denoise = move local.denoise
@@ -275,7 +277,7 @@ priv fn develop(img: heme.core.RasterImage, r: soret.catalog.Recipe, edge: u32) 
 priv fn develop_pixels(img: heme.core.RasterImage, r: heme.develop.Recipe, options: heme.develop.RenderOptions) -> Pixels
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let output = heme.develop.process_parallel(img, r, options)?
-    let hist = output.histogram ?? fail .InvalidParameter { detail: "Missing histogram" }
+    let hist = output.histogram ?? heme.develop.Histogram {}
     pixels(output.image, move hist)
 }
 
@@ -290,8 +292,36 @@ priv fn thumbnail(item: soret.catalog.PhotoSummary, epoch: str) -> Pixels
     pixels(img, move h)
 }
 
-priv struct SourceTile { optics: soret.catalog.Optics, rect: heme.core.TileRect, image: heme.core.RasterImage }
+priv struct SourceTile { method: heme.raw.DemosaicMethod = .Rcd, optics: soret.catalog.Optics, rect: heme.core.TileRect, image: heme.core.RasterImage }
 priv struct Before { viewport: Viewport, crop: soret.catalog.Crop, pixels: Pixels }
+
+// Only the immutable original is shared with the idle pan task. The worker
+// retains exclusive ownership of the active tile and developed pixels.
+priv enum Original { Raw(heme.raw.Frame), Rgb(heme.core.RasterImage) }
+
+priv fn raw_source(move frame: heme.raw.Frame) -> Option<std.sync.Shared<Original>> {
+    .Some(std.sync.Shared.new(Original.Raw(move frame)))
+}
+
+priv fn rgb_source(move image: heme.core.RasterImage) -> Option<std.sync.Shared<Original>> {
+    .Some(std.sync.Shared.new(Original.Rgb(move image)))
+}
+
+pub fn Original.region(src: Original, crop: soret.catalog.Crop, v: Viewport) -> Region {
+    match src {
+        .Raw(frame) => raw_region(frame.probe,crop,v),
+        .Rgb(img) => viewport_region(img.meta.width,img.meta.height,crop,v),
+    }
+}
+
+priv fn original_tile(src: Original, rect: heme.core.TileRect, recipe: soret.catalog.Recipe,
+    method: heme.raw.DemosaicMethod, previous: Option<SourceTile>) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    match src {
+        .Raw(frame) => pan_sensor(frame,rect,recipe,method,previous)?,
+        .Rgb(img) => raster_tile(img,rect)?,
+    }
+}
 
 // This object never leaves the worker. Discard all large allocations as soon
 // as the active content ID changes. Returning from 1:1 to fit can reuse HSP1.
@@ -303,23 +333,34 @@ pub struct Slot {
     // JPEG. Remember both facts to avoid refetching it on every slider change.
     advertised_hdr: bool = false,
     hdr: bool = false,
-    sensor: Option<heme.raw.Frame> = .None,
-    full: Option<heme.core.RasterImage> = .None,
+    source: Option<std.sync.Shared<Original>> = .None,
+    warm: Option<PanPlan> = .None,
     // Slot.select owns the photo ID part of both single-entry cache keys.
     tile: Option<SourceTile> = .None,
+    pan_cache: Option<PanCache> = .None,
     before: Option<Before> = .None,
 }
 
 pub fn Slot.select(mut s: Slot, id: str) {
-    if s.id != id { s = Slot { id: id.clone() } }
+    if s.id != id {
+        s.close()
+        s = Slot { id: id.clone() }
+    }
 }
 
-pub fn Slot.release_pixels(mut s: Slot) {
-    s.sensor = .None
-    s.full = .None
+pub fn Slot.close(move s: Slot) {
+    if move s.source is .Some(source) { std.sync.Shared.release(move source) }
+}
+
+pub fn Slot.set_source(mut s: Slot, move next: Option<std.sync.Shared<Original>>) {
+    if std.mem.replace(mut s.source,move next) is .Some(source) { std.sync.Shared.release(move source) }
+    s.warm = .None
     s.tile = .None
+    s.pan_cache = .None
     s.before = .None
 }
+
+pub fn Slot.release_pixels(mut s: Slot) { s.set_source(.None) }
 
 pub fn Slot.load_preview(mut s: Slot, item: soret.catalog.PhotoSummary, epoch: str)
     needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
@@ -350,22 +391,24 @@ pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoc
         s.load_preview(item, epoch)?
         return
     }
-    if s.sensor is .Some || s.full is .Some { return }
+    if s.source is .Some { return }
     let bytes = Catalog.asset(item, .Original, epoch)?
     if heme.raw.sniff_brand(bytes) == .Some(.SonyArw) {
         let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {
             max_pixels: soret.ingest.MAX_EXPORT_PIXELS, preserve_exif: false,
         }) ?? fail bad("Cannot decode Sony sensor. Use the fit preview.")
-        s.sensor = .Some(move frame)
+        s.set_source(raw_source(move frame))
     } else {
         let full = soret.ingest.decode_original_raster(bytes) ?? fail bad("Cannot decode original")
-        s.full = .Some(move full)
+        s.set_source(rgb_source(move full))
     }
 }
 
 priv struct Picture {
+    warm: bool = false,
     overlay: Option<(u64,Pixels)> = .None,
     split: bool = false,
+    interactive: bool = false,
     developed: Pixels,
     original: Option<Pixels>,
     area: Region,
@@ -373,15 +416,24 @@ priv struct Picture {
     elapsed: u64,
 }
 
-pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.Recipe, split: bool = false, ruby: Option<u64> = .None) -> Picture
+@derive(Copy)
+priv struct RenderFlags {
+    split: bool = false,
+    need_before: bool = false,
+    interactive: bool = false,
+}
+
+pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.Recipe,
+    flags: RenderFlags = RenderFlags {}, ruby: Option<u64> = .None) -> Picture
     needs { std.tasks.Tasks, std.sys.Clock } fails { heme.core.HemeError } {
     let start = std.sys.Clock.now()
+    let RenderFlags { split, need_before, interactive } = flags
     if mode == .Loupe && s.preview is .Some(img) {
         let edge = std.num.max(v.w, v.h)
         let developed = develop(img, recipe, edge)?
         let elapsed = std.sys.Clock.now() - start
         let neutral = if split { soret.catalog.Recipe { crop: recipe.crop } } else { soret.catalog.Recipe {} }
-        let original: Option<Pixels> = if recipe == neutral { .None } else { .Some(develop(img, neutral, edge)?) }
+        let original: Option<Pixels> = if (!need_before && !split) || recipe == neutral { .None } else { .Some(develop(img, neutral, edge)?) }
         let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) { .Some((i,fit_overlay(img,recipe,i,edge)?)) } else { .None }
         let area = Region { full: img.meta.bounds(),crop: recipe.crop }
         return Picture { split, overlay: move overlay, developed: move developed, original: move original, area,
@@ -389,51 +441,88 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     }
 
     let c = recipe.crop
-    let area = if s.sensor is .Some(frame) { raw_region(frame.probe, c, v) }
-        else if s.full is .Some(full) { viewport_region(full.meta.width, full.meta.height, c, v) }
-        else { fail .InvalidParameter { detail: "No source" } }
+    let .Some(source) = s.source else { fail .InvalidParameter { detail: "No source" } }
+    let raw = source.with { src => src is .Raw }
+    let area = source.with { src => src.region(c,v) }
+    let odd = c.turns % 2 == 1
+    let visible = heme.core.TileRect { x: area.x,y: area.y,
+        w: if odd { area.source.h } else { area.source.w }, h: if odd { area.source.w } else { area.source.h } }
     let r = soret.ingest.edits(recipe)
-    expand_region(mut area, mut r)
-    let hit = s.tile is .Some(tile) && tile.rect == area.source && tile.optics == recipe.optics
-    let rect_ns = 0u64
+    expand_region(mut area,mut r)
+    let simple = can_overscan(area,recipe)
+    let hit = s.tile is .Some(tile) && tile.optics == recipe.optics && (interactive || tile.method == .Rcd)
+        && tile.rect.contains_rect(area.source)
+    // The developed cache belongs to exactly one linear tile (and therefore
+    // one content ID, source rectangle, optics configuration and quality).
+    let cached = simple && hit && s.pan_cache is .Some(cache) && cache.recipe == recipe
+        && cache.window.contains_rect(visible)
+    // Only a moving draft may expand on the presentation path. Settles and
+    // edits always develop the exact viewport, even inside a warmed tile.
+    let (plan,window) = if interactive && simple && !cached && !hit {
+        plan_pan(area,visible,recipe,48)
+    } else { (area.clone(),visible) }
     if !hit {
-        let image = if s.sensor is .Some(frame) {
-            let begin = std.sys.Clock.now()
-            let raw = sensor_tile(frame, area.source, recipe)?
-            rect_ns = std.sys.Clock.now() - begin
-            move raw
-        } else if s.full is .Some(full) { raster_tile(full, area.source)? }
-        else { fail .InvalidParameter { detail: "No source" } }
-        s.tile = .Some(SourceTile { optics: recipe.optics, rect: area.source, image: move image })
+        let method: heme.raw.DemosaicMethod = if interactive && raw { heme.raw.DemosaicMethod.Bilinear } else { .Rcd }
+        let image = match source.with({ src => try original_tile(src,plan.source,recipe,method,s.tile) }) {
+            .Ok(img) => move img,
+            .Err(err) => fail err,
+        }
+        s.tile = .Some(SourceTile { method, optics: recipe.optics, rect: plan.source, image: move image })
+        s.pan_cache = .None
         s.before = .None
     }
     let .Some(tile) = s.tile else { fail .InvalidParameter { detail: "No viewport tile" } }
-    // Dehaze needs full-frame airlight and would otherwise change as the viewport pans.
-    r.crop = soret.ingest.develop_crop(area.crop)
-    r.detail.dehaze = 0.0f32
-    let options = tile_options(area)
-    let neutral = heme.develop.Recipe { crop: r.crop }
-    let changed = r != neutral || (recipe.optics != soret.catalog.Optics {})
-    let display_options = heme.develop.RenderOptions { output_space: .Srgb }
-    let developed = if area.warp_window is .Some(window) {
-        develop_window(tile.image,mut r,window,move options)?
-    } else { develop_pixels(tile.image, r, options)? }
-    let elapsed = if rect_ns > 0 { rect_ns } else { std.sys.Clock.now() - start }
-    let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) { .Some((i,tile_overlay(tile.image,r,area,i)?)) } else { .None }
-    let original: Option<Pixels> = .None
-    if changed {
-        // Centering becomes an explicit position after the first completed frame.
-        let viewport = Viewport { x: area.x, y: area.y, ..v }
-        if s.before is .Some(before) && before.viewport == viewport && before.crop == c {
-            original = .Some(before.pixels.clone())
+    // Airlight needs a full frame. All geometry below is relative to the
+    // input raster used for that pass, never to the cached RGBA dimensions.
+    r.detail.dehaze = 0.0
+    r.crop = soret.ingest.develop_crop(plan.crop)
+    s.warm = .None
+    let developed = if cached && s.pan_cache is .Some(cache) {
+        visible_pixels(cache,visible,interactive)
+    } else {
+        let px = if tile.rect == plan.source {
+            render_region(tile.image,mut r,plan,!interactive)?
         } else {
-            let px = if area.warp_window is .Some(window) {
-                develop_pixels(raster_tile(tile.image, window)?, neutral, display_options)?
-            } else { develop_pixels(tile.image, neutral, display_options)? }
-            s.before = .Some(Before { viewport, crop: c, pixels: px.clone() })
-            original = .Some(move px)
+            let input = raster_tile(tile.image,source_rect(tile,plan.source))?
+            render_region(input,mut r,plan,!interactive)?
+        }
+        s.pan_cache = .None
+        if !interactive && simple && pan_window(visible,area,384) != visible {
+            s.warm = .Some(PanPlan { recipe: recipe.clone(),area: area.clone(),visible })
+        }
+        if window != visible {
+            if px.w != window.w || px.h != window.h { fail .InvalidParameter { detail: "Unexpected pan dimensions" } }
+            s.pan_cache = .Some(PanCache { recipe: recipe.clone(), window, pixels: move px })
+            let .Some(cache) = s.pan_cache else { fail .InvalidParameter { detail: "Missing pan cache" } }
+            visible_pixels(cache,visible,interactive)
+        } else { move px }
+    }
+    r.crop = soret.ingest.develop_crop(area.crop)
+    let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) {
+        let px = if tile.rect == area.source { tile_overlay(tile.image,r,area,i)? }
+            else { tile_overlay(raster_tile(tile.image,source_rect(tile,area.source))?,r,area,i)? }
+        .Some((i,move px))
+    } else { .None }
+    let original: Option<Pixels> = .None
+    if need_before || split {
+        let neutral = heme.develop.Recipe { crop: r.crop }
+        let viewport = Viewport { x: area.x, y: area.y, ..v }
+        if r != neutral || (recipe.optics != soret.catalog.Optics {}) {
+            if s.before is .Some(before) && before.viewport == viewport && before.crop == c {
+                original = .Some(before.pixels.clone())
+            } else {
+                let opts = heme.develop.RenderOptions { output_space: .Srgb, compute_histogram: !interactive }
+                let rect = source_rect(tile,area.source)
+                if area.warp_window is .Some(w) { rect = heme.core.TileRect { x: rect.x+w.x,y: rect.y+w.y,..w } }
+                let px = if rect == tile.image.meta.bounds() { develop_pixels(tile.image,neutral,opts)? }
+                    else { develop_pixels(raster_tile(tile.image,rect)?,neutral,opts)? }
+                if !interactive { s.before = .Some(Before { viewport, crop: c, pixels: px.clone() }) }
+                original = .Some(move px)
+            }
         }
     }
-    let engine = if s.sensor is .None { "1:1 RGB" } else if hit { "1:1 RAW cached" } else { "1:1 RAW" }
-    Picture { split, overlay: move overlay, developed: move developed, original: move original, area, engine: move engine, elapsed }
+    let engine = if !raw { "1:1 RGB" } else if tile.method == .Bilinear { "1:1 RAW draft" }
+        else if hit { "1:1 RAW cached" } else { "1:1 RAW" }
+    Picture { split, interactive, warm: s.warm is .Some, overlay: move overlay, developed: move developed, original: move original, area,
+        engine: move engine, elapsed: std.sys.Clock.now()-start }
 }

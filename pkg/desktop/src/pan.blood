@@ -1,0 +1,222 @@
+namespace soret.desktop
+
+// Sensor coordinates include dependencies outside the picture. A window is
+// always measured in displayed pixels after the crop, turns and reflections.
+priv struct PanCache {
+    recipe: soret.catalog.Recipe,
+    window: heme.core.TileRect,
+    pixels: Pixels,
+}
+
+priv fn pan_window(visible: heme.core.TileRect, area: Region, pad: u32) -> heme.core.TileRect {
+    let bounds = heme.core.TileRect.from_size(area.max_x.to_u32()+visible.w,area.max_y.to_u32()+visible.h)
+    let margin = pad
+    while margin > 0 {
+        let window = visible.expand_clamped(heme.core.Halo.uniform(margin),bounds)
+        if window.area() <= 12000000 { return window }
+        margin /= 2
+    }
+    visible
+}
+
+priv fn source_rect(tile: SourceTile, source: heme.core.TileRect) -> heme.core.TileRect {
+    heme.core.TileRect { x: source.x-tile.rect.x, y: source.y-tile.rect.y, ..source }
+}
+
+// Heme's histogram is defined on RGB. Use the same sRGB Y coefficients and
+// normalization on the visible RGBA bytes, without allocating another raster.
+priv fn visible_histogram(data: [u8]) -> heme.develop.Histogram needs { std.tasks.Tasks } {
+    let count = std.num.min(32u64,std.tasks.Tasks.width())
+    let n = data.len()/4
+    let parts = std.tasks.for_n_bounded(count,count,{ part =>
+        let hist = heme.develop.Histogram {}
+        for j in part*n/count..(part+1)*n/count {
+            let r = data[4*j]
+            let g = data[4*j+1]
+            let b = data[4*j+2]
+            let k = 1.0f32/255.0f32
+            let y = 0.21263901f32*(r.to_f32()*k)+0.71516868f32*(g.to_f32()*k)+0.07219232f32*(b.to_f32()*k)
+            hist.r[r.to_u64()] += 1
+            hist.g[g.to_u64()] += 1
+            hist.b[b.to_u64()] += 1
+            hist.luma[heme.core.f32_to_u8_round(y).to_u64()] += 1
+            if r == 0 || g == 0 || b == 0 { hist.clipped_shadows += 1 }
+            if r == 255 || g == 255 || b == 255 { hist.clipped_highlights += 1 }
+        }
+        move hist
+    })
+    let hist = heme.develop.Histogram {}
+    for part in parts.view_of() {
+        for i in 0..256u64 {
+            hist.r[i] += part.r[i]
+            hist.g[i] += part.g[i]
+            hist.b[i] += part.b[i]
+            hist.luma[i] += part.luma[i]
+        }
+        hist.clipped_shadows += part.clipped_shadows
+        hist.clipped_highlights += part.clipped_highlights
+    }
+    move hist
+}
+
+priv fn visible_pixels(cache: PanCache, visible: heme.core.TileRect, interactive: bool) -> Pixels needs { std.tasks.Tasks } {
+    let stride = cache.pixels.w.to_u64()*4
+    let offset = (visible.y-cache.window.y).to_u64()*stride+(visible.x-cache.window.x).to_u64()*4
+    let row_bytes = visible.w.to_u64()*4
+    let rgba = Vec.filled<u8>(row_bytes*visible.h.to_u64(),0)
+    let src = cache.pixels.rgba.view_of()
+    std.tasks.par_for_chunks_mut(mut rgba.view_of_mut(),row_bytes) { y,mut row =>
+        let begin = offset+y*stride
+        let _ = std.slice.copy_from(mut row,src[begin..begin+row_bytes])
+    }
+    let histogram = if interactive { heme.develop.Histogram {} } else { visible_histogram(rgba) }
+    Pixels { w: visible.w,h: visible.h,rgba: move rgba,histogram: move histogram }
+}
+
+// Plan the visible area separately, even on a cache hit. Spot omission,
+// pickers and pin projection must never inherit the larger backing window.
+priv struct PanPlan {
+    area: Region,
+    visible: heme.core.TileRect,
+    recipe: soret.catalog.Recipe,
+}
+
+priv fn can_overscan(area: Region, r: soret.catalog.Recipe) -> bool {
+    // Heme centers these effects on its input raster. Changing the margin
+    // would shift the grain pattern and the vignette on press and release.
+    let c = r.crop
+    r.detail.vignette == 0.0 && r.detail.grain_amount <= 0.0 && area.warp_window is .None
+        && c.vertical == 0.0 && c.horizontal == 0.0 && c.distortion == 0.0 && c.angle_deg == 0.0
+        && area.omitted_spots == 0 && area.source.area() <= 16000000
+}
+
+priv fn plan_pan(area: Region, visible: heme.core.TileRect, recipe: soret.catalog.Recipe,
+    pad: u32) -> (Region,heme.core.TileRect) {
+    let window = pan_window(visible,area,pad)
+    if window == visible { return (area.clone(),visible) }
+    let plan = viewport_region(area.full.w,area.full.h,recipe.crop,
+        Viewport { x: window.x,y: window.y,w: window.w,h: window.h })
+    let edits = soret.ingest.edits(recipe)
+    expand_region(mut plan,mut edits)
+    // Expanding must not displace a required clone or lose a filter margin.
+    if plan.omitted_spots != 0 || plan.source.area() > 16000000 || !plan.source.contains_rect(area.source) {
+        return (area.clone(),visible)
+    }
+    (move plan,window)
+}
+
+priv fn render_region(img: heme.core.RasterImage, mut edits: heme.develop.Recipe, area: Region,
+    histogram: bool) -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let opts = tile_options(area)
+    opts.compute_histogram = histogram
+    if area.warp_window is .Some(window) { return develop_window(img,mut edits,window,move opts)? }
+    develop_pixels(img,edits,opts)?
+}
+
+// Successive drafts often move past the small cushion by just a few rows.
+// Copy the overlap in linear light and demosaic only the new strips. Never
+// mix qualities, even for a single frame, or reuse a different lens mapping.
+priv fn pan_sensor(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: soret.catalog.Recipe,
+    method: heme.raw.DemosaicMethod, previous: Option<SourceTile>) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if previous is .Some(old) && old.optics == recipe.optics && old.method == method {
+        let same = rect.intersect(old.rect)
+        if same.area()*2 >= rect.area() {
+            let out = heme.core.RasterImage.zeros(old.image.meta.with_size(rect.w,rect.h)?)?
+            let src = old.image.tile.f32_data.view_of()
+            let offset = (same.y-old.rect.y).to_u64()*old.image.tile.stride_elems+(same.x-old.rect.x).to_u64()*3
+            let width = same.w.to_u64()*3
+            let x = (same.x-rect.x).to_u64()*3
+            let stride = out.tile.stride_elems
+            let first = (same.y-rect.y).to_u64()
+            std.tasks.par_for_chunks_mut(mut out.tile.f32_data.view_of_mut(),stride) { y,mut row =>
+                if y < first || y >= first+same.h.to_u64() { return }
+                let at = offset+(y-first)*old.image.tile.stride_elems
+                let _ = std.slice.copy_from(mut row[x..x+width],src[at..at+width])
+            }
+            out.tile.rect = rect
+            for edge in [
+                heme.core.TileRect { h: (same.y-rect.y).to_u32(),..rect },
+                heme.core.TileRect { y: same.bottom(),h: (rect.bottom()-same.bottom()).to_u32(),..rect },
+                heme.core.TileRect { x: rect.x,w: (same.x-rect.x).to_u32(),..same },
+                heme.core.TileRect { x: same.right(),w: (rect.right()-same.right()).to_u32(),..same },
+            ] {
+                if edge.is_empty() { continue }
+                let strip = sensor_tile(frame,edge,recipe,method)?
+                strip.tile.rect = edge
+                out.tile.blit_from(strip.tile,edge)?
+            }
+            out.tile.rect = out.meta.bounds()
+            return move out
+        }
+    }
+    sensor_tile(frame,rect,recipe,method)?
+}
+
+// The idle task owns scratch pixels. It never writes a displayed image,
+// a histogram or a live Slot. Foreground work invalidates its ticket.
+priv struct WarmRequest {
+    source: std.sync.Shared<Original>,
+    plan: PanPlan,
+    ticket: u64,
+    peer: bool,
+}
+
+priv struct WarmedPan {
+    tile: SourceTile,
+    cache: PanCache,
+    ticket: u64,
+    peer: bool,
+}
+
+pub fn Slot.take_warm(mut s: Slot, ticket: u64, peer: bool) -> Option<WarmRequest> {
+    let plan = std.mem.replace(mut s.warm,.None) ?? return .None
+    let .Some(source) = s.source else { return .None }
+    .Some(WarmRequest { source: source.share(), plan: move plan, ticket, peer })
+}
+
+priv fn warm_pan(move request: WarmRequest, active: std.sync.Atomic<u64>) -> Option<WarmedPan>
+    needs { std.tasks.Tasks } {
+    let WarmRequest { source,plan,ticket,peer } = move request
+    defer std.sync.Shared.release(move source)
+    if active.load(.Acquire) != ticket { return .None }
+    let (area,window) = plan_pan(plan.area,plan.visible,plan.recipe,384)
+    if window == plan.visible { return .None }
+    let image: Option<heme.core.RasterImage> = source.with { src =>
+        try original_tile(src,area.source,plan.recipe,.Rcd,.None)
+    }
+    let .Some(img) = image else { return .None }
+    if active.load(.Acquire) != ticket { return .None }
+    let r = soret.ingest.edits(plan.recipe)
+    r.detail.dehaze = 0.0
+    r.crop = soret.ingest.develop_crop(area.crop)
+    let pixels = render_region(img,mut r,area,false) ?? return .None
+    if pixels.w != window.w || pixels.h != window.h || active.load(.Acquire) != ticket { return .None }
+    let tile = SourceTile { optics: plan.recipe.optics,rect: area.source,image: move img }
+    let cache = PanCache { recipe: move plan.recipe,window,pixels: move pixels }
+    .Some(WarmedPan { tile: move tile,cache: move cache,ticket,peer })
+}
+
+pub fn Slot.install_pan(mut s: Slot, move pan: WarmedPan, ticket: u64) {
+    if pan.ticket != ticket { return }
+    s.tile = .Some(move pan.tile)
+    s.pan_cache = .Some(move pan.cache)
+}
+
+priv fn warm_worker(requests: std.sync.Channel<WarmRequest>, ready: std.sync.Channel<WarmedPan>,
+    active: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    loop {
+        let request = requests.recv() ?? return
+        if warm_pan(move request,active) is .Some(pan) { let _ = ready.try_send(move pan) }
+    }
+}
+
+priv fn release_warm(move request: WarmRequest) { std.sync.Shared.release(move request.source) }
+
+pub fn Slot.queue_warm(mut s: Slot, requests: std.sync.Channel<WarmRequest>, ticket: u64, peer: bool) {
+    let request = s.take_warm(ticket,peer) ?? return
+    let .Err(err) = requests.try_send(move request) else { return }
+    match move err {
+        .Closed { item } | .Full { item } => release_warm(move item),
+    }
+}

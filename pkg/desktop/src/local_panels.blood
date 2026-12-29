@@ -116,7 +116,7 @@ priv fn mask_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
         v.text("title","Add Mask",t.title)
         v.text("count","${masks.len()} / 16",t.number)
         v.space()
-        v.button_box("ruby","Ruby Overlay   O",fixed(120.0),fixed(27.0),if s.local.ruby { t.on } else { t.button },.Local(.Ruby))
+        v.button_box("ruby","Overlay   O",fixed(96.0),fixed(27.0),if s.local.ruby { t.on } else { t.button },.Local(.Ruby))
     }
     shape_buttons(mut v,true,t)
     if masks.is_empty() { v.text("hint","Choose a shape to start a local adjustment.",t.note); return }
@@ -124,8 +124,8 @@ priv fn mask_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     for i in 0..masks.len() {
         let m = masks[i]
         v.row_at("mask",i,ui.Box { gap: 5.0, align: .Center }) { mut v =>
-            let style = v.style(ui.Style { bg: .Some(hex(if i == s.local.mask { 0x48282e } else { CONTROL })),
-                radius: 5.0, hover_bg: .Some(hex(LINE)), clip_children: true })
+            let style = v.style(ui.Style { bg: .Some(hex(if i == s.local.mask { 0x343944 } else { CONTROL })),
+                radius: 5.0, hover_bg: .Some(hex(HOVER)), clip_children: true })
             v.row("select",ui.Box { style, h: fixed(27.0), pad: ui.Insets.xy(9.0,0.0), align: .Center }) { mut v =>
                 v.text_box("name",if m.name == "" { "Mask ${i+1}" } else { m.name },.Fill,fixed(16.0),if i == s.local.mask { t.title } else { t.body })
             }

@@ -1,0 +1,337 @@
+namespace soret.desktop
+
+test "window zoom uses native visible origins and a moved or resized window becomes the new restore frame" {
+    for top_left in [false,true] {
+        let z = WindowZoom {}
+        let visible = ui.Rect.new(-1920.0,if top_left { -1100.0 } else { 68.0 },1920.0,1030.0)
+        let full = ui.Rect.new(-1920.0,visible.y-20.0,1920.0,1080.0)
+        let original = ui.Rect.new(-1780.0,visible.y+140.0,1200.0,760.0)
+        let max = z.target(original,visible,full,top_left) ?? fail bad("Missing window target")
+        assert max.x == visible.x && max.y == visible.y && max.w == 1920.0 && max.h == 1030.0
+        let back = z.target(ui.Rect.new(max.x+1.0,max.y+2.0,max.w,max.h-2.0),visible,full,top_left) ?? fail bad("Missing window target")
+        assert back.x == original.x && back.y == original.y && back.w == original.w && back.h == original.h
+        assert z.restore is .None
+        for changed in [ui.Rect.new(max.x,max.y,max.w-8.0,max.h),ui.Rect.new(max.x,max.y+10.0,max.w,max.h)] {
+            let _ = z.target(original,visible,full,top_left) ?? fail bad("Missing window target")
+            let again = z.target(changed,visible,full,top_left) ?? fail bad("Missing window target")
+            assert again.x == max.x && again.y == max.y && again.w == max.w && again.h == max.h
+            let restore = z.target(max,visible,full,top_left) ?? fail bad("Missing window target")
+            assert restore.y == changed.y && restore.w == changed.w
+        }
+    }
+}
+
+priv fn clicks_at(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, rect: ui.Rect, count: u64 = 2) {
+    assert rect.w > 0.0 && rect.h > 0.0
+    let x = rect.x+rect.w*0.72
+    let y = rect.y+rect.h*0.5
+    for _n in 0..count {
+        route(mut scene,mut s,mut shell,.Down { x,y })
+        route(mut scene,mut s,mut shell,.Up { x,y })
+    }
+}
+
+test "only empty header space zooms and pane shortcuts yield to the focused search field" {
+    for width in [1180.0f32,1440.0] {
+        let scene = ui.Scene.open<Msg>(4096,width,720.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let s = sample_state()
+        s.query = "raw:true"
+        s.server = "http://localhost"
+        s.resize(ui.WindowInfo { w: width,h: 720.0,scale: 2.0 })
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let left = panel_rect(scene,["root","header","library"])
+        let right = panel_rect(scene,["root","header","inspector"])
+        assert !std.os.macos() || left.x >= 80.0
+        assert right.x+right.w <= width && right.x > width-55.0
+        let blank = panel_rect(scene,["root","header","drag"])
+        assert blank.w > 45.0 && blank.h >= 50.0
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","views","Grid"]))
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","advance"]))
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","search","query"]))
+        assert !s.zoom.pending && !s.zoom.capture && !scene.focused().is_none()
+        for cmd in [true,false] {
+            for ch in [91u32,92,93] {
+                route(mut scene,mut s,mut shell,.Key { key: .Char { ch },mods: ui.Mods { cmd,ctrl: !cmd } })
+            }
+        }
+        route(mut scene,mut s,mut shell,.Key { key: .Tab })
+        assert s.rail && s.inspector
+        clicks_at(mut scene,mut s,mut shell,blank)
+        assert s.zoom.capture && s.zoom.pending
+    }
+}
+
+test "panes resize immediately and Tab restores either asymmetric layout" {
+    for cmd in [true,false] {
+        let s = sample_state()
+        s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
+        let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let mods = ui.Mods { cmd,ctrl: !cmd }
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 93 },mods })
+        assert s.rail && !s.inspector && s.viewport.w == 1920 && s.bounds.cols == 3
+        assert panel_rect(scene,["root","body","rack"]).w == 0.0
+        assert panel_rect(scene,["root","body","center"]).w == 960.0
+        route(mut scene,mut s,mut shell,.Key { key: .Tab })
+        assert !s.rail && !s.inspector && s.viewport.w == 2360 && s.bounds.cols == 4
+        assert panel_rect(scene,["root","body","center"]).w == 1180.0
+        route(mut scene,mut s,mut shell,.Key { key: .Tab })
+        assert s.rail && !s.inspector
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 93 },mods })
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 91 },mods })
+        assert !s.rail && s.inspector && s.viewport.w == 1720
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 92 },mods })
+        assert !s.rail && !s.inspector
+        route(mut scene,mut s,mut shell,.Key { key: .Tab })
+        assert !s.rail && s.inspector
+    }
+    for msg in [Msg.Crop,.Local(.Spots),.Local(.Masks),.Panel(6)] {
+        let s = sample_state()
+        s.apply(.ToggleInspector)
+        s.apply(msg.clone())
+        assert s.inspector && s.viewport.w == 1800
+    }
+}
+
+test "two to four rapid slider clicks leave one reset or preserve a neutral Undo and Redo history" {
+    for count in [2u64,3,4] {
+        for local in [false,true] {
+            for changed in [true,false] {
+                let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+                defer scene.close()
+                let shell = ui.FakeShell {}
+                let s = local_state()
+                if local {
+                    s.panel = SPOTS
+                    s.local.spot = .Some(0)
+                    s.record.state.recipe.spots.push(soret.catalog.Spot { opacity: if changed { 44.0 } else { 100.0 },..s.local.defaults })
+                } else if changed { s.record.state.recipe.tone.exposure_ev = -1.5 }
+                let start = s.record.state.recipe.clone()
+                let redo = start.clone()
+                redo.tone.contrast = 27.0
+                s.future.push(Snapshot { id: s.id(),recipe: redo.clone() })
+                let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+                let track = if local { panel_rect(scene,["root","body","rack","panel9","Opacity","control","hit"]) }
+                    else { panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","control","hit"]) }
+                clicks_at(mut scene,mut s,mut shell,track,count)
+                assert !s.dragging && !s.drag_recorded
+                if local { assert s.current_spot().opacity == 100.0 }
+                else { assert s.record.state.recipe.tone.exposure_ev == 0.0 }
+                if changed {
+                    assert s.past.len() == 1 && s.future.is_empty() && s.edits.len() == 1
+                    s.undo(false)
+                } else {
+                    assert s.future.len() == 1 && s.future[0].recipe == redo
+                    assert s.edits.is_empty() && s.serial == 0
+                }
+                assert s.past.is_empty() && s.record.state.recipe == start
+                if !changed { s.undo(true); assert s.record.state.recipe == redo }
+            }
+        }
+    }
+}
+
+test "slider labels and numeric readouts reset to the defined neutral and the dock retains selective paste" {
+    for target in ["label","readout"] {
+        let s = local_state()
+        s.panel = 3
+        s.record.state.recipe.color.grade.blending = 13.0
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        assert panel_rect(scene,["root","body","rack","actions","clipboard","selective"]).w > 50.0
+        let rect = panel_rect(scene,["root","body","rack","panel3","Blending",target.clone()])
+        clicks_at(mut scene,mut s,mut shell,rect)
+        assert s.record.state.recipe.color.grade.blending == 50.0 && s.past.len() == 1
+        s.undo(false)
+        assert s.record.state.recipe.color.grade.blending == 13.0
+    }
+}
+
+test "all global and local adjustment defaults round trip through the shared reset gesture" {
+    let defaults = soret.catalog.Recipe {}
+    let controls: Vec<Param> = []
+    for p in PARAMS { controls.push(p) }
+    for p in [Param.Texture,.Grain,.Size,.Roughness,.Purple,.Green,.Distortion,.Vertical,.Horizontal,
+        .Angle,.Balance,.Blending] { controls.push(p) }
+    for i in 0..8u64 {
+        controls.push(.Mix(i))
+        controls.push(.Hue(i))
+        controls.push(.Sat(i))
+        controls.push(.Light(i))
+    }
+    for i in 0..3u64 { controls.push(.GradeLight(i)) }
+    for p in controls {
+        let s = sample_state()
+        let neutral = p.value(defaults)
+        let slider = Slider.Global(p)
+        s.apply(.SliderSample(slider,p.bounds().1))
+        s.apply(.Blur)
+        s.apply(.SliderReset(slider,neutral))
+        assert s.record.state.recipe == defaults && s.past.is_empty()
+    }
+    assert Param.Radius.value(defaults) == 1.0 && Param.LumaDetail.value(defaults) == 50.0
+    assert Param.Size.value(defaults) == 25.0 && Param.Roughness.value(defaults) == 50.0
+    let s = local_state()
+    s.apply(.Local(.Masks))
+    s.apply(.Local(.Create(.Radial)))
+    let n = s.past.len()
+    for p in LOCAL_PARAMS {
+        s.apply(.SliderSample(.Local(p),3.0))
+        s.apply(.Blur)
+        s.apply(.SliderReset(.Local(p),0.0))
+        assert s.record.state.recipe.masks[0].adjustments == soret.catalog.MaskAdjustments {}
+        assert s.past.len() == n
+    }
+    for (p,value) in [(LocalParam.Opacity,100.0f32),(.Feather,50.0),(.Angle,0.0)] {
+        s.apply(.SliderSample(.Local(p),23.0))
+        s.apply(.Blur)
+        s.apply(.SliderReset(.Local(p),value))
+    }
+    let mask = s.record.state.recipe.masks[0]
+    assert mask.opacity == 100.0 && mask.components[0].shape is .Radial { feather,angle_deg,.. }
+        && feather == 50.0 && angle_deg == 0.0
+    s.apply(.Local(.Create(.Brush)))
+    for (p,value) in [(LocalParam.Size,4.0f32),(.Feather,50.0),(.Flow,100.0)] {
+        s.apply(.SliderSample(.Local(p),15.0))
+        s.apply(.Blur)
+        s.apply(.SliderReset(.Local(p),value))
+    }
+    let b = s.current_brush()
+    assert b.radius == 0.04 && b.feather == 50.0 && b.flow == 100.0
+    s.apply(.Local(.Create(.Luma)))
+    for (p,value) in [(LocalParam.Low,0.0f32),(.High,1.0),(.Feather,15.0)] {
+        s.apply(.SliderSample(.Local(p),0.4))
+        s.apply(.Blur)
+        s.apply(.SliderReset(.Local(p),value))
+    }
+    assert s.record.state.recipe.masks[s.local.mask].components[0].shape == soret.catalog.MaskShape.LumaRange {}
+    s.apply(.Local(.Create(.Color)))
+    for (p,value) in [(LocalParam.Range,35.0f32),(.Feather,25.0)] {
+        s.apply(.SliderSample(.Local(p),8.0))
+        s.apply(.Blur)
+        s.apply(.SliderReset(.Local(p),value))
+    }
+    assert s.record.state.recipe.masks[s.local.mask].components[0].shape == soret.catalog.MaskShape.ColorRange {}
+    s.apply(.Local(.Spots))
+    for (p,value) in [(LocalParam.Size,2.5f32),(.Feather,50.0),(.Opacity,100.0)] {
+        s.apply(.SliderSample(.Local(p),8.0))
+        s.apply(.Blur)
+        s.apply(.SliderReset(.Local(p),value))
+    }
+    let spot = s.current_spot()
+    assert spot.radius == 0.025 && spot.feather == 50.0 && spot.opacity == 100.0
+}
+
+test "Tab cycles Info and Export fields in both directions and only toggles panes outside fields" {
+    for panel in [5u64,6] {
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let s = sample_state()
+        s.panel = panel
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        for open in [false,true] {
+            route(mut scene,mut s,mut shell,.Key { key: .Tab })
+            assert s.rail == open && s.inspector == open
+        }
+        let first = if panel == 5 { panel_rect(scene,["root","body","rack","panel5","field6"]) }
+            else { panel_rect(scene,["root","body","rack","panel6","options","field3"]) }
+        assert first.w > 0.0
+        pointer_drag(mut scene,mut s,mut shell,first.x+6.0,first.y+10.0,0.0,0.0)
+        let order: Vec<u64> = if panel == 5 { [6,7,8,9,0,1] } else { [3,4,5,13,12] }
+        for shift in [false,true] {
+            for i in 0..order.len() {
+                let field = order[if shift { (order.len()-i)%order.len() } else { i }]
+                let n = s.fields[field].len()
+                route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 97+field.to_u32() } })
+                assert s.fields[field].len() == n+1
+                route(mut scene,mut s,mut shell,.Key { key: .Tab,mods: ui.Mods { shift } })
+                assert s.rail && s.inspector && !scene.focused().is_none()
+            }
+        }
+        if panel == 5 { assert s.fields[6] == "gg" && s.fields[7] == "hh" }
+    }
+}
+
+test "native full screen ignores zoom within two points of the complete display frame" {
+    let full = ui.Rect.new(-1728.0,100.0,1728.0,1117.0)
+    let visible = ui.Rect.new(-1728.0,140.0,1728.0,1060.0)
+    let saved = ui.Rect.new(-1600.0,230.0,1200.0,750.0)
+    for top in [true,false] {
+        let z = WindowZoom { restore: .Some(saved) }
+        assert z.target(full,visible,full,top) is .None
+        assert z.target(ui.Rect.new(-1726.0,101.0,1726.0,1116.0),visible,full,top) is .None
+        z.first = .Some(full)
+        assert z.target(visible,visible,full,top) is .None && z.first is .None
+        assert z.target(visible,visible,full,top) is .Some(back) && back.x == saved.x && back.h == saved.h
+        assert z.target(ui.Rect.new(-1728.0,100.0,1728.0,1114.0),visible,full,top) is .Some
+        let auto = WindowZoom {}
+        assert auto.target(saved,full,full,top) is .Some(filled) && filled.w == full.w && filled.h == full.h
+        assert auto.target(full,full,full,top) is .Some(back) && back.x == saved.x && back.h == saved.h
+    }
+}
+
+test "Compare header omits pane controls and Before waits for a comparison texture" {
+    let s = local_state()
+    s.before = true
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let before = ["root","body","center","loupe","before"]
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,before).w == 0.0
+    s.original = s.developed.clone()
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,before).w > 0.0
+    s.enter_pair()
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,["root","header","library"]).w == 0.0
+    assert panel_rect(scene,["root","header","inspector"]).w == 0.0
+}
+
+
+test "a provisional slider click renders immediately and saves once after the multi-click window" {
+    let s = local_state()
+    s.apply(.SliderSample(.Global(.Exposure),1.0))
+    s.apply(.Blur)
+    assert s.record.state.recipe.tone.exposure_ev == 1.0 && s.edits.is_empty()
+    assert s.take_work(100) is .Some(w) && w.job is .Render(r,_,_,_) && r.state.recipe.tone.exposure_ev == 1.0
+    s.busy = false
+    assert s.take_work(500) is .None && s.edits.is_empty()
+    assert s.take_work(501) is .None && s.edits.len() == 1 && s.past.len() == 1
+    assert s.take_work(621) is .Some(w) && w.job is .Push(ops) && ops.len() == 1
+}
+
+test "a live record arriving between neutral slider clicks leaves Redo and earlier unsent edits intact" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = local_state()
+        s.apply(.Set(.Contrast,15.0))
+        s.apply(.Set(.Exposure,2.0))
+        s.undo(false)
+        assert s.edits.len() == 1 && s.future.len() == 1
+        let serial = s.serial
+        let previous = s.record.clone()
+        let slider = Slider.Global(.Exposure)
+        s.apply(.SliderSample(slider,2.5))
+        s.apply(.Blur)
+        s.settle(mut win,Result { generation: s.generation-1,value: .Ok(.Record(previous.clone())) },10)
+        assert s.open && s.take_work(15) is .Some(work) && work.job is .Render
+        s.busy = false
+        assert s.take_work(180) is .None
+        s.apply(.SliderReset(slider,0.0))
+        assert s.record.state.recipe == previous.state.recipe && s.future.len() == 1 && s.serial == serial
+        assert s.edits.len() == 1 && s.edits[0].kind is .SetRecipe(r) && r == previous.state.recipe
+        s.undo(true)
+        assert s.record.state.recipe.tone.exposure_ev == 2.0
+    }
+}

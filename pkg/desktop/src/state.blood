@@ -3,7 +3,7 @@ namespace soret.desktop
 priv const WINDOW_W: f32 = 1440.0
 priv const WINDOW_H: f32 = 920.0
 priv const HEADER_H: f32 = 52.0
-priv const STRIP_H: f32 = 64.0
+priv const STRIP_H: f32 = 52.0
 priv const RAIL_W: f32 = 220.0
 priv const RACK_W: f32 = 320.0
 
@@ -12,8 +12,8 @@ priv struct Layout {
     w: f32, h: f32, scale: f32, cols: u64, rows: u64,
 }
 
-priv fn layout(w: f32, h: f32, scale: f32, rail: bool) -> Layout {
-    let width = std.f32.max(320.0, w - RACK_W - (if rail { RAIL_W } else { 0.0 }))
+priv fn layout(w: f32, h: f32, scale: f32, rail: bool, inspector: bool = true) -> Layout {
+    let width = std.f32.max(320.0, w - (if inspector { RACK_W } else { 0.0 }) - (if rail { RAIL_W } else { 0.0 }))
     let height = std.f32.max(240.0, h - HEADER_H - STRIP_H)
     Layout {
         w: width, h: height, scale,
@@ -43,6 +43,15 @@ priv fn pin(items: [soret.catalog.PhotoSummary], id: str, fallback: u64) -> u64 
 
 priv fn blank() -> soret.catalog.PhotoRecord {
     soret.catalog.PhotoRecord { meta: soret.catalog.PhotoMeta { id: "", filename: "", width: 0, height: 0 } }
+}
+
+priv fn default_panes() -> (bool,bool) { (true,true) }
+
+// Preview a slider press immediately. Until a drag, a different action or
+// the end of ui's 400 ms click window, it may be the first half of a reset.
+priv struct SliderPress {
+    key: Slider,
+    previous: Snapshot,
 }
 
 pub struct State {
@@ -83,6 +92,15 @@ pub struct State {
     export_presets: Vec<ExportPreset> = [],
     export_changes: Set<str> = Set.new<str>(),
     rail: bool = true,
+    inspector: bool = true,
+    saved_panes: (bool,bool) = default_panes(),
+    hints: bool = false,
+    window: ui.WindowInfo = ui.WindowInfo { w: WINDOW_W,h: WINDOW_H,scale: 2.0 },
+    zoom: WindowZoom = WindowZoom {},
+    panning: bool = false,
+    pan_drag: bool = false,
+    pan_deadline: u64 = 0,
+    warm_at: Option<(u64,u64)> = .None,
     auto: Option<bool> = .None,
     split_ready: bool = false,
     before: bool = false,
@@ -100,6 +118,10 @@ pub struct State {
     zone: u64 = 0,
     point: Option<u64> = .None,
     drag_recorded: bool = false,
+    slider_edit: Option<(Slider,u64)> = .None,
+    slider_start: Option<Slider> = .None,
+    slider_press: Option<SliderPress> = .None,
+    slider_deadline: u64 = 0,
     past: Vec<Snapshot> = [],
     future: Vec<Snapshot> = [],
     clipboard: Option<soret.catalog.Recipe> = .None,
@@ -119,7 +141,7 @@ pub struct State {
     // Title, caption, hours, minutes, smart album, import, export preset and editor.
     fields: [str; 14] = ["", "", "", "92", "", "", "", "", "", "", "", "", "", "Preview"],
     numerals: u8 = ui.FACE_SEMIBOLD,
-    bounds: Layout = layout(WINDOW_W, WINDOW_H, 2.0, true),
+    bounds: Layout = layout(WINDOW_W, WINDOW_H, 2.0, true, true),
     viewport: Viewport = Viewport {},
     area: Region = Region {},
     drag_x: i64 = -1,
@@ -185,6 +207,7 @@ pub fn State.stale(mut s: State) {
 }
 
 pub fn State.center(mut s: State) {
+    s.end_pan()
     s.viewport.x = -1
     s.viewport.y = -1
     s.area = Region {}
@@ -194,6 +217,7 @@ pub fn State.center(mut s: State) {
 }
 
 priv fn State.begin_navigation(mut s: State) {
+    s.end_pan()
     s.cancel_pointer()
     s.commit_name()
     s.navigating = true
@@ -214,10 +238,11 @@ pub fn State.image_height(s: State, h: f32) -> f32 {
 
 pub fn State.resize(mut s: State, info: ui.WindowInfo) {
     let old = s.capacity()
-    s.bounds = layout(info.w, info.h, info.scale, s.rail)
+    s.window = info
+    s.bounds = layout(info.w, info.h, info.scale, s.rail,s.inspector)
     let w = std.f32.round((if s.pair.active { (info.w-2.0)/2.0 } else { s.bounds.w }) * info.scale).to_u32()
     let h = std.f32.round((if s.pair.active { s.bounds.h-44.0 } else { s.image_height(s.bounds.h) }) * info.scale).to_u32()
-    if w == s.viewport.w && h == s.viewport.h { return }
+    if w == s.viewport.w && h == s.viewport.h && old == s.capacity() { return }
     s.viewport.w = w
     s.viewport.h = h
     s.pair.viewport.w = w
@@ -228,6 +253,16 @@ pub fn State.resize(mut s: State, info: ui.WindowInfo) {
         s.refresh(!s.navigating || s.keep_id, pos - s.offset)
     }
     s.stale()
+}
+
+pub fn State.show_inspector(mut s: State) { s.panes(s.rail,true) }
+
+priv fn State.panes(mut s: State, rail: bool, inspector: bool) {
+    if s.rail == rail && s.inspector == inspector { return }
+    s.rail = rail
+    s.inspector = inspector
+    let info = s.window
+    s.resize(info)
 }
 
 pub fn State.select(mut s: State, i: u64) {
@@ -308,26 +343,66 @@ pub fn State.navigate(mut s: State, delta: i64) {
     }
 }
 
-pub fn State.pan(mut s: State, x: i64, y: i64) {
-    if s.pair.active { s.pair_pan(s.pair.focus_peer,x,y); return }
+pub fn State.end_pan(mut s: State) {
+    s.pan_drag = false
+    s.pan_deadline = 0
+    s.drag_x = -1
+    s.drag_y = -1
+    // Also supersede a draft still in the worker when the drag ends.
+    if std.mem.replace(mut s.panning,false) && s.mode == .Pixels { s.stale() }
+}
+
+priv fn State.note_pan(mut s: State, drag: bool) {
+    s.panning = true
+    s.pan_drag = drag
+    s.pan_deadline = 0
+}
+
+pub fn State.pan(mut s: State, x: i64, y: i64, drag: bool = false) {
+    if s.pair.active {
+        let generation = s.generation
+        s.pair_pan(s.pair.focus_peer,x,y)
+        if s.generation != generation { s.note_pan(drag) }
+        return
+    }
     if s.area.source.is_empty() { return }
     let nx = std.num.clamp(x, 0i64, s.area.max_x)
     let ny = std.num.clamp(y, 0i64, s.area.max_y)
     if nx == s.viewport.x && ny == s.viewport.y { return }
+    s.note_pan(drag)
     s.viewport.x = nx
     s.viewport.y = ny
     s.stale()
 }
 
+pub fn State.commit_slider(mut s: State) {
+    let press = std.mem.replace(mut s.slider_press,.None) ?? return
+    if press.previous.id != s.record.meta.id || press.previous.recipe == s.record.state.recipe { return }
+    s.remember(press.previous.id,press.previous.recipe)
+    s.drag_recorded = s.dragging
+    s.enqueue(press.previous.id,.SetRecipe(s.record.state.recipe.clone()),true)
+    s.slider_edit = .Some((press.key,s.serial))
+}
+
 // Capture the ID at edit time. A delayed commit can never follow selection
 // into the next photo. Only coalesce slider samples that haven't been sent.
 pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind) {
+    s.commit_slider()
     let id = s.id()
     if s.navigating || id == "" { return }
     if kind is .SetRecipe | .ResetRecipe {
         if s.record.meta.id != id { return }
         let next = if kind is .SetRecipe(r) { r } else { soret.catalog.Recipe {} }
         if next == s.record.state.recipe { return }
+        if s.slider_start is .Some(key) {
+            let .SetRecipe(r) = move kind else { return }
+            let recipe = std.mem.replace(mut s.record.state.recipe,move r)
+            s.slider_press = .Some(SliderPress { key,previous: Snapshot { id: move id,recipe: move recipe } })
+            s.slider_deadline = 0
+            s.before = false
+            s.stale()
+            return
+        }
         if !s.dragging || !s.drag_recorded {
             s.remember(id, s.record.state.recipe)
             s.drag_recorded = s.dragging
@@ -353,17 +428,17 @@ priv fn State.overlay_summary(mut s: State, id: str, kind: soret.catalog.SyncOpK
     }
 }
 
-pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind) {
+pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind, previewed: bool = false) {
     if s.edits.is_empty() { s.outbox_epoch = s.cursor.epoch.clone() }
     let loaded = s.record.meta.id == id
     s.overlay_summary(id,kind)
     if s.pair.active && s.pair.record.meta.id == id { overlay_op(mut s.pair.record.state, kind) }
     if loaded {
-        overlay_op(mut s.record.state, kind)
+        if !previewed { overlay_op(mut s.record.state, kind) }
         if kind is .SetRecipe | .ResetRecipe {
             s.before = false
             s.check_selection()
-            s.stale()
+            if !previewed { s.stale() }
             if !s.edits.is_empty() {
                 let prev = s.edits[s.edits.len()-1]
                 if prev.photo_id == id && prev.timestamp_ms == 0 && prev.kind is .SetRecipe {
@@ -394,6 +469,7 @@ pub fn State.render_record(s: State) -> soret.catalog.PhotoRecord {
 
 pub fn State.start_crop(mut s: State) {
     if s.navigating || s.id() == "" { return }
+    s.panes(s.rail,true)
     s.leave_local()
     if s.record.meta.id == "" { s.crop_on_open = true; s.open = true; return }
     s.eye = false
@@ -427,6 +503,7 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
     s.eye = false
     s.sample = .None
     if s.mode == .Pixels {
+        s.end_pan()
         s.release_pixels = true
         s.area = Region {}
     }
@@ -480,6 +557,7 @@ pub fn State.key(mut s: State, key: ui.KeyIn) {
 }
 
 pub fn State.apply(mut s: State, move msg: Msg) {
+    if !(msg is .Blur | .SliderReset) { s.commit_slider() }
     if s.cropping && (msg is .Mode | .Move | .Scroll | .Search | .Sort | .Select | .Delete | .Mark | .Reset | .Auto) { return }
     if s.cropping && (msg is .Develop | .Eye | .Pair | .Library | .Selective) { return }
     if s.pair.active && (msg is .Search | .Sort | .Crop | .Compare | .Split | .Film | .Eye | .Develop | .Auto
@@ -495,10 +573,11 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Develop(action) => s.adjust(action),
         .Deliver(action) => s.deliver(action),
         .Advance => s.advance = !s.advance,
-        .FieldShortcut => {},
+        .FieldShortcut | .FieldTab => {},
         .Info => s.info = !s.info,
         .Clipping => s.clipping = !s.clipping,
         .Eye => {
+            s.end_pan()
             s.leave_local()
             if s.id() == "" { return }
             if s.mode == .Grid { s.switch_mode(.Loupe) }
@@ -522,7 +601,19 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             if s.pair.active && m == .Grid { s.leave_pair() }
             s.switch_mode(m)
         },
-        .ToggleRail => s.rail = !s.rail,
+        .ToggleRail => s.panes(!s.rail,s.inspector),
+        .ToggleInspector => s.panes(s.rail,!s.inspector),
+        .TogglePanes => {
+            if s.rail || s.inspector {
+                s.saved_panes = (s.rail,s.inspector)
+                s.panes(false,false)
+            } else { s.panes(s.saved_panes.0,s.saved_panes.1) }
+        },
+        .Hints => s.hints = !s.hints,
+        .Header(twice) => {
+            if twice { s.zoom.pending = true }
+            else { s.zoom.capture = true }
+        },
         .Sort => {
             s.sort = (s.sort + 1) % SORTS.len()
             s.offset = 0
@@ -563,7 +654,34 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             }
             if s.drag_x < 0 || s.drag_y < 0 { return }
             s.pan(s.drag_x - std.f32.round(dx * s.bounds.scale).to_i64(),
-                s.drag_y - std.f32.round(dy * s.bounds.scale).to_i64())
+                s.drag_y - std.f32.round(dy * s.bounds.scale).to_i64(),true)
+        },
+        .EndPan => s.end_pan(),
+        .SliderSample(p,value) => {
+            if !s.dragging && !s.cropping { s.slider_start = .Some(p) }
+            s.apply(p.message(value,true))
+            s.slider_start = .None
+            s.slider_edit = if s.drag_recorded { .Some((p,s.serial)) } else { .None }
+        },
+        .SliderReset(p,neutral) => {
+            // Discard an uncommitted press before testing for a real change.
+            // This leaves both Redo and the pending sync batch untouched.
+            if s.slider_press is .Some(press) && press.key == p && press.previous.id == s.id() {
+                let old = std.mem.replace(mut s.slider_press,.None) ?? return
+                s.record.state.recipe = move old.previous.recipe
+                s.stale()
+            } else { s.commit_slider() }
+            // A drag or an intervening save may have committed the first click.
+            let join = std.mem.replace(mut s.slider_edit,.None) == .Some((p,s.serial)) && !s.past.is_empty()
+                && s.past[s.past.len()-1].id == s.id()
+            s.dragging = join
+            s.drag_recorded = join
+            s.apply(p.message(neutral))
+            s.dragging = false
+            s.drag_recorded = false
+            if join && s.past[s.past.len()-1].recipe == s.record.state.recipe {
+                s.past.truncate(s.past.len()-1)
+            }
         },
         .Slide(p, v) => {
             s.dragging = true
@@ -571,12 +689,18 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .Blur => { s.dragging = false; s.drag_recorded = false; s.commit_name() },
         .Compare => if !s.cropping {
+            s.end_pan()
             s.leave_local()
             s.eye = false
             s.sample = .None
-            if s.split { s.stale() }
-            s.split = false
             s.before = !s.before
+            // An older job may still replace the current comparison texture
+            // with a frame that was requested while Before was off.
+            if s.split || s.before && (s.original.handle.is_none() || s.busy || s.render)
+                && (s.record.state.recipe != soret.catalog.Recipe {}) {
+                s.stale()
+            }
+            s.split = false
         },
         .Rate(n) => s.cull(.SetRating(n)),
         .Color(c) => if s.pair.active { s.cull(.SetColorLabel(c)) } else { s.batch(.SetColorLabel(c)) },
@@ -642,6 +766,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .Paste => if !s.cropping { s.paste() },
         .Split => if !s.cropping && s.mode != .Grid {
+            s.end_pan()
             s.leave_local()
             s.eye = false
             s.sample = .None
@@ -665,7 +790,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             drag_crop(mut s.draft,ev)
             s.draft.box = constrain_crop(s.draft.box,s.record.meta)
         },
-        .Panel(i) => { s.leave_local(); s.panel = i },
+        .Panel(i) => { s.panes(s.rail,true); s.leave_local(); s.panel = i },
         .Channel(i) => { s.channel = i; s.point = .None },
         .Band(i) => s.band_index = i,
         .Zone(i) => s.zone = i,
@@ -739,11 +864,12 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .DeletePreset(i) => { let p = s.presets.remove(i) ?? return; let _ = s.preset_changes.insert(move p.name) },
         .Format(i) => s.format = i,
-        .Export => s.queue_exports(false),
+        .Export => { s.panes(s.rail,true); s.queue_exports(false) },
     }
 }
 
 pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    if msg is .Blur | .Membership | .SavePreset | .Library | .Deliver | .Export { cmds.focus(ui.Id.none()) }
+    if msg is .FieldTab(id) { cmds.focus(id); return }
+    if msg is .Blur | .SliderReset | .Membership | .SavePreset | .Library | .Deliver | .Export { cmds.focus(ui.Id.none()) }
     s.apply(move msg)
 }
