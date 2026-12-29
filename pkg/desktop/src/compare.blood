@@ -39,6 +39,7 @@ pub fn State.enter_pair(mut s: State) {
     } else if s.selected+1 < s.items.len() { other = s.items[s.selected+1].id.clone() }
     else if s.offset+s.selected+1 >= s.total && s.selected > 0 { other = s.items[s.selected-1].id.clone() }
     if s.mode == .Grid { s.switch_mode(.Loupe) }
+    s.leave_local()
     s.before = false
     s.split = false
     s.eye = false

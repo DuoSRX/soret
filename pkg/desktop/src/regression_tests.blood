@@ -47,7 +47,7 @@ test "stale zero revision paste reads real crops and preserves undo across selec
 test "an empty selective mask queues no reads, edits or history" {
     let s = sample_state()
     s.clipboard = .Some(look(2))
-    s.modules = [false; 13]
+    s.modules = [false; 15]
     for batch in [false,true] {
         if batch { s.apply(.MarkAll) }
         s.apply(.Selective)

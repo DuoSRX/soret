@@ -1,0 +1,159 @@
+namespace soret.desktop
+
+priv fn local_overlay(mut v: ui.View<Msg>, s: State, size: ui.Size) {
+    if s.mode == .Pixels && s.area.source.is_empty() { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("local",ui.Box.fixed(size.w,size.h).with_style(clip)) { mut v =>
+        if s.ruby_index() is .Some(i) && s.local.overlay_for == .Some(i) && !s.overlay.handle.is_none() {
+            v.image("ruby",size,s.overlay.handle)
+        }
+        let p = s.projection()
+        if !s.local.hide_pins {
+            if s.panel == SPOTS { spot_guides(mut v,s,size,p) }
+            else { mask_guides(mut v,s,size,p) }
+        }
+        if s.local.cursor is .Some(at) && (s.panel == SPOTS && s.local.handle == .None || s.panel == MASKS && s.painting()) {
+            let radius = if s.panel == SPOTS { s.current_spot().radius } else { s.current_brush().radius }
+            v.canvas("cursor",size) { mut c,_time =>
+                ring(mut c,p.screen(size,at.x,at.y),p.radius(size,at.x,at.y,radius),0xffffff)
+            }
+        }
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Left,.. } | .Move | .Up { .. } | .Cancel | .Leave => .Send(Msg.Local(.Pointer(move ev))),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn guide(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, dashed: bool = false) {
+    if dashed {
+        let n = std.num.clamp(std.f32.ceil(ui.canvas.Pt.dist(a,b)/9.0).to_u64(),1u64,96u64)
+        let dx = (b.x-a.x)/n.to_f32()
+        let dy = (b.y-a.y)/n.to_f32()
+        for i in 0..n {
+            let u = i.to_f32()
+            let start = ui.canvas.Pt.new(a.x+dx*u,a.y+dy*u)
+            let end = ui.canvas.Pt.new(start.x+0.55*dx,start.y+0.55*dy)
+            guide(mut c,start,end)
+        }
+        return
+    }
+    let st = ui.canvas.StrokeStyle { width: 2.75, ink: hex(0x000000,0.66) }
+    c.line(a,b,st)
+    c.line(a,b,ui.canvas.StrokeStyle { width: 1.15,ink: hex(0xffffff,0.94),..st })
+}
+
+priv fn ring(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, rgb: u32) {
+    c.arc(center,radius,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 3.25, ink: hex(0x000000,0.72) })
+    c.arc(center,radius,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 1.5, ink: hex(rgb) })
+}
+
+priv fn handle_dot(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, rgb: u32) {
+    c.arc(at,3.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 6.0,ink: hex(CANVAS) })
+    c.arc(at,2.2,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 4.4,ink: hex(rgb) })
+}
+
+priv fn spot_guides(mut v: ui.View<Msg>, s: State, size: ui.Size, p: Projection) {
+    let spots = s.record.state.recipe.spots
+    let pending = pending_targets(s.local)
+    if !pending.is_empty() {
+        v.canvas("pending",size) { mut c,_time =>
+            for a in pending.view_of() {
+                ring(mut c,p.screen(size,a.x,a.y),std.f32.max(3.0,p.radius(size,a.x,a.y,a.radius)),GOLD)
+            }
+        }
+    }
+    // Split the two-pass circles into at most 128 strokes per canvas.
+    for group in 0..(spots.len()+63)/64 {
+        v.canvas("targets$group",size) { mut c,_time =>
+            for i in group*64..std.num.min(spots.len(),group*64+64) {
+                let a = spots[i]
+                let target = p.screen(size,a.x,a.y)
+                let radius = std.f32.max(3.0,p.radius(size,a.x,a.y,a.radius))
+                ring(mut c,target,radius,if s.local.spot == .Some(i) { 0xffffff } else { 0xbfc7d4 })
+            }
+        }
+    }
+    if s.local.spot is .Some(i) && i < spots.len() {
+        let a = spots[i]
+        v.canvas("source",size) { mut c,_time =>
+            let target = p.screen(size,a.x,a.y)
+            let source = p.screen(size,a.src_x,a.src_y)
+            let radius = std.f32.max(3.0,p.radius(size,a.src_x,a.src_y,a.radius))
+            guide(mut c,target,source,true)
+            ring(mut c,source,radius,GOLD)
+            handle_dot(mut c,target,0xffffff)
+            handle_dot(mut c,source,GOLD)
+        }
+    }
+}
+
+// Sample the local tangent near the pin. Distant source points can hit
+// the warp's inverse projection limits and skew the guide away from it.
+priv fn linear_guide(p: Projection, size: ui.Size, a: ui.canvas.Pt, b: ui.canvas.Pt, t: f32)
+    -> (ui.canvas.Pt,ui.canvas.Pt,ui.canvas.Pt) {
+    let k = p.scale()
+    let dx = (b.x-a.x)/k.x
+    let dy = (b.y-a.y)/k.y
+    let length = std.f32.sqrt(dx*dx+dy*dy)
+    let u = if length < 0.00001 { 0.01f32 } else { -dy*k.x*0.01/length }
+    let v = if length < 0.00001 { 0.0f32 } else { dx*k.y*0.01/length }
+    let x = a.x+(b.x-a.x)*t
+    let y = a.y+(b.y-a.y)*t
+    let pin = p.screen(size,x,y)
+    let left = p.screen(size,x-u,y-v)
+    let right = p.screen(size,x+u,y+v)
+    let reach = (size.w+size.h+ui.canvas.Pt.dist(pin,ui.canvas.Pt.new(0.0,0.0)))/std.f32.max(0.00001,ui.canvas.Pt.dist(left,right))
+    let w = (right.x-left.x)*reach
+    let h = (right.y-left.y)*reach
+    (pin,ui.canvas.Pt.new(pin.x-w,pin.y-h),ui.canvas.Pt.new(pin.x+w,pin.y+h))
+}
+
+priv fn linear_guides(mut c: ui.canvas.Ctx, p: Projection, size: ui.Size, a: ui.canvas.Pt, b: ui.canvas.Pt) {
+    guide(mut c,p.screen(size,a.x,a.y),p.screen(size,b.x,b.y),true)
+    for t in [0.0f32,0.5,1.0] {
+        let (pin,left,right) = linear_guide(p,size,a,b,t)
+        guide(mut c,left,right)
+        handle_dot(mut c,pin,if t == 0.5 { GOLD } else { 0xffffff })
+    }
+}
+
+priv fn radial_guides(mut c: ui.canvas.Ctx, p: Projection, size: ui.Size, e: Ellipse, feather: f32) {
+    // 2 x 48 double strokes, six handles and the rotation stem = 206.
+    for f in [1.0f32,1.0-feather*0.01] {
+        if f <= 0.0 { continue }
+        let last = e.point(p,size,f,0.0)
+        for j in 1..49u64 {
+            let (sn,cs) = std.f32.sin_cos(j.to_f32()*std.f32.TAU/48.0)
+            let next = e.point(p,size,f*cs,f*sn)
+            if f == 1.0 || j%2 == 0 { guide(mut c,last,next) }
+            last = next
+        }
+    }
+    let rotate = e.rotation(p,size)
+    guide(mut c,e.point(p,size,0.0,-1.0),rotate)
+    handle_dot(mut c,rotate,GOLD)
+    handle_dot(mut c,e.point(p,size,0.0,0.0),GOLD)
+    for d in [-1.0f32,1.0] {
+        handle_dot(mut c,e.point(p,size,d,0.0),0xffffff)
+        handle_dot(mut c,e.point(p,size,0.0,d),0xffffff)
+    }
+}
+
+priv fn mask_guides(mut v: ui.View<Msg>, s: State, size: ui.Size, p: Projection) {
+    let masks = s.record.state.recipe.masks
+    let i = s.local.component
+    if s.local.mask >= masks.len() || s.local.armed is .Some { return }
+    let parts = masks[s.local.mask].components
+    if i >= parts.len() { return }
+    v.canvas("gradient",size) { mut c,_time =>
+        match parts[i].shape {
+            .Linear { x0,y0,x1,y1 } => linear_guides(mut c,p,size,ui.canvas.Pt.new(x0,y0),ui.canvas.Pt.new(x1,y1)),
+            .Radial { cx,cy,rx,ry,angle_deg,feather } =>
+                radial_guides(mut c,p,size,Ellipse { cx,cy,rx,ry,angle: angle_deg },feather),
+            _ => {},
+        }
+    }
+}

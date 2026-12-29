@@ -64,7 +64,9 @@ pub struct State {
     advance: bool = false,
     eye: bool = false,
     sample: Option<(f32, f32)> = .None,
-    modules: [bool; 13] = [true,true,true,true,true,true,true,true,true,true,true,true,false],
+    local: LocalTools = LocalTools {},
+    overlay: Texture = Texture {},
+    modules: [bool; 15] = [true,true,true,true,true,true,true,true,true,true,true,true,false,false,false],
     pair: Pair = Pair {},
     collapse: bool = false,
     year: str = "",
@@ -191,12 +193,18 @@ pub fn State.center(mut s: State) {
     s.stale()
 }
 
+priv fn State.begin_navigation(mut s: State) {
+    s.cancel_pointer()
+    s.commit_name()
+    s.navigating = true
+}
+
 pub fn State.refresh(mut s: State, keep_id: bool, target: u64) {
     s.reload = true
     s.browse_retry.clear(mut s.notice)
     s.keep_id = keep_id
     s.target = target
-    if !keep_id { s.navigating = true }
+    if !keep_id { s.begin_navigation() }
     s.generation += 1
 }
 
@@ -224,11 +232,13 @@ pub fn State.resize(mut s: State, info: ui.WindowInfo) {
 
 pub fn State.select(mut s: State, i: u64) {
     if i >= s.items.len() { return }
+    if s.record.meta.id != s.items[i].id { s.commit_name() }
     s.pinned = ""
     s.selected = i
     s.open = true
     if s.record.meta.id == s.id() { return }
     s.flush_metadata()
+    s.reset_local()
     s.auto = .None
     s.eye = false
     s.sample = .None
@@ -272,6 +282,7 @@ pub fn State.browse(mut s: State, move page: soret.catalog.Page) {
     s.pinned = ""
     if s.items.is_empty() {
         s.flush_metadata()
+        s.reset_local()
         s.record = blank()
         s.selected = 0
         s.shown = ""
@@ -351,6 +362,7 @@ pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind)
         overlay_op(mut s.record.state, kind)
         if kind is .SetRecipe | .ResetRecipe {
             s.before = false
+            s.check_selection()
             s.stale()
             if !s.edits.is_empty() {
                 let prev = s.edits[s.edits.len()-1]
@@ -382,6 +394,7 @@ pub fn State.render_record(s: State) -> soret.catalog.PhotoRecord {
 
 pub fn State.start_crop(mut s: State) {
     if s.navigating || s.id() == "" { return }
+    s.leave_local()
     if s.record.meta.id == "" { s.crop_on_open = true; s.open = true; return }
     s.eye = false
     s.switch_mode(.Loupe)
@@ -409,6 +422,8 @@ pub fn State.end_crop(mut s: State, save: bool) {
 
 pub fn State.switch_mode(mut s: State, mode: Mode) {
     if mode == s.mode { return }
+    if mode == .Grid { s.leave_local() }
+    s.cancel_pointer()
     s.eye = false
     s.sample = .None
     if s.mode == .Pixels {
@@ -433,6 +448,12 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
 }
 
 pub fn State.key(mut s: State, key: ui.KeyIn) {
+    if key == .Enter && s.local.name_draft is .Some { s.commit_name(); return }
+    if s.local_mode() && key == .Escape { s.leave_local(); return }
+    if s.local_mode() && (key is .Delete | .Backspace) {
+        if s.panel == SPOTS { s.local_action(.DeleteSpot) }
+        return
+    }
     if s.eye && key == .Escape { s.eye = false; return }
     if s.cropping && key == .Enter { s.end_crop(true); return }
     if s.cropping && key == .Escape { s.end_crop(false); return }
@@ -468,6 +489,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
     let delete_point = msg is .DeletePoint
     match move msg {
         .Key(k) => s.key(k),
+        .Local(action) => s.local_action(move action),
         .Library(action) => s.library_action(move action),
         .Pair(action) => s.pair_action(move action),
         .Develop(action) => s.adjust(action),
@@ -477,6 +499,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Info => s.info = !s.info,
         .Clipping => s.clipping = !s.clipping,
         .Eye => {
+            s.leave_local()
             if s.id() == "" { return }
             if s.mode == .Grid { s.switch_mode(.Loupe) }
             s.before = false
@@ -503,7 +526,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Sort => {
             s.sort = (s.sort + 1) % SORTS.len()
             s.offset = 0
-            s.navigating = true
+            s.begin_navigation()
             s.refresh(true, 0)
         },
         .Search(text) => {
@@ -529,7 +552,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             let next = std.num.max(0i64, s.offset.to_i64() + step).to_u64()
             if next == s.offset || (next > s.offset && s.offset + s.capacity() >= s.total) { return }
             s.offset = next
-            s.navigating = true
+            s.begin_navigation()
             s.refresh(true, s.selected)
         },
         .Drag(start, dx, dy) => {
@@ -546,8 +569,9 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.dragging = true
             s.apply(.Set(p, v))
         },
-        .Blur => { s.dragging = false; s.drag_recorded = false },
+        .Blur => { s.dragging = false; s.drag_recorded = false; s.commit_name() },
         .Compare => if !s.cropping {
+            s.leave_local()
             s.eye = false
             s.sample = .None
             if s.split { s.stale() }
@@ -618,6 +642,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .Paste => if !s.cropping { s.paste() },
         .Split => if !s.cropping && s.mode != .Grid {
+            s.leave_local()
             s.eye = false
             s.sample = .None
             s.before = false
@@ -640,7 +665,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             drag_crop(mut s.draft,ev)
             s.draft.box = constrain_crop(s.draft.box,s.record.meta)
         },
-        .Panel(i) => s.panel = i,
+        .Panel(i) => { s.leave_local(); s.panel = i },
         .Channel(i) => { s.channel = i; s.point = .None },
         .Band(i) => s.band_index = i,
         .Zone(i) => s.zone = i,
@@ -697,8 +722,8 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .Preset(i) => {
             if s.record.meta.id == "" || s.navigating { return }
-            let r = if i < LOOKS.len() { look(i) } else { s.presets[i-LOOKS.len()].recipe.clone() }
-            r.crop = s.record.state.recipe.crop
+            let preset = if i < LOOKS.len() { look(i) } else { s.presets[i-LOOKS.len()].recipe.clone() }
+            let r = s.record.state.recipe.apply_masked(preset,soret.catalog.RecipeMask.without_crop())
             r.color.lut_strength = s.record.state.recipe.color.lut_strength
             if s.mode == .Grid { s.switch_mode(.Loupe) }
             s.edit(.SetRecipe(move r))
@@ -707,7 +732,8 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             let name = s.fields[2].trim()
             if name == "" || s.record.meta.id == "" { return }
             s.presets.retain { p => p.name != name }
-            s.presets.push(Preset { name: name.clone(), recipe: s.record.state.recipe.clone() })
+            let recipe = soret.catalog.Recipe {}.apply_masked(s.record.state.recipe,soret.catalog.RecipeMask.without_crop())
+            s.presets.push(Preset { name: name.clone(), recipe: move recipe })
             s.preset_changes.insert(name.clone())
             s.fields[2] = ""
         },

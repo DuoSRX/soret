@@ -65,6 +65,8 @@ priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
             v.text("zoom", "Z  1:1     \\  Before     G  Grid", t.note)
             v.text("develop", "W  WB picker     J  Clipping", t.note)
             v.text("view", "V  B&W     I  Info", t.note)
+            v.text("local", "Q  Spots     M  Masks", t.note)
+            v.text("pins", "O  Overlay     H  Hide pins", t.note)
             v.text("pair", "Shift+C  Compare", t.note)
         }
     }
@@ -218,7 +220,8 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                             .Pass
                         }
                     }
-                    if s.cropping { crop_overlay(mut v, s.draft.box, size) }
+                    if s.local_mode() { local_overlay(mut v,s,size) }
+                    else if s.cropping { crop_overlay(mut v, s.draft.box, size) }
                     else if s.split { split_overlay(mut v, s, size) }
                 }
             } else { v.text("loading", if s.busy { "Developing…" } else { s.notice.clone() }, t.note) }
@@ -240,7 +243,7 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
             if s.before { v.col("before", at(l.w - 90.0, 15.0)) { mut v => chip(mut v, "BEFORE", t) } }
         }
     }
-    if zoom && !s.split && !s.eye {
+    if zoom && !s.split && !s.eye && !s.local_mode() {
         v.on_drag { ev =>
             if ev.kind is .Cancel | .End { return .None }
             .Some(Msg.Drag(ev.kind == .Start, ev.x - ev.start_x, ev.y - ev.start_y))
@@ -257,7 +260,7 @@ priv fn exif(m: soret.catalog.PhotoMeta, compact: bool = false) -> str {
     }
     if m.iso is .Some { parts.push(iso_label(m.iso)) }
     parts.push("${m.width} × ${m.height}")
-    if compact { return std.text.join(parts, "   ·   ") }
+    if compact { return std.text.join(parts, " · ") }
     parts.push("${std.text.fmt_f64_fixed(m.byte_size.to_f64() / 1048576.0, 1)} MB")
     std.text.join(parts, "     ·     ")
 }
@@ -268,30 +271,54 @@ priv fn cancel_button(mut v: ui.View<Msg>, s: State, t: Theme) {
     }
 }
 
+priv fn strip_status(mut v: ui.View<Msg>, s: State, t: Theme) {
+    if s.exports.cancelling {
+        v.text_box("progress","Cancelling…",.Fill,fixed(18.0),t.title)
+    } else if !s.exports.ids.is_empty() {
+        v.text_box("progress","Exporting ${s.exports.index+1} / ${s.exports.ids.len()}…",.Fill,fixed(18.0),t.title)
+    } else {
+        let text = s.notice.replace("\n"," ").replace("\r"," ")
+        v.text_box("notice",text,.Fill,fixed(18.0),ink(mut v,GOLD,12.0))
+        v.describe(0,s.notice)
+    }
+}
+
 priv fn strip(mut v: ui.View<Msg>, s: State, t: Theme) {
     let m = s.record.meta
-    v.row("strip", ui.Box { h: fixed(STRIP_H), style: t.panel, align: .Center, gap: 12.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+    let status = s.exports.cancelling || !s.exports.ids.is_empty() || s.notice != ""
+    let separate = status && s.mode != .Grid
+    let wide = v.vp().w >= 1280.0
+    let pad = ui.Insets.xy(18.0,0.0)
+    if separate {
+        v.row("status",ui.Box { h: fixed(32.0),style: t.panel,align: .Center,gap: 6.0,pad }) { mut v =>
+            strip_status(mut v,s,t)
+            cancel_button(mut v,s,t)
+        }
+    }
+    v.row("strip", ui.Box { h: fixed(if separate { STRIP_H-32.0 } else { STRIP_H }), style: t.panel,
+        align: .Center, gap: if s.mode == .Grid { 12.0 } else { 6.0 }, pad }) { mut v =>
         v.col("metadata", ui.Box { gap: 5.0 }) { mut v =>
-            if s.exports.cancelling {
-                v.text("progress","Cancelling…",t.title)
-            } else if !s.exports.ids.is_empty() {
-                v.text("progress","Exporting ${s.exports.index+1} / ${s.exports.ids.len()}…",t.title)
-            } else if s.notice != "" {
-                v.text_box("notice", s.notice, .Fill, fixed(18.0), ink(mut v, GOLD, 12.0))
+            if status {
+                if !separate { strip_status(mut v,s,t) }
             } else if m.id != "" {
                 v.row("top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                     v.text("file", m.filename, t.title)
-                    v.text_box("lens", "${m.make} ${m.model}     ${m.lens}", .Fill, fixed(15.0), t.note)
+                    let camera = "${m.make} ${m.model}"
+                    v.text_box("lens", if wide || s.mode == .Grid { "$camera     ${m.lens}" } else { camera }, .Fill, fixed(15.0), t.note)
                 }
             }
-            if m.id != "" { v.text_box("exif", exif(m), .Fill, fixed(17.0), t.number) }
+            if m.id != "" { v.text_box("exif", exif(m,s.mode != .Grid), .Fill, fixed(17.0), t.number) }
         }
-        cancel_button(mut v,s,t)
+        if !separate { cancel_button(mut v,s,t) }
         if s.mode != .Grid {
             v.button_box("info","Info",fixed(42.0),fixed(27.0),if s.info { t.on } else { t.button },.Info)
             v.button_box("film", "Film", fixed(44.0), fixed(27.0), if s.film { t.on } else { t.button }, .Film)
         }
         if s.mode != .Grid && !s.cropping {
+            if wide {
+                v.button_box("spots","Spots",fixed(48.0),fixed(27.0),if s.panel == SPOTS { t.on } else { t.button },.Local(.Spots))
+                v.button_box("masks","Masks",fixed(50.0),fixed(27.0),if s.panel == MASKS { t.on } else { t.button },.Local(.Masks))
+            }
             v.button_box("split", "Split", fixed(47.0), fixed(27.0), if s.split { t.on } else { t.button }, .Split)
             v.button_box("compare", if s.before { "After" } else { "Before" }, fixed(60.0), fixed(27.0),
                 if s.before { t.on } else { t.button }, .Compare)
@@ -310,7 +337,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     let l = layout(vp.w, vp.h, s.bounds.scale, s.rail)
     let t = theme(mut v, s.numerals)
     for k in [ui.KeyIn.Left, .Right, .Up, .Down, .Enter, .Escape, .Backspace, .Delete] { v.key(k, ui.Mods {}, .Key(k)) }
-    for ch in [65u32,97,73,105,74,106,86,118,87,119,48,49,50,51,52,53,54,55,56,57,92,67,68,69,70,71,80,85,88,90,99,100,101,102,103,112,117,120,122,124] {
+    for ch in [81u32,113,77,109,79,111,72,104,91,93,65,97,73,105,74,106,86,118,87,119,48,49,50,51,52,53,54,55,56,57,92,67,68,69,70,71,80,85,88,90,99,100,101,102,103,112,117,120,122,124] {
         let k = ui.KeyIn.Char { ch }
         v.key(k, ui.Mods {}, .Key(k))
     }

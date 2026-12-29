@@ -24,7 +24,7 @@ function allocate(n) {
   return [address, n];
 }
 
-function call(fn, input, size, prepare) {
+function call(fn, input, size, prepare, extra = []) {
   const src = allocate(input.length);
   try {
     new Uint8Array(wasm.memory.buffer, ...src).set(input);
@@ -34,7 +34,7 @@ function call(fn, input, size, prepare) {
       let meta;
       try {
         meta = allocate(metaSize);
-        const args = prepare ? [...src, EDGE] : [...proxy, ...src];
+        const args = prepare ? [...src, EDGE] : [...proxy, ...src, ...extra];
         const n = fn(...args, ...out, ...meta);
         const memory = wasm.memory.buffer;
         if (n === -2) {
@@ -80,8 +80,8 @@ async function prepare(url) {
   return data;
 }
 
-function meter(recipe, mode, x, y) {
-  const bytes = utf8.encode(JSON.stringify(recipe));
+function jsonResult(input, fn, args, pick = false, map = false) {
+  const bytes = utf8.encode(JSON.stringify(input));
   const src = allocate(bytes.length);
   try {
     new Uint8Array(wasm.memory.buffer, ...src).set(bytes);
@@ -89,23 +89,41 @@ function meter(recipe, mode, x, y) {
     for (let i = 0; i < 2; i++) {
       const out = allocate(capacity);
       try {
-        const n = mode === 'pick' ? wasm.soret_wb_eyedropper(...proxy, ...src, x, y, ...out)
-          : wasm.soret_auto_proxy(...proxy, ...src, mode === 'tone' ? 1 : 2, ...out);
+        const n = fn(...(map ? [] : proxy), ...src, ...args, ...out);
         // A clipped patch is a normal result. Keep the proxy for another try.
-        if (mode === 'pick' && n === -1) return { unusable: true };
+        if (pick && n === -1) return { unusable: true };
         if (n === -2) { capacity = new DataView(wasm.memory.buffer).getUint32(out[0], true); continue; }
-        if (n <= 0 || n > capacity) throw new Error('Auto failed');
+        if (n <= 0 || n > capacity) throw new Error('Wasm rejected the request');
         return JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, out[0], n)));
       } finally { wasm.blood_free(...out); }
     }
-    throw new Error('Auto output too large');
+    throw new Error('Wasm output too large');
   } finally { wasm.blood_free(...src); }
 }
 
-self.onmessage = async ({ data: { token, url, recipe, mode, x, y } }) => {
+let geometry;
+
+async function run({ url, recipe, mode, x, y, radius, maskIndex, crop, srcW, srcH, toSource }) {
+  if (url) return prepare(url);
+  if (mode === 'map') {
+    // The coordinate worker has no image and never waits behind a raster render.
+    wasm ??= await (geometry ??= load());
+    return jsonResult(crop, wasm.soret_map_coords, [srcW, srcH, x, y, +toSource], false, true);
+  }
+  if (mode === 'spot') return jsonResult(recipe, wasm.soret_suggest_spot_source, [x, y, radius]);
+  if (mode === 'color') return jsonResult(recipe, wasm.soret_color_pick, [x, y, maskIndex ?? -1]);
+  if (mode === 'pick') return jsonResult(recipe, wasm.soret_wb_eyedropper, [x, y], true);
+  if (mode === 'tone' || mode === 'wb') return jsonResult(recipe, wasm.soret_auto_proxy, [mode === 'tone' ? 1 : 2]);
+  const bytes = utf8.encode(JSON.stringify(recipe));
+  return mode === 'overlay'
+    ? call(wasm.soret_mask_overlay_rgba, bytes, pixels * 4, false, [maskIndex])
+    : call(wasm.soret_develop_proxy_rgba, bytes, pixels * 4, false);
+}
+
+self.onmessage = async ({ data }) => {
+  const { token } = data;
   try {
-    const result = url ? await prepare(url) : mode ? meter(recipe, mode, x, y)
-      : call(wasm.soret_develop_proxy_rgba, utf8.encode(JSON.stringify(recipe)), pixels * 4, false);
+    const result = await run(data);
     self.postMessage({ token, result }, result.rgba ? [result.rgba.buffer] : []);
   } catch (error) {
     self.postMessage({ token, error: error.message });

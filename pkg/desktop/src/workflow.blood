@@ -107,8 +107,8 @@ pub fn State.undo(mut s: State, redo: bool) {
     let prev = if redo { pop_for(mut s.future, id) } else { pop_for(mut s.past, id) }
     let .Some(item) = prev else { s.notice = if redo { "Nothing to redo" } else { "Nothing to undo" }; return }
     let current = Snapshot { id: id.clone(), recipe: s.record.state.recipe.clone() }
+    if item.recipe.crop != current.recipe.crop { s.center() } else { s.stale() }
     if redo { bounded_push(mut s.past, move current) } else { bounded_push(mut s.future, move current) }
-    s.center()
     s.enqueue(id, .SetRecipe(move item.recipe))
 }
 
@@ -146,7 +146,7 @@ pub fn State.batch(mut s: State, move kind: soret.catalog.SyncOpKind) {
 pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.RecipeMask {}) {
     if s.navigating || s.id() == "" || s.paste_request is .Some || s.preparing_paste { return }
     if !(mask.wb || mask.tone || mask.curves || mask.color || mask.bw || mask.hsl || mask.grade
-        || mask.defringe || mask.denoise || mask.detail || mask.grain || mask.optics || mask.crop) {
+        || mask.defringe || mask.denoise || mask.detail || mask.grain || mask.optics || mask.crop || mask.spots || mask.masks) {
         s.notice = "Choose at least one adjustment to paste"
         return
     }

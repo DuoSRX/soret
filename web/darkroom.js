@@ -193,13 +193,14 @@ export const modules = {
   wb: 'White Balance', tone: 'Tone', curves: 'Curves', color: 'Color', bw: 'B&W Mix',
   hsl: 'HSL', grade: 'Color Grading', defringe: 'Defringe', denoise: 'Denoise',
   detail: 'Detail & Texture', grain: 'Grain', optics: 'Optics', crop: 'Crop & Transform',
+  spots: 'Spots', masks: 'Masks',
 };
 
 // Mirror catalog.Recipe.apply_masked. Color and Detail each contain several
 // independent modules. Always start from the individual destination recipe.
 export function applySettings(destination, source, mask) {
   const out = structuredClone(destination);
-  for (const key of ['wb', 'tone', 'curves', 'denoise', 'optics', 'crop']) {
+  for (const key of ['wb', 'tone', 'curves', 'denoise', 'optics', 'crop', 'spots', 'masks']) {
     if (mask[key]) out[key] = structuredClone(source[key]);
   }
   const color = {

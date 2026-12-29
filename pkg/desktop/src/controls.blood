@@ -139,6 +139,7 @@ priv const FILTERS: [str; 6] = ["", "flag:pick", "flag:reject", "raw:true", "sta
 priv const FILTER_NAMES: [str; 6] = ["All Photos", "Picks", "Rejects", "RAW Only", "4★ +", "Trash"]
 
 priv enum Msg {
+    Local(LocalAction),
     Library(LibraryAction), Pair(PairAction), Develop(Adjustment), Deliver(Delivery),
     FieldShortcut, Info, Clipping, Advance, Eye, Sample(f32, f32), Module(u64), Selective,
     Auto(bool), Mode(Mode), ToggleRail, Search(str), Sort, Select(u64, bool), Move(i64), Scroll(f32),
@@ -171,6 +172,9 @@ priv fn shortcut(key: ui.KeyIn, mode: Mode, cols: u64) -> Option<Msg> {
                 92 => .Some(.Compare), 124 => .Some(.Split),
                 105 => .Some(.Info), 106 => .Some(.Clipping), 119 => .Some(.Eye),
                 118 => .Some(.Develop(.Bw)), 97 => .Some(.Advance),
+                113 => .Some(.Local(.Spots)), 109 => .Some(.Local(.Masks)),
+                111 => .Some(.Local(.Ruby)), 104 => .Some(.Local(.Pins)),
+                91 | 93 => .Some(.Local(.Size(ch == 93))),
                 99 => .Some(.Crop), 102 => .Some(.Film),
                 _ => .None,
             }

@@ -1,0 +1,323 @@
+namespace soret.desktop
+
+priv const SPOTS: u64 = 9
+priv const MASKS: u64 = 10
+
+@derive(Copy, Eq)
+priv enum ShapeKind { Linear, Radial, Brush, Luma, Color }
+
+priv enum LocalAction {
+    Spots, Masks, Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
+    Mode(soret.catalog.SpotMode), AutoSource, DeleteSpot, ClearSpots,
+    Create(ShapeKind), Choose(u64), Enable(u64), Name(str), CommitName, Invert, Duplicate, DeleteMask,
+    Operation(soret.catalog.MaskOp), Append(ShapeKind), Component(u64), Reverse(u64), Remove(u64),
+    Pick, Adjust(LocalParam, f32, bool), Reset,
+}
+
+@derive(Copy, Eq)
+priv enum Handle { None, Target, Source, Start, End, Middle, Center, Width, Height, Rotate, Paint }
+
+@derive(Copy)
+priv struct Brush {
+    radius: f32 = 0.04, feather: f32 = 50.0, flow: f32 = 100.0,
+}
+
+@derive(Copy)
+priv enum Pick {
+    Spot(soret.catalog.Spot, Option<u64>),
+    Color(u64, u64, f32, f32),
+}
+
+priv struct LocalTools {
+    spot: Option<u64> = .None,
+    defaults: soret.catalog.Spot = soret.catalog.Spot { x: 0.0, y: 0.0, src_x: 0.0, src_y: 0.0, radius: 0.025 },
+    hide_pins: bool = false,
+    mask: u64 = 0,
+    name_draft: Option<str> = .None,
+    component: u64 = 0,
+    op: soret.catalog.MaskOp = .Add,
+    // Empty paths are invalid in the catalog. Arm a tool until the first dab.
+    armed: Option<soret.catalog.MaskOp> = .None,
+    brush: Brush = Brush {},
+    picking: bool = false,
+    ruby: bool = true,
+    overlay_for: Option<u64> = .None,
+    picks: Vec<Pick> = [],
+    awaiting_pick: Option<Pick> = .None,
+    handle: Handle = .None,
+    cursor: Option<ui.canvas.Pt> = .None,
+    last: ui.canvas.Pt = ui.canvas.Pt.new(0.0,0.0),
+}
+
+pub fn State.local_mode(s: State) -> bool { s.panel == SPOTS || s.panel == MASKS }
+
+pub fn State.ruby_index(s: State) -> Option<u64> {
+    if s.panel == MASKS && s.local.ruby && s.mode != .Grid && !s.pair.active
+        && s.local.mask < s.record.state.recipe.masks.len() { .Some(s.local.mask) } else { .None }
+}
+
+pub fn State.cancel_pointer(mut s: State) {
+    if s.local.handle != .None { s.dragging = false; s.drag_recorded = false }
+    s.local.handle = .None
+    s.local.cursor = .None
+}
+
+pub fn State.reset_local(mut s: State) {
+    s.cancel_pointer()
+    s.local = LocalTools { defaults: s.local.defaults, brush: s.local.brush,
+        hide_pins: s.local.hide_pins, ruby: s.local.ruby }
+}
+
+pub fn State.leave_local(mut s: State) {
+    if !s.local_mode() { return }
+    s.commit_name()
+    s.reset_local()
+    s.dragging = false
+    s.drag_recorded = false
+    s.panel = 0
+}
+
+priv fn State.enter_local(mut s: State, panel: u64) {
+    if s.navigating || s.id() == "" || s.pair.active { return }
+    if s.panel == panel { s.leave_local(); return }
+    s.leave_local()
+    s.end_crop(false)
+    s.crop_on_open = false
+    s.eye = false
+    s.sample = .None
+    s.auto = .None
+    s.before = false
+    if s.split { s.split = false; s.stale() }
+    if s.mode == .Grid { s.switch_mode(.Loupe) }
+    s.panel = panel
+    s.check_selection()
+    if s.ruby_index() is .Some { s.stale() }
+}
+
+pub fn State.check_selection(mut s: State) {
+    let r = s.record.state.recipe
+    if s.local.spot is .Some(i) && i >= r.spots.len() { s.local.spot = .None }
+    if s.local.mask >= r.masks.len() {
+        s.local.name_draft = .None
+        s.local.mask = r.masks.len().saturating_sub(1)
+        s.local.component = 0
+        s.local.armed = .None
+        s.local.overlay_for = .None
+    }
+    if s.local.mask < r.masks.len() {
+        let n = r.masks[s.local.mask].components.len()
+        s.local.component = std.num.min(s.local.component,n.saturating_sub(1))
+    }
+}
+
+priv fn mask_name(text: str) -> str {
+    let out = ""
+    for ch: u32 in text.chars() {
+        let bytes = if ch < 128 { 1u64 } else if ch < 2048 { 2u64 } else if ch < 65536 { 3u64 } else { 4u64 }
+        if out.len()+bytes > 80 { break }
+        out.push_scalar(ch)
+    }
+    move out
+}
+
+pub fn State.commit_name(mut s: State) {
+    let name = std.mem.replace(mut s.local.name_draft,.None) ?? return
+    let m = s.local.mask
+    if m >= s.record.state.recipe.masks.len() || s.record.state.recipe.masks[m].name == name { return }
+    let r = s.record.state.recipe.clone()
+    r.masks[m].name = move name
+    s.edit(.SetRecipe(move r))
+}
+
+priv fn mask_points(m: soret.catalog.Mask) -> u64 {
+    let n = 0u64
+    for c in m.components.view_of() { if c.shape is .Brush { points, .. } { n += points.len() } }
+    n
+}
+
+priv fn brush_points(masks: [soret.catalog.Mask]) -> u64 {
+    let n = 0u64
+    for m in masks { n += mask_points(m) }
+    n
+}
+
+priv fn State.select_component(mut s: State, index: u64) {
+    s.local.picks.clear()
+    s.local.awaiting_pick = .None
+    s.local.component = index
+    s.local.armed = .None
+    s.local.picking = false
+    let m = s.local.mask
+    if m >= s.record.state.recipe.masks.len() { return }
+    let parts = s.record.state.recipe.masks[m].components
+    if index >= parts.len() { return }
+    if parts[index].shape is .Brush { radius, feather, flow, .. } {
+        s.local.brush = Brush { radius, feather, flow }
+    }
+}
+
+priv fn State.choose_mask(mut s: State, index: u64) {
+    s.local.mask = index
+    s.local.overlay_for = .None
+    s.local.op = .Add
+    s.select_component(0)
+    s.stale()
+}
+
+priv fn State.create_shape(mut s: State, kind: ShapeKind, new_mask: bool) {
+    let r = s.record.state.recipe.clone()
+    if new_mask {
+        if r.masks.len() >= 16 { s.notice = "Limit of 16 masks reached"; return }
+        let n = r.masks.len()+1
+        r.masks.push(soret.catalog.Mask { name: "Mask $n" })
+    }
+    let m = if new_mask { r.masks.len()-1 } else { s.local.mask }
+    if m >= r.masks.len() { return }
+    let count = r.masks[m].components.len()
+    if count >= 64 { s.notice = "Limit of 64 components per mask reached"; return }
+    if kind == .Brush && brush_points(r.masks) >= 4096 { s.notice = "Limit of 4096 brush points reached"; return }
+    s.local.picks.clear()
+    s.local.awaiting_pick = .None
+    let op = if new_mask { soret.catalog.MaskOp.Add } else { s.local.op }
+    if new_mask { s.choose_mask(m) }
+    s.local.armed = .None
+    s.local.picking = kind == .Color
+    if kind == .Brush {
+        s.local.armed = .Some(op)
+    } else {
+        s.local.component = count
+        r.masks[m].components.push(soret.catalog.MaskComponent { op, shape: initial_shape(s.projection(),kind) })
+    }
+    s.edit(.SetRecipe(move r))
+}
+
+priv fn pending_targets(local: LocalTools) -> Vec<soret.catalog.Spot> {
+    let targets: Vec<soret.catalog.Spot> = []
+    if local.awaiting_pick is .Some(.Spot(a,.None)) { targets.push(a) }
+    for pick in local.picks.view_of() {
+        if pick is .Spot(a,.None) { targets.push(a) }
+    }
+    move targets
+}
+
+pub fn State.queue_pick(mut s: State, pick: Pick) {
+    if s.shown != s.id() || s.record.meta.id == "" || s.mode == .Grid || s.navigating {
+        s.notice = "Wait for the photo to load"
+        return
+    }
+    if pick is .Spot(_, .None) && s.record.state.recipe.spots.len()+pending_targets(s.local).len() >= 128 {
+        s.notice = "Limit of 128 spots reached"
+        return
+    }
+    if pick is .Color { s.local.picks.clear() }
+    s.local.picks.push(pick)
+}
+
+pub fn State.local_action(mut s: State, move action: LocalAction) {
+    if s.pair.active || s.navigating { return }
+    match action {
+        .Spots => { s.enter_local(SPOTS); return },
+        .Masks => { s.enter_local(MASKS); return },
+        _ => {},
+    }
+    if !s.local_mode() || s.record.meta.id == "" { return }
+    if action is .Choose | .Create | .Duplicate | .DeleteMask | .CommitName { s.commit_name() }
+    match action {
+        .Name(text) => {
+            if s.panel == MASKS && s.local.mask < s.record.state.recipe.masks.len() {
+                s.local.name_draft = .Some(mask_name(text))
+            }
+            return
+        },
+        .CommitName => return,
+        .Pointer(ev) => { s.pointer(ev); return },
+        .Ruby => {
+            if s.panel != MASKS { return }
+            s.local.ruby = !s.local.ruby
+            s.local.overlay_for = .None
+            if s.local.ruby { s.stale() }
+            return
+        },
+        .Pins => { s.local.hide_pins = !s.local.hide_pins; return },
+        .Size(up) => {
+            if s.panel == MASKS && !s.painting() { return }
+            let radius = if s.panel == SPOTS { s.current_spot().radius } else { s.current_brush().radius }
+            s.adjust_local(.Size,radius*100.0+(if up { 0.5 } else { -0.5 }))
+            return
+        },
+        .Adjust(p,value,drag) => {
+            if drag { s.dragging = true }
+            s.adjust_local(p,value)
+            return
+        },
+        .Create(kind) => { s.create_shape(kind,true); return },
+        .Append(kind) => { s.create_shape(kind,false); return },
+        .Operation(op) => {
+            s.local.op = op
+            if s.local.armed is .Some { s.local.armed = .Some(op) }
+            return
+        },
+        .Pick => { s.local.picking = true; return },
+        _ => {},
+    }
+    let r = s.record.state.recipe.clone()
+    let m = s.local.mask
+    if s.panel == SPOTS {
+        match action {
+            .Mode(mode) => {
+                s.local.defaults.mode = mode
+                if s.local.spot is .Some(i) { r.spots[i].mode = mode }
+            },
+            .DeleteSpot => {
+                let i = s.local.spot ?? return
+                let _ = r.spots.remove(i) ?? return
+                s.local.spot = .None
+            },
+            .ClearSpots => {
+                s.local.picks.clear()
+                s.local.awaiting_pick = .None
+                r.spots.clear()
+                s.local.spot = .None
+            },
+            .AutoSource => {
+                let i = s.local.spot ?? return
+                s.queue_pick(.Spot(r.spots[i],.Some(i)))
+                return
+            },
+            _ => return,
+        }
+    } else if m < r.masks.len() {
+        match action {
+            .Choose(i) => { if i < r.masks.len() { s.choose_mask(i) }; return },
+            .Enable(i) => if i < r.masks.len() { r.masks[i].enabled = !r.masks[i].enabled },
+            .Invert => r.masks[m].invert = !r.masks[m].invert,
+            .Reset => r.masks[m].adjustments = soret.catalog.MaskAdjustments {},
+            .Duplicate => {
+                if r.masks.len() >= 16 { s.notice = "Limit of 16 masks reached"; return }
+                let copy = r.masks[m].clone()
+                if brush_points(r.masks)+mask_points(copy) > 4096 {
+                    s.notice = "Duplicate would exceed 4096 brush points"
+                    return
+                }
+                copy.name = mask_name("${copy.name} copy")
+                r.masks.push(move copy)
+                s.choose_mask(r.masks.len()-1)
+            },
+            .DeleteMask => {
+                let _ = r.masks.remove(m) ?? return
+                s.choose_mask(std.num.min(m,r.masks.len().saturating_sub(1)))
+            },
+            .Component(i) => { if i < r.masks[m].components.len() { s.select_component(i) }; return },
+            .Reverse(i) => if i < r.masks[m].components.len() {
+                r.masks[m].components[i].invert = !r.masks[m].components[i].invert
+            },
+            .Remove(i) => {
+                let _ = r.masks[m].components.remove(i) ?? return
+                let active = s.local.component
+                s.select_component(if i < active { active-1 } else { active })
+            },
+            _ => return,
+        }
+    }
+    s.edit(.SetRecipe(move r))
+}

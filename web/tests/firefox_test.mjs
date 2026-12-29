@@ -105,7 +105,36 @@ async function launch() {
     console.log('PASS', response.result.value);
   };
   const navigate = (suffix = '') => send('browsingContext.navigate', { context, url: base + '/' + suffix, wait: 'complete' });
-  return { navigate, run };
+  // Native range focus, thumb movement and keyboard dispatch need trusted input.
+  const sliderShortcuts = async () => {
+    const evaluate = async expression => (await send('script.evaluate', {
+      target: { context }, expression, awaitPromise: true,
+    })).result.value;
+    for (const [key, panel, direction] of [['m', 'mask', 1], ['q', 'spot', -1]]) {
+      const [x, y, dx] = (await evaluate(`(() => {
+        const input = test.$('#s-exposure_ev');
+        input.scrollIntoView({ block: 'center' });
+        const r = input.getBoundingClientRect();
+        test.initialExposure = input.value;
+        return [r.left + r.width * (input.valueAsNumber + 5) / 10, r.top + r.height / 2, r.width / 5].map(Math.round);
+      })()`)).map(v => v.value);
+      await send('input.performActions', { context, actions: [
+        { type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
+          { type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 },
+          { type: 'pointerMove', x: x + direction * dx, y, duration: 90 }, { type: 'pointerUp', button: 0 },
+        ] },
+      ] });
+      assert.equal(await evaluate('document.activeElement.id'), 's-exposure_ev');
+      assert.equal(await evaluate('document.activeElement.value !== test.initialExposure'), true);
+      await send('input.performActions', { context, actions: [
+        { type: 'key', id: 'keyboard', actions: [{ type: 'keyDown', value: key }, { type: 'keyUp', value: key }] },
+      ] });
+      assert.equal(await evaluate(`!test.$('#${panel}-panel').hidden`), true, key + ' after a native Exposure drag');
+      await evaluate("test.key('Escape'); test.saved()");
+    }
+    console.log('PASS native Exposure slider drags followed by M and Q with range focus');
+  };
+  return { navigate, run, sliderShortcuts };
 }
 
 // Runs before the app. Instrument real requests, introducing faults and
@@ -129,8 +158,11 @@ function instrument() {
     throw new Error('Timeout: ' + label + ' (' + $('#connection').textContent + ', ' +
       $('#toast').textContent + ', ' + $('#empty h2').textContent + ')');
   }
-  function key(key) {
-    return document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  function key(key, repeat = false) {
+    return document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, repeat, bubbles: true, cancelable: true }));
+  }
+  function keyUp(key) {
+    document.activeElement.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
   }
   function input(selector, value, commit = false) {
     const slider = $(selector);
@@ -149,11 +181,13 @@ function instrument() {
   const saved = () => until(() => !$('#status').textContent && !stored().length, 'outbox drained');
   const inspecting = () => until(() => !$('#loupe').hidden && !$('#inspector').classList.contains('waiting'), 'inspector');
   const t = window.test = {
-    $, check, until, sleep, key, input, search, stored, ready, saved, inspecting, nativeFetch,
+    $, check, until, sleep, key, keyUp, input, search, stored, ready, saved, inspecting, nativeFetch,
     sync: [], pages: 0, completed: 0, aborted: 0, facets: 0, posts: [], batches: [], writes: 0, maxWrites: 0,
     renders: [], rendering: 0, maxRenders: 0, cancelled: 0, failures: [],
     slow: location.search === '?slow', thumbError: location.search === '?thumb',
   };
+  t.localCalls = new Set();
+  t.localHTTP = new Set();
   t.frames = [];
   t.workers = [];
   window.Worker = class extends Worker {
@@ -167,6 +201,9 @@ function instrument() {
       this.addEventListener('message', ({ data }) => {
         if (data.error === 'Wasm unavailable') t.wasmMissing = true;
         else if (data.error) t.failures.push(data.error);
+        else if (data.result.src_x != null) t.suggested = data.result;
+        else if (data.result.chroma != null && data.result.hue_deg != null) t.pickedColor = data.result;
+        else if (data.result.x != null || data.result.rgba && !data.result.histogram) return;
         else if (data.result.histogram) {
           if (t.capture) t.capture.push({ ...data.result, crop: requests.get(data.token)?.crop });
           const { histogram, width, height } = data.result;
@@ -186,7 +223,8 @@ function instrument() {
         t.startWorker = () => super.postMessage(message);
         return;
       }
-      if (message.recipe) { this.recipes.push(message.recipe); this.requests.set(message.token, message.recipe); }
+      if (['map','spot','overlay','color'].includes(message.mode)) t.localCalls.add(message.mode);
+      else if (message.recipe) { this.recipes.push(message.recipe); this.requests.set(message.token, message.recipe); }
       super.postMessage(message);
     }
     terminate() {
@@ -220,6 +258,7 @@ function instrument() {
     return result.seq;
   };
   window.fetch = async (path, options = {}) => {
+    if (/\/(spot-source|map-coords|mask-overlay|color-pick)$/.test(path)) t.localHTTP.add(path.split('/').at(-1));
     if (path.endsWith('/wb-pick')) t.serverPick = JSON.parse(options.body);
     if (path === '/api/export/batch') t.batchOptions = JSON.parse(options.body);
     if (path === '/api/stacks/auto') t.stackOptions = JSON.parse(options.body);
@@ -1274,7 +1313,7 @@ async function darkroom() {
 
 try {
   await seed();
-  const { navigate, run } = await launch();
+  const { navigate, run, sliderShortcuts } = await launch();
   await navigate();
   await run(coldStart);
   await run(filteredCulling);
@@ -1292,11 +1331,21 @@ try {
   await run(virtualScroll);
   await navigate('?fallback-pick');
   await run(fallbackPick);
+  await navigate('?local-http');
+  await run(localTools);
+  await run(localNavigation);
+  await sliderShortcuts();
+  await run(localCrop);
   await copyFile(new URL('../soret.wasm', import.meta.url), join(web, 'soret.wasm'));
   const upload = (name, body) => fetch(base + '/api/upload?filename=' + name, {
     method: 'POST', body, headers: { 'X-Soret-Client': '1' },
   });
   assert.ok((await upload('alignment.png', png(115, 2048, 1365))).ok);
+  await navigate('?local-wasm');
+  await run(localTools);
+  await run(localPaste);
+  await run(localGeometry);
+  await run(localBrush);
   await navigate('?upgrade');
   await run(firstEdit);
   await run(compareUpgrade);
@@ -1892,4 +1941,472 @@ async function stalePasteAndTrash() {
   check(!(await record(first.id)).state.stack_id && !(await record(second.id)).state.stack_id,
     'unstack left a filtered or trashed member behind');
   return 'Zero-revision selective paste preserves remote crops, singleton badges, Trash expansion and filtered unstack';
+}
+
+async function localTools() {
+  const { $, key, keyUp, until, check, saved, ready, search, inspecting, input, posts, nativeFetch } = test;
+  const wasm = location.search === '?local-wasm';
+  const name = wasm ? 'frame-087789.png' : 'frame-087788.png';
+  await ready();
+  search(name);
+  await until(() => $('#selection strong').textContent === name && !$('#selection').hidden, 'local tool target');
+  key('e');
+  await inspecting();
+  await until(() => $('#preview').naturalWidth && $('#engine').textContent === (wasm ? 'WASM · SDR' : 'Server'), 'ready photo');
+  const layer = $('#local-overlay'), ruby = $('#mask-overlay'), live = $('#live-preview');
+  const handle = name => $('#local-guides [data-handle="' + name + '"]');
+  const point = test.localPoint = (type, x, y, el = layer, altKey = false) => {
+    const r = layer.getBoundingClientRect();
+    el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 17,
+      clientX: r.left + x*r.width, clientY: r.top + y*r.height, altKey }));
+  };
+  const click = test.localClick = (x, y) => { point('pointerdown', x, y); point('pointerup', x, y); };
+  const drag = async (name, dx, dy) => {
+    await until(() => handle(name), name + ' handle');
+    const target = handle(name), rect = layer.getBoundingClientRect();
+    const x = Number(target.getAttribute('cx'))/rect.width, y = Number(target.getAttribute('cy'))/rect.height;
+    point('pointerdown', x, y, target);
+    point('pointermove', x+dx/2, y+dy/2);
+    point('pointermove', x+dx, y+dy);
+    point('pointerup', x+dx, y+dy);
+  };
+  const change = test.localChange = async (action, label) => {
+    const count = posts.length;
+    await action();
+    await until(() => posts.length > count, label);
+    await saved();
+    check(posts.length === count+1 && test.status === 'applied' && posts.at(-1).kind.SetRecipe, label + ' undo group');
+    const id = posts.at(-1).photo_id;
+    return (await (await nativeFetch('/api/photos/' + id)).json()).state.recipe;
+  };
+  const pixel = (canvas, x, y) => [...canvas.getContext('2d').getImageData(canvas.width*x, canvas.height*y, 1, 1).data];
+  const add = shape => change(() => $('#mask-add [data-shape="' + shape + '"]').click(), 'add ' + shape);
+  const undo = test.localUndo = (shiftKey = false) => document.dispatchEvent(new KeyboardEvent('keydown',
+    { key: 'z', metaKey: true, shiftKey, bubbles: true, cancelable: true }));
+  const holdSize = test.holdSize = async (selector, keyName) => {
+    const start = +$(selector).value, count = posts.length, frames = test.frames.length;
+    key(keyName);
+    const first = +$(selector).value;
+    for (let i = 0; i < 5; i++) key(keyName, true);
+    await until(() => test.frames.length > frames && first !== +$(selector).value, 'key repeat preview');
+    check(first !== start && posts.length === count, 'key repeat committed before release');
+    const end = +$(selector).value;
+    await change(() => keyUp(keyName), 'release ' + keyName);
+    check(+$(selector).value === end, 'lost final radius');
+    await change(() => undo(), 'undo held ' + keyName);
+    check(+$(selector).value === start, 'one undo did not restore original radius');
+  };
+  key('w');
+  key('q');
+  await until(() => !layer.hidden && layer.clientWidth, 'spot overlay');
+  check($('#pick-hint').hidden && !$('#spot-panel').hidden && !$('#develop').hidden, 'Q did not switch to Spots');
+  for (let i = 0; i < 3; i++) {
+    const frame = (live.hidden ? $('#preview') : live).getBoundingClientRect(), rect = layer.getBoundingClientRect();
+    for (const k of ['x', 'y', 'width', 'height']) check(Math.abs(frame[k]-rect[k]) < .1, 'spot overlay alignment ' + k);
+    $('#zoom').click();
+  }
+  let recipe = await change(() => click(.38, .51), 'place spot');
+  const spot = recipe.spots[0];
+  check(spot.mode === 'Heal' && Math.abs(spot.x-.38) < .01 && Math.hypot(spot.x-spot.src_x, spot.y-spot.src_y) > .01,
+    'missing target / automatic source ' + JSON.stringify(spot));
+  if (wasm) {
+    check(test.suggested?.src_x === spot.src_x && test.suggested.src_y === spot.src_y, 'Wasm source mismatch');
+    recipe = await change(() => drag('target', .14, .06), 'move target');
+    check(Math.abs(recipe.spots[0].x-.52) < .01 && recipe.spots[0].src_x === spot.src_x, 'target moved source');
+    const dx = spot.src_x > .5 ? -.09 : .09;
+    recipe = await change(() => drag('source', dx, 0), 'move source');
+    check(Math.abs(recipe.spots[0].src_x-spot.src_x-dx) < .01 && Math.abs(recipe.spots[0].y-.57) < .01, 'source moved target');
+    recipe = await change(() => $('#spot-repick').click(), 're-pick source');
+    check(recipe.spots[0].src_x === test.suggested.src_x, 'repick missed the worker result');
+    recipe = await change(() => $('#spot-clone').click(), 'clone');
+    check(recipe.spots[0].mode === 'Clone', 'clone mode');
+    await change(() => $('#spot-heal').click(), 'heal');
+    point('pointermove', .22, .47);
+    await until(() => !$('#brush-cursor').hidden, 'spot cursor');
+    const old = +$('#spot-radius').value;
+    await change(() => { key(']'); keyUp(']'); }, 'larger brush');
+    check(+$('#spot-radius').value > old, 'larger brush radius');
+    await change(() => { key('['); keyUp('['); }, 'smaller brush');
+    await holdSize('#spot-radius', ']');
+    key('h');
+    await until(() => !handle('target'), 'hidden pins');
+    key('h');
+    await until(() => handle('source'), 'restored pins');
+    recipe = await change(() => key('Delete'), 'delete spot');
+    check(!recipe.spots.length, 'Delete removed the photo');
+    recipe = await change(() => undo(), 'undo spot deletion');
+    check(recipe.spots.length === 1, 'undo spot');
+    recipe = await change(() => undo(true), 'redo spot deletion');
+    check(!recipe.spots.length, 'redo spot');
+    await change(() => undo(), 'restore for copy');
+  } else {
+    const count = posts.length;
+    click(.23, .27);
+    click(.76, .72);
+    await until(() => posts.length === count + 2, 'rapid HTTP spot clicks');
+    await saved();
+    const spots = posts.at(-1).kind.SetRecipe[0].spots;
+    check(spots.length === 3 && Math.abs(spots[1].x-.23) < .01 && Math.abs(spots[2].x-.76) < .01,
+      'queued placements missing or reordered');
+    await change(() => $('#spot-clone').click(), 'customize last spot mode');
+    for (const [name, value] of [['radius', .06], ['feather', 67], ['opacity', 83]]) {
+      await change(() => input('#spot-' + name, value, true), 'customize last spot ' + name);
+    }
+    await until(() => $('#local-guides [data-handle=target].selected')?.dataset.index === '2', 'customized last spot');
+    const first = $('#local-guides [data-handle=target][data-index="0"]');
+    point('pointerdown', .38, .51, first);
+    point('pointerup', .38, .51);
+    await until(() => $('#local-guides [data-handle=target].selected')?.dataset.index === '0', 'select first spot');
+    recipe = await change(() => click(.61, .28), 'place with selected settings');
+    for (const k of ['mode', 'radius', 'feather', 'opacity']) {
+      check(recipe.spots.at(-1)[k] === spot[k], 'next spot missed selected ' + k);
+    }
+  }
+  key('m');
+  check(!$('#mask-panel').hidden && $('#spot-panel').hidden, 'M did not open masks');
+  recipe = await add('Linear');
+  await until(() => !ruby.hidden && handle('start') && pixel(ruby, .5, .1)[3] > 100, 'ruby pixels');
+  const red = pixel(ruby, .5, .1);
+  check(red[0] > 215 && red[1] < 55 && red[2] < 65 && !pixel(ruby, .5, .95)[3], 'unexpected overlay ' + red);
+  key('o');
+  check(ruby.hidden && !ruby.width, 'ruby pixels survived O');
+  key('o');
+  await until(() => !ruby.hidden && ruby.width, 'ruby displayed again');
+  if (wasm) {
+    const name = $('#mask-name');
+    name.focus();
+    const n = posts.length;
+    for (const k of ['q', 'm', 'x', 'o', 'h', 'p', 'v', 'g', 'Delete', 'Backspace', '[', ']']) key(k);
+    check(document.activeElement === name && posts.length === n && !$('#mask-panel').hidden && !ruby.hidden, 'mask name shortcuts');
+    const value = '<img src=x onerror=alert(1)>' + '🌊'.repeat(50);
+    name.value = value;
+    name.dispatchEvent(new InputEvent('input', { isComposing: true, bubbles: true }));
+    check(name.value === value, 'rewrote in-progress IME text');
+    name.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    check(new TextEncoder().encode(name.value).length <= 80, 'IME completion left an oversized name');
+    recipe = await change(() => input('#mask-name', value, true), 'rename mask');
+    name.blur();
+    check(new TextEncoder().encode(recipe.masks[0].name).length <= 80 && !$('#mask-list img') &&
+      $('#mask-list button:last-child').textContent === recipe.masks[0].name, 'unsafe or oversized name');
+    recipe = await change(() => drag('start', .06, .1), 'move gradient');
+    check(Math.abs(recipe.masks[0].components[0].shape.Linear.y0-.35) < .01, 'gradient did not move');
+    check(document.querySelectorAll('#mask-adjustments input').length === 15, 'adjustment count');
+    test.capture = [];
+    input('#local-exposure_ev', 2);
+    await until(() => test.capture.some(f => f.rgba[4 * (f.width*40+30)] > f.rgba[4 * (f.width*340+30)] + 25), 'local Wasm exposure contrast');
+    test.capture = null;
+    recipe = await change(() => $('#local-exposure_ev').dispatchEvent(new Event('change')), 'local exposure');
+    check(recipe.masks[0].adjustments.exposure_ev === 2, 'exposure not saved');
+    $('#component-type').value = 'Brush';
+    $('[data-op=Subtract]').click();
+    input('#brush-radius', .07, true);
+    const paint = alt => {
+      point('pointerdown', .25, .2, layer, alt);
+      for (let i = 0; i <= 20; i++) point('pointermove', .25+i/40, .2, layer, alt);
+      point('pointerup', .75, .2, layer, alt);
+    };
+    recipe = await change(() => paint(false), 'subtract brush');
+    const stroke = recipe.masks[0].components.at(-1);
+    check(stroke.op === 'Subtract' && stroke.shape.Brush.points.length > 4 && stroke.shape.Brush.points.length <= 21, 'brush samples');
+    await until(() => !ruby.hidden && pixel(ruby, .5, .2)[3] < 10 && pixel(ruby, .5, .05)[3] > 100, 'brush changed coverage');
+    await add('Radial');
+    await until(() => handle('rotate') && handle('left'), 'radial handles');
+    recipe = await change(() => drag('right', .06, 0), 'resize ellipse');
+    check(recipe.masks[1].components[0].shape.Radial.rx > .35, 'radial radius');
+    recipe = await change(() => drag('rotate', .08, 0), 'rotate ellipse');
+    check(recipe.masks[1].components[0].shape.Radial.angle_deg > 5, 'radial rotation');
+    const rotation = $('#radial-angle_deg');
+    check(rotation.min === '-180' && rotation.max === '180' && rotation.offsetWidth, 'missing rotation range');
+    recipe = await change(() => input('#radial-angle_deg', -90, true), 'rotation slider');
+    check(recipe.masks[1].components[0].shape.Radial.angle_deg === -90, 'rotation slider did not save');
+    await change(() => input('#radial-angle_deg', 0, true), 'reset rotation');
+    await until(() => Math.abs(handle('bottom').getAttribute('cx') / layer.clientWidth - .5) < .01, 'upright ellipse');
+    recipe = await change(() => drag('bottom', 0, .28), 'expand ellipse past rotation pin');
+    check(recipe.masks[1].components[0].shape.Radial.ry > .46, 'ellipse not enlarged');
+    await until(() => {
+      const pin = handle('rotate').getBoundingClientRect(), photo = layer.getBoundingClientRect();
+      return pin.top >= photo.top && pin.top < photo.top + 20 &&
+        document.elementFromPoint(pin.x + pin.width/2, pin.y + pin.height/2) === handle('rotate');
+    }, 'reachable rotation pin on large ellipse');
+    recipe = await change(() => paint(true), 'Option brush');
+    check(recipe.masks[1].components.at(-1).op === 'Subtract' && handle('rotate'), 'Option changed active tool');
+    await add('LumaRange');
+    await until(() => !ruby.hidden && pixel(ruby,.5,.5)[3] > 100, 'initial luma coverage');
+    recipe = await change(() => input('#lumarange-low', .97, true), 'luma threshold');
+    check(recipe.masks[2].components[0].shape.LumaRange.high === 1, 'lost HDR whites');
+    await until(() => !ruby.hidden && pixel(ruby,.5,.5)[3] < 10, 'luma preview');
+  }
+  await add('ColorRange');
+  $('#pick-color').click();
+  recipe = await change(() => click(.6, .55), 'pick color');
+  const picked = recipe.masks.at(-1).components[0].shape.ColorRange;
+  check(picked.chroma > 0 && picked.hue_deg !== 0 && $('#color-picker i').style.backgroundColor, 'pick or swatch');
+  if (wasm) {
+    check(test.localCalls.size === 4 && !test.localHTTP.size && test.pickedColor.hue_deg === picked.hue_deg &&
+      test.pickedColor.chroma === picked.chroma, 'expected all four Wasm exports');
+    check(!test.renders.length, 'server develop during local edits');
+    recipe = await change(() => $('#mask-duplicate').click(), 'duplicate mask');
+    check(recipe.masks.length === 5, 'mask not duplicated');
+    await change(() => $('#mask-invert').click(), 'invert mask');
+    await change(() => input('#mask-opacity', 47, true), 'mask opacity');
+    $('#component-type').value = 'LumaRange';
+    await change(() => $('[data-op=Intersect]').click(), 'intersect range');
+    await change(() => $('#component-list div:last-child button:nth-child(2)').click(), 'invert component');
+    recipe = await change(() => $('#mask-list div:last-child button:first-child').click(), 'disable mask');
+    const mask = recipe.masks.at(-1);
+    check(!mask.enabled && mask.opacity === 47 && mask.invert && mask.components[1].invert &&
+      mask.components[1].op === 'Intersect' && ruby.hidden, 'mask stack controls');
+    await change(() => $('#component-list div:last-child button:last-child').click(), 'remove component');
+    await change(() => input('#local-sharpen', 57, true), 'local sharpening');
+    recipe = await change(() => $('#mask-reset').click(), 'reset adjustments');
+    check(recipe.masks.at(-1).components.length === 1 && !recipe.masks.at(-1).adjustments.sharpen, 'component delete / reset');
+    test.sourceRecipe = await change(() => $('#mask-delete').click(), 'delete mask');
+  } else {
+    check(test.localHTTP.size === 4 && !test.localCalls.size, 'incomplete HTTP fallback');
+    key('g');
+  }
+  key('Escape');
+  check(layer.hidden && ruby.hidden && !ruby.width, 'local overlay survived tool exit');
+  return (wasm ? 'Wasm' : 'HTTP') + ' spots, local masks, color sampling, ruby and saved edits';
+}
+
+async function localNavigation() {
+  const { $, check, key, until, search, inspecting, localClick, localChange, posts, input, saved } = test;
+  search('frame-08780');
+  await until(() => $('#count').textContent === '10' && !$('#selection').hidden, 'navigation photos');
+  key('d');
+  await inspecting();
+  const id = () => $('#original').pathname.split('/')[3];
+  const original = id();
+  input('#s-exposure_ev', 1.25);
+  $('#next').click();
+  key('q');
+  check($('#inspector').classList.contains('waiting') && $('#spot-panel').hidden, 'Q opened before deferred metadata');
+  await inspecting();
+  await saved();
+  check(id() !== original && posts.at(-1).photo_id === original && !$('#spot-panel').hidden &&
+    $('#s-exposure_ev').value === '0', 'deferred slider switch mixed recipes');
+  key('Escape');
+  for (const k of ['m', '|', '\\', 'w']) {
+    key('q');
+    await until(() => !$('#local-overlay').hidden && !$('#spot-panel').hidden, 'spots before deferred ' + k);
+    const current = id(), count = posts.length, name = $('#viewer-name').textContent;
+    // Both the active lookup and the queued placement belong to the old session.
+    localClick(.2, .35);
+    localClick(.6, .45);
+    $('#next').click();
+    check($('#viewer-name').textContent === name, 'navigation did not wait for spot lookup');
+    key(k);
+    check($('#inspector').classList.contains('waiting') && $('#viewer-name').textContent !== name &&
+      $('#mask-panel').hidden && $('#spot-panel').hidden && $('#wipe').hidden && $('#before-label').hidden &&
+      $('#pick-hint').hidden, 'tool opened on stale recipe during ' + k);
+    await inspecting();
+    check(current !== id() && posts.length === count && $('#wipe').hidden && $('#before-label').hidden &&
+      $('#pick-hint').hidden, 'stale edit or tool after ' + k);
+    if (k === 'm') {
+      check(!$('#mask-panel').hidden, 'lost pending mask tool');
+      const recipe = await localChange(() => $('[data-shape=Brush]').click(), 'mask on destination photo');
+      check(posts.at(-1).photo_id === id() && !recipe.spots.length && recipe.masks.length === 1, 'mask saved to wrong photo');
+    }
+  }
+  return 'Deferred navigation guards masks, split, Before and white balance and cancels queued clicks';
+}
+
+async function localCrop() {
+  const { $, check, key, localChange } = test;
+  for (const [k, flip] of [['q', 'flip_h'], ['m', 'flip_v']]) {
+    key('c');
+    $('[data-crop-tool=' + flip + ']').click();
+    const recipe = await localChange(() => key(k), 'apply crop with ' + k);
+    check(recipe.crop[flip] && $('#crop-panel').hidden && !$(k === 'q' ? '#spot-panel' : '#mask-panel').hidden,
+      'crop lost on ' + k);
+  }
+  key('g');
+  return 'Switching from adjusted Crop to Spots and Masks applies the crop';
+}
+
+async function localPaste() {
+  const { $, check, key, until, search, inspecting, localChange, sourceRecipe } = test;
+  const selected = name => $('#modules [name="' + name + '"]');
+  $('#copy-settings').click();
+  check(!selected('spots').checked && !selected('masks').checked, 'local edits opted in by default');
+  $('#settings [data-close]').click();
+  $('#copy').click();
+  key('g');
+  search('frame-087790.png');
+  await until(() => $('#selection strong').textContent === 'frame-087790.png' && !$('#selection').hidden, 'paste target');
+  key('q');
+  await inspecting();
+  const layer = $('#local-overlay');
+  await until(() => !layer.hidden && layer.clientWidth && $('#engine').textContent.startsWith('WASM'), 'target ready');
+  await localChange(() => {
+    const rect = layer.getBoundingClientRect();
+    for (const type of ['pointerdown', 'pointerup']) layer.dispatchEvent(new PointerEvent(type,
+      { button: 0, clientX: rect.left+.2*rect.width, clientY: rect.top+.27*rect.height }));
+  }, 'destination spot');
+  key('m');
+  const target = await localChange(() => $('[data-shape=Radial]').click(), 'destination mask');
+  key('Escape');
+  await localChange(() => test.input('#s-contrast', 15, true), 'destination contrast');
+  $('#paste-settings').click();
+  check(!selected('spots').checked && !selected('masks').checked, 'quick copy forced local edits into selective paste');
+  const paste = () => localChange(() => $('#settings-apply').click(), 'selective paste');
+  const result = await paste();
+  const locals = r => JSON.stringify([r.spots, r.masks]);
+  check(result.tone.contrast === sourceRecipe.tone.contrast && locals(result) === locals(target), 'unchecked paste overwrote local edits');
+  $('#paste-settings').click();
+  $('#settings-none').click();
+  selected('spots').click();
+  selected('masks').click();
+  check(locals(await paste()) === locals(sourceRecipe), 'checked paste missed local edits');
+  $('#copy-settings').click();
+  $('#settings-none').click();
+  selected('spots').click();
+  selected('masks').click();
+  $('#settings-apply').click();
+  $('#paste-settings').click();
+  check(selected('spots').checked && selected('masks').checked && selected('tone').disabled, 'lost selected local modules');
+  $('#settings [data-close]').click();
+  key('g');
+  return 'Selective copy and paste preserve destination spots and masks until explicitly selected';
+}
+
+async function localGeometry() {
+  const { $, check, localChange, key, inspecting, until, input, saved, nativeFetch, posts } = test;
+  key('d');
+  await inspecting();
+  await until(() => $('#engine').textContent.startsWith('WASM') && $('#preview').naturalWidth, 'geometry photo');
+  $('[data-tool=cw]').click();
+  $('[data-tool=flip_v]').click();
+  for (const [field, value] of Object.entries({ left: .1, right: .88, top: .1, bottom: .93, angle_deg: 5,
+    vertical: 9, horizontal: -14, distortion: 15 })) input('#s-' + field, value, true);
+  await saved();
+  const layer = $('#local-overlay');
+  key('c');
+  key('q');
+  await until(() => !layer.hidden && $('#local-guides [data-handle=target]'), 'crop to spot');
+  check($('#crop-overlay').hidden && !$('#zoom').disabled, 'crop stayed active');
+  const drop = () => {
+    const r = layer.getBoundingClientRect();
+    layer.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: r.left+.43*r.width, clientY: r.top+.55*r.height }));
+  };
+  const recipe = await localChange(drop, 'transformed spot');
+  const { x, y } = recipe.spots.at(-1);
+  const result = await nativeFetch('/api/photos/' + posts.at(-1).photo_id + '/map-coords', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ crop: recipe.crop, x, y, to_source: false }),
+  });
+  const view = await result.json();
+  check(Math.abs(view.x-.43) < .01 && Math.abs(view.y-.55) < .01, 'view-to-source mapping');
+  const target = () => $('#local-guides [data-handle=target].selected');
+  for (let i = 0; i < 3; i++) {
+    const rect = layer.getBoundingClientRect();
+    const u = rect.left + view.x*rect.width, v = rect.top + view.y*rect.height;
+    await until(() => {
+      const dot = target()?.getBoundingClientRect();
+      return dot && Math.hypot(dot.x + dot.width/2 - u, dot.y + dot.height/2 - v) < 1;
+    }, 'source-to-view at ' + $('#zoom').textContent);
+    check(document.elementFromPoint(u, v) === target(), 'spot handle missed pointer hit at ' + $('#zoom').textContent);
+    $('#zoom').click();
+  }
+  key('|');
+  check(layer.hidden && !$('#wipe').hidden, 'split did not replace local tools');
+  key('m');
+  check($('#wipe').hidden && !$('#mask-panel').hidden, 'mask did not replace split');
+  key('\\');
+  check(layer.hidden && !$('#before-label').hidden, 'Before did not close masks');
+  key('q');
+  check($('#before-label').hidden && !$('#spot-panel').hidden, 'spot did not replace Before');
+  await localChange(() => $('#spot-clear').click(), 'clear spots');
+  check($('#spot-count').value === '0 / 128', 'spot count after clear');
+  key('g');
+  return 'Transformed spot alignment, pointer hit testing at Fit/100%/200%, mutually exclusive tools';
+}
+
+async function localBrush() {
+  const { $, check, until, search, key, keyUp, input, inspecting, posts, localChange: change,
+    localPoint: point, localClick: click, localUndo: undo, holdSize } = test;
+  search('frame-087791.png');
+  await until(() => $('#selection strong').textContent === 'frame-087791.png' && !$('#selection').hidden, 'brush target');
+  key('q');
+  await inspecting();
+  const layer = $('#local-overlay'), stage = $('#stage');
+  await until(() => !layer.hidden && $('#engine').textContent.startsWith('WASM'), 'pan target');
+  // Ensure this small fixture overflows the viewport at 200% on any display.
+  stage.style.maxWidth = '600px';
+  stage.style.maxHeight = '450px';
+  $('#zoom').click();
+  $('#zoom').click();
+  const pan = panel => {
+    const count = posts.length, before = layer.getBoundingClientRect();
+    key('Enter');
+    key(' ');
+    point('pointerdown', .5, .5);
+    point('pointermove', .55, .55);
+    point('pointerup', .55, .55);
+    keyUp(' ');
+    const after = layer.getBoundingClientRect();
+    check(!$(panel).hidden && !$('#develop').hidden && !layer.hidden &&
+      after.x > before.x + 10 && after.y > before.y + 10 && posts.length === count, 'Space pan in ' + panel);
+  };
+  pan('#spot-panel');
+  key('m');
+  const add = () => change(() => $('[data-shape=Brush]').click(), 'add brush mask');
+  await add();
+  pan('#mask-panel');
+  $('#zoom').click();
+  stage.style.maxWidth = stage.style.maxHeight = '';
+  const parts = recipe => recipe.masks[0].components;
+  let recipe = await change(async () => {
+    const count = posts.length;
+    point('pointerdown', .2, .3);
+    await until(() => !$('#mask-overlay').hidden, 'in-progress brush preview');
+    key(' ');
+    key('Enter');
+    keyUp(' ');
+    check(!$('#mask-panel').hidden && posts.length === count, 'Space or Enter ended a stroke');
+    point('pointermove', .45, .4);
+    point('pointerup', .6, .45);
+  }, 'uninterrupted stroke');
+  check(parts(recipe)[0].shape.Brush.points.length === 3, 'partial stroke was saved');
+  recipe = await change(() => undo(), 'undo only stroke');
+  check(!parts(recipe).length && $('#brush-radius').offsetWidth, 'empty brush not armed after undo');
+  await change(() => click(.3, .4), 'paint after undo');
+  await change(() => undo(), 'return to empty brush');
+  await add();
+  $('#mask-list div:first-child button:last-child').click();
+  recipe = await change(() => click(.4, .5), 'paint after selecting empty brush');
+  const first = parts(recipe)[0].shape.Brush, count = posts.length;
+  key(']');
+  keyUp(']');
+  check(+$('#brush-radius').value > first.radius, 'bracket did not adjust next stroke');
+  input('#brush-radius', .083, true);
+  input('#brush-feather', 27, true);
+  input('#brush-flow', 63, true);
+  check(posts.length === count, 'next-stroke settings changed history');
+  recipe = await change(() => click(.6, .7), 'paint with new settings');
+  const [a, b] = parts(recipe).map(c => c.shape.Brush);
+  check(JSON.stringify(a) === JSON.stringify(first) && Math.abs(b.radius-.083) < .0001 &&
+    b.flow === 63 && b.feather === 27 && b.points.length === 1, 'settings changed a previous stroke');
+  $('#component-list div:first-child button:first-child').click();
+  await holdSize('#brush-radius', '[');
+  recipe = await change(() => input('#brush-flow', 41, true), 'edit selected stroke');
+  check(parts(recipe)[0].shape.Brush.flow === 41 && parts(recipe)[1].shape.Brush.flow === 63, 'wrong stroke edited');
+  for (const op of ['Intersect', 'Add']) {
+    $('#component-type').value = 'Brush';
+    $('[data-op=' + op + ']').click();
+    if (op === 'Add') $('#component-list div:last-child button:nth-child(2)').click();
+    recipe = await change(() => click(.5, .5), 'first ' + op + ' stroke');
+    const stroke = parts(recipe).at(-1);
+    check(stroke.op === op && stroke.invert === (op === 'Add'), 'lost brush operation');
+    for (const explicit of [false, true]) {
+      if (explicit) $('#component-list').children[parts(recipe).length-1].firstChild.click();
+      $('#toast').hidden = true;
+      click(.7, .4);
+      check(!$('#toast').hidden && $('#toast').textContent.includes('new brush operation'), 'unsafe brush follow-up accepted');
+    }
+  }
+  check(parts(recipe).length === 4, 'extra brush components after rejected strokes');
+  key('g');
+  return 'Space pan, uninterrupted strokes, brush Undo, next-stroke settings, held keys and intersection/inversion guards';
 }

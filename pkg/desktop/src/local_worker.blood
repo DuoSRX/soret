@@ -1,0 +1,191 @@
+namespace soret.desktop
+
+priv fn tile_options(area: Region) -> heme.develop.RenderOptions {
+    let r = area.source
+    let w = area.full.w.to_f32()
+    let h = area.full.h.to_f32()
+    heme.develop.RenderOptions {
+        output_space: .Srgb, tile_u0: r.x.to_f32()/w, tile_v0: r.y.to_f32()/h,
+        tile_u1: r.right().to_f32()/w, tile_v1: r.bottom().to_f32()/h, full_aspect: w/h,
+    }
+}
+
+priv fn fit_overlay(img: heme.core.RasterImage, recipe: soret.catalog.Recipe, index: u64, edge: u32)
+    -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let (w,h,rgba) = soret.ingest.render_mask_overlay_rgba_parallel(img,recipe,index,edge)
+        ?? fail .InvalidParameter { detail: "Could not render mask overlay" }
+    Pixels { w,h,rgba: move rgba,histogram: heme.develop.Histogram {} }
+}
+
+// As in develop_window, finish the local pass on the expanded source, then
+// apply the viewport-relative warp. Only the cropped alpha needs resampling.
+priv fn warp_alpha(alpha: heme.core.RasterImage, window: heme.core.TileRect, crop: heme.develop.Crop)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let meta = heme.core.ImageMeta.new(window.w,window.h,.F32,.LinearSrgb,.Rgb)?
+    let rgb = heme.core.RasterImage.zeros(meta)?
+    for y in 0..window.h.to_u64() {
+        let row = (window.y.to_u64()+y)*alpha.tile.stride_elems+window.x.to_u64()
+        for x in 0..window.w.to_u64() { rgb.tile.f32_data[y*rgb.tile.stride_elems+x*3] = alpha.tile.f32_data[row+x] }
+    }
+    let out = heme.develop.process_parallel(rgb,heme.develop.Recipe { crop },heme.develop.RenderOptions {
+        output_space: .LinearSrgb,output_format: .F32,compute_histogram: false,
+    })?
+    move out.image
+}
+
+// The ingest RGBA wrapper assumes a complete frame. Heme's parallel variant
+// additionally accepts the same source UVs and full aspect as Slot.render.
+priv fn tile_overlay(img: heme.core.RasterImage, r: heme.develop.Recipe, area: Region, index: u64)
+    -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let alpha = if area.warp_window is .Some(window) {
+        let local = r.clone()
+        local.crop = heme.develop.Crop {}
+        let raw = heme.develop.render_mask_overlay_parallel(img,local,index,tile_options(area))?
+        warp_alpha(raw,window,r.crop)?
+    } else { heme.develop.render_mask_overlay_parallel(img,r,index,tile_options(area))? }
+    let w = alpha.meta.width
+    let h = alpha.meta.height
+    let channels = alpha.meta.channels().to_u64()
+    let rgba = Vec.filled<u8>(w.to_u64()*h.to_u64()*4,0)
+    std.tasks.par_for_chunks_mut(mut rgba.view_of_mut(),w.to_u64()*4) { y,mut row =>
+        for x in 0..w.to_u64() {
+            let a = alpha.tile.f32_data[y*alpha.tile.stride_elems+x*channels]
+            row[x*4] = 225
+            row[x*4+1] = 45
+            row[x*4+2] = 55
+            row[x*4+3] = std.f32.round(unit(a)*165.0).to_u8()
+        }
+    }
+    Pixels { w,h,rgba: move rgba,histogram: heme.develop.Histogram {} }
+}
+
+priv fn suggest(img: heme.core.RasterImage, r: soret.catalog.Recipe, x: f32, y: f32, radius: f32)
+    -> (f32,f32) fails { soret.catalog.Error } {
+    if img.meta.format == .F32 && img.meta.color_space == img.meta.color_space.to_linear() {
+        return soret.ingest.suggest_spot_source(img,r,x,y,radius) ?? fail bad("No suitable spot source")
+    }
+    let linear = soret.ingest.linear_proxy(img,false,0) ?? fail bad("Cannot prepare spot source")
+    soret.ingest.suggest_spot_source(linear,r,x,y,radius) ?? fail bad("No suitable spot source")
+}
+
+priv fn needs_full_frame(area: Region, pick: Pick) -> bool {
+    let .Spot(a,_) = pick else { return false }
+    let tile = area.source
+    let full = area.full
+    if tile.is_empty() || tile == full { return false }
+    let r = a.radius*std.num.min(full.w,full.h).to_f32()
+    if r > 0.25*std.num.min(tile.w,tile.h).to_f32() { return true }
+    // The furthest candidate is 4r away. Heme also needs room for
+    // its source patch and the half-pixel inset at the image boundary.
+    let margin = 5.0*r+0.5
+    let x = a.x*full.w.to_f32()
+    let y = a.y*full.h.to_f32()
+    x-margin < tile.x.to_f32() || x+margin > tile.right().to_f32()
+        || y-margin < tile.y.to_f32() || y+margin > tile.bottom().to_f32()
+}
+
+priv fn sample_image(img: heme.core.RasterImage, area: Region, base: soret.catalog.Recipe, pick: Pick)
+    -> (f32,f32) needs { std.tasks.Tasks } fails { soret.catalog.Error } {
+    let tile = !area.source.is_empty()
+    let rect = if tile { area.source } else { img.meta.bounds() }
+    let full = if tile { area.full } else { rect }
+    let (sx,sy) = match pick { .Spot(a,_) => (a.x,a.y), .Color(_,_,x,y) => (x,y) }
+    let x = (sx*full.w.to_f32()-rect.x.to_f32())/rect.w.to_f32()
+    let y = (sy*full.h.to_f32()-rect.y.to_f32())/rect.h.to_f32()
+    if x < 0.0 || y < 0.0 || x > 1.0 || y > 1.0 { fail bad("Bring the target into view and try again") }
+    match pick {
+        .Spot(a,_) => {
+            let pixels = a.radius*std.num.min(full.w,full.h).to_f32()
+            let radius = pixels/std.num.min(rect.w,rect.h).to_f32()
+            let (u,v) = suggest(img,base,x,y,std.f32.max(0.001,radius))?
+            // For an exceptionally large spot even the whole photo might
+            // have no valid center on the search ring. Avoid a corner fallback
+            // that would copy the blemish back over itself.
+            let dx = (u-x)*rect.w.to_f32()
+            let dy = (v-y)*rect.h.to_f32()
+            if std.f32.sqrt(dx*dx+dy*dy)+0.001 < 2.2*pixels {
+                fail bad("No room for a separate source. Reduce the spot size.")
+            }
+            (unit((rect.x.to_f32()+u*rect.w.to_f32())/full.w.to_f32()),unit((rect.y.to_f32()+v*rect.h.to_f32())/full.h.to_f32()))
+        },
+        .Color(m,_,_,_) => {
+            // The pointer has already been unprojected. Sample the input to
+            // this mask, never its own adjustment or the global color pass.
+            let r = base.clone()
+            r.crop = soret.catalog.Crop {}
+            if !tile || rect == full {
+                return soret.ingest.pick_color_range(img,r,x,y,.Some(m)) ?? fail bad("Cannot sample this color")
+            }
+            // A tile needs full-frame UVs to apply preceding masks and spots.
+            // Bake them once, then let the picker meter the resulting patch.
+            r.masks.truncate(m)
+            let edits = soret.ingest.edits(r)
+            let local = heme.develop.Recipe { denoise: move edits.denoise,spots: move edits.spots,masks: move edits.masks }
+            let options = tile_options(area)
+            options.output_space = img.meta.color_space.to_linear()
+            options.output_format = .F32
+            options.compute_histogram = false
+            let out = heme.develop.process_parallel(img,local,options) ?? fail bad("Cannot develop color sample")
+            soret.ingest.pick_color_range(out.image,soret.catalog.Recipe {},x,y,.Some(m)) ?? fail bad("Cannot sample this color")
+        },
+    }
+}
+
+pub fn Slot.pick(slot: Slot, mode: Mode, area: Region, base: soret.catalog.Recipe, pick: Pick)
+    -> (f32,f32) needs { std.tasks.Tasks } fails { soret.catalog.Error } {
+    if mode == .Pixels && needs_full_frame(area,pick) {
+        if slot.preview is .Some(img) { return sample_image(img,Region {},base,pick)? }
+        if slot.full is .Some(img) {
+            let proxy = soret.ingest.linear_proxy(img,false) ?? fail bad("Cannot prepare spot source")
+            return sample_image(proxy,Region {},base,pick)?
+        }
+        fail bad("Load the Fit preview to find a spot source")
+    }
+    if mode == .Pixels && slot.tile is .Some(tile) && tile.rect == area.source && tile.optics == base.optics {
+        return sample_image(tile.image,area,base,pick)?
+    }
+    if mode == .Loupe && slot.preview is .Some(img) { return sample_image(img,Region {},base,pick)? }
+    fail bad("Wait for the photo to load and try again")
+}
+
+pub fn Slot.pick_for(mut slot: Slot, item: soret.catalog.PhotoSummary, epoch: str, mode: Mode, area: Region,
+    base: soret.catalog.Recipe, pick: Pick)
+    -> (f32,f32) needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    if slot.id != item.id { fail bad("Photo changed. Sample again.") }
+    if mode == .Pixels && slot.sensor is .Some && needs_full_frame(area,pick) {
+        slot.load_preview(item,epoch)?
+    }
+    slot.pick(mode,area,base,pick)?
+}
+
+pub fn State.finish_pick(mut s: State, id: str, base: soret.catalog.Recipe, pick: Pick, x: f32, y: f32) {
+    if s.id() != id || s.record.meta.id != id || s.navigating { return }
+    // A placement owns a new target. Re-picks and color samples, by
+    // contrast, address a specific element of the original recipe.
+    if pick is .Spot(_,.None) {
+        if s.dragging { s.queue_pick(pick); return }
+    } else if s.dragging || s.record.state.recipe != base { return }
+    let r = s.record.state.recipe.clone()
+    match pick {
+        .Spot(a,index) => {
+            if s.panel != SPOTS { return }
+            let spot = soret.catalog.Spot { src_x: x,src_y: y,..a }
+            if index is .Some(i) {
+                if i >= r.spots.len() || r.spots[i] != a { return }
+                r.spots[i] = spot
+            } else {
+                if r.spots.len() >= 128 { s.notice = "Limit of 128 spots reached"; return }
+                s.local.spot = .Some(r.spots.len())
+                r.spots.push(spot)
+            }
+        },
+        .Color(m,i,_,_) => {
+            if s.panel != MASKS || s.local.mask != m || s.local.component != i
+                || m >= r.masks.len() || i >= r.masks[m].components.len() { return }
+            let .ColorRange { range,feather,.. } = r.masks[m].components[i].shape else { return }
+            r.masks[m].components[i].shape = .ColorRange { hue_deg: x,chroma: y,range,feather }
+            s.local.picking = false
+        },
+    }
+    s.edit(.SetRecipe(move r))
+}

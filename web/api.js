@@ -93,6 +93,14 @@ export const autoStack = (threshold_secs = 2, signal) =>
   post('/api/stacks/auto', { threshold_secs, client_id: client }, signal);
 export const pickWB = (id, recipe, x, y, signal) =>
   post(photoPath(id) + '/wb-pick', { recipe, x, y }, signal);
+export const suggestSpotSource = (id, recipe, x, y, radius, signal) =>
+  post(photoPath(id) + '/spot-source', { recipe, x, y, radius }, signal);
+export const renderMaskOverlay = (id, recipe, mask_index, signal) =>
+  post(photoPath(id) + '/mask-overlay', { recipe, mask_index, max_edge: 1200 }, signal, true);
+export const pickColorRange = (id, recipe, x, y, mask_index, signal) =>
+  post(photoPath(id) + '/color-pick', { recipe, x, y, mask_index }, signal);
+export const mapCoords = (id, crop, x, y, to_source, signal) =>
+  post(photoPath(id) + '/map-coords', { crop, x, y, to_source }, signal);
 export const autoPhoto = (id, recipe, mode, signal) => post(photoPath(id) + '/auto', { recipe, mode }, signal);
 export const renderDevelop = (id, recipe, signal, max_edge = 1200) =>
   post(photoPath(id) + '/develop', { recipe, max_edge }, signal, true);

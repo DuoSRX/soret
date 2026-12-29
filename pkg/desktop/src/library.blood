@@ -145,6 +145,7 @@ pub fn State.receive_record(mut s: State, move record: soret.catalog.PhotoRecord
     if s.record.meta.id != record.meta.id || s.fields[6] == s.record.state.title { s.fields[6] = record.state.title.clone() }
     if s.record.meta.id != record.meta.id || s.fields[7] == s.record.state.caption { s.fields[7] = record.state.caption.clone() }
     s.record = move record
+    s.check_selection()
 }
 
 pub fn State.apply_shift(mut s: State, dates: [(str, str)], skipped: u64) {

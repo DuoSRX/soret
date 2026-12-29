@@ -35,9 +35,37 @@ priv fn Survey.is_sound(s: Survey) -> bool {
     s.deviation > 8.0 && s.dark_per_mille > 50 && s.red_per_mille >= 2
 }
 
-priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken) -> u8
+// Supply an example only for offscreen verification. Render directly from
+// the in-memory record without queuing a catalog mutation.
+priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: str)
+    needs { ui.WindowHost, Catalog, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, heme.core.HemeError, Transient } {
+    let r = s.record.state.recipe.clone()
+    if s.panel == SPOTS {
+        if r.spots.is_empty() {
+            let at = s.projection().source(0.46,0.48)
+            let spot = soret.catalog.Spot { x: at.x,y: at.y,radius: if s.mode == .Pixels { 0.01 } else { 0.04 },..s.local.defaults }
+            let (x,y) = slot.pick_for(soret.catalog.summary(s.record),s.cursor.epoch,s.mode,s.area,r,.Spot(spot,.None))?
+            r.spots.push(soret.catalog.Spot { src_x: x,src_y: y,..spot })
+        }
+        s.local.spot = .Some(0)
+    } else if r.masks.is_empty() || view == "linear" || view.starts_with("radial") {
+        let radial = view.starts_with("radial")
+        let shape = initial_shape(s.projection(),if radial { .Radial } else { .Linear })
+        let mask = soret.catalog.Mask { name: if radial { "Radial gradient" } else { "Linear gradient" },
+            components: [soret.catalog.MaskComponent { shape: move shape }] }
+        if r.masks.len() < 16 { r.masks.push(move mask) } else { r.masks[15] = move mask }
+        s.local.mask = r.masks.len()-1
+    }
+    s.record.state.recipe = move r
+    let pic = slot.render(s.mode,s.viewport,s.record.state.recipe,false,s.ruby_index())?
+    s.settle(mut win,Result { generation: s.generation,value: .Ok(.Picture(s.id(),s.mode,move pic)) },now_ms())
+    if s.notice != "" { fail bad(s.notice.clone()) }
+    if s.panel == MASKS && s.overlay.handle.is_none() { fail bad("No ruby texture") }
+}
+
+priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str) -> u8
     needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
-    fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error } {
+    fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error, Transient } {
     let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
     let win = ui.Window.open(WINDOW_W, WINDOW_H, "Soret", .Dark, mode)
     defer win.close()
@@ -54,6 +82,7 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken) -> u8
         s.prune(mut win)
     }
     if s.items.is_empty() { fail bad("No photos in the catalog") }
+    if s.local_mode() { preview_local(mut s,mut slot,mut win,view)? }
     if s.mode == .Grid {
         for tile in s.tiles { if tile.texture.handle.is_none() { fail bad("Missing thumbnail texture") } }
         if s.tiles.len() != s.items.len() { fail bad("Incomplete grid") }

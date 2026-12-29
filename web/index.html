@@ -12,6 +12,7 @@
 </head>
 <body>
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
     <symbol id="i-stack" viewBox="0 0 24 24"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M7 21h12a2 2 0 0 0 2-2V7"/></symbol>
     <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
     <symbol id="i-photo" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m4 19 5-5 3 3 5-6 4 5"/></symbol>
@@ -131,6 +132,8 @@
       <button id="loupe-advance" data-advance aria-pressed="false" title="Advance after a flag or rating shortcut">Auto-Advance</button>
       <button id="overlay-info" title="Show photo info (I)" aria-label="Show photo info" aria-pressed="false"><svg><use href="#i-info"/></svg></button>
       <button id="crop" aria-pressed="false" title="Crop &amp; straighten (C)">Crop</button>
+      <button id="spots" data-local="spots" aria-pressed="false" title="Spot removal (Q)">Spots</button>
+      <button id="masks" data-local="masks" aria-pressed="false" title="Masking (M)">Masks</button>
       <button id="film" aria-pressed="false" title="Filmstrip (F)"><svg><use href="#i-grid"/></svg></button>
       <button id="split" aria-pressed="false" title="Split view (Shift + backslash)">Split</button>
       <button id="compare" aria-pressed="false" title="Toggle before and after (\)"><svg><use href="#i-compare"/></svg><span>Before</span></button>
@@ -146,6 +149,11 @@
       <canvas id="split-clip-layer" aria-hidden="true" hidden></canvas>
       <div id="wipe" hidden><i>↔</i></div>
       <div id="crop-overlay" hidden><div id="crop-box" data-handle="move"></div></div>
+      <div id="local-overlay" tabindex="-1" aria-label="Local editing area" hidden>
+        <canvas id="mask-overlay" aria-hidden="true" hidden></canvas>
+        <svg id="local-guides" viewBox="0 0 1 1" aria-hidden="true"></svg>
+        <i id="brush-cursor" hidden></i>
+      </div>
       <div id="hud" hidden></div>
       <span id="pick-hint" hidden>Click a neutral area · Esc to cancel</span>
       <span id="before-label" hidden>Before</span><span id="loading" role="status" hidden></span>
@@ -217,6 +225,45 @@
       </div></div>
       <div class="pair-frame" tabindex="0"><img alt="" draggable="false"><small role="status">Loading…</small></div>
       <div class="culling"></div>
+    </section>
+  </template>
+  <template id="local-controls">
+    <div id="local-tabs" class="segments">
+      <button data-local="spots" title="Spot removal (Q)" aria-pressed="false">Spots</button>
+      <button data-local="masks" title="Masking (M)" aria-pressed="false">Masks</button>
+      <button id="local-done" title="Close local tools (Esc)" hidden>Done</button>
+    </div>
+    <section id="spot-panel" hidden>
+      <h3>Spot removal <output id="spot-count"></output></h3>
+      <div class="segments"><button id="spot-heal">Heal</button><button id="spot-clone">Clone</button></div>
+      <div id="spot-sliders"></div>
+      <div class="panel-actions"><button id="spot-repick">Re-pick Source</button><button id="spot-delete">Delete Spot</button></div>
+      <div class="panel-actions"><button id="spot-pins">Show pins (H)</button><button id="spot-clear">Clear All Spots</button></div>
+      <small>Click to place a spot. Drag its center or the dashed source. Use [ and ] to resize. Hold Space or Shift and drag to pan when zoomed.</small>
+    </section>
+    <section id="mask-panel" hidden>
+      <h3>Add Mask <output id="mask-count"></output></h3>
+      <div id="mask-add"></div>
+      <div id="mask-list"></div>
+      <div id="active-mask" hidden>
+        <input type="text" id="mask-name" aria-label="Mask name" placeholder="Mask name" autocomplete="off">
+        <div class="panel-actions"><button id="mask-invert">Invert Mask</button><button id="mask-duplicate">Duplicate</button><button id="mask-delete">Delete</button></div>
+        <div id="mask-strength"></div>
+        <button id="mask-ruby" aria-pressed="true">Show Ruby Overlay (O)</button>
+        <h3>Components <output id="component-count"></output></h3>
+        <div id="component-list"></div>
+        <select id="component-type" aria-label="New component type"></select>
+        <div class="panel-actions" id="component-actions">
+          <button data-op="Add">+ Add</button><button data-op="Subtract">− Subtract</button><button data-op="Intersect">∩ Intersect</button>
+        </div>
+        <div id="shape-controls">
+          <div id="color-picker" hidden><i></i><output></output><button id="pick-color">Pick Color</button></div>
+          <div id="shape-sliders"></div>
+          <small id="shape-hint"></small>
+        </div>
+        <div id="mask-adjustments"></div>
+        <button id="mask-reset">Reset Adjustments</button>
+      </div>
     </section>
   </template>
   <dialog id="settings" aria-labelledby="settings-title">
@@ -314,6 +361,10 @@
       <dt>WB eyedropper · B&amp;W</dt><dd>W · V</dd>
       <dt>Before / after</dt><dd>\</dd>
       <dt>Crop · Apply · Cancel</dt><dd>C · Enter · Esc</dd>
+      <dt>Spots · Masks</dt><dd>Q · M</dd>
+      <dt>Show pins · Ruby overlay</dt><dd>H · O</dd>
+      <dt>Brush size · Subtract</dt><dd>[ / ] · Alt-drag</dd>
+      <dt>Pan in local tools</dt><dd>Space or Shift + drag</dd>
       <dt>Auto Tone</dt><dd>Shift + A</dd>
       <dt>Split · Filmstrip</dt><dd>Shift + \ · F</dd>
       <dt>Undo · Redo</dt><dd>⌘/Ctrl + Z · ⇧ Z / Ctrl + Y</dd>

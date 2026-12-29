@@ -1,0 +1,143 @@
+namespace soret.desktop
+
+@derive(Copy, Eq)
+priv enum LocalParam {
+    Size, Feather, Opacity, Flow, Angle, Low, High, Range,
+    Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Saturation, Hue,
+    Clarity, Texture, Dehaze, Sharpen, Denoise,
+}
+
+priv const LOCAL_PARAMS: [LocalParam; 15] = [
+    .Exposure,.Contrast,.Highlights,.Shadows,.Whites,.Blacks,.Temp,.Tint,.Saturation,.Hue,
+    .Clarity,.Texture,.Dehaze,.Sharpen,.Denoise,
+]
+priv const LOCAL_LABELS: [str; 15] = [
+    "Exposure EV","Contrast","Highlights","Shadows","Whites","Blacks","Temp","Tint","Saturation","Hue Shift",
+    "Clarity","Texture","Dehaze","Sharpen","Denoise Luma",
+]
+
+priv fn LocalParam.bounds(p: LocalParam) -> (f32,f32) {
+    match p {
+        .Size => (0.1,25.0),
+        .Angle | .Hue => (-180.0,180.0),
+        .Low | .High => (0.0,1.0),
+        .Exposure => (-4.0,4.0),
+        .Feather | .Opacity | .Flow | .Range | .Sharpen | .Denoise => (0.0,100.0),
+        _ => (-100.0,100.0),
+    }
+}
+
+priv fn LocalParam.step(p: LocalParam) -> f32 {
+    match p { .Size => 0.1, .Low | .High => 0.01, .Exposure => 0.05, _ => 1.0 }
+}
+
+pub fn State.current_spot(s: State) -> soret.catalog.Spot {
+    if s.local.spot is .Some(i) && i < s.record.state.recipe.spots.len() { return s.record.state.recipe.spots[i] }
+    s.local.defaults
+}
+
+pub fn State.current_brush(s: State) -> Brush {
+    let m = s.local.mask
+    let i = s.local.component
+    if s.local.armed is .None && m < s.record.state.recipe.masks.len() {
+        let parts = s.record.state.recipe.masks[m].components
+        if i < parts.len() && parts[i].shape is .Brush { radius, feather, flow, .. } {
+            return Brush { radius, feather, flow }
+        }
+    }
+    s.local.brush
+}
+
+pub fn State.painting(s: State) -> bool {
+    if s.local.armed is .Some { return true }
+    let m = s.local.mask
+    if m >= s.record.state.recipe.masks.len() { return false }
+    let parts = s.record.state.recipe.masks[m].components
+    s.local.component < parts.len() && parts[s.local.component].shape is .Brush { .. }
+}
+
+priv fn adjust_shape(shape: soret.catalog.MaskShape, p: LocalParam, value: f32) -> soret.catalog.MaskShape {
+    match shape {
+        .Radial { cx,cy,rx,ry,angle_deg,feather } =>
+            .Radial { cx,cy,rx,ry, angle_deg: if p == .Angle { value } else { angle_deg },
+                feather: if p == .Feather { value } else { feather } },
+        .LumaRange { low,high,feather } =>
+            .LumaRange { low: if p == .Low { std.f32.min(high,value) } else { low },
+                high: if p == .High { std.f32.max(low,value) } else { high },
+                feather: if p == .Feather { value } else { feather } },
+        .ColorRange { hue_deg,chroma,range,feather } =>
+            .ColorRange { hue_deg,chroma, range: if p == .Range { value } else { range },
+                feather: if p == .Feather { value } else { feather } },
+        _ => shape.clone(),
+    }
+}
+
+pub fn State.adjust_local(mut s: State, p: LocalParam, raw: f32) {
+    if !std.f32.is_finite(raw) { return }
+    let (lo,hi) = p.bounds()
+    let value = std.f32.clamp(std.f32.round(raw/p.step())*p.step(),lo,hi)
+    let r = s.record.state.recipe.clone()
+    let m = s.local.mask
+    let i = s.local.component
+    if s.panel == SPOTS {
+        let spot = s.current_spot()
+        match p {
+            .Size => spot.radius = value/100.0,
+            .Feather => spot.feather = value,
+            .Opacity => spot.opacity = value,
+            _ => return,
+        }
+        s.local.defaults = spot
+        let index = s.local.spot ?? return
+        r.spots[index] = spot
+    } else if m < r.masks.len() {
+        if p == .Opacity { r.masks[m].opacity = value }
+        else if (p is .Size | .Feather | .Flow) && s.painting() {
+            let b = s.current_brush()
+            if p == .Size { b.radius = value/100.0 }
+            if p == .Feather { b.feather = value }
+            if p == .Flow { b.flow = value }
+            s.local.brush = b
+            if s.local.armed is .Some { return }
+            let .Brush { points, .. } = r.masks[m].components[i].shape else { return }
+            r.masks[m].components[i].shape = .Brush { points: points.clone(), radius: b.radius, feather: b.feather, flow: b.flow }
+        } else if p is .Angle | .Low | .High | .Range | .Feather {
+            if i >= r.masks[m].components.len() { return }
+            r.masks[m].components[i].shape = adjust_shape(r.masks[m].components[i].shape,p,value)
+        } else {
+            let a = r.masks[m].adjustments
+            match p {
+                .Exposure => a.exposure_ev = value, .Contrast => a.contrast = value,
+                .Highlights => a.highlights = value, .Shadows => a.shadows = value,
+                .Whites => a.whites = value, .Blacks => a.blacks = value,
+                .Temp => a.temp = value, .Tint => a.tint = value,
+                .Saturation => a.saturation = value, .Hue => a.hue_shift = value,
+                .Clarity => a.clarity = value, .Texture => a.texture = value, .Dehaze => a.dehaze = value,
+                .Sharpen => a.sharpen = value, .Denoise => a.denoise_luma = value,
+                _ => return,
+            }
+            r.masks[m].adjustments = a
+        }
+    }
+    s.edit(.SetRecipe(move r))
+}
+
+priv fn local_slider(mut v: ui.View<Msg>, p: LocalParam, label: str, value: f32, neutral: f32, t: Theme) {
+    slider_row(mut v,.Local(p),label,value,neutral,p.bounds(),p.step(),t)
+}
+
+priv fn local_sliders(mut v: ui.View<Msg>, a: soret.catalog.MaskAdjustments, t: Theme) {
+    let values = [a.exposure_ev,a.contrast,a.highlights,a.shadows,a.whites,a.blacks,a.temp,a.tint,
+        a.saturation,a.hue_shift,a.clarity,a.texture,a.dehaze,a.sharpen,a.denoise_luma]
+    v.col("adjustments",ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..LOCAL_PARAMS.len() {
+            if i == 0 || i == 6 || i == 10 {
+                v.row_at("group",i,ui.Box { h: fixed(27.0), align: .Center }) { mut v =>
+                    v.text("heading",if i == 0 { "Tone" } else if i == 6 { "Color" } else { "Detail" },t.title)
+                }
+            }
+            local_slider(mut v,LOCAL_PARAMS[i],LOCAL_LABELS[i],values[i],0.0,t)
+        }
+        select_button(mut v,"Reset Mask Sliders",false,.Local(.Reset),t)
+    }
+}

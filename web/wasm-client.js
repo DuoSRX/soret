@@ -1,14 +1,13 @@
-import { photoPath } from './api.js';
+import * as api from './api.js';
 
 // A worker lifetime is the cancellation boundary for a fetch, a synchronous
 // Wasm decode/render, and the retained linear proxy, even mid-render.
-export class LocalDeveloper {
+class WorkerChannel {
   #worker;
-  #initialized = false;
   #token = 0;
   #pending = new Map();
 
-  constructor(photo) {
+  constructor() {
     try {
       this.#worker = new Worker(new URL('./wasm-worker.js', import.meta.url), { type: 'module' });
       this.#worker.onerror = event => {
@@ -21,17 +20,14 @@ export class LocalDeveloper {
         this.#pending.get(token)?.(result);
         this.#pending.delete(token);
       };
-      this.ready = this.#send({ url: photoPath(photo.id) + '/smart-preview' }).then(meta => {
-        this.#initialized = Boolean(this.#worker && meta);
-        return this.#initialized ? meta : null;
-      });
     } catch {
       this.close();
-      this.ready = Promise.resolve(null);
     }
   }
 
-  #send(message) {
+  get active() { return Boolean(this.#worker); }
+
+  send(message) {
     if (!this.#worker) return Promise.resolve(null);
     return new Promise(resolve => {
       const token = ++this.#token;
@@ -42,26 +38,75 @@ export class LocalDeveloper {
     });
   }
 
-  async pickWB(recipe, x, y) {
-    if (!await this.ready) return null;
-    return this.#send({ recipe, mode: 'pick', x, y });
-  }
-
-  async auto(recipe, mode) {
-    if (!await this.ready) return null;
-    return this.#send({ recipe, mode });
-  }
-
-  async render(recipe, signal) {
-    if (!this.#initialized || signal.aborted) return null;
-    return this.#send({ recipe });
-  }
-
   close() {
-    this.#initialized = false;
     this.#worker?.terminate();
     this.#worker = null;
     for (const resolve of this.#pending.values()) resolve(null);
     this.#pending.clear();
+  }
+}
+
+export class LocalDeveloper {
+  #image = new WorkerChannel();
+  #geometry;
+  #initialized = false;
+
+  constructor(photo) {
+    this.id = photo.id;
+    this.ready = this.#image.send({ url: api.photoPath(photo.id) + '/smart-preview' }).then(meta => {
+      this.#initialized = Boolean(this.#image.active && meta);
+      return this.#initialized ? meta : null;
+    });
+  }
+
+  async pickWB(recipe, x, y) {
+    if (!await this.ready) return null;
+    return this.#image.send({ recipe, mode: 'pick', x, y });
+  }
+
+  async auto(recipe, mode) {
+    if (!await this.ready) return null;
+    return this.#image.send({ recipe, mode });
+  }
+
+  async render(recipe, signal) {
+    if (!this.#initialized || signal.aborted) return null;
+    return this.#image.send({ recipe });
+  }
+
+  async #local(message, signal, fallback) {
+    if (this.#initialized && this.#image.active) {
+      const worker = message.mode === 'map' ? (this.#geometry ??= new WorkerChannel()) : this.#image;
+      const result = await worker.send(message);
+      if (result) return result;
+    }
+    signal?.throwIfAborted();
+    return fallback();
+  }
+
+  suggestSpotSource(recipe, x, y, radius, signal) {
+    return this.#local({ mode: 'spot', recipe, x, y, radius }, signal,
+      () => api.suggestSpotSource(this.id, recipe, x, y, radius, signal));
+  }
+
+  renderMaskOverlay(recipe, maskIndex, signal) {
+    return this.#local({ mode: 'overlay', recipe, maskIndex }, signal,
+      async () => createImageBitmap(await api.renderMaskOverlay(this.id, recipe, maskIndex, signal)));
+  }
+
+  pickColorRange(recipe, x, y, maskIndex, signal) {
+    return this.#local({ mode: 'color', recipe, x, y, maskIndex }, signal,
+      () => api.pickColorRange(this.id, recipe, x, y, maskIndex, signal));
+  }
+
+  mapCoords(crop, srcW, srcH, x, y, toSource, signal) {
+    return this.#local({ mode: 'map', crop, srcW, srcH, x, y, toSource }, signal,
+      () => api.mapCoords(this.id, crop, x, y, toSource, signal));
+  }
+
+  close() {
+    this.#initialized = false;
+    this.#geometry?.close();
+    this.#image.close();
   }
 }

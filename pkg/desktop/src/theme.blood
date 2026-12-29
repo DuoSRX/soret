@@ -140,8 +140,9 @@ priv fn header(mut v: ui.View<Msg>, s: State, t: Theme) {
                 v.text_box("state",status,.Fill,fixed(18.0),t.body)
             }
             if !wide { return }
+            let engine = if s.engine == "1:1 RAW cached" { "RAW cached" } else { s.engine.clone() }
             let timing = if s.engine == "" { if s.busy { "Loading…" } else { "${s.total} photos" } }
-                else { "${s.engine}  ·  ${ms(s.elapsed)} ms" }
+                else { "$engine  ·  ${ms(s.elapsed)} ms" }
             v.row("timing", ui.Box { w: .Hug, pad: ui.Insets.xy(11.0, 6.0), style: fill(mut v, CONTROL, 12.0) }) { mut v =>
                 v.text("time", timing, t.number)
             }

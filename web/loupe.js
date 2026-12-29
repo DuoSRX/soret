@@ -1,5 +1,6 @@
 import { shiftCapture } from './dates.js';
 import { autoPhoto, pickWB, fetchPhoto, fetchPreview, photoPath, renderDevelop } from './api.js';
+import { LocalTools } from './local-tools.js';
 import { LocalDeveloper } from './wasm-client.js';
 import { jpegHistogram, paintHistogram } from './histogram.js';
 import { aspect, centered, clamp, clippingPixels, constrainCrop, cropSpace, dragCrop, edges } from './darkroom.js';
@@ -122,6 +123,7 @@ export class Loupe {
         this.activateEngine();
       },
     });
+    this.tools = new LocalTools(this);
     $('#overlay-info').onclick = () => {
       this.hud = !this.hud;
       $('#overlay-info').setAttribute('aria-pressed', this.hud);
@@ -176,6 +178,7 @@ export class Loupe {
   }
 
   setTab(tab) {
+    if (tab !== 'develop') this.tools.close();
     this.tab = tab;
     for (const name of ['info', 'develop']) {
       const active = tab === name;
@@ -259,6 +262,8 @@ export class Loupe {
   }
 
   clear() {
+    this.tools.close();
+    this.wantLocal = null;
     this.eyedropper(false);
     this.previewImage = null;
     this.frameCrop = this.frameRevision = this.savedCrop = null;
@@ -316,6 +321,7 @@ export class Loupe {
       this.record = record;
       this.update(changed);
       $('#inspector').classList.remove('waiting');
+      if (this.wantLocal) this.toggleLocal(this.wantLocal);
       if (this.wantCrop) { this.wantCrop = false; this.toggleCrop(); }
       if (!this.before && !this.develop.dragging && !this.crop) {
         if (this.events.savingRecipe(this.id)) {
@@ -387,6 +393,7 @@ export class Loupe {
     this.albums(this.id, state.albums, changed);
     $('#delete').textContent = state.deleted ? 'Restore photo' : 'Move to trash';
     this.develop.bind(this.record);
+    if (!this.develop.dragging) this.tools.sync();
   }
 
   setBefore(value) {
@@ -398,6 +405,8 @@ export class Loupe {
 
   compare() {
     if (!this.record || this.crop) return;
+    this.tools.close();
+    if (!this.record) return;
     this.eyedropper(false);
     this.setSplit(false);
     this.setBefore(!this.before);
@@ -532,6 +541,7 @@ export class Loupe {
       overlay.style.height = frame.style.height;
       overlay.style.transform = frame.style.transform;
     }
+    if (this.tools.mode) this.tools.overlay.place(frame);
     if (this.split) {
       const x = (this.divider ?? .5) * w;
       $('#wipe').style.left = x + 'px';
@@ -649,6 +659,8 @@ export class Loupe {
   eyedropper(active = !this.picking) {
     if (active && (!this.record || this.crop || this.autoRequest)) return;
     if (active) {
+      this.tools.close();
+      if (!this.record) return;
       if (this.before) this.compare();
       this.setSplit(false);
     }
@@ -661,6 +673,7 @@ export class Loupe {
   async auto(mode, point) {
     if (!this.record || this.crop || this.autoRequest) return;
     this.develop.finishDrag();
+    if (!this.record) return;
     const id = this.id, base = structuredClone(this.record.state.recipe);
     const f32Json = r => JSON.stringify(r, (_, v) => typeof v === 'number' ? Math.fround(v) : v);
     const baseKey = f32Json(base);
@@ -694,10 +707,31 @@ export class Loupe {
     }
   }
 
-  toggleCrop() {
-    if (this.crop) return this.endCrop(true);
-    if (!this.record) { this.wantCrop = true; return; }
+  toggleLocal(mode) {
+    if (this.tools.mode === mode) return this.tools.close();
+    this.wantCrop = false;
+    this.tools.close();
     this.develop.finishDrag();
+    // Finishing the previous edit may have started a deferred photo switch.
+    if (!this.record) { this.wantLocal = mode; return; }
+    this.wantLocal = null;
+    this.autoRequest?.abort();
+    this.autoRequest = null;
+    this.endCrop(true);
+    this.eyedropper(false);
+    this.setSplit(false);
+    if (this.before) this.compare();
+    this.setTab('develop');
+    this.tools.open(mode);
+    this.place();
+  }
+
+  toggleCrop() {
+    this.wantLocal = null;
+    this.tools.close();
+    if (this.crop) return this.endCrop(true);
+    this.develop.finishDrag();
+    if (!this.record) { this.wantCrop = true; return; }
     this.eyedropper(false);
     this.setSplit(false);
     this.setBefore(false);
@@ -749,6 +783,8 @@ export class Loupe {
 
   toggleSplit() {
     if (!this.record || this.crop) return;
+    this.tools.close();
+    if (!this.record) return;
     if (this.before) this.compare();
     this.eyedropper(false);
     this.setSplit(!this.split);
@@ -831,7 +867,7 @@ export class Loupe {
 
   panEvents() {
     this.stage.onpointerdown = e => {
-      if (this.crop || e.target.closest('#wipe') || e.button !== 0 || (!this.url && this.canvas.hidden)) return;
+      if ((this.tools.mode && !this.tools.wantsPan(e)) || this.crop || e.target.closest('#wipe') || e.button !== 0 || (!this.url && this.canvas.hidden)) return;
       if (this.picking) {
         const crop = this.record.state.recipe.crop;
         if (this.develop.dragging || !this.frameCrop || Object.keys(crop).some(k => this.frameCrop[k] !== crop[k])) {
@@ -860,7 +896,7 @@ export class Loupe {
       this.place();
     };
     this.stage.onpointerup = e => {
-      if (this.drag && !this.drag.moved) {
+      if (!this.tools.mode && this.drag && !this.drag.moved) {
         const rect = this.stage.getBoundingClientRect();
         this.cycleZoom(e.clientX - rect.left - rect.width / 2, e.clientY - rect.top - rect.height / 2);
       }

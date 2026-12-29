@@ -222,8 +222,8 @@ priv fn raster_tile(img: heme.core.RasterImage, rect: heme.core.TileRect) -> hem
 
 // Heme centers a perspective or distortion warp on its input raster. Finish
 // local edits in linear light, then restore the original raster for geometry.
-priv fn local_window(img: heme.core.RasterImage, mut r: heme.develop.Recipe, window: heme.core.TileRect,
-    move options: heme.develop.RenderOptions) -> heme.core.RasterImage
+priv fn develop_window(img: heme.core.RasterImage, mut r: heme.develop.Recipe, window: heme.core.TileRect,
+    move options: heme.develop.RenderOptions) -> Pixels
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let local = heme.develop.Recipe {
         denoise: std.mem.replace(mut r.denoise, heme.develop.Denoise {}),
@@ -233,7 +233,14 @@ priv fn local_window(img: heme.core.RasterImage, mut r: heme.develop.Recipe, win
     options.output_format = .F32
     options.compute_histogram = false
     let output = heme.develop.process_parallel(img, local, options)?
-    raster_tile(output.image, window)?
+    let input = raster_tile(output.image,window)?
+    let developed = develop_pixels(input,r,heme.develop.RenderOptions { output_space: .Srgb })?
+    // The subsequent ruby pass needs the same edits, including any spots
+    // retained by the tile planner. Restore them without cloning brush paths.
+    r.denoise = move local.denoise
+    r.spots = move local.spots
+    r.masks = move local.masks
+    move developed
 }
 
 priv struct Pixels {
@@ -357,6 +364,7 @@ pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoc
 }
 
 priv struct Picture {
+    overlay: Option<(u64,Pixels)> = .None,
     split: bool = false,
     developed: Pixels,
     original: Option<Pixels>,
@@ -365,7 +373,7 @@ priv struct Picture {
     elapsed: u64,
 }
 
-pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.Recipe, split: bool = false) -> Picture
+pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.Recipe, split: bool = false, ruby: Option<u64> = .None) -> Picture
     needs { std.tasks.Tasks, std.sys.Clock } fails { heme.core.HemeError } {
     let start = std.sys.Clock.now()
     if mode == .Loupe && s.preview is .Some(img) {
@@ -374,7 +382,9 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
         let elapsed = std.sys.Clock.now() - start
         let neutral = if split { soret.catalog.Recipe { crop: recipe.crop } } else { soret.catalog.Recipe {} }
         let original: Option<Pixels> = if recipe == neutral { .None } else { .Some(develop(img, neutral, edge)?) }
-        return Picture { split, developed: move developed, original: move original, area: Region {},
+        let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) { .Some((i,fit_overlay(img,recipe,i,edge)?)) } else { .None }
+        let area = Region { full: img.meta.bounds(),crop: recipe.crop }
+        return Picture { split, overlay: move overlay, developed: move developed, original: move original, area,
             engine: if s.hdr { "HSP1" } else { "JPEG" }, elapsed }
     }
 
@@ -401,20 +411,15 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     // Dehaze needs full-frame airlight and would otherwise change as the viewport pans.
     r.crop = soret.ingest.develop_crop(area.crop)
     r.detail.dehaze = 0.0f32
-    let w = area.full.w.to_f32()
-    let h = area.full.h.to_f32()
-    let options = heme.develop.RenderOptions {
-        output_space: .Srgb, tile_u0: tile.rect.x.to_f32()/w, tile_v0: tile.rect.y.to_f32()/h,
-        tile_u1: tile.rect.right().to_f32()/w, tile_v1: tile.rect.bottom().to_f32()/h, full_aspect: w/h,
-    }
+    let options = tile_options(area)
     let neutral = heme.develop.Recipe { crop: r.crop }
     let changed = r != neutral || (recipe.optics != soret.catalog.Optics {})
     let display_options = heme.develop.RenderOptions { output_space: .Srgb }
     let developed = if area.warp_window is .Some(window) {
-        let input = local_window(tile.image, mut r, window, move options)?
-        develop_pixels(input, r, display_options)?
+        develop_window(tile.image,mut r,window,move options)?
     } else { develop_pixels(tile.image, r, options)? }
     let elapsed = if rect_ns > 0 { rect_ns } else { std.sys.Clock.now() - start }
+    let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) { .Some((i,tile_overlay(tile.image,r,area,i)?)) } else { .None }
     let original: Option<Pixels> = .None
     if changed {
         // Centering becomes an explicit position after the first completed frame.
@@ -430,5 +435,5 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
         }
     }
     let engine = if s.sensor is .None { "1:1 RGB" } else if hit { "1:1 RAW cached" } else { "1:1 RAW" }
-    Picture { split, developed: move developed, original: move original, area, engine: move engine, elapsed }
+    Picture { split, overlay: move overlay, developed: move developed, original: move original, area, engine: move engine, elapsed }
 }

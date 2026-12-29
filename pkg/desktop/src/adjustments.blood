@@ -1,13 +1,13 @@
 namespace soret.desktop
 
 priv const WB_NAMES: [str; 7] = ["As Shot", "Daylight", "Cloudy", "Shade", "Tungsten", "Fluorescent", "Flash"]
-priv const MODULES: [str; 13] = ["WB","Tone","Curves","Color","B&W","HSL","Grade","Defringe","Denoise","Detail","Grain","Optics","Crop"]
+priv const MODULES: [str; 15] = ["WB","Tone","Curves","Color","B&W","HSL","Grade","Defringe","Denoise","Detail","Grain","Optics","Crop","Spots","Masks"]
 
-priv fn module_mask(m: [bool; 13]) -> soret.catalog.RecipeMask {
+priv fn module_mask(m: [bool; 15]) -> soret.catalog.RecipeMask {
     soret.catalog.RecipeMask {
         wb: m[0], tone: m[1], curves: m[2], color: m[3], bw: m[4], hsl: m[5], grade: m[6],
         defringe: m[7], denoise: m[8], detail: m[9], grain: m[10], optics: m[11], crop: m[12],
-        spots: false, masks: false,
+        spots: m[13], masks: m[14],
     }
 }
 

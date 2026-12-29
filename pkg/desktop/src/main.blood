@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png]"
+priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png]"
 
 priv struct Config {
     server: str = "",
@@ -51,7 +51,8 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 c.grade = value == "grade"
                 c.mode = match value {
                     "grid" => .Grid, "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "clipping" | "bw" => .Loupe,
-                    "loupe1to1" | "compare1to1" => .Pixels,
+                    "spots" | "masks" | "linear" | "radial" => .Loupe,
+                    "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
                 }
             },
@@ -112,7 +113,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                         changed = true
                     }
                     if s.refresh_clipping(mut win) { changed = true }
-                    if changed || s.pair.release || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut win) }
+                    if changed || s.pair.release || !s.overlay.handle.is_none() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut win) }
                 }
             }
             if !s.dragging && (try s.checkpoint(ms)) is .Err(err) {
@@ -184,11 +185,16 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
     s.split = c.split
     if c.grade { s.panel = 3 }
     s.crop_on_open = c.crop
-    if c.out != "" { return headless(mut s, c.out, stop.token())? }
+    if c.view == "spots" || c.view == "spots1to1" { s.panel = SPOTS }
+    if c.view == "masks" || c.view == "masks1to1" || c.view == "linear" || c.view == "radial" || c.view == "radial1to1" {
+        s.panel = MASKS
+    }
+    if c.out != "" { return headless(mut s, c.out, stop.token(), c.view)? }
     s.restore(c.cache)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     drive(mut s, stop, mut runner)
+    s.commit_name()
     s.flush_metadata()
     // A failed local save must never prevent the last network attempt.
     // If either request fails, checkpoint the original IDs before reporting it.

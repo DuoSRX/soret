@@ -1,0 +1,138 @@
+namespace soret.desktop
+
+// The UI receives points relative to the fitted image, excluding letterbox
+// padding. Geometry operates on the displayed raster, which may be an inset
+// of the backing tile when a perspective warp has extra filter margins.
+pub struct Projection {
+    crop: soret.catalog.Crop,
+    rect: heme.core.TileRect,
+    full: heme.core.TileRect,
+}
+
+pub fn State.projection(s: State) -> Projection {
+    if s.mode == .Pixels && !s.area.source.is_empty() && !s.area.full.is_empty() {
+        let rect = s.area.source
+        if s.area.warp_window is .Some(w) {
+            rect = heme.core.TileRect { x: rect.x+w.x, y: rect.y+w.y, w: w.w, h: w.h }
+        }
+        return Projection { crop: s.area.crop, rect, full: s.area.full }
+    }
+    if s.mode == .Loupe && !s.area.full.is_empty() {
+        return Projection { crop: s.area.crop, rect: s.area.full, full: s.area.full }
+    }
+    let meta = s.record.meta
+    let full = heme.core.TileRect.from_size(std.num.max(1u32,meta.width),std.num.max(1u32,meta.height))
+    Projection { crop: s.record.state.recipe.crop, rect: full, full }
+}
+
+pub fn Projection.source(p: Projection, vx: f32, vy: f32) -> ui.canvas.Pt {
+    let r = p.rect
+    let (x,y) = soret.ingest.map_coords(p.crop,r.w,r.h,unit(vx),unit(vy),true) ?? (unit(vx),unit(vy))
+    if r == p.full { return ui.canvas.Pt.new(x,y) }
+    ui.canvas.Pt.new(unit((r.x.to_f32()+x*r.w.to_f32())/p.full.w.to_f32()),
+        unit((r.y.to_f32()+y*r.h.to_f32())/p.full.h.to_f32()))
+}
+
+pub fn Projection.screen(p: Projection, size: ui.Size, x: f32, y: f32) -> ui.canvas.Pt {
+    let r = p.rect
+    let sx = (x*p.full.w.to_f32()-r.x.to_f32())/r.w.to_f32()
+    let sy = (y*p.full.h.to_f32()-r.y.to_f32())/r.h.to_f32()
+    // Off-tile handles can exceed map_coords' input bounds. Project them
+    // without clamping so an ellipse or guide crossing the frame stays true.
+    let (u,v) = heme.develop.source_to_view(soret.ingest.develop_crop(p.crop),r.w.to_f32()/r.h.to_f32(),sx,sy)
+    ui.canvas.Pt.new(u*size.w,v*size.h)
+}
+
+pub fn Projection.scale(p: Projection) -> ui.canvas.Pt {
+    let edge = std.num.min(p.full.w,p.full.h).to_f32()
+    ui.canvas.Pt.new(edge/p.full.w.to_f32(),edge/p.full.h.to_f32())
+}
+
+pub fn Projection.radius(p: Projection, size: ui.Size, x: f32, y: f32, radius: f32) -> f32 {
+    ui.canvas.Pt.dist(p.screen(size,x,y),p.screen(size,x+radius*p.scale().x,y))
+}
+
+priv fn initial_shape(p: Projection, kind: ShapeKind) -> soret.catalog.MaskShape {
+    let a = p.source(0.5,0.3)
+    let b = p.source(0.5,0.7)
+    let c = p.source(0.5,0.5)
+    let d = p.source(0.7,0.5)
+    let k = p.scale()
+    let radius = std.f32.clamp(std.f32.min(
+        ui.canvas.Pt.dist(ui.canvas.Pt.new((d.x-c.x)/k.x,(d.y-c.y)/k.y),ui.canvas.Pt.new(0.0,0.0)),
+        ui.canvas.Pt.dist(ui.canvas.Pt.new((b.x-c.x)/k.x,(b.y-c.y)/k.y),ui.canvas.Pt.new(0.0,0.0))),0.002,1.0)
+    match kind {
+        .Linear => .Linear { x0: a.x, y0: a.y, x1: b.x, y1: b.y },
+        .Radial => .Radial { cx: c.x, cy: c.y, rx: 1.4*radius, ry: radius },
+        .Luma => .LumaRange { low: 0.5 },
+        .Color => .ColorRange {},
+        .Brush => .Brush { points: [soret.catalog.BrushPoint { x: c.x,y: c.y }], radius: 0.04 },
+    }
+}
+
+@derive(Copy)
+pub struct Ellipse {
+    cx: f32, cy: f32, rx: f32, ry: f32, angle: f32,
+}
+
+pub fn Ellipse.point(e: Ellipse, p: Projection, size: ui.Size, u: f32, v: f32) -> ui.canvas.Pt {
+    let (sn,cs) = std.f32.sin_cos(e.angle*std.f32.PI/180.0)
+    let k = p.scale()
+    p.screen(size,e.cx+k.x*(u*cs*e.rx-v*sn*e.ry),e.cy+k.y*(u*sn*e.rx+v*cs*e.ry))
+}
+
+pub fn Ellipse.rotation(e: Ellipse, p: Projection, size: ui.Size) -> ui.canvas.Pt {
+    let edge = e.point(p,size,0.0,-1.0)
+    let center = e.point(p,size,0.0,0.0)
+    let f = 24.0/std.f32.max(0.01,ui.canvas.Pt.dist(center,edge))
+    ui.canvas.Pt.new(edge.x+f*(edge.x-center.x),edge.y+f*(edge.y-center.y))
+}
+
+priv fn mask_hit(shape: soret.catalog.MaskShape, p: Projection, size: ui.Size, at: ui.canvas.Pt) -> Handle {
+    match shape {
+        .Linear { x0,y0,x1,y1 } => {
+            if ui.canvas.Pt.dist(at,p.screen(size,x0,y0)) <= 11.0 { return .Start }
+            if ui.canvas.Pt.dist(at,p.screen(size,x1,y1)) <= 11.0 { return .End }
+            if ui.canvas.Pt.dist(at,p.screen(size,(x0+x1)*0.5,(y0+y1)*0.5)) <= 11.0 { return .Middle }
+        },
+        .Radial { cx,cy,rx,ry,angle_deg,.. } => {
+            let e = Ellipse { cx,cy,rx,ry,angle: angle_deg }
+            if ui.canvas.Pt.dist(at,e.rotation(p,size)) <= 11.0 { return .Rotate }
+            if ui.canvas.Pt.dist(at,e.point(p,size,0.0,0.0)) <= 11.0 { return .Center }
+            for d in [-1.0f32,1.0] {
+                if ui.canvas.Pt.dist(at,e.point(p,size,d,0.0)) <= 11.0 { return .Width }
+                if ui.canvas.Pt.dist(at,e.point(p,size,0.0,d)) <= 11.0 { return .Height }
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn move_gradient(shape: soret.catalog.MaskShape, handle: Handle, p: Projection, at: ui.canvas.Pt,
+    last: ui.canvas.Pt) -> soret.catalog.MaskShape {
+    let dx = at.x-last.x
+    let dy = at.y-last.y
+    match shape {
+        .Linear { x0,y0,x1,y1 } => {
+            if handle == .Start { return .Linear { x0: unit(x0+dx), y0: unit(y0+dy), x1,y1 } }
+            if handle == .End { return .Linear { x0,y0,x1: unit(x1+dx),y1: unit(y1+dy) } }
+            let u = std.f32.clamp(dx,-std.f32.min(x0,x1),1.0-std.f32.max(x0,x1))
+            let v = std.f32.clamp(dy,-std.f32.min(y0,y1),1.0-std.f32.max(y0,y1))
+            .Linear { x0: unit(x0+u),y0: unit(y0+v),x1: unit(x1+u),y1: unit(y1+v) }
+        },
+        .Radial { cx,cy,rx,ry,angle_deg,feather } => {
+            let (sn,cs) = std.f32.sin_cos(angle_deg*std.f32.PI/180.0)
+            let k = p.scale()
+            let x = (at.x-cx)/k.x
+            let y = (at.y-cy)/k.y
+            .Radial { cx: if handle == .Center { unit(cx+dx) } else { cx },
+                cy: if handle == .Center { unit(cy+dy) } else { cy },
+                rx: if handle == .Width { std.f32.clamp(std.f32.abs(x*cs+y*sn),0.002,2.0) } else { rx },
+                ry: if handle == .Height { std.f32.clamp(std.f32.abs(y*cs-x*sn),0.002,2.0) } else { ry },
+                angle_deg: if handle == .Rotate { std.f32.clamp(std.f32.atan2(x,-y)*180.0/std.f32.PI,-180.0,180.0) } else { angle_deg },
+                feather }
+        },
+        _ => shape.clone(),
+    }
+}

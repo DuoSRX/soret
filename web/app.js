@@ -431,7 +431,7 @@ function settings(mode) {
     input.type = 'checkbox';
     input.name = key;
     input.disabled = !copy && !!develop.copyMask && !develop.copyMask[key];
-    input.checked = !input.disabled && (key !== 'crop' || (!copy && !!develop.copyMask?.crop));
+    input.checked = !input.disabled && (!['crop', 'spots', 'masks'].includes(key) || (!copy && !!develop.copyMask?.[key]));
     label.append(input, name);
     $('#modules').append(label);
     return input;
@@ -964,6 +964,7 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (event.metaKey || event.ctrlKey) {
+    loupe.tools.releaseKey();
     const shortcut = key === 'a' && !loupe.open ? () => grid.markAll()
       : key === 'z' || key === 'y' ? () => undo(event.shiftKey || key === 'y')
       : event.shiftKey && key === 'c' ? copyRecipe : event.shiftKey && key === 'v' ? pasteRecipe : null;
@@ -973,7 +974,13 @@ document.addEventListener('keydown', event => {
     }
     return;
   }
-  if (target.closest('button,a,summary') && ['enter', ' '].includes(key)) return;
+  if (key === 'shift') loupe.tools.releaseKey();
+  const focusControl = target.closest('button,a,summary');
+  if (focusControl && ['enter', ' '].includes(key) && (!loupe.tools.mode || focusControl.matches(':focus-visible'))) return;
+  if (loupe.tools.shortcut(key, event.repeat, event.code)) {
+    event.preventDefault();
+    return;
+  }
   const id = loupe.open ? loupe.id : grid.selectedId;
   const actions = {
     arrowleft: () => move(-1), arrowright: () => move(1),
@@ -982,6 +989,8 @@ document.addEventListener('keydown', event => {
     e: () => open('info'), enter: () => open('info'), ' ': () => open('info'), d: () => open('develop'),
     a: () => { if (event.shiftKey && loupe.open) loupe.auto('tone'); },
     g: back, escape: () => { if (small.matches) sidebar(false); if (loupe.open) back(); else grid.clearMarks(); },
+    q: () => { if (!loupe.open) open('develop'); if (loupe.open) loupe.toggleLocal('spots'); },
+    m: () => { if (!loupe.open) open('develop'); if (loupe.open) loupe.toggleLocal('masks'); },
     i: () => { if (loupe.open) $('#overlay-info').click(); },
     w: () => { if (loupe.open) loupe.eyedropper(); },
     j: () => { if (loupe.open) loupe.toggleClipping(); },

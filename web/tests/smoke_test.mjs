@@ -8,6 +8,7 @@ import {
   applySettings, aspect, centered, clippingPixels, dragCrop, edges, History,
   interpolator, looks, modules, movePoint, pointAt, polar,
 } from '../darkroom.js';
+import { appendPoint, axes, brushDefaults, component, limits, maskName, newMask, pointCount, spotDefaults } from '../local-edits.js';
 import { shiftCapture } from '../dates.js';
 import { terms, toggleFilter } from '../filters.js';
 import { defaultRecipe, transformCrop } from '../develop.js';
@@ -23,7 +24,7 @@ globalThis.fetch = async (path, options) => {
 };
 
 async function assets() {
-  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/develop.js', '/darkroom.js', '/thumbhash.js', '/wasm-client.js', '/wasm-worker.js', '/histogram.js', '/compare.js', '/export.js', '/filters.js', '/dates.js'];
+  const required = ['/', '/styles.css', '/app.js', '/api.js', '/grid.js', '/outbox.js', '/loupe.js', '/local-edits.js', '/local-tools.js', '/local-overlay.js', '/develop.js', '/darkroom.js', '/thumbhash.js', '/wasm-client.js', '/wasm-worker.js', '/histogram.js', '/compare.js', '/export.js', '/filters.js', '/dates.js'];
   const loaded = new Set();
   async function check(path) {
     if (loaded.has(path)) return;
@@ -52,7 +53,7 @@ async function assets() {
   await check('/');
   await check('/wasm-worker.js');
   assert.deepEqual([...loaded].sort(), required.sort());
-  console.log('PASS static assets: 17 HTTP 200, MIME types and module graph');
+  console.log('PASS static assets:', loaded.size, 'HTTP 200, MIME types and module graph');
 }
 
 async function jpeg(blob) {
@@ -303,6 +304,56 @@ function everydayMath() {
   console.log('PASS selective masks, clipping pixels, capture shifts and compound filters');
 }
 
+async function localEdits(id) {
+  const recipe = defaultRecipe();
+  assert.deepEqual(recipe.spots, []);
+  assert.deepEqual(recipe.masks, []);
+  assert.deepEqual(spotDefaults, { mode: 'Heal', radius: .035, feather: 50, opacity: 100 });
+  const name = 'é'.repeat(38) + '🌲';
+  assert.equal(maskName(name + 'x'), name);
+  assert.equal(maskName('a'.repeat(79) + '🌲'), 'a'.repeat(79));
+  const mask = newMask(name + 'more');
+  assert.equal(Buffer.byteLength(mask.name), 80);
+  assert.deepEqual([mask.enabled, mask.invert, mask.opacity], [true, false, 100]);
+  assert.deepEqual(Object.values(mask.adjustments), Array(15).fill(0));
+  assert.equal(component('LumaRange', 'Add').shape.LumaRange.high, 1);
+  assert.equal(component('ColorRange', 'Intersect').shape.ColorRange.range, 35);
+  const brush = { ...brushDefaults, radius: .004, points: [] };
+  const size = axes({ width: 512, height: 384 });
+  assert.ok(appendPoint(brush, { x: 0, y: .4 }, 512, size));
+  assert.ok(!appendPoint(brush, { x: .00001, y: .4 }, 512, size));
+  for (let i = 1; i <= 512; i++) assert.equal(appendPoint(brush, { x: i/512, y: .4 }, 4096, size), i < 512);
+  recipe.masks.push(mask);
+  for (let i = 0; i < 8; i++) mask.components.push(component('Brush', 'Add', structuredClone(brush)));
+  assert.equal(pointCount(recipe.masks), 4096);
+  assert.ok(!appendPoint({ ...brush, points: [] }, { x: .8, y: .2 }, limits.points - pointCount(recipe.masks), size));
+  mask.components = [component('Linear', 'Add', { x0: .5, y0: .25, x1: .5, y1: .75 })];
+  Object.assign(recipe.crop, { turns: 1, flip_h: true, horizontal: 12, vertical: -6, distortion: 9, angle_deg: 6, top: .1 });
+  const p = await api.mapCoords(id, recipe.crop, .4, .6, true);
+  const q = await api.mapCoords(id, recipe.crop, p.x, p.y, false);
+  assert.ok(Math.hypot(.4-q.x, .6-q.y) < .0001);
+  const source = await api.suggestSpotSource(id, recipe, p.x, p.y, spotDefaults.radius);
+  assert.ok(Number.isFinite(source.src_x) && Number.isFinite(source.src_y));
+  recipe.spots.push({ ...p, ...source, ...spotDefaults });
+  const color = await api.pickColorRange(id, recipe, .5, .5, 0);
+  assert.ok(color.hue_deg >= 0 && color.hue_deg <= 360 && color.chroma >= 0 && color.chroma <= .5);
+  const png = await api.renderMaskOverlay(id, recipe, 0);
+  assert.equal(png.type, 'image/png');
+  assert.equal(Buffer.from(await png.arrayBuffer()).readUInt32BE(0), 0x89504e47);
+  const destination = defaultRecipe();
+  destination.masks.push(newMask('Target'));
+  destination.spots.push({ ...recipe.spots[0], mode: 'Clone' });
+  for (const spots of [true, false]) for (const masks of [true, false]) {
+    const copy = applySettings(destination, recipe, { spots, masks });
+    assert.deepEqual(copy.spots, spots ? recipe.spots : destination.spots);
+    assert.deepEqual(copy.masks, masks ? recipe.masks : destination.masks);
+    copy.masks[0].name = 'Independent';
+    assert.equal(recipe.masks[0].name, name);
+    assert.equal(destination.masks[0].name, 'Target');
+  }
+  console.log('PASS local defaults, UTF-8 names, point budgets, HTTP mapping / source / overlay / color and selective paste');
+}
+
 async function exercise() {
   await assets();
   const raws = rawDir ? (await readdir(rawDir)).filter(name => /\.arw$/i.test(name)) : [];
@@ -336,6 +387,7 @@ async function exercise() {
   assert.deepEqual(Buffer.from(await original.arrayBuffer()), png(184));
   console.log('PASS binary upload, filename encoding and original download');
 
+  await localEdits(upload.meta.id);
   const wb = await api.pickWB(upload.meta.id, defaultRecipe(), .5, .5);
   assert.ok(Number.isFinite(wb.temp) && Number.isFinite(wb.tint));
   await verifyAuto(page);

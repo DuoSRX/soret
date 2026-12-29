@@ -1,0 +1,129 @@
+namespace soret.desktop
+
+priv fn State.spot_down(mut s: State, at: ui.canvas.Pt, src: ui.canvas.Pt, size: ui.Size) {
+    let p = s.projection()
+    let spots = s.record.state.recipe.spots
+    for a in pending_targets(s.local) {
+        if ui.canvas.Pt.dist(at,p.screen(size,a.x,a.y)) <= std.f32.max(3.0,p.radius(size,a.x,a.y,a.radius)) { return }
+    }
+    if !s.local.hide_pins {
+        if s.local.spot is .Some(i) {
+            let a = spots[i]
+            if ui.canvas.Pt.dist(at,p.screen(size,a.src_x,a.src_y)) <= std.f32.max(9.0,p.radius(size,a.src_x,a.src_y,a.radius)) {
+                s.local.handle = .Source
+                return
+            }
+        }
+        for n in 0..spots.len() {
+            let i = spots.len()-n-1
+            let a = spots[i]
+            if ui.canvas.Pt.dist(at,p.screen(size,a.x,a.y)) <= std.f32.max(9.0,p.radius(size,a.x,a.y,a.radius)) {
+                s.local.spot = .Some(i)
+                s.local.defaults = a
+                s.local.handle = .Target
+                return
+            }
+        }
+    }
+    let spot = soret.catalog.Spot { x: src.x, y: src.y, ..s.local.defaults }
+    s.queue_pick(.Spot(spot,.None))
+}
+
+priv fn State.paint(mut s: State, at: ui.canvas.Pt, start: bool, subtract: bool) {
+    let m = s.local.mask
+    let b = s.current_brush()
+    let r = s.record.state.recipe.clone()
+    if m >= r.masks.len() { return }
+    let part = s.local.component
+    let point = soret.catalog.BrushPoint { x: at.x, y: at.y }
+    if brush_points(r.masks) >= 4096 { s.notice = "Limit of 4096 brush points reached"; return }
+    if start {
+        if r.masks[m].components.len() >= 64 { s.notice = "Limit of 64 components per mask reached"; return }
+        let op = if subtract { soret.catalog.MaskOp.Subtract } else { s.local.armed ?? s.local.op }
+        s.local.component = r.masks[m].components.len()
+        r.masks[m].components.push(soret.catalog.MaskComponent { op,
+            shape: .Brush { points: [point],radius: b.radius,feather: b.feather,flow: b.flow } })
+        s.local.armed = .None
+        s.local.handle = .Paint
+        s.dragging = true
+    } else {
+        if part >= r.masks[m].components.len() { return }
+        let .Brush { points,radius,feather,flow } = r.masks[m].components[part].shape else { return }
+        if points.len() >= 512 { s.notice = "512 points in this stroke. Start another stroke."; return }
+        let prev = points[points.len()-1]
+        let k = s.projection().scale()
+        let x = (prev.x-at.x)/k.x
+        let y = (prev.y-at.y)/k.y
+        // Heme joins successive samples with continuous round segments.
+        let gap = std.f32.min(0.002,radius*0.08)
+        if x*x+y*y < gap*gap { return }
+        let path = points.clone()
+        path.push(point)
+        r.masks[m].components[part].shape = .Brush { points: move path,radius,feather,flow }
+    }
+    s.edit(.SetRecipe(move r))
+}
+
+priv fn State.mask_down(mut s: State, at: ui.canvas.Pt, src: ui.canvas.Pt, size: ui.Size, subtract: bool) {
+    let m = s.local.mask
+    let i = s.local.component
+    if m >= s.record.state.recipe.masks.len() { return }
+    if s.painting() { s.paint(src,true,subtract); return }
+    let parts = s.record.state.recipe.masks[m].components
+    if i >= parts.len() { return }
+    if parts[i].shape is .ColorRange { .. } {
+        if s.local.picking { s.queue_pick(.Color(m,i,src.x,src.y)) }
+        return
+    }
+    if !s.local.hide_pins { s.local.handle = mask_hit(parts[i].shape,s.projection(),size,at) }
+}
+
+priv fn State.pointer_move(mut s: State, at: ui.canvas.Pt) {
+    let handle = s.local.handle
+    if handle == .None { return }
+    if handle == .Paint { s.paint(at,false,false); return }
+    let last = s.local.last
+    if at == last { return }
+    let r = s.record.state.recipe.clone()
+    if s.panel == SPOTS {
+        let i = s.local.spot ?? return
+        let a = r.spots[i]
+        if handle == .Source {
+            a.src_x = unit(a.src_x+(at.x-last.x))
+            a.src_y = unit(a.src_y+(at.y-last.y))
+        } else {
+            a.x = unit(a.x+(at.x-last.x))
+            a.y = unit(a.y+(at.y-last.y))
+        }
+        r.spots[i] = a
+    } else {
+        let m = s.local.mask
+        let i = s.local.component
+        if m >= r.masks.len() || i >= r.masks[m].components.len() { return }
+        r.masks[m].components[i].shape = move_gradient(r.masks[m].components[i].shape,handle,s.projection(),at,last)
+    }
+    s.local.last = at
+    s.dragging = true
+    s.edit(.SetRecipe(move r))
+}
+
+pub fn State.pointer(mut s: State, ev: ui.InputEvent) {
+    if ev.kind is .Cancel | .Leave { s.cancel_pointer(); return }
+    if ev.rect.w <= 0.0 || ev.rect.h <= 0.0 || s.shown != s.id() { return }
+    if s.mode == .Pixels && s.area.source.is_empty() { return }
+    let size = ui.Size { w: ev.rect.w,h: ev.rect.h }
+    let at = ui.canvas.Pt.new(ev.x,ev.y)
+    let src = s.projection().source(ev.x/size.w,ev.y/size.h)
+    s.local.cursor = .Some(src)
+    match ev.kind {
+        .Down { button: .Left,.. } => {
+            s.local.handle = .None
+            s.local.last = src
+            if s.panel == SPOTS { s.spot_down(at,src,size) }
+            else { s.mask_down(at,src,size,ev.mods.opt) }
+        },
+        .Move => s.pointer_move(src),
+        .Up { .. } => { s.pointer_move(src); s.cancel_pointer() },
+        _ => {},
+    }
+}

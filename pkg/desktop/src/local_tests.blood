@@ -1,0 +1,849 @@
+namespace soret.desktop
+
+priv fn local_state() -> State {
+    let s = sample_state()
+    s.mode = .Loupe
+    s.shown = "a"
+    if ui.ExternalSlot.new(1) is .Some(slot) { s.developed = Texture { handle: ui.ImageId.external(slot), w: 640,h: 480 } }
+    move s
+}
+
+priv fn local_event(kind: ui.InputKind, x: f32, y: f32, opt: bool = false) -> Msg {
+    .Local(.Pointer(ui.InputEvent { kind: kind.clone(),x,y,rect: ui.Rect.new(0.0,0.0,640.0,480.0),mods: ui.Mods { opt },time_ns: 0 }))
+}
+
+priv fn press(mut s: State, x: f32, y: f32, opt: bool = false) {
+    s.apply(local_event(.Down { button: .Left,clicks: 1 },x,y,opt))
+}
+
+priv fn release(mut s: State, x: f32, y: f32) {
+    s.apply(local_event(.Up { button: .Left },x,y))
+}
+
+priv fn stroke(mut s: State, x: f32, y: f32, dx: f32, dy: f32) {
+    press(mut s,x,y)
+    s.apply(local_event(.Move,x+dx*0.5,y+dy*0.5))
+    release(mut s,x+dx,y+dy)
+}
+
+priv fn test_linear() -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(80,60,.F32,.LinearSrgb,.Rgb)?)?
+    for i in 0..4800u64 { img.tile.f32_data[3*i+2] = 1.0 }
+    move img
+}
+
+test "local tools switch cleanly between crop, eye, before, split, Fit, RAW and Grid" {
+    let s = sample_state()
+    s.key(.Char { ch: 113 })
+    assert s.panel == SPOTS && s.mode == .Loupe
+    s.apply(.Crop)
+    assert s.cropping && !s.local_mode()
+    s.key(.Char { ch: 77 })
+    assert !s.cropping && s.panel == MASKS && s.past.is_empty()
+    s.key(.Char { ch: 122 })
+    assert s.mode == .Pixels && s.panel == MASKS
+    s.apply(.Eye)
+    assert s.eye && !s.local_mode()
+    s.key(.Char { ch: 81 })
+    assert !s.eye && s.panel == SPOTS && s.mode == .Pixels
+    s.apply(.Compare)
+    assert s.before && !s.local_mode()
+    s.apply(.Local(.Masks))
+    assert !s.before && s.panel == MASKS
+    s.apply(.Split)
+    assert s.split && !s.local_mode()
+    s.apply(.Local(.Spots))
+    assert !s.split && s.panel == SPOTS
+    s.key(.Delete)
+    assert s.edits.is_empty()
+    s.key(.Escape)
+    assert !s.local_mode() && s.mode == .Pixels
+    s.apply(.Local(.Masks))
+    s.key(.Char { ch: 103 })
+    assert s.mode == .Grid && !s.local_mode() && s.release_pixels
+}
+
+test "local projection round-trips cropped Fit, flipped and expanded RAW tiles including warp insets" {
+    let s = local_state()
+    let size = ui.Size { w: 700.0,h: 460.0 }
+    for turn in 0..4u64 {
+        for warp in [false,true] {
+            let crop = soret.catalog.Crop { left: 0.12,top: 0.16,right: 0.87,bottom: 0.91,turns: turn.to_u8(),
+                flip_h: true,angle_deg: 7.0,horizontal: if warp { 14.0 } else { 0.0 } }
+            s.mode = .Loupe
+            s.area = Region {}
+            s.record.state.recipe.crop = crop
+            let fit = s.projection().source(0.4,0.55)
+            assert (fit.x,fit.y) == soret.ingest.map_coords(crop,640,480,0.4,0.55,true)?
+            s.mode = .Pixels
+            s.area = viewport_region(4000,3000,crop,Viewport { w: 700,h: 460,x: 477,y: 365 })
+            let before = s.projection().source(0.38,0.63)
+            let edits = heme.develop.Recipe { masks: [heme.develop.Mask {
+                components: [heme.develop.MaskComponent { shape: .LumaRange {} }],
+                adjustments: heme.develop.MaskAdjustments { texture: 20.0 },
+            }] }
+            expand_region(mut s.area,mut edits)
+            assert s.area.warp_window.is_some() == warp
+            let p = s.projection()
+            let after = p.source(0.38,0.63)
+            assert ui.canvas.Pt.dist(before,after) < 0.0001
+            assert ui.canvas.Pt.dist(p.screen(size,after.x,after.y),ui.canvas.Pt.new(266.0,289.8)) < 0.1
+        }
+    }
+}
+
+test "local spot placement runs on cached linear pixels, selects, drags, re-picks and deletes in separate undo steps" {
+    provide { std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let win = ui.Window.headless(.Dark)
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let slot = Slot { id: "a",preview: .Some(test_linear()?) }
+            let s = local_state()
+            s.apply(.Local(.Spots))
+            press(mut s,320.0,240.0)
+            let work = s.take_work(1) ?? fail bad("No pick queued")
+            assert work.job is .Pick && s.edits.is_empty()
+            s.settle(mut win,run_job(mut slot,work,stop.token()),2)
+            let spot = s.record.state.recipe.spots[0]
+            assert s.local.spot == .Some(0) && s.past.len() == 1 && spot.mode == .Heal
+            assert spot.x == 0.5 && spot.y == 0.5 && (spot.src_x != spot.x || spot.src_y != spot.y)
+            stroke(mut s,spot.src_x*640.0,spot.src_y*480.0,-60.0,12.0)
+            assert s.past.len() == 2 && !s.dragging && s.record.state.recipe.spots[0].src_x < spot.src_x
+            s.apply(.Local(.AutoSource))
+            let again = s.take_work(3) ?? fail bad("No re-pick queued")
+            s.settle(mut win,run_job(mut slot,again,stop.token()),4)
+            assert s.record.state.recipe.spots[0] == spot && s.past.len() == 3
+            stroke(mut s,320.0,240.0,64.0,48.0)
+            assert s.past.len() == 4 && s.record.state.recipe.spots[0].x == 0.6
+            s.apply(.Local(.Mode(.Clone)))
+            s.apply(.Local(.Adjust(.Opacity,77.0,false)))
+            s.apply(.Local(.Adjust(.Feather,31.0,false)))
+            s.key(.Char { ch: 93 })
+            let a = s.current_spot()
+            assert a.mode == .Clone && a.opacity == 77.0 && a.feather == 31.0 && a.radius > spot.radius
+            s.key(.Char { ch: 91 })
+            s.key(.Char { ch: 104 })
+            assert s.local.hide_pins && s.current_spot().radius == spot.radius
+            s.key(.Backspace)
+            assert s.record.state.recipe.spots.is_empty() && s.current_spot().mode == .Clone
+            s.undo(false)
+            assert s.record.state.recipe.spots.len() == 1
+            s.apply(.Local(.ClearSpots))
+            assert s.record.state.recipe.spots.is_empty()
+        }
+    }
+}
+
+test "local scene excludes letterboxing, handles 128 targets and guards new shortcuts in the mask field" {
+    let s = local_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 113 } })
+    let box = panel_rect(scene,["root","body","center","loupe","art","frame","local"])
+    assert box.w > 600.0 && box.y > 60.0
+    pointer_drag(mut scene,mut s,mut shell,box.x+200.0,box.y-8.0,0.0,0.0)
+    assert s.local.picks.is_empty()
+    pointer_drag(mut scene,mut s,mut shell,box.x+box.w*0.25,box.y+box.h*0.5,0.0,0.0)
+    assert s.local.picks.len() == 1 && s.local.picks[0] is .Spot(a,.None) && a.x == 0.25 && a.y == 0.5
+    s.local.picks.clear()
+    for i in 0..128u64 {
+        s.record.state.recipe.spots.push(soret.catalog.Spot { x: (i%16).to_f32()/16.0,y: (i/16).to_f32()/8.0,
+            src_x: 0.2,src_y: 0.4,radius: 0.01 })
+    }
+    s.local.spot = .Some(127)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) { assert f.rule != .CanvasOverflow }
+    pointer_drag(mut scene,mut s,mut shell,box.x+box.w*0.99,box.y+box.h*0.99,0.0,0.0)
+    assert s.local.picks.is_empty() && s.notice.contains("128")
+    route(mut scene,mut s,mut shell,.Key { key: .Delete })
+    assert s.record.state.recipe.spots.len() == 127
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 109 } })
+    let add = ui.Id.root().child("root").child("body").child("rack").child("panel10").child("new").child("shapes").index(0).child("Radial")
+    let btn = scene.rect_of(add) ?? fail bad("Missing Radial button")
+    pointer_drag(mut scene,mut s,mut shell,btn.x+6.0,btn.y+8.0,0.0,0.0)
+    assert s.record.state.recipe.masks.len() == 1 && s.panel == MASKS
+    for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) { assert f.rule != .CanvasOverflow }
+    let field = panel_rect(scene,["root","body","rack","panel10","rename","name0"])
+    assert field.w > 120.0
+    pointer_drag(mut scene,mut s,mut shell,field.x+field.w-12.0,field.y+14.0,0.0,0.0)
+    for ch in [113u32,109,111,104,91,93] { route(mut scene,mut s,mut shell,.Key { key: .Char { ch } }) }
+    assert s.local.name_draft is .Some(text) && text.contains("qmoh[]")
+    route(mut scene,mut s,mut shell,.Key { key: .Backspace })
+    route(mut scene,mut s,mut shell,.Key { key: .Delete })
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 122 },mods: ui.Mods { cmd: true } })
+    assert s.local.ruby && !s.local.hide_pins && s.panel == MASKS && s.record.state.recipe.masks.len() == 1
+    assert s.local.name_draft is .Some(text) && text.contains("qmoh[") && !s.in_trash()
+    route(mut scene,mut s,mut shell,.Key { key: .Enter })
+    assert s.record.state.recipe.masks[0].name.contains("qmoh[") && s.local.name_draft is .None
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 111 } })
+    assert !s.local.ruby && scene.focused().is_none()
+}
+
+test "local mask operations cover every shape, opacity, invert, enable, name and stack bounds" {
+    let s = local_state()
+    s.apply(.Local(.Masks))
+    for shape in SHAPES {
+        s.apply(.Local(.Create(shape)))
+        if shape == .Brush {
+            assert s.painting() && s.local.armed == .Some(.Add)
+            stroke(mut s,80.0,145.0,50.0,-20.0)
+        }
+        assert s.local.mask == s.record.state.recipe.masks.len()-1
+        assert s.record.state.recipe.masks[s.local.mask].components.len() == 1
+        s.record.state.recipe.validate()?
+    }
+    assert s.local.mask == 4
+    s.apply(.Local(.Choose(0)))
+    for op in [soret.catalog.MaskOp.Add,.Subtract,.Intersect] {
+        s.apply(.Local(.Operation(op)))
+        for shape in SHAPES {
+            s.apply(.Local(.Append(shape)))
+            if shape == .Brush { stroke(mut s,100.0,125.0,42.0,66.0) }
+            let part = s.record.state.recipe.masks[0].components[s.local.component]
+            assert part.op == op
+        }
+    }
+    s.apply(.Local(.Reverse(1)))
+    assert s.record.state.recipe.masks[0].components[1].invert
+    s.apply(.Local(.Remove(1)))
+    assert s.record.state.recipe.masks[0].components.len() == 15
+    let text = ""
+    for _ in 0..26u64 { text.push_scalar(0x4e16) }
+    assert text.len() == 78
+    s.apply(.Local(.Name("${text}🖌end")))
+    s.apply(.Blur)
+    assert s.record.state.recipe.masks[0].name == text
+    s.apply(.Local(.Name("${text}éextra")))
+    s.apply(.Blur)
+    assert s.record.state.recipe.masks[0].name == "${text}é" && s.record.state.recipe.masks[0].name.len() == 80
+    s.apply(.Local(.Enable(0)))
+    s.apply(.Local(.Invert))
+    s.apply(.Local(.Adjust(.Opacity,43.0,false)))
+    s.apply(.Local(.Duplicate))
+    let copy = s.record.state.recipe.masks[5]
+    assert !copy.enabled && copy.invert && copy.opacity == 43.0 && copy.name.len() <= 80 && s.local.mask == 5
+    s.apply(.Local(.DeleteMask))
+    assert s.local.mask == 4 && s.record.state.recipe.masks.len() == 5
+    for _ in 0..12u64 { s.apply(.Local(.Create(.Luma))) }
+    assert s.record.state.recipe.masks.len() == 16 && s.notice.contains("16")
+    s.apply(.Local(.Duplicate))
+    assert s.record.state.recipe.masks.len() == 16 && s.notice.contains("16")
+    for _ in 0..64u64 { s.apply(.Local(.Append(.Linear))) }
+    assert s.record.state.recipe.masks[15].components.len() == 64 && s.notice.contains("64")
+    s.record.state.recipe.validate()?
+}
+
+test "local gradients move endpoints, midpoint, center, axes and rotation in source coordinates" {
+    let s = local_state()
+    s.apply(.Local(.Masks))
+    s.apply(.Local(.Create(.Linear)))
+    stroke(mut s,320.0,144.0,64.0,0.0)
+    stroke(mut s,320.0,336.0,-64.0,0.0)
+    stroke(mut s,320.0,240.0,0.0,48.0)
+    assert s.past.len() == 4 && !s.dragging
+    let .Linear { x0,y0,x1,y1 } = s.record.state.recipe.masks[0].components[0].shape else { fail bad("No gradient") }
+    assert std.f32.abs(x0-0.6) < 0.001 && std.f32.abs(y0-0.4) < 0.001
+    assert std.f32.abs(x1-0.4) < 0.001 && std.f32.abs(y1-0.8) < 0.001
+    s.apply(.Local(.Append(.Radial)))
+    stroke(mut s,320.0,240.0,64.0,48.0)
+    stroke(mut s,518.4,288.0,48.0,0.0)
+    stroke(mut s,384.0,384.0,0.0,24.0)
+    stroke(mut s,384.0,144.0,144.0,144.0)
+    assert s.past.len() == 9 && !s.dragging
+    let .Radial { cx,cy,rx,ry,angle_deg,.. } = s.record.state.recipe.masks[0].components[1].shape else { fail bad("No radial") }
+    assert std.f32.abs(cx-0.6) < 0.001 && std.f32.abs(cy-0.6) < 0.001
+    assert std.f32.abs(rx-0.38) < 0.001 && std.f32.abs(ry-0.25) < 0.001 && std.f32.abs(angle_deg-90.0) < 0.01
+    s.undo(false)
+    assert s.record.state.recipe.masks[0].components[1].shape is .Radial { angle_deg: previous,.. } && previous == 0.0
+    s.record.state.recipe.validate()?
+}
+
+test "local brush strokes deduplicate, use Option subtraction and enforce path and recipe point limits" {
+    let s = local_state()
+    s.apply(.Local(.Masks))
+    s.apply(.Local(.Create(.Brush)))
+    s.key(.Char { ch: 93 })
+    s.apply(.Local(.Adjust(.Feather,73.0,false)))
+    s.apply(.Local(.Adjust(.Flow,36.0,false)))
+    press(mut s,30.0,30.0)
+    for _ in 0..10u64 { s.apply(local_event(.Move,30.01,30.0)) }
+    release(mut s,140.0,30.0)
+    assert s.past.len() == 2 && !s.dragging
+    let first = s.record.state.recipe.masks[0].components[0]
+    assert first.op == .Add && first.shape is .Brush { points,radius,feather,flow }
+        && points.len() == 2 && radius > 0.04 && feather == 73.0 && flow == 36.0
+    press(mut s,60.0,60.0,true)
+    release(mut s,60.0,150.0)
+    assert s.record.state.recipe.masks[0].components[1].op == .Subtract && s.past.len() == 3
+    s.key(.Char { ch: 91 })
+    assert s.current_brush().radius < 0.045
+    s.undo(false)
+    s.undo(false)
+    assert s.record.state.recipe.masks[0].components.len() == 1
+    s.apply(.Local(.Component(0)))
+    press(mut s,30.0,20.0)
+    for i in 0..520u64 { s.apply(local_event(.Move,if i%2 == 0 { 50.0 } else { 60.0 },70.0)) }
+    release(mut s,80.0,80.0)
+    assert s.notice.contains("512") && brush_points(s.record.state.recipe.masks) == 514
+    let part = s.record.state.recipe.masks[0].components[1].clone()
+    s.record.state.recipe.masks[0].components.clear()
+    for _ in 0..8u64 { s.record.state.recipe.masks[0].components.push(part.clone()) }
+    s.apply(.Local(.Duplicate))
+    assert s.notice.contains("4096") && s.record.state.recipe.masks.len() == 1
+    press(mut s,30.0,20.0)
+    release(mut s,55.0,75.0)
+    assert s.notice.contains("4096") && brush_points(s.record.state.recipe.masks) == 4096 && !s.dragging
+    s.record.state.recipe.validate()?
+}
+
+test "local sliders update all fifteen adjustments, respect bounds, reset and preserve the other mask" {
+    let s = local_state()
+    s.apply(.Local(.Masks))
+    s.apply(.Local(.Create(.Color)))
+    s.apply(.Local(.Adjust(.Range,61.0,false)))
+    s.apply(.Local(.Adjust(.Feather,13.0,false)))
+    s.apply(.Local(.Create(.Luma)))
+    s.apply(.Local(.Adjust(.Low,0.32,false)))
+    s.apply(.Local(.Adjust(.High,0.1,false)))
+    assert s.record.state.recipe.masks[1].components[0].shape is .LumaRange { low,high,.. } && low == high
+    s.apply(.Local(.Adjust(.High,1.0,false)))
+    for p in LOCAL_PARAMS { s.apply(.Local(.Adjust(p,500.0,false))) }
+    let a = s.record.state.recipe.masks[1].adjustments
+    let expected = soret.catalog.MaskAdjustments { exposure_ev: 4.0, contrast: 100.0, highlights: 100.0, shadows: 100.0,
+        whites: 100.0, blacks: 100.0, temp: 100.0, tint: 100.0, saturation: 100.0, hue_shift: 180.0,
+        clarity: 100.0, texture: 100.0, dehaze: 100.0, sharpen: 100.0, denoise_luma: 100.0 }
+    assert a == expected
+    assert s.record.state.recipe.masks[0].components[0].shape is .ColorRange { range,feather,.. } && range == 61.0 && feather == 13.0
+    assert s.record.state.recipe.masks[1].components[0].shape is .LumaRange { high,.. } && high == 1.0
+    let n = s.past.len()
+    for value in [2.0f32,0.0,-5.0] { s.apply(.Local(.Adjust(.Exposure,value,true))) }
+    s.apply(.Blur)
+    assert s.past.len() == n+1 && s.record.state.recipe.masks[1].adjustments.exposure_ev == -4.0
+    s.apply(.Local(.Reset))
+    assert s.record.state.recipe.masks[1].adjustments == s.record.state.recipe.masks[0].adjustments
+    s.record.state.recipe.validate()?
+}
+
+test "local selective paste protects spots and masks by default and accepts either alone" {
+    let s = sample_state()
+    let from = soret.catalog.Recipe { masks: [soret.catalog.Mask { name: "From" }],spots: [s.local.defaults] }
+    s.clipboard = .Some(from.clone())
+    s.record.state.recipe.masks.push(soret.catalog.Mask { name: "Keep" })
+    s.record.state.recipe.spots.push(soret.catalog.Spot { mode: .Clone,..s.local.defaults })
+    let before = s.record.state.recipe.clone()
+    assert !s.modules[13] && !s.modules[14] && MODULES.len() == 15
+    s.apply(.Selective)
+    assert s.record.state.recipe == before
+    s.modules = [false; 15]
+    s.apply(.Module(13))
+    s.apply(.Selective)
+    assert s.record.state.recipe.spots == from.spots && s.record.state.recipe.masks == before.masks
+    s.undo(false)
+    s.apply(.Module(13))
+    s.apply(.Module(14))
+    s.apply(.Selective)
+    assert s.record.state.recipe.spots == before.spots && s.record.state.recipe.masks == from.masks
+    s.apply(.Paste)
+    assert s.record.state.recipe == from
+}
+
+test "local color re-pick meters the active mask input on both Fit and panned tiles" {
+    provide { std.tasks.PoolTasks,std.sys.Clock.Live,ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = local_state()
+        s.apply(.Local(.Masks))
+        s.apply(.Local(.Create(.Luma)))
+        s.apply(.Local(.Adjust(.Low,0.0,false)))
+        s.apply(.Local(.Adjust(.Exposure,-3.0,false)))
+        s.apply(.Local(.Create(.Color)))
+        s.apply(.Local(.Adjust(.Saturation,-100.0,false)))
+        let slot = Slot { id: "a",preview: .Some(test_linear()?),full: .Some(test_linear()?) }
+        let v = Viewport { w: 42,h: 28,x: 5,y: 11 }
+        for zoom in [false,true] {
+            s.mode = if zoom { .Pixels } else { .Loupe }
+            let pic = slot.render(s.mode,v,s.record.state.recipe)?
+            s.area = move pic.area
+            for _ in 0..2u64 {
+                s.apply(.Local(.Pick))
+                press(mut s,320.0,240.0)
+                release(mut s,320.0,240.0)
+                let work = s.take_work(1) ?? fail bad("No color work")
+                let .Pick(item,mode,area,base,pick) = work.job else { fail bad("Expected local color pick") }
+                assert pick is .Color(1,0,_,_)
+                let (hue,chroma) = slot.pick(mode,area,base,pick)?
+                assert std.f32.abs(hue-264.05) < 0.1 && std.f32.abs(chroma-0.1566) < 0.001
+                s.settle(mut win,Result { generation: work.generation,value: .Ok(.Picked(item.id.clone(),base.clone(),pick,hue,chroma)) },2)
+                assert !s.local.picking && s.record.state.recipe.masks[1].components[0].shape is .ColorRange { hue_deg,chroma: c,.. }
+                    && hue_deg == hue && c == chroma
+                stroke(mut s,210.0,140.0,0.0,0.0)
+                assert s.local.picks.is_empty()
+            }
+        }
+    }
+}
+
+test "local worker renders ruby on the GPU and releases it on toggle, tool exit, navigation and Grid" {
+    provide { std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let window: ui.SurfaceMode = .Headless { scale: .Retina2x,min_w_pt: 0.0,min_h_pt: 0.0 }
+            let win = ui.Window.open(320.0,240.0,"Ruby",.Dark,window)
+            defer win.close()
+            let slot = Slot { id: "a",preview: .Some(test_linear()?) }
+            for exit in 0..5u64 {
+                let s = sample_state()
+                s.apply(.Local(.Masks))
+                s.apply(.Local(.Create(.Linear)))
+                let work = s.take_work(1) ?? fail bad("Missing overlay")
+                assert work.job is .Render && work.ruby == .Some(0)
+                let result = run_job(mut slot,work,stop.token())
+                assert result.value is .Ok(.Picture(_,_,pic)) && pic.overlay is .Some((0,px))
+                    && px.rgba[3] == 165 && px.rgba[px.rgba.len()-1] == 0 && px.rgba[0] == 225
+                s.settle(mut win,move result,2)
+                assert !s.overlay.handle.is_none() && s.overlay.handle != s.developed.handle
+                assert s.overlay.w == s.developed.w && s.overlay.h == s.developed.h && s.local.overlay_for == .Some(0)
+                s.apply(.Local(.Adjust(.Opacity,55.0,false)))
+                let pending = s.take_work(3) ?? fail bad("Missing opacity update")
+                let frame = run_job(mut slot,pending,stop.token())
+                match exit {
+                    0 => s.key(.Char { ch: 111 }),
+                    1 => s.apply(.Local(.Spots)),
+                    2 => s.apply(.Move(1)),
+                    3 => s.apply(.Mode(.Grid)),
+                    _ => s.apply(.Panel(0)),
+                }
+                s.prune(mut win)
+                assert s.overlay.handle.is_none() && s.local.overlay_for is .None
+                s.settle(mut win,move frame,4)
+                s.prune(mut win)
+                assert s.overlay.handle.is_none() && s.local.overlay_for is .None
+                s.switch_mode(.Grid)
+                s.prune(mut win)
+            }
+        }
+    }
+}
+
+test "local RAW samples and ruby match the displayed tile across crop, quarter turn, expansion and warp" {
+    provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
+        let slot = Slot { id: "a",sensor: .Some(synthetic_frame(320,256,true)) }
+        let v = Viewport { w: 80,h: 60,x: 40,y: 76 }
+        for warp in [false,true] {
+            let s = local_state()
+            s.mode = .Pixels
+            s.record.state.recipe.crop = soret.catalog.Crop { turns: 1,flip_h: true,top: 0.05,angle_deg: 4.0,
+                vertical: if warp { 23.0 } else { 0.0 } }
+            let pic = slot.render(.Pixels,v,s.record.state.recipe)?
+            s.area = move pic.area
+            s.apply(.Local(.Spots))
+            press(mut s,320.0,240.0)
+            let pick = s.local.picks.remove(0) ?? fail bad("Missing RAW pick")
+            let .Spot(spot,_) = pick else { fail bad("Missing RAW spot") }
+            let (x,y) = slot.pick(.Pixels,s.area,s.record.state.recipe,pick)?
+            assert x != spot.x || y != spot.y
+            let base = s.record.state.recipe.clone()
+            s.finish_pick("a",base,pick,x,y)
+            assert s.record.state.recipe.spots.len() == 1 && s.past.len() == 1
+            s.apply(.Local(.Masks))
+            s.apply(.Local(.Create(.Radial)))
+            s.apply(.Local(.Adjust(.Texture,12.0,false)))
+            let edited = slot.render(.Pixels,v,s.record.state.recipe,false,s.ruby_index())?
+            assert edited.area.warp_window.is_some() == warp
+            let .Some((_,px)) = edited.overlay else { fail bad("No RAW overlay") }
+            assert px.w == edited.developed.w && px.h == edited.developed.h && px.w == v.w && px.h == v.h
+            let center = (px.h.to_u64()/2*px.w.to_u64()+px.w.to_u64()/2)*4
+            assert px.rgba[center+3] == 165 && px.rgba[3] == 0
+            s.area = move edited.area
+            let center_uv = s.projection().source(0.5,0.5)
+            assert std.f32.abs(center_uv.x-spot.x) < 0.001 && std.f32.abs(center_uv.y-spot.y) < 0.001
+        }
+    }
+}
+
+test "local late suggestions cannot undo Clear All, leaving the tool or a photo switch" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        for change in 0..3u64 {
+            let s = local_state()
+            s.apply(.Local(.Spots))
+            press(mut s,150.0,100.0)
+            release(mut s,150.0,100.0)
+            let work = s.take_work(1) ?? fail bad("Missing placement")
+            let .Pick(item,_,_,base,pick) = work.job else { fail bad("Missing pick") }
+            match change {
+                0 => s.apply(.Local(.ClearSpots)),
+                1 => { s.key(.Escape); s.apply(.Local(.Spots)) },
+                _ => s.select(1),
+            }
+            s.settle(mut win,Result { generation: work.generation,value: .Ok(.Picked(item.id.clone(),base.clone(),pick,0.8,0.6)) },2)
+            assert s.edits.is_empty() && s.past.is_empty() && s.record.state.recipe.spots.is_empty()
+        }
+    }
+}
+
+test "local native scene at minimum size routes direct spot, mask and slider gestures with one Undo each" {
+    let s = local_state()
+    s.record.state.recipe.spots.push(soret.catalog.Spot { x: 0.5,y: 0.5,src_x: 0.25,src_y: 0.5,..s.local.defaults })
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,["root","body","center","strip","spots"]).w == 0.0
+    assert panel_rect(scene,["root","body","center","strip","masks"]).w == 0.0
+    let spots = panel_rect(scene,["root","body","rack","panels","local","Spots   Q"])
+    assert spots.w > 100.0
+    pointer_drag(mut scene,mut s,mut shell,spots.x+10.0,spots.y+10.0,0.0,0.0)
+    let box = panel_rect(scene,["root","body","center","loupe","art","frame","local"])
+    let cx = box.x+box.w/2.0
+    let cy = box.y+box.h/2.0
+    pointer_drag(mut scene,mut s,mut shell,cx,cy,box.w*0.1,0.0)
+    assert s.local.spot == .Some(0) && s.current_spot().x > 0.59 && s.past.len() == 1 && !s.dragging
+    pointer_drag(mut scene,mut s,mut shell,box.x+box.w*0.25,cy,0.0,box.h*0.1)
+    assert s.current_spot().src_y > 0.59 && s.past.len() == 2 && !s.dragging
+    let slider = panel_rect(scene,["root","body","rack","panel9","Opacity","control","hit"])
+    pointer_drag(mut scene,mut s,mut shell,slider.x+120.0,slider.y+10.0,-75.0,0.0)
+    assert s.current_spot().opacity < 40.0 && s.past.len() == 3 && !s.dragging
+    let masks = panel_rect(scene,["root","body","rack","panels","local","Masks   M"])
+    pointer_drag(mut scene,mut s,mut shell,masks.x+10.0,masks.y+12.0,0.0,0.0)
+    let row = ui.Id.root().child("root").child("body").child("rack").child("panel10").child("new").child("shapes").index(0)
+    let linear = scene.rect_of(row.child("Linear")) ?? fail bad("Missing Linear")
+    pointer_drag(mut scene,mut s,mut shell,linear.x+5.0,linear.y+5.0,0.0,0.0)
+    pointer_drag(mut scene,mut s,mut shell,cx,cy,box.w*0.2,0.0)
+    assert s.record.state.recipe.masks[0].components[0].shape is .Linear { x0,x1,.. } && x0 > 0.69 && x1 > 0.69
+    assert s.past.len() == 5 && !s.dragging
+    let brush = scene.rect_of(row.child("Brush")) ?? fail bad("Missing Brush")
+    pointer_drag(mut scene,mut s,mut shell,brush.x+5.0,brush.y+5.0,0.0,0.0)
+    pointer_drag(mut scene,mut s,mut shell,cx,cy,box.w*0.75,0.0)
+    assert s.record.state.recipe.masks[1].components[0].shape is .Brush { points,.. } && points.len() == 2 && points[1].x == 1.0
+    assert s.past.len() == 7 && !s.dragging
+}
+
+test "local presets exclude photo-specific edits on save and preserve them even from legacy presets" {
+    provide { std.sys.MemFs() } {
+        let s = sample_state()
+        s.restore("cache")
+        let source = look(1)
+        source.crop.turns = 2
+        source.color.lut_strength = 0.23
+        source.masks.push(soret.catalog.Mask { name: "Sky" })
+        source.spots.push(s.local.defaults)
+        s.record.state.recipe = source.clone()
+        s.apply(.Field(2,"Warm"))
+        s.apply(.SavePreset)
+        s.checkpoint(100)?
+        assert s.record.state.recipe == source
+        let dst = sample_state()
+        dst.restore("cache")
+        let saved = dst.presets[0].recipe.clone()
+        assert saved.spots.is_empty() && saved.masks.is_empty() && saved.crop == (soret.catalog.Crop {})
+        assert saved.tone == source.tone
+        dst.presets.push(Preset { name: "Legacy",recipe: move source })
+        dst.record.state.recipe.crop.left = 0.1
+        dst.record.state.recipe.color.lut_strength = 0.67
+        dst.record.state.recipe.masks.push(soret.catalog.Mask { name: "Subject" })
+        dst.record.state.recipe.spots.push(soret.catalog.Spot { x: 0.3,y: 0.4,..dst.local.defaults })
+        let before = dst.record.state.recipe.clone()
+        for i in 0..LOOKS.len()+2 {
+            dst.apply(.Preset(i))
+            let r = dst.record.state.recipe
+            assert r.crop == before.crop && r.color.lut_strength == before.color.lut_strength
+            assert r.spots == before.spots && r.masks == before.masks
+            if i >= LOOKS.len() { assert r.tone == saved.tone }
+            dst.undo(false)
+            assert dst.record.state.recipe == before
+        }
+    }
+}
+
+test "local RAW undo and redo preserve the panned frame and suppress pins until a new crop arrives" {
+    let s = local_state()
+    s.mode = .Pixels
+    let viewport = Viewport { w: 640,h: 480,x: 73,y: 281 }
+    let area = viewport_region(4000,3000,s.record.state.recipe.crop,viewport)
+    s.viewport = viewport
+    s.area = area.clone()
+    s.apply(.Local(.Spots))
+    let base = s.record.state.recipe.clone()
+    s.finish_pick("a",base,.Spot(s.local.defaults,.None),0.3,0.2)
+    s.apply(.Local(.Masks))
+    s.apply(.Local(.Create(.Linear)))
+    s.apply(.Local(.Adjust(.Exposure,1.0,false)))
+    assert s.past.len() == 3
+    for redo in [false,true] {
+        for _ in 0..3u64 {
+            s.render = false
+            s.undo(redo)
+            assert s.viewport == viewport && s.area == area && s.render
+        }
+    }
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let path = ["root","body","center","loupe","art","frame","local","gradient"]
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,path).w > 0.0
+    let crop = s.record.state.recipe.clone()
+    crop.crop.turns = 1
+    s.edit(.SetRecipe(move crop))
+    s.undo(false)
+    assert s.viewport.x == -1 && s.viewport.y == -1 && s.area.source.is_empty()
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,path).w == 0.0
+    s.viewport = viewport
+    s.area = move area
+    s.undo(true)
+    assert s.viewport.x == -1 && s.viewport.y == -1 && s.area.source.is_empty()
+}
+
+test "local linear guides span the viewport through all three pins under keystone and distortion" {
+    let s = local_state()
+    let size = ui.Size { w: 840.0,h: 630.0 }
+    for crop in [soret.catalog.Crop { vertical: 40.0 },soret.catalog.Crop { distortion: 40.0 },
+        soret.catalog.Crop { vertical: 40.0,distortion: 40.0 }] {
+        s.record.state.recipe.crop = crop
+        let p = s.projection()
+        let a = p.source(0.25,0.23)
+        let b = p.source(0.65,0.77)
+        for t in [0.0f32,0.5,1.0] {
+            let (pin,left,right) = linear_guide(p,size,a,b,t)
+            let handle = p.screen(size,a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t)
+            let cross = (handle.x-left.x)*(right.y-left.y)-(handle.y-left.y)*(right.x-left.x)
+            assert std.f32.abs(cross)/ui.canvas.Pt.dist(left,right) < 2.0
+            assert ui.canvas.Pt.dist(pin,handle) < 0.01
+            for end in [left,right] { assert end.x < 0.0 || end.x > size.w || end.y < 0.0 || end.y > size.h }
+        }
+    }
+}
+
+test "local queued and in-flight spots show pending rings, reject duplicate clicks and keep intervening edits" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = local_state()
+        s.apply(.Local(.Spots))
+        stroke(mut s,120.0,140.0,0.0,0.0)
+        stroke(mut s,127.0,146.0,0.0,0.0)
+        assert pending_targets(s.local).len() == 1
+        let work = s.take_work(1) ?? fail bad("Missing first pick")
+        let .Pick(item,_,_,base,pick) = work.job else { fail bad("Missing spot") }
+        stroke(mut s,120.0,140.0,0.0,0.0)
+        assert s.local.picks.is_empty() && pending_targets(s.local).len() == 1
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        assert panel_rect(scene,["root","body","center","loupe","art","frame","local","pending"]).w > 0.0
+        stroke(mut s,230.0,200.0,0.0,0.0)
+        stroke(mut s,234.0,206.0,0.0,0.0)
+        assert s.local.picks.len() == 1 && pending_targets(s.local).len() == 2
+        s.apply(.Set(.Contrast,26.0))
+        s.settle(mut win,Result { generation: work.generation,value: .Ok(.Picked(item.id.clone(),base.clone(),pick,0.7,0.6)) },2)
+        assert s.record.state.recipe.tone.contrast == 26.0 && s.record.state.recipe.spots.len() == 1
+        assert pending_targets(s.local).len() == 1 && s.past.len() == 2
+        let next = s.take_work(3) ?? fail bad("Missing second pick")
+        let .Pick(_,_,_,r,second) = next.job else { fail bad("Expected a placement") }
+        for _ in 0..126u64 { s.record.state.recipe.spots.push(s.local.defaults) }
+        stroke(mut s,500.0,400.0,0.0,0.0)
+        assert s.local.picks.is_empty() && s.notice.contains("128")
+        s.record.state.recipe.spots.push(s.local.defaults)
+        s.notice = ""
+        s.settle(mut win,Result { generation: next.generation,value: .Ok(.Picked("a",r.clone(),second,0.6,0.7)) },4)
+        assert s.notice.contains("128") && s.record.state.recipe.spots.len() == 128 && pending_targets(s.local).is_empty()
+    }
+}
+
+test "local RAW Auto Source loads and retains the full preview for oversized and edge targets without dropping the sensor" {
+    provide { std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            assert soret.ingest.ingest_bytes(example()?,"test.jpg").added == 1
+            let page = Catalog.page(Query {})?
+            let item = page.items[0]
+            let record = Catalog.photo(item.id)?
+            let slot = Slot { id: item.id.clone(),sensor: .Some(synthetic_frame(248,408,true)) }
+            let v = Viewport { w: 100,h: 72,x: 150,y: 84 }
+            let recipe = soret.catalog.Recipe {}
+            let frame = slot.render(.Pixels,v,recipe)?
+            let area = frame.area
+            let small = soret.catalog.Spot { x: 0.5,y: 0.5,radius: 0.02,src_x: 0.0,src_y: 0.0 }
+            let center = Pick.Spot(small,.None)
+            assert !needs_full_frame(area,center)
+            let _ = slot.pick_for(item,"",.Pixels,area,recipe,center)?
+            assert slot.preview is .None
+            for spot in [soret.catalog.Spot { radius: 0.12,..small },soret.catalog.Spot { x: 0.38,..small }] {
+                let pick = Pick.Spot(spot,.Some(0))
+                assert needs_full_frame(area,pick)
+                let (u,w) = slot.pick_for(item,"",.Pixels,area,recipe,pick)?
+                let .Some(img) = slot.preview else { fail bad("Expected full preview") }
+                assert (u,w) == suggest(img,recipe,spot.x,spot.y,spot.radius)?
+                let dx = (u-spot.x)*area.full.w.to_f32()
+                let dy = (w-spot.y)*area.full.h.to_f32()
+                assert std.f32.sqrt(dx*dx+dy*dy)+0.001 >= 2.2*spot.radius*area.full.h.to_f32()
+                assert slot.sensor is .Some && slot.tile is .Some(tile) && tile.rect == area.source
+                if spot.radius > 0.1 { soret.catalog.BlobStore.delete(record.meta.preview_key)? }
+            }
+            assert slot.render(.Pixels,v,recipe)?.engine == "1:1 RAW cached"
+            // A centered 25% patch cannot fit a disjoint source on a square frame.
+            let square = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(80,80,.F32,.LinearSrgb,.Rgb)?)?
+            let large = Pick.Spot(soret.catalog.Spot { radius: 0.25,..small },.None)
+            assert (try sample_image(square,Region {},recipe,large)) is .Err(.InvalidParameter { detail })
+                && detail.contains("Reduce the spot size")
+        }
+    }
+}
+
+test "local Name field commits twelve characters once on Enter or blur without losing the next focus" {
+    for enter in [true,false] {
+        let s = local_state()
+        s.apply(.Local(.Masks))
+        s.apply(.Local(.Create(.Linear)))
+        let n = s.past.len()
+        let serial = s.serial
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let field = panel_rect(scene,["root","body","rack","panel10","rename","name0"])
+        pointer_drag(mut scene,mut s,mut shell,field.x+field.w-12.0,field.y+14.0,0.0,0.0)
+        for ch: u32 in "abcdefghijkl".chars() { route(mut scene,mut s,mut shell,.Key { key: .Char { ch } }) }
+        assert s.local.name_draft == .Some("Mask 1abcdefghijkl") && s.record.state.recipe.masks[0].name == "Mask 1"
+        assert s.past.len() == n && s.serial == serial
+        if enter {
+            route(mut scene,mut s,mut shell,.Key { key: .Enter })
+            assert scene.focused().is_none()
+        } else {
+            let search = panel_rect(scene,["root","header","search","query"])
+            assert search.w > 0.0
+            pointer_drag(mut scene,mut s,mut shell,search.x+10.0,search.y+10.0,0.0,0.0)
+            assert scene.focused() == ui.Id.root().child("root").child("header").child("search").child("query")
+        }
+        assert s.local.name_draft is .None && s.record.state.recipe.masks[0].name == "Mask 1abcdefghijkl"
+        assert s.past.len() == n+1 && s.serial == serial+1
+        s.undo(false)
+        assert s.record.state.recipe.masks[0].name == "Mask 1" && s.past.len() == n
+    }
+}
+
+test "local mask drafts commit to the old mask and old photo on selection or page changes" {
+    for page in [true,false] {
+        let s = local_state()
+        s.apply(.Local(.Masks))
+        s.apply(.Local(.Create(.Linear)))
+        s.apply(.Local(.Create(.Radial)))
+        s.apply(.Local(.Name("Subject")))
+        s.apply(.Local(.Choose(0)))
+        assert s.local.name_draft is .None && s.record.state.recipe.masks[1].name == "Subject" && s.past.len() == 3
+        s.apply(.Local(.Name("Sky")))
+        if page { s.total = 20; s.navigate(10) } else { s.select(1) }
+        assert s.local.name_draft is .None && s.past.len() == 4 && s.past[3].id == "a"
+        assert s.edits.len() == 1 && s.edits[0].photo_id == "a" && s.edits[0].kind is .SetRecipe(r)
+            && r.masks[0].name == "Sky" && r.masks[1].name == "Subject"
+    }
+}
+
+test "local pointer capture ends immediately on page, sort and search navigation" {
+    for action in [Msg.Move(10),.Sort,.Search("test")] {
+        let s = local_state()
+        s.total = 20
+        s.apply(.Local(.Masks))
+        s.apply(.Local(.Create(.Brush)))
+        press(mut s,150.0,100.0)
+        assert s.dragging && s.drag_recorded && s.local.handle == .Paint
+        s.apply(action.clone())
+        assert s.navigating && !s.dragging && !s.drag_recorded && s.local.handle == .None && s.local.cursor is .None
+        release(mut s,200.0,80.0)
+        assert brush_points(s.record.state.recipe.masks) == 1
+    }
+}
+
+priv fn ruby_at(px: Pixels, pin: ui.canvas.Pt) -> u8 {
+    let x = pin.x.to_u64()
+    let y = pin.y.to_u64()
+    px.rgba[(y*px.w.to_u64()+x)*4+3]
+}
+
+test "local off-center RAW gradient handles follow ruby coverage through pan, rotation, expansion and keystone" {
+    provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
+        let slot = Slot { id: "a",sensor: .Some(synthetic_frame(648,808,true)) }
+        let v = Viewport { w: 160,h: 116,x: 91,y: 331 }
+        let size = ui.Size { w: v.w.to_f32(),h: v.h.to_f32() }
+        for warp in [false,true] {
+            let s = local_state()
+            s.mode = .Pixels
+            let r = soret.catalog.Recipe { crop: soret.catalog.Crop { left: 0.04,turns: 1,flip_h: true,angle_deg: 4.0,
+                vertical: if warp { 40.0 } else { 0.0 },distortion: if warp { 40.0 } else { 0.0 } } }
+            let before = slot.render(.Pixels,v,r)?
+            s.area = move before.area
+            let a = s.projection().source(0.16,0.24)
+            let b = s.projection().source(0.58,0.73)
+            let gradient = soret.catalog.MaskShape.Linear { x0: a.x,y0: a.y,x1: b.x,y1: b.y }
+            r.masks.push(soret.catalog.Mask { components: [soret.catalog.MaskComponent { shape: gradient.clone() }],
+                adjustments: soret.catalog.MaskAdjustments { texture: 20.0 } })
+            let pic = slot.render(.Pixels,v,r,false,.Some(0))?
+            assert pic.area.source.area() > s.area.source.area() && pic.area.warp_window.is_some() == warp
+            let .Some((_,px)) = pic.overlay else { fail bad("Expected linear ruby") }
+            assert px.w == v.w && px.h == v.h
+            s.area = move pic.area
+            let p = s.projection()
+            for t in [0.0f32,0.5,1.0] {
+                let (pin,_,_) = linear_guide(p,size,a,b,t)
+                let hit = mask_hit(gradient,p,size,pin)
+                let alpha = ruby_at(px,pin)
+                if t == 0.0 {
+                    assert hit == .Start && alpha >= 163 && ui.canvas.Pt.dist(pin,ui.canvas.Pt.new(25.6,27.84)) < 1.0
+                } else if t == 1.0 {
+                    assert hit == .End && alpha <= 2 && ui.canvas.Pt.dist(pin,ui.canvas.Pt.new(92.8,84.68)) < 1.0
+                } else { assert hit == .Middle && alpha >= 77 && alpha <= 88 }
+            }
+            let c = p.source(0.69,0.32)
+            let ellipse = Ellipse { cx: c.x,cy: c.y,rx: 0.03,ry: 0.024,angle: 22.0 }
+            let shape = soret.catalog.MaskShape.Radial { cx: c.x,cy: c.y,rx: ellipse.rx,ry: ellipse.ry,angle_deg: ellipse.angle }
+            r.masks[0].components[0].shape = shape.clone()
+            let radial = slot.render(.Pixels,v,r,false,.Some(0))?
+            let .Some((_,ruby)) = radial.overlay else { fail bad("Expected radial ruby") }
+            let center = ellipse.point(p,size,0.0,0.0)
+            let edge = ellipse.point(p,size,1.0,0.0)
+            assert mask_hit(shape,p,size,center) == .Center && ruby_at(ruby,center) == 165
+            assert mask_hit(shape,p,size,edge) == .Width && ruby_at(ruby,edge) <= 10
+            assert ruby_at(ruby,ui.canvas.Pt.new(80.0,58.0)) == 0
+        }
+    }
+}
+
+test "local Loupe status fits export progress, cancel and notices at the minimum width" {
+    for width in [1180.0f32,1280.0] {
+        let s = local_state()
+        let scene = ui.Scene.open<Msg>(4096,width,720.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        s.exports.ids = ["a","b","c"]
+        for exporting in [true,false] {
+            if !exporting {
+                s.exports.ids.clear()
+                s.notice = "Exported 3 photos to /Users/photographer/Pictures/Soret Exports/Portfolio"
+            }
+            scene.invalidate()
+            let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+            let label = if exporting { "progress" } else { "notice" }
+            let status = panel_rect(scene,["root","body","center","status",label])
+            assert status.w >= 490.0 && status.h == 18.0 && status.y >= 656.0 && status.y+status.h <= 688.0
+            let cancel = panel_rect(scene,["root","body","center","status","cancel-export"])
+            if exporting { assert cancel.w == 102.0 && cancel.x >= status.x+status.w }
+            let spots = panel_rect(scene,["root","body","center","strip","spots"])
+            let masks = panel_rect(scene,["root","body","center","strip","masks"])
+            assert (spots.w == 48.0 && masks.w == 50.0) == (width >= 1280.0)
+            for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
+                if f.rect.y >= 656.0 && f.rect.x >= RAIL_W && f.rect.x < width-RACK_W {
+                    assert !(f.rule is .ContentOverflow | .ClipSlice | .SiblingOverlap)
+                }
+            }
+        }
+    }
+}

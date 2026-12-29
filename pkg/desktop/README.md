@@ -46,6 +46,13 @@ A positional file or directory gets a separate catalog under `~/.cache/soret-des
 | Split comparison, drag the divider | Shift + backslash |
 | Show or hide the filmstrip | F |
 | Crop in Fit, apply, cancel | C, Enter, Escape |
+| Open or close Spots / Masks | Q / M |
+| Toggle the active mask’s ruby overlay | O |
+| Hide or show on-photo pins and guides | H |
+| Decrease or increase spot or brush radius | [ / ] |
+| Paint a subtracting brush stroke | Hold Option while painting |
+| Remove the selected spot in Spots | Delete or Backspace |
+| Leave Spots or Masks and stay in Loupe | Escape |
 | Undo / redo for the active photo | Cmd or Ctrl + Z / Cmd or Ctrl + Shift + Z, Ctrl + Y |
 | Copy / paste the recipe | Cmd or Ctrl + Shift + C / V |
 | Range / toggle selection | Shift-click / Cmd-click or Ctrl-click |
@@ -73,7 +80,23 @@ Click a slider value to reset that adjustment. In **Curves**, choose a channel, 
 
 In **Crop**, choose an aspect ratio and drag a side, a corner, or the inside of the box. Straighten and transforms preview the whole frame. The crop stays inside the rotated image to keep streaks off the edges. Apply commits one history entry. Cancel discards the draft. The split comparison uses the same geometry on both sides.
 
-The six built-in looks and custom presets preserve the destination crop and LUT strength. Custom presets are saved in `presets.json` under `--cache`. Copy Recipe and Paste Recipe transfer the entire recipe. The **Paste…** tab lets you choose modules for one photo or a grid selection. Crop starts off. Undo and redo are kept in memory for the session.
+The six built-in looks and custom presets preserve the destination photo’s crop, LUT strength, spots and masks. Saving a custom preset excludes the crop, spots and masks. The desktop stores presets in `presets.json` under `--cache`. Copy Recipe and Paste Recipe transfer the entire recipe. The **Paste…** tab lets you choose modules for one photo or a grid selection. Crop, Spots and Masks start unchecked so selective paste preserves those destination edits. Undo and redo are kept in memory for the session.
+
+### Spots and local masks
+
+Open **Spots** or **Masks** from the inspector or keyboard. Wider windows also show both buttons in the Loupe strip. From Grid, either tool opens the current photo in Fit. Press **Z** to switch between Fit and 1:1. Use the arrow keys to pan at 1:1 while a tool is active. **Escape** closes the tool. A second **Escape** returns to Grid.
+
+**Spots** removes a blemish with **Heal** or copies pixels with **Clone**. Click to place a target. A gold ring marks the target while the desktop chooses a source. At 1:1, the desktop uses the full preview if the RAW tile is too small for the search. Drag the white target or gold source, or use **Auto Source** to choose again. Size is the radius as a percentage of the shorter image edge. Size, feather, opacity and mode apply to the selected spot and carry over to the next one. A placement or drag takes one Undo. Each photo supports 128 spots.
+
+In **Masks**, choose a shape under **Add Mask**. Click a mask name to select it. Edit the **Name** field and press Enter or leave the field to save the rename as one Undo step. Switch a mask off with **Enabled**. Choose **+ Add**, **− Subtract** or **∩ Intersect** and then a shape under **Components** to combine areas. Each component can be inverted or removed. Mask inversion and opacity apply to the combined area. Press **O** to check the ruby coverage or hide it while judging adjustments.
+
+- Drag either end of a linear gradient to change its direction and falloff. Drag the middle to move it.
+- Drag the center of a radial gradient to move it, a white handle to resize it, or the outer gold handle to rotate it.
+- Choose **Brush**, then paint on the image. Each stroke creates one component. Hold **Option** to subtract. Size, feather and flow control the brush.
+- Set the low and high limits of **Luma Range**. A high value of 1.00 includes HDR highlights.
+- Adding **Color Range** activates **Pick Color**. Click the photo to sample once. To sample again, click **Pick Color** first. Sampling accounts for spots and earlier masks, before this mask’s adjustments.
+
+Scroll down for local Tone, Color and Detail sliders. **Reset Mask Sliders** leaves the shape and mask settings intact. A recipe holds up to 16 masks, 64 components per mask, 512 points per stroke and 4096 brush points in total. Mask names are limited to 80 UTF-8 bytes.
 
 ## Export
 
@@ -98,7 +121,12 @@ BLOOD_CPU=native blood test pkg/desktop --release --show-output
 ./soret-desktop /path/to/photos --view crop --headless-render /tmp/soret-desktop-crop.png
 ./soret-desktop /path/to/photos --view split --headless-render /tmp/soret-desktop-split.png
 ./soret-desktop /path/to/photos --view loupe1to1 --headless-render /tmp/soret-desktop-loupe1to1.png
+./soret-desktop /path/to/photos --view spots --headless-render /tmp/soret-desktop-spots.png
+./soret-desktop /path/to/photos --view masks --headless-render /tmp/soret-desktop-masks.png
+./soret-desktop /path/to/photos --view radial --headless-render /tmp/soret-desktop-radial.png
 ```
+
+The headless `spots` and `masks` views add a temporary example if the photo has none. Use `linear` or `radial` for a specific gradient, or `spots1to1`, `masks1to1` and `radial1to1` to inspect a full-resolution tile. These examples leave the saved recipe unchanged.
 
 Additional headless views include `compare`, `compare1to1`, `bw`, `clipping` and `info`. The B&W preview runs only in headless mode and leaves the saved recipe unchanged.
 

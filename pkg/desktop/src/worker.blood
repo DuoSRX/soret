@@ -27,6 +27,7 @@ priv enum Job {
     Thumbs(Vec<soret.catalog.PhotoSummary>),
     Render(soret.catalog.PhotoRecord, Mode, Viewport, bool),
     Peer(PeerRequest), ReleasePeer,
+    Pick(soret.catalog.PhotoSummary,Mode,Region,soret.catalog.Recipe,Pick),
     Sample(str, Mode, Region, soret.catalog.Recipe, f32, f32),
     Export(str, Option<soret.catalog.PhotoRecord>, Output),
     Import(str, bool), AutoStack(str), Unstack(Vec<str>), Shift(Vec<str>, i64),
@@ -35,6 +36,7 @@ priv enum Job {
 
 priv struct Work {
     generation: u64, epoch: str, job: Job,
+    ruby: Option<u64> = .None,
     // During a locked pan both panes must use the same gesture sample.
     linked: Option<PeerRequest> = .None,
 }
@@ -43,6 +45,7 @@ priv enum Done {
     Page(Cursor, Option<soret.catalog.Page>),
     Record(soret.catalog.PhotoRecord),
     Committed(str),
+    Picked(str,soret.catalog.Recipe,Pick,f32,f32),
     Adjusted(str, bool, soret.catalog.Recipe, soret.catalog.Recipe),
     EpochChanged(str),
     Released,
@@ -181,7 +184,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
         },
         .Render(r, mode, v, split) => {
             slot.load(soret.catalog.summary(r), mode, work.epoch)?
-            let pic = slot.render(mode, v, r.state.recipe, split) ?? fail bad("Could not render ${r.meta.filename}")
+            let pic = slot.render(mode, v, r.state.recipe, split, work.ruby) ?? fail bad("Could not render ${r.meta.filename}")
             .Picture(r.meta.id.clone(), mode, move pic)
         },
         .Peer(req) => {
@@ -197,6 +200,10 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             .Peer(move r,req.mode,move pic)
         },
         .ReleasePeer => { slot = Slot {}; .Released },
+        .Pick(item,mode,area,base,pick) => {
+            let (x,y) = slot.pick_for(item,work.epoch,mode,area,base,pick)?
+            .Picked(item.id.clone(),base.clone(),pick,x,y)
+        },
         .Sample(id,mode,area,base,x,y) => {
             if slot.id != id { fail bad("Photo changed. Sample again.") }
             .Adjusted(id.clone(),false,base.clone(),slot.sample_wb(mode,area,base,x,y)?)
@@ -308,6 +315,10 @@ pub fn State.visible(s: State, key: str) -> bool {
 // Physical GPU ownership stays on the window thread. Only the rows in the
 // current window survive a page change, with no library-sized texture array.
 pub fn State.prune(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    if s.mode == .Grid || s.shown != s.id() || s.local.overlay_for is .None || s.local.overlay_for != s.ruby_index() {
+        if !s.overlay.handle.is_none() { win.release_image(s.overlay.handle); s.overlay = Texture {} }
+        s.local.overlay_for = .None
+    }
     let i = s.tiles.len()
     while i > 0 {
         i -= 1
@@ -373,6 +384,11 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     if s.release_pixels {
         s.release_pixels = false
         return .Some(.ReleasePixels)
+    }
+    if s.local_mode() && !s.dragging && !s.navigating && s.shown == s.id() && !s.local.picks.is_empty() {
+        let pick = s.local.picks.remove(0) ?? return .None
+        s.local.awaiting_pick = .Some(pick)
+        return .Some(.Pick(soret.catalog.summary(s.record),s.mode,s.area.clone(),s.record.state.recipe.clone(),pick))
     }
     if std.mem.replace(mut s.sample,.None) is .Some((x,y)) && s.shown == s.id() && s.record.meta.id != "" {
         return .Some(.Sample(s.id(),s.mode,s.area.clone(),s.record.state.recipe.clone(),x,y))
@@ -453,7 +469,7 @@ pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
         && s.pair.pending && s.pair.record.meta.id != "" && ms >= s.pair.retry.after {
         .Some(s.peer_request())
     } else { .None }
-    .Some(Work { job: move job, linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone() })
+    .Some(Work { job: move job, ruby: s.ruby_index(), linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone() })
 }
 
 pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
@@ -483,6 +499,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
     s.preparing_paste = false
     s.shifting = false
     let current = result.generation == s.generation
+    let awaiting_pick = std.mem.replace(mut s.local.awaiting_pick,.None)
     let value = match move result.value {
         .Err(err) => {
             let detail = match err {
@@ -546,6 +563,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                     s.unstack.clear()
                     s.shift = .None
                     if s.pair.active { s.leave_pair() }
+                    s.reset_local()
                     s.record = blank()
                     s.past.clear()
                     s.future.clear()
@@ -573,9 +591,12 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         },
         .EpochChanged(epoch) => {
             s.verify_epoch(epoch)
+            s.cancel_pointer()
+            s.local.name_draft = .None
             s.navigating = true
             s.reload = true
         },
+        .Picked(id,base,pick,x,y) => if awaiting_pick is .Some { s.finish_pick(id,base,pick,x,y) },
         .Adjusted(id,wb,base,recipe) => {
             if s.id() != id || s.navigating || s.cropping || s.dragging || s.record.state.recipe != base { return }
             if recipe != base { s.edit(.SetRecipe(move recipe)) }
@@ -631,6 +652,11 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             }
             s.render_retry.clear(mut s.notice)
             s.shown = move id
+            s.local.overlay_for = .None
+            if pic.overlay is .Some((i,px)) && s.ruby_index() == .Some(i) {
+                if upload(mut win,mut s.overlay,move px) { s.local.overlay_for = .Some(i) }
+                else { s.notice = "Could not upload mask overlay" }
+            }
             present_region(mut s.area, mut s.viewport, move pic.area, current && mode == .Pixels)
             s.split_ready = pic.split
             s.engine = move pic.engine
