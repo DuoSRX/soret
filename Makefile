@@ -4,21 +4,27 @@ export PATH := $(BLOOD_BIN):/opt/homebrew/opt/lld/bin:/usr/local/opt/lld/bin:$(P
 
 BLOOD ?= $(if $(wildcard $(BLOOD_BIN)/blood),$(BLOOD_BIN)/blood,blood)
 CPU ?= native
+# Blood 0.0.26 defaults to macOS 15.0 without an explicit native target.
+ifeq ($(shell uname -s)-$(shell uname -m),Darwin-arm64)
+export MACOSX_DEPLOYMENT_TARGET ?= 14.4
+NATIVE_TARGET := --target macos-arm64
+endif
+COUNT ?= 1000
 HOST ?= 127.0.0.1
 PORT ?= 8090
 DATA ?= ./soret-data
 SERVER_URL ?= http://$(HOST):$(PORT)
 
-.PHONY: all build server wasm desktop check lint test test-release test-web test-all run-server run-desktop clean help
+.PHONY: all build server wasm desktop app stress check lint test test-release test-web test-all run-server run-desktop clean help
 
 all: build
 
-## Build server, Wasm editor, and native macOS desktop app
+## Build server, Wasm editor, and native desktop app
 build: server wasm desktop
 
 ## Build ./soret-server
 server:
-	BLOOD_CPU=$(CPU) $(BLOOD) build soret.server.main --opt 3 --lto thin -o ./soret-server
+	BLOOD_CPU=$(CPU) $(BLOOD) build soret.server.main $(NATIVE_TARGET) --opt 3 --lto thin -o ./soret-server
 
 ## Build ./web/soret.wasm
 wasm:
@@ -26,7 +32,15 @@ wasm:
 
 ## Build ./soret-desktop
 desktop:
-	BLOOD_CPU=$(CPU) $(BLOOD) build soret.desktop.main --opt 3 --lto thin -o ./soret-desktop
+	BLOOD_CPU=$(CPU) $(BLOOD) build soret.desktop.main $(NATIVE_TARGET) --opt 3 --lto thin -o ./soret-desktop
+
+## Assemble and ad-hoc sign the native macOS application
+app: desktop
+	scripts/package-macos-app.sh
+
+## Import a disposable library, exercise HTTP and check GPU readbacks
+stress: server desktop
+	python3 scripts/stress_test.py --count $(COUNT)
 
 ## Typecheck and lint workspace
 check:
@@ -77,6 +91,8 @@ help:
 	@echo "  make server        Build ./soret-server"
 	@echo "  make wasm          Build ./web/soret.wasm"
 	@echo "  make desktop       Build ./soret-desktop"
+	@echo "  make app           Build and sign dist/Soret.app on macOS"
+	@echo "  make stress        Stress test COUNT=$(COUNT) (set SORET_RAWS_DIR for Sony RAWs)"
 	@echo "  make run-server    Build and run server on $(SERVER_URL) (DATA=$(DATA))"
 	@echo "  make run-desktop   Build and run desktop (TARGET=/path/to/photos or SERVER_URL=$(SERVER_URL))"
 	@echo "  make check         Run blood check + blood lint"

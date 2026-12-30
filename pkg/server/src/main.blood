@@ -3,7 +3,7 @@ namespace soret.server
 priv const USAGE: str = "soret-server [--data DIR] [--web DIR] [--host 127.0.0.1] [--port 8090] [--import DIR] [--help]"
 
 priv struct Config {
-    data: str = "./soret-data",
+    data: str = "soret-data",
     web: str = "",
     host: u32 = http.LOOPBACK,
     port: u16 = 8090,
@@ -69,7 +69,7 @@ priv fn serve(move config: Config) needs {
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
 } fails { soret.catalog.Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all(config.data)?
-    let lock = std.sys.Fs.try_lock_path("${config.data}/sync.ndjson")? ?? fail bad("data directory already open")
+    let lock = std.sys.Fs.try_lock_path(soret.catalog.join_path(config.data, "sync.ndjson"))? ?? fail bad("data directory already open")
     defer std.sys.Fs.Lock.release(move lock)
     let initial = soret.catalog.SyncLog.open(config.data)?
     if config.web != "" {

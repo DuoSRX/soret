@@ -833,7 +833,7 @@ test "local Loupe status fits export progress, cancel and notices at the minimum
         for exporting in [true,false] {
             if !exporting {
                 s.exports.ids.clear()
-                s.notice = "Exported 3 photos to /Users/photographer/Pictures/Soret Exports/Portfolio"
+                s.notice = "Exported 3 photos to the selected folder in Soret Exports for Portfolio"
             }
             scene.invalidate()
             let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }

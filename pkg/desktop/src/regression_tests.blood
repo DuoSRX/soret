@@ -99,10 +99,10 @@ test "long imports have a full header budget and cancelled workers leave remaini
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let stop = std.tasks.CancelSource.new()
             defer stop.close()
-            std.sys.Fs.make_dir_all("in/sub")?
-            std.sys.Fs.write_atomic("in/sub/image.jpg",example()?)?
-            std.sys.Fs.write_atomic("in/other.jpg",example()?)?
-            std.sys.Fs.write_atomic("in/.hidden.jpg",example()?)?
+            std.sys.Fs.make_dir_all(soret.catalog.join_path("in", "sub"))?
+            std.sys.Fs.write_atomic(soret.catalog.join_path(soret.catalog.join_path("in", "sub"), "image.jpg"),example()?)?
+            std.sys.Fs.write_atomic(soret.catalog.join_path("in", "other.jpg"),example()?)?
+            std.sys.Fs.write_atomic(soret.catalog.join_path("in", ".hidden.jpg"),example()?)?
             stop.cancel()
             assert import_folder("in",stop.token()).photo_ids.is_empty() && Catalog.page(Query {})?.total == 0
             let slot = Slot {}
@@ -120,7 +120,7 @@ test "long imports have a full header budget and cancelled workers leave remaini
 test "corrupt export presets are isolated and both preset files can be saved independently" {
     provide { std.sys.MemFs() } {
         let s = sample_state()
-        let path = "cache/export-presets.json"
+        let path = soret.catalog.join_path("cache", "export-presets.json")
         std.sys.Fs.make_dir_all("cache")?
         std.sys.Fs.write_atomic(path,b"[{\"name\":\"truncated\"")?
         s.restore("cache")
@@ -140,7 +140,7 @@ test "corrupt export presets are isolated and both preset files can be saved ind
         let b = sample_state()
         b.restore("cache")
         assert b.presets.len() == 1 && b.export_presets.len() == 1 && b.export_presets[0].name == "Print"
-        std.sys.Fs.write_atomic("cache/presets.json",b"[")?
+        std.sys.Fs.write_atomic(soret.catalog.join_path("cache", "presets.json"),b"[")?
         s.fields[2] = "Second"
         s.apply(.SavePreset)
         s.fields[12] = "Archive"
@@ -286,15 +286,16 @@ test "compare blocks hidden curve deletion by key or command" {
 }
 
 test "remote folder paths are sent literally while local files and folders expand home" {
-    let s = State { home: "/Users/me", server: "http://server" }
+    let s = State { home: "home", server: "http://server" }
+    let expanded = soret.catalog.join_path(s.home, "Photos")
     s.fields[11] = "  ~/Photos  "
     s.apply(.Library(.Import(false)))
     assert s.import_request is .Some(("~/Photos",false))
     s.apply(.Library(.Import(true)))
-    assert s.import_request is .Some(("/Users/me/Photos",true))
+    assert s.import_request is .Some((path,true)) && path == expanded
     s.server = ""
     s.apply(.Library(.Import(false)))
-    assert s.import_request is .Some(("/Users/me/Photos",false))
+    assert s.import_request is .Some((path,false)) && path == expanded
 }
 
 test "compare click moves the keyboard target and Swap follows the focused photo in both zoom modes" {
@@ -397,14 +398,14 @@ test "a failed clipping upload stays pending for retry" {
 
 test "Edit In keeps at most eight cached TIFFs and leaves other files alone" {
     provide { std.sys.MemFs() } {
-        let dir = "cache/edit-in"
+        let dir = soret.catalog.join_path("cache", "edit-in")
         std.sys.Fs.make_dir_all(dir)?
-        let current = "$dir/current.tiff"
+        let current = soret.catalog.join_path(dir, "current.tiff")
         std.sys.Fs.write_atomic(current,b"open")?
-        for i in 0..12u64 { std.sys.Fs.write_atomic("$dir/$i.tiff",b"old")? }
-        std.sys.Fs.write_atomic("$dir/notes.txt",b"keep")?
+        for i in 0..12u64 { std.sys.Fs.write_atomic(soret.catalog.join_path(dir, "$i.tiff"),b"old")? }
+        std.sys.Fs.write_atomic(soret.catalog.join_path(dir, "notes.txt"),b"keep")?
         trim(dir,2147483648,7,current)?
-        assert std.sys.Fs.exists(current)? && std.sys.Fs.exists("$dir/notes.txt")?
+        assert std.sys.Fs.exists(current)? && std.sys.Fs.exists(soret.catalog.join_path(dir, "notes.txt"))?
         assert std.sys.Fs.list(dir)?.len() == 9
     }
 }

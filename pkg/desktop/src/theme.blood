@@ -66,7 +66,17 @@ priv fn theme(mut v: ui.View<Msg>, face: u8, scale: f32) -> Theme {
 priv fn rule(mut v: ui.View<Msg>, key: str, t: Theme) { v.rect(key, ui.Box { h: fixed(t.pixel), style: t.rule }) }
 
 priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, style: ui.StyleId) {
-    v.icon_styled(key, name, ui.Size { w: size, h: size }, ui.IconSpec { weight: 1 }, style)
+    // These SF Symbols have no entry in the Windows/Linux host tables.
+    let glyph = if std.os.macos() { name.clone() } else { match name {
+        "flag" | "flag.fill" => "checkmark",
+        "square.grid.2x2" => "▦",
+        "camera.aperture" => "◉",
+        "sidebar.left" => "◧",
+        "sidebar.right" => "◨",
+        "keyboard" => "⌨",
+        _ => name.clone(),
+    } }
+    v.icon_styled(key, glyph, ui.Size { w: size, h: size }, ui.IconSpec { weight: 1 }, style)
 }
 
 priv fn dot(mut v: ui.View<Msg>, key: str, color: u32, size: f32) {
@@ -129,9 +139,11 @@ priv fn header(mut v: ui.View<Msg>, s: State, t: Theme) {
         // Only this full-height empty region is a zoom target. The transparent
         // titlebar still handles window dragging and the traffic lights.
         v.spacer("drag",.Fill,.Fill)
-        v.on_input { move ev =>
-            if ev.kind is .Down { button: .Left,clicks } { return .Send(Msg.Header(clicks == 2)) }
-            .Pass
+        if std.os.macos() {
+            v.on_input { move ev =>
+                if ev.kind is .Down { button: .Left,clicks } { return .Send(Msg.Header(clicks == 2)) }
+                .Pass
+            }
         }
         if !s.pair.active {
             search_bar(mut v,s,t)

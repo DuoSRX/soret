@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 import zlib
 
-from http_burst import png, request, serve
+from http_burst import SERVER, png, request, serve
 
 
 def upload(port, name, data):
@@ -72,7 +72,7 @@ def synthetic_exif():
 
 
 def main():
-    with tempfile.TemporaryDirectory() as root, serve(Path("./soret-server"), root) as port:
+    with tempfile.TemporaryDirectory() as root, serve(SERVER, root) as port:
         plain = upload(port, "one.png", png(21))
         jpeg = export(port, f"/api/photos/{plain}/export", strip_metadata=True)
         photo = upload(port, "%C3%A9t%C3%A9%E2%80%AE.jpg", jpeg[:2] + synthetic_exif() + jpeg[2:])

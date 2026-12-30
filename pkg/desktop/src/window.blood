@@ -8,6 +8,13 @@ pub struct WindowZoom {
     restore: Option<ui.Rect> = .None,
 }
 
+// Only the unified macOS toolbar substitutes for a native title bar.
+pub fn WindowZoom.header(mut z: WindowZoom, twice: bool) {
+    if !std.os.macos() { return }
+    if twice { z.pending = true }
+    else { z.capture = true }
+}
+
 // Both APIs report native screen coordinates. Compare the top edge using
 // the display's convention, and pass the native origin through unchanged.
 priv fn near_frame(a: ui.Rect, b: ui.Rect, top_left: bool, tolerance: f32 = 6.0) -> bool {

@@ -87,7 +87,7 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> 
     std.sys.Fs.make_dir_all(opts.dir) ?? fail bad("Cannot create ${opts.dir}")
     let name = export_name(r.meta.filename, opts.format)
     let parts = name.rsplit_once(".") ?? fail bad("Invalid filename")
-    let path = "${opts.dir}/$name"
+    let path = soret.catalog.join_path(opts.dir, name)
     let n = 1u64
     loop {
         // Reserve exclusively, including against another exporting window.
@@ -98,13 +98,13 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> 
                     std.sys.Fs.remove(path) ?? ()
                     fail bad("Cannot save $path")
                 }
-                if opts.editor != "" { trim(opts.dir,2147483648,7,path) ?? () }
+                if opts.edit_in { trim(opts.dir,2147483648,7,path) ?? () }
                 return move path
             },
             .Err(err) => if err.kind != .Exists { fail bad("Cannot create $path") },
         }
         n += 1
-        path = "${opts.dir}/${parts.before} ($n).${parts.after}"
+        path = soret.catalog.join_path(opts.dir, "${parts.before} ($n).${parts.after}")
     }
 }
 
@@ -273,19 +273,35 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Resu
     }
 }
 
-priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, stop: std.tasks.CancelToken)
+// Reap launchers even when the catalog has no more work. Keep notices
+// separate so they cannot displace a foreground result.
+priv fn receive_work(jobs: std.sync.Channel<Work>, mut editors: Vec<Editor>, notices: std.sync.Channel<str>)
+    -> Work needs { std.sys.Process } fails { std.sync.ChannelClosed } {
+    while !editors.is_empty() {
+        reap_editors(mut editors,notices)
+        if editors.is_empty() { break }
+        let polled = jobs.recv_timeout(250000000)
+        if polled is .Err(.Closed) { break }
+        return std.Result.ok(move polled) ?? continue
+    }
+    jobs.recv()?
+}
+
+priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, notices: std.sync.Channel<str>, stop: std.tasks.CancelToken)
     needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let slot = Slot {}
     defer slot.close()
     let peer = Slot {}
     defer peer.close()
+    let editors = Vec.new_linear<Editor>()
+    defer editors.drain_with { move editor => release_editor(move editor.child) }
     let requests = std.sync.Channel.new<WarmRequest>(2)
     let ready = std.sync.Channel.new<WarmedPan>(2)
     let active = std.sync.Atomic.new(0u64)
     scope {
         let task = fork { warm_worker(requests,ready,active) }
         while !stop.is_cancelled() {
-            let work = jobs.recv() ?? break
+            let work = receive_work(jobs,mut editors,notices) ?? break
             if stop.is_cancelled() { break }
             // Adopt only completed caches from the last idle interval. New
             // foreground work never waits for a demosaic or develop to finish.
@@ -301,9 +317,9 @@ priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, 
             }
             active.store(ticket+1,.Release)
             let result = dispatch(mut slot,mut peer,work,stop)
-            if work.job is .Export(_,_,opts) && opts.editor != "" && result.value is .Ok(.Saved(path)) && !stop.is_cancelled() {
+            if work.job is .Export(_,_,opts) && opts.edit_in && result.value is .Ok(.Saved(path)) && !stop.is_cancelled() {
                 let full = std.sys.Fs.resolve(path) ?? ""
-                if (try launch_editor(opts.editor,full)) is .Err(err) { result.value = .Err(err) }
+                if (try launch_editor(opts.editor,full,mut editors)) is .Err(err) { result.value = .Err(err) }
             }
             let _ = results.try_send(move result)
         }

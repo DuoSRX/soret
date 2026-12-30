@@ -31,7 +31,15 @@ priv fn clicks_at(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShel
     }
 }
 
-test "only empty header space zooms and pane shortcuts yield to the focused search field" {
+test "header clicks leave window zoom to native title bars outside macOS" {
+    let s = sample_state()
+    s.apply(.Header(false))
+    assert s.zoom.capture == std.os.macos() && !s.zoom.pending
+    s.apply(.Header(true))
+    assert s.zoom.pending == std.os.macos()
+}
+
+test "only empty macOS header space zooms and pane shortcuts yield to the focused search field" {
     for width in [1180.0f32,1440.0] {
         let scene = ui.Scene.open<Msg>(4096,width,720.0)
         defer scene.close()
@@ -59,7 +67,7 @@ test "only empty header space zooms and pane shortcuts yield to the focused sear
         route(mut scene,mut s,mut shell,.Key { key: .Tab })
         assert s.rail && s.inspector
         clicks_at(mut scene,mut s,mut shell,blank)
-        assert s.zoom.capture && s.zoom.pending
+        assert s.zoom.capture == std.os.macos() && s.zoom.pending == std.os.macos()
     }
 }
 
@@ -346,4 +354,27 @@ test "a live record arriving between neutral slider clicks leaves Redo and earli
         s.undo(true)
         assert s.record.state.recipe.tone.exposure_ev == 2.0
     }
+}
+
+test "top-left display with a bottom taskbar restores the first press frame after native zoom" {
+    let full = ui.Rect.new(1920.0,0.0,1600.0,1000.0)
+    let visible = ui.Rect.new(1920.0,0.0,1600.0,952.0)
+    let original = ui.Rect.new(1980.0,60.0,1300.0,760.0)
+    let z = WindowZoom { first: .Some(original) }
+    assert z.target(visible,visible,full,true) is .Some(max) && max.y == 0.0 && max.h == 952.0
+    let rounded = ui.Rect.new(1920.0,5.0,1600.0,957.0)
+    assert z.target(rounded,visible,full,true) is .Some(back) && back.x == original.x && back.y == original.y
+    assert z.first is .None && z.restore is .None
+}
+
+test "empty local library offers an import action and opens the folder field" {
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let s = State { reload: false, sync: false }
+    s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let button = panel_rect(scene,["root","body","center","empty","import-folder"])
+    clicks_at(mut scene,mut s,mut shell,button,1)
+    assert s.import_bar && panel_rect(scene,["root","header","import","go"]).w > 0.0
 }

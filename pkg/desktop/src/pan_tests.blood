@@ -4,7 +4,8 @@ namespace soret.desktop
 test "61 MP Retina pan pipeline timings for the visible 1800 by 1632 viewport" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for name in ["DSC07311.ARW","DSC01459.ARW"] {
-            let path = "/Users/xavier/Desktop/raws/$name"
+            let raws = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? continue
+            let path = soret.catalog.join_path(raws, name)
             if !std.sys.Fs.exists(path)? { continue }
             let bytes = std.sys.Fs.read(path)?
             let start = std.sys.Clock.now()

@@ -1,6 +1,10 @@
 Package {
     name: "soret.desktop"
     entry: "soret.desktop.main"
+    ffi: Ffi {
+        symbols: ["AttachConsole", "GetStdHandle", "SetStdHandle"]
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
     deps: [
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }

@@ -1,4 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#d97706"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">S</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 32 32">
+  <rect width="32" height="32" rx="7" fill="#17191f"/>
+  <g transform="translate(5 5)" stroke="#17191f" stroke-width=".48" stroke-linejoin="round">
+    <path fill="#ff6969" d="M11 .6 20.007 5.8 11 6.8 7.363 8.9Z"/>
+    <path fill="#ff6969" transform="rotate(60 11 11)" d="M11 .6 20.007 5.8 11 6.8 7.363 8.9Z"/>
+    <path fill="#ff6969" transform="rotate(120 11 11)" d="M11 .6 20.007 5.8 11 6.8 7.363 8.9Z"/>
+    <path fill="#d94848" transform="rotate(180 11 11)" d="M11 .6 20.007 5.8 11 6.8 7.363 8.9Z"/>
+    <path fill="#d94848" transform="rotate(240 11 11)" d="M11 .6 20.007 5.8 11 6.8 7.363 8.9Z"/>
+    <path fill="#d94848" transform="rotate(300 11 11)" d="M11 .6 20.007 5.8 11 6.8 7.363 8.9Z"/>
+  </g>
 </svg>

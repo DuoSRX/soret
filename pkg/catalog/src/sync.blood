@@ -348,7 +348,7 @@ priv fn apply_logged(mut log: SyncLog, move op: SyncOp) -> bool {
 // The epoch belongs to the log, including an empty one. Replacing a missing
 // log must not reuse a leftover sidecar from an older library.
 priv fn epoch_for(dir: str, file: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    let path = "$dir/sync.epoch"
+    let path = join_path(dir, "sync.epoch")
     let exists = std.sys.Fs.exists(file)?
     if exists && std.sys.Fs.exists(path)? {
         let id = std.sys.Fs.read(path)?
@@ -365,7 +365,7 @@ priv fn epoch_for(dir: str, file: str) -> str needs { std.sys.Fs, std.sys.Random
 
 pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
     std.sys.Fs.make_dir_all(dir)?
-    let path = "$dir/sync.ndjson"
+    let path = join_path(dir, "sync.ndjson")
     let log = SyncLog {
         path: path.clone(), epoch: epoch_for(dir, path)?, seen: Set.new<str>(), slots: Map.new<str, u64>(),
         winners: Map.new<str, u64>(), index: SearchIndex.new(), albums: Map.new<str, str>(),

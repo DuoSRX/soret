@@ -1,0 +1,78 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: soret-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_TEST_TIMEOUT_MS: '120000'
+
+jobs:
+  verify-macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: blood check
+      - run: blood lint
+      - run: make build
+      - run: blood test --release
+      - run: make app
+      - name: Render through the signed bundle
+        run: python3 -B scripts/smoke_test.py
+      - run: python3 scripts/stress_test.py --count 50
+      - run: node web/tests/smoke_test.mjs
+      - run: python3 pkg/server/tests/http_burst.py
+
+  verify-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: blood check
+      - run: blood lint
+      - run: make build
+      - run: blood test --release
+      - name: Verify the full Linux renderer and window libraries were linked
+        run: |
+          ldd soret-desktop > "$RUNNER_TEMP/libs"
+          for lib in wgpu_native wayland-client xkbcommon xcb harfbuzz fontconfig freetype; do
+            grep -F "lib$lib.so" "$RUNNER_TEMP/libs"
+          done
+      - name: Import a fixture and verify the headless Vulkan render
+        run: python3 -B scripts/smoke_test.py
+      - run: node web/tests/smoke_test.mjs
+      - run: python3 pkg/server/tests/http_burst.py
+
+  verify-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      BLOOD_UI_FORCE_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-blood
+      - run: blood check
+      - run: blood lint
+      - run: ./scripts/build.ps1
+      - run: blood test --release
+      - run: ./soret-server.exe --help
+      - name: Verify GUI subsystem, help and headless WARP render
+        run: python -B scripts/smoke_test.py
+      - run: python pkg/server/tests/http_burst.py

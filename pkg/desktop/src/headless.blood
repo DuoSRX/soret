@@ -87,6 +87,7 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
         s.prune(mut win)
     }
     if s.items.is_empty() { fail bad("No photos in the catalog") }
+    if (view == "compare" || view == "compare1to1") && !s.pair.active { fail bad("Compare did not open") }
     if s.local_mode() { preview_local(mut s,mut slot,mut win,view)? }
     if s.mode == .Grid {
         for tile in s.tiles { if tile.texture.handle.is_none() { fail bad("Missing thumbnail texture") } }

@@ -99,7 +99,7 @@ test "local blob confinement, sharding, atomic replacement and delete" {
         assert BlobStore.get(key)? == b"two" && BlobStore.exists(key)?
         BlobStore.delete(key)?
         assert !BlobStore.exists(key)?
-        for bad in ["../a", "/root", "a\\b", "x..y", "a//b", "a\x00b"] { assert !valid_key(bad) }
+        for bad in ["../a", "/root", "C:/photo", "db/D:escape", "a\\b", "x..y", "a//b", "a\x00b"] { assert !valid_key(bad) }
     }
 }
 
@@ -291,7 +291,7 @@ test "stable epochs, independent ingest payloads, clock bounds and atomic snapsh
             assert Library.since(2, 0, .Some(other.epoch.clone())).reset_required
             assert Library.since(5, 0, .Some(epoch.clone())).ops.len() == 1
         }
-        std.sys.Fs.remove("db/sync.ndjson")?
+        std.sys.Fs.remove(join_path("db", "sync.ndjson"))?
         assert SyncLog.open("db")?.epoch != epoch
     }
 }
@@ -317,7 +317,7 @@ test "failed truncate poisons the writer until torn-tail recovery" {
         }
         assert log.poisoned && log.seq() == 0
         let retry: Option<Vec<SyncOp>> = try log.append([op.clone()])
-        assert retry is .None && std.sys.Fs.stat("db/sync.ndjson")?.len == 1
+        assert retry is .None && std.sys.Fs.stat(join_path("db", "sync.ndjson"))?.len == 1
         let recovered = SyncLog.open("db")?
         assert recovered.append([op.clone()])?.len() == 1
     }
@@ -489,7 +489,7 @@ test "virtual copies flatten on creation, snapshot same-batch edits and survive 
         let b = example(3).meta.id
         assert !std.json.encode(master).contains("copy_label") && !std.json.encode(master).contains("source_id")
         master.smart_preview_key = .Some(blob_key("smart", master.id, "hsp1")?)
-        master.source_path = .Some("/private/path")
+        master.source_path = .Some(join_path("private", "path"))
         let r = Recipe { color: Color { bw: true } }
         let changed = Recipe { crop: Crop { vertical: -25.0 } }
         let ops: Vec<SyncOp> = [

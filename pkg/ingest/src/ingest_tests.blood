@@ -55,10 +55,10 @@ test "standard ingest, EXIF, deduplication, nested folder and invalid file" {
             assert r.meta.f_number == .Some(2.8) && r.meta.iso == .Some(400) && r.meta.lens == "FE 50mm"
             assert soret.catalog.BlobStore.get(r.meta.original_key)? == data
             assert ingest_bytes(data, "other.jpg").skipped == 1
-            std.sys.Fs.make_dir_all("src/sub")?
-            std.sys.Fs.write("src/a.jpg", data)?
-            std.sys.Fs.write("src/b.jpg", b"broken")?
-            std.sys.Fs.write("src/sub/b.jpg", jpeg_bytes(pattern()?, 60)?)?
+            std.sys.Fs.make_dir_all(soret.catalog.join_path("src", "sub"))?
+            std.sys.Fs.write(soret.catalog.join_path("src", "a.jpg"), data)?
+            std.sys.Fs.write(soret.catalog.join_path("src", "b.jpg"), b"broken")?
+            std.sys.Fs.write(soret.catalog.join_path(soret.catalog.join_path("src", "sub"), "b.jpg"), jpeg_bytes(pattern()?, 60)?)?
             let first = ingest_folder("src", false)
             assert first.skipped == 1 && first.ignored == 1 && first.failed == 0 && first.added == 0
             let all = ingest_folder("src", true)
@@ -90,9 +90,9 @@ test "real Sony A7R IV RAW ingest, preview orientation, exposure and Auto on nig
 }
 
 priv fn check_raw_pair(first: u64)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
-    let temp = std.r#test.TempDir.new_in("/tmp", "soret-sony")?
+    let temp = std.r#test.TempDir.new()?
     defer temp.close_quiet()
     let dir = temp.path()
     let log = soret.catalog.SyncLog.open(dir)?
@@ -105,7 +105,8 @@ priv fn check_raw_pair(first: u64)
         let lenses = ["E 70-180mm F2.8 A056", "FE 200-600mm F5.6-6.3 G OSS", "E 28-75mm F2.8-2.8", "E 28-75mm F2.8-2.8"]
         let dates = ["2020:08:16 20:14:15", "2021:07:09 11:10:26", "2024:12:28 17:28:25", "2025:04:05 17:36:09"]
         for i in first..first+2 {
-            let path = "/Users/xavier/Desktop/raws/${names[i]}.ARW"
+            let raws = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? continue
+            let path = soret.catalog.join_path(raws, "${names[i]}.ARW")
             if !std.sys.Fs.exists(path)? { continue }
             let start = std.perf.now_ns()
             let report = ingest_file(path)
@@ -255,8 +256,8 @@ test "failed catalog commit removes only newly published blobs" {
             let preview = soret.catalog.blob_key("previews", id, "jpg")?
             let thumb = soret.catalog.blob_key("thumbs", id, "jpg")?
             soret.catalog.BlobStore.put_durable(original, bytes)?
-            std.sys.Fs.remove("data/sync.ndjson")?
-            std.sys.Fs.create_dir("data/sync.ndjson")?
+            std.sys.Fs.remove(soret.catalog.join_path("data", "sync.ndjson"))?
+            std.sys.Fs.create_dir(soret.catalog.join_path("data", "sync.ndjson"))?
             assert ingest_bytes(bytes, "one.jpg").failed == 1
             assert soret.catalog.BlobStore.get(original)? == bytes
             assert !soret.catalog.BlobStore.exists(thumb)? && !soret.catalog.BlobStore.exists(preview)?
@@ -290,16 +291,16 @@ test "folder preflight ignores huge movies, non-images and links without a full 
     provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("data")?
         std.sys.Fs.create_dir("src")?
-        std.sys.Fs.write("src/huge.mov", b"huge")?
+        std.sys.Fs.write(soret.catalog.join_path("src", "huge.mov"), b"huge")?
         let movie: Vec<u8> = b"\x00\x00\x00\x14ftypisomavifmp42avif"
         movie.resize_u8(8192, 0)
-        std.sys.Fs.write("src/movie.jpg", movie)?
-        std.sys.Fs.symlink("src/movie.jpg", "src/link")?
+        std.sys.Fs.write(soret.catalog.join_path("src", "movie.jpg"), movie)?
+        std.sys.Fs.symlink(soret.catalog.join_path("src", "movie.jpg"), soret.catalog.join_path("src", "link"))?
         provide { HeaderOnly, soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
             let report = ingest_folder("src", true)
             assert report.ignored == 3 && report.failed == 0 && report.added == 0
             assert ingest_file("src", Options { max_bytes: 1 }).ignored == 1
-            assert ingest_file("src/movie.jpg", Options { max_bytes: 10 }).ignored == 1
+            assert ingest_file(soret.catalog.join_path("src", "movie.jpg"), Options { max_bytes: 10 }).ignored == 1
         }
         assert image_header(b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00avif")
         assert image_header(b"\x00\x00\x00\x10ftypmif1\x00\x00\x00\x00")
@@ -548,8 +549,8 @@ test "smart preview storage repairs missing and damaged blobs and rolls back fai
             soret.catalog.BlobStore.put(key, damaged)?
             assert ingest_bytes(raw, "again.ARW").skipped == 1 && soret.catalog.BlobStore.get(key)? == expected
             assert soret.catalog.Library.stats() == (1u64, 1u64)
-            std.sys.Fs.remove("db/sync.ndjson")?
-            std.sys.Fs.create_dir("db/sync.ndjson")?
+            std.sys.Fs.remove(soret.catalog.join_path("db", "sync.ndjson"))?
+            std.sys.Fs.create_dir(soret.catalog.join_path("db", "sync.ndjson"))?
             let other = raw_fixture(jpeg_bytes(pattern()?, 75)?, false)
             let new_key = soret.catalog.blob_key("smart", std.enc.hex_32(std.hash.blake3(other)), "hsp1")?
             assert ingest_bytes(other, "failed.ARW").failed == 1

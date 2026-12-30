@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Soret
+GenericName=Photo Manager
+Comment=Organize photos and develop RAW images
+Exec=soret-desktop %f
+Icon=soret
+Terminal=false
+Categories=Graphics;Photography;
+MimeType=image/jpeg;image/png;image/tiff;image/webp;image/avif;image/jxl;image/x-sony-arw;image/x-adobe-dng;

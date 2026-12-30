@@ -321,7 +321,7 @@ priv fn read_candidate(path: str, options: Options) -> Option<std.bytes.Bytes>
 
 priv fn add_file(mut report: soret.catalog.IngestReport, path: str, options: Options)
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
-    let filename = (path.rsplit_once("/") ?? std.text.Pair { before: "", after: path.clone() }).after
+    let filename = if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(name) { name.to_owned() } else { path.clone() }
     try {
         if read_candidate(path, options)? is .Some(bytes) {
             add_bytes(mut report, bytes.view_of(), filename, .Some(path.clone()), options.restore_deleted)
@@ -347,7 +347,7 @@ pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}) -
         try {
             for entry in std.sys.Fs.list(path)? {
                 if entry.name.starts_with(".") { continue }
-                let file = "$path/${entry.name}"
+                let file = soret.catalog.join_path(path, entry.name)
                 if entry.kind == .Dir && recursive { dirs.push(move file) }
                 else if entry.kind == .File { add_file(mut report, file, options) }
                 else if entry.kind != .Dir { report.ignored += 1 }

@@ -5,3 +5,7 @@ soret-desktop
 .DS_Store
 /soret-data/
 /web/soret.wasm
+
+/dist/
+/soret-desktop.exe
+/soret-server.exe

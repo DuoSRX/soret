@@ -1,20 +1,34 @@
 # Soret Desktop
 
-Build on macOS with Blood 0.0.26 from the workspace root.
+See the [platform build instructions](../../README.md#build-from-source) for Blood 0.0.26 and the native dependencies. From the workspace root, use `make desktop` on macOS or Linux and `.\scripts\build.ps1` on Windows. On macOS, `make app` also creates the ad-hoc signed `dist/Soret.app`.
+
+Launch **Soret.app**, **soret-desktop.exe** or **soret-desktop** without arguments to create or reopen the local catalog at `Pictures/Soret Library` under your home folder. Choose **Import a folder…** to start. You can also run the desktop from a shell.
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CPU=native blood build soret.desktop.main --opt 3 --lto thin -o ./soret-desktop
+./soret-desktop
 ./soret-desktop --server http://127.0.0.1:8090
+```
+
+```powershell
+.\soret-desktop.exe --data "$env:USERPROFILE\Pictures\Soret Library" --import "D:\Photos"
 ```
 
 Use the [server guide](../server/README.md) to start a shared catalog. Keep the unauthenticated HTTP endpoint on a trusted network. Each connected desktop subscribes to events and reconciles the visible page and selected record from the sync log. A catalog epoch change invalidates the local view. The desktop saves unacknowledged server edits atomically in `outbox-<server URL hash>.json` under `--cache`. On quit it cancels downloads and attempts a final sync with a two-second timeout per request. On restart or reconnect it checks the catalog epoch before resending the original operation IDs. If the catalog changed, it preserves the old outbox with a `.stale-<timestamp>` suffix and displays a notice. Damaged files are moved aside with a `.corrupt` suffix. Keep the cache until edits have synced. An error saving the outbox means the latest edits might only be in memory.
 
-The default download cache is `~/.cache/soret-desktop`. Use `--cache DIR` to move it. The client prunes the oldest entries by write time before each atomic insertion. If caching fails, it logs a warning and uses the downloaded bytes directly. The limits are 128 MiB or 1,024 thumbnails, 512 MiB or 128 smart previews, and 2 GiB or 32 originals. Content IDs identify originals. Derivative keys also include the server and catalog epoch, smart preview availability and, for thumbnails, the recipe revision.
+Use `--cache DIR` to move the download cache. The default depends on the operating system.
+
+| System | Cache location |
+| --- | --- |
+| macOS | `~/.cache/soret-desktop` |
+| Linux | `$XDG_CACHE_HOME/soret-desktop` when `XDG_CACHE_HOME` is absolute, otherwise `~/.cache/soret-desktop` |
+| Windows | `%LOCALAPPDATA%\soret-desktop` or `%USERPROFILE%\AppData\Local\soret-desktop` |
+
+The client prunes the oldest entries by write time before each atomic insertion. If caching fails, it logs a warning and uses the downloaded bytes directly. The limits are 128 MiB or 1,024 thumbnails, 512 MiB or 128 smart previews, and 2 GiB or 32 originals. Content IDs identify originals. Derivative keys also include the server and catalog epoch, smart preview availability and, for thumbnails, the recipe revision.
 
 ## Standalone use
 
 ```sh
+./soret-desktop --import /path/to/photos  # default library
 ./soret-desktop --data "$HOME/Pictures/Soret" --import /path/to/photos
 ./soret-desktop --data "$HOME/Pictures/Soret"
 ./soret-desktop /path/to/photos
@@ -23,9 +37,9 @@ The default download cache is `~/.cache/soret-desktop`. Use `--cache DIR` to mov
 
 An explicit data directory holds the log, originals and derivatives. The desktop takes the same exclusive catalog lock as the server. Use server mode to share an open catalog. Explicit imports restore previously trashed photos.
 
-A positional file or directory gets a separate catalog under `~/.cache/soret-desktop/catalogs`, keyed by its resolved path. Reopening scans for new files and preserves Trash. These catalogs contain original copies and the edit history, so the download limits do not apply to them. Use `--data` for a permanent library and back it up.
+A positional file or directory gets a separate catalog under `catalogs` in the cache directory, keyed by its resolved path. Reopening scans for new files and preserves Trash. These catalogs contain original copies and the edit history, so the download limits do not apply to them. Use `--data` for a permanent library and back it up.
 
-**Import…** expands `~/` for local paths, including **Upload File** in server mode. **Server Folder** sends the path as entered, so use a path the server can read. Folder imports include subdirectories. The status strip shows the result. Blood 0.0.26 does not expose file drops to the window.
+**Import…** expands `~` and `~/` (also `~\` on Windows) for local paths, including **Upload File** in server mode. **Server Folder** sends the path as entered, so use a path the server can read. Folder imports include subdirectories. The status strip shows the result. Blood 0.0.26 does not expose file drops to the window.
 
 ## Controls
 
@@ -35,7 +49,7 @@ A positional file or directory gets a separate catalog under `~/.cache/soret-des
 | Move selection or pan at 1:1 | Arrow keys |
 | Toggle Library / Inspector | Cmd or Ctrl + [ / Cmd or Ctrl + ] |
 | Hide both panes / restore the previous pair | Tab or Cmd or Ctrl + backslash |
-| Maximize to the usable screen / restore | Double-click the empty header between the view switcher and Search |
+| Maximize to the usable screen / restore | On macOS, double-click the empty header between the view switcher and Search. On Windows and Linux, use the native title bar. |
 | Switch between fit and 1:1 | Z |
 | Pan in device pixels | Drag the 1:1 image |
 | Compare two photos / leave Compare | Shift + C |
@@ -65,7 +79,7 @@ A positional file or directory gets a separate catalog under `~/.cache/soret-des
 | Clear or set stars | 0–5 |
 | Red, yellow, green or blue | 6–9 |
 
-The header buttons toggle each pane independently. **Shortcuts** at the bottom of the Library expands a quick reference. In Info and Export fields, Tab advances to the next field and Shift+Tab moves back. Pane shortcuts yield to text fields. Crop, Spots, Masks and Export reopen a hidden Inspector. Maximizing keeps the macOS menu bar and Dock available. Native full screen ignores header double-clicks. Moving or resizing a maximized window makes its new frame the next restore position.
+The header buttons toggle each pane independently. **Shortcuts** at the bottom of the Library expands a quick reference. In Info and Export fields, Tab advances to the next field and Shift+Tab moves back. Pane shortcuts yield to text fields. Crop, Spots, Masks and Export reopen a hidden Inspector. On macOS, header double-clicks use the available display area and have no effect in native full screen. Moving or resizing a maximized window makes its new frame the next restore position.
 
 **Compare** opens the two marked photos or the current photo and its neighbor. Click either pane to target it with the keyboard. The coral border follows the focused photo when you swap sides. Use **Z** for Fit or 1:1. Drag either pane to move both or unlock pan to inspect different areas. Each pane has its own flags and stars. Auto-Advance moves after a flag or rating in single-photo culling.
 
@@ -109,9 +123,14 @@ Scroll down for local Tone, Color and Detail sliders. **Reset Mask Sliders** lea
 
 Click **Export** for JPEG, PNG, WebP, AVIF, JXL or 16-bit TIFF. Defaults are full-size JPEG at quality 92 with source EXIF. Choose **Strip GPS** or **Strip All Metadata** for privacy. The Web, Archive and Print presets and your own saved presets set format, quality, maximum edge and privacy. Custom settings live in `export-presets.json` under `--cache`.
 
-Choose the output folder in the panel or with `--export-dir DIR`. The default is `$HOME/Pictures/Soret Exports`. **Export** processes the marked grid photos in the background, numbering duplicate filenames. **Cancel Export** lets the current file finish and stops the remaining batch. Keep the window open until the status strip reports completion.
+Choose the output folder in the panel or with `--export-dir DIR`. The default is `Pictures/Soret Exports` under your home folder. **Export** processes the marked grid photos in the background, numbering duplicate filenames. **Cancel Export** lets the current file finish and stops the remaining batch. Keep the window open until the status strip reports completion.
 
-**Edit In…** develops the active photo as a full-resolution 16-bit TIFF in `~/.cache/soret-desktop/edit-in/` (or the chosen cache) and opens it with Preview. Enter another application name in the panel or pass `--external-editor "Affinity Photo 2"`. The cache keeps up to eight TIFFs. Save a copy elsewhere to keep your edits permanently.
+**Edit In…** develops a full-resolution 16-bit TIFF under `edit-in` in the cache. The cache keeps up to eight TIFFs. Save a copy elsewhere to keep your edits permanently.
+
+- On macOS the default is Preview. Enter an application name such as `Affinity Photo 2` or clear the field for the system default. Entering `Default` also selects the system default.
+- On Windows and Linux the field starts empty. Leave it empty or enter `Default` to use the system association. For a specific editor enter an executable name, such as `mspaint.exe` or `gimp`, or an absolute executable path. Windows paths must end in `.exe`.
+
+The same choices work with `--external-editor APP`. Supply only the application name or executable. Soret passes the TIFF as a separate argument.
 
 ## Preview quality and timing
 
@@ -148,4 +167,4 @@ Headless rendering defaults to 1440 × 920 points at 2× scale. Use `--headless-
 
 Additional headless views include `compare`, `compare1to1`, `bw`, `clipping` and `info`. The B&W preview runs only in headless mode and leaves the saved recipe unchanged.
 
-The loopback test uses the workspace server binary or builds a temporary one. The RAW test measures five 1600 × 1000 pans on each Sony fixture when present in `/Users/xavier/Desktop/raws`. The 61 MP Retina benchmark uses `DSC07311.ARW` and `DSC01459.ARW` from the same directory. For an 1800 × 1632 viewport, it reports median times for five RCD settles after draft pans, seven exposure slider ticks and nine 64-pixel pans inside the warmed cache. It runs a neutral recipe and a recipe with Clarity 25 and Sharpen 40. The foreground timings exclude decoding, background cache preparation and GPU upload. Synthetic images check exact pixel values without those fixtures. Headless mode uses the same scene and image uploads as the visible window and checks texture availability and frame contrast before writing PNG.
+The loopback test uses the workspace server binary or builds a temporary one. The RAW test measures five 1600 × 1000 pans on each Sony fixture when present in the directory selected by `SORET_RAWS_DIR`. The 61 MP Retina benchmark uses `DSC07311.ARW` and `DSC01459.ARW` from the same directory. For an 1800 × 1632 viewport, it reports median times for five RCD settles after draft pans, seven exposure slider ticks and nine 64-pixel pans inside the warmed cache. It runs a neutral recipe and a recipe with Clarity 25 and Sharpen 40. The foreground timings exclude decoding, background cache preparation and GPU upload. Synthetic images check exact pixel values without those fixtures. Headless mode uses the same scene and image uploads as the visible window and checks texture availability and frame contrast before writing PNG.

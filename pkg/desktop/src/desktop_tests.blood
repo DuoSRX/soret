@@ -17,10 +17,17 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
             }
             let port = 20000 + std.sys.Clock.now() % 30000
             let url = "http://127.0.0.1:$port"
-            let server = "./soret-server"
+            let exe = if std.os.windows() { "soret-server.exe" } else { "soret-server" }
+            let server = soret.catalog.join_path(".", exe)
             if !std.sys.Fs.exists(server)? {
-                server = "$root/soret-server"
+                server = soret.catalog.join_path(root, exe)
                 let build = std.sys.command("blood")
+                // Let the launcher select workspace.blood's toolchain again.
+                let env: Vec<str> = []
+                for (key,value) in std.sys.Env.vars() {
+                    if key.upper() != "BLOOD_TOOLCHAIN_ACTIVE" { env.push("$key=$value") }
+                }
+                build.env = .Some(move env)
                 build.args = ["build", "soret.server.main", "-o", server.clone()]
                 let _ = std.sys.Process.run(build)?
             }
@@ -34,7 +41,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
             defer std.sync.Channel.release(move events)
             let stop = std.tasks.CancelSource.new()
             defer stop.close()
-            let cache = "$root/cache"
+            let cache = soret.catalog.join_path(root, "cache")
             provide { Remote(url.clone(), cache.clone(), stop) } {
                 for _i in 0..100u64 {
                     let health: Option<Reply> = try fetch("$url/health", stop.token())
@@ -50,8 +57,8 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                 let smart = Catalog.asset(item, .Smart, at.epoch)?
                 assert !thumb.is_empty() && !smart.is_empty()
                 assert Catalog.asset(item, .Original, at.epoch)? == bytes
-                std.sys.Fs.write_atomic("$root/blocked", b"file")?
-                assert cached(url, "$root/blocked", stop.token(), item, .Original, at.epoch)? == bytes
+                std.sys.Fs.write_atomic(soret.catalog.join_path(root, "blocked"), b"file")?
+                assert cached(url, soret.catalog.join_path(root, "blocked"), stop.token(), item, .Original, at.epoch)? == bytes
                 let win = ui.Window.headless(.Dark)
                 let slot = Slot {}
                 defer slot.close()
@@ -74,7 +81,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     s.settle(mut win, run_job(mut slot, work, stop.token()), ms)
                 }
                 assert s.record.state.rating == 0
-                let path = "$cache/thumbs/${cache_key(url, item, .Thumb, at.epoch)}.soret"
+                let path = soret.catalog.join_path(soret.catalog.join_path(cache, "thumbs"), "${cache_key(url, item, .Thumb, at.epoch)}.soret")
                 let inode = std.sys.Fs.stat(path)?.inode
                 assert Catalog.asset(item, .Thumb, at.epoch)? == thumb && std.sys.Fs.stat(path)?.inode == inode
                 scope {
@@ -140,7 +147,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     assert final.edits.is_empty()
                     // A failed disk write cannot prevent a final network flush.
                     let closing = State { cursor: at.clone(), server: url.clone(), client: "closing",
-                        record: after.clone(), items: page.items.clone(), cache: "$root/blocked" }
+                        record: after.clone(), items: page.items.clone(), cache: soret.catalog.join_path(root, "blocked") }
                     closing.apply(.Rate(2))
                     assert (try closing.checkpoint(now_ms())) is .Err
                     assert flush(mut closing,now_ms())? == "" && closing.edits.is_empty()
@@ -149,13 +156,15 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     closing.checkpoint(now_ms())?
                     assert read_pending(outbox_file(cache,url))?.edits.is_empty()
                     // The desktop uploads explicit local files and sends server folders by path.
-                    std.sys.Fs.make_dir_all("$root/incoming")?
-                    std.sys.Fs.write_atomic("$root/incoming/a file.jpg",bytes)?
-                    let restored = Catalog.import_path("$root/incoming/a file.jpg",true,stop.token())?
+                    let incoming = soret.catalog.join_path(root, "incoming")
+                    let upload = soret.catalog.join_path(incoming, "a file.jpg")
+                    std.sys.Fs.make_dir_all(incoming)?
+                    std.sys.Fs.write_atomic(upload,bytes)?
+                    let restored = Catalog.import_path(upload,true,stop.token())?
                     assert restored.added == 1 && restored.photo_ids[0] == item.id
-                    let repeat = Work { generation: 0, epoch: at.epoch.clone(), job: .Import("$root/incoming/a file.jpg",true) }
+                    let repeat = Work { generation: 0, epoch: at.epoch.clone(), job: .Import(upload.clone(),true) }
                     assert perform(mut slot,repeat,stop.token())? is .Refreshed("Skipped 1 (already in library)")
-                    assert Catalog.import_path("$root/incoming",false,stop.token())?.skipped == 1
+                    assert Catalog.import_path(incoming,false,stop.token())?.skipped == 1
                     assert Catalog.auto_stack("desktop")?.stacks_created == 0
                     closing.apply(.Library(.Virtual))
                     closing.issue_copy()
@@ -167,12 +176,12 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     assert copies.items[0].source_id == .Some(item.id.clone())
                     let key = cache_key(url,item,.Original,at.epoch)
                     assert cache_key(url,copies.items[0],.Original,at.epoch) == key
-                    std.sys.Fs.remove("$cache/originals/$key.soret")?
+                    std.sys.Fs.remove(soret.catalog.join_path(soret.catalog.join_path(cache, "originals"), "$key.soret"))?
                     assert Catalog.asset(copies.items[0],.Original,at.epoch)? == bytes
                     let fresh_image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(16,16)?)?
                     let fresh = heme.codecs.encode_png(fresh_image,heme.codecs.ImageMetadata.empty(),heme.codecs.EncodeOptions {})?
-                    std.sys.Fs.write_atomic("$root/incoming/new.png",fresh)?
-                    let inserted = Catalog.import_path("$root/incoming/new.png",true,stop.token())?
+                    std.sys.Fs.write_atomic(soret.catalog.join_path(incoming, "new.png"),fresh)?
+                    let inserted = Catalog.import_path(soret.catalog.join_path(incoming, "new.png"),true,stop.token())?
                     assert inserted.added == 1 && inserted.skipped == 0 && inserted.photo_ids[0] != item.id
                 }
             }
@@ -217,7 +226,8 @@ test "portrait 1:1 crop is an exact slice after EXIF, including both pan stops" 
 test "61 MP Sony sensor decode, portrait bounds and 1600 by 1000 RAW viewport timing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for name in ["DSC01459.ARW", "DSC05610.ARW"] {
-            let path = "/Users/xavier/Desktop/raws/$name"
+            let raws = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? continue
+            let path = soret.catalog.join_path(raws, name)
             if !std.sys.Fs.exists(path)? { continue }
             let bytes = std.sys.Fs.read(path)?
             let start = std.sys.Clock.now()
@@ -388,20 +398,20 @@ test "disk cache eviction respects both bounds and leaves other files alone" {
     provide { std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("thumbs")?
         for i in 0..8u64 {
-            std.sys.Fs.write_atomic("thumbs/${std.enc.hex_32(std.hash.blake3("$i"))}.soret", [0u8; 12])?
+            std.sys.Fs.write_atomic(soret.catalog.join_path("thumbs", "${std.enc.hex_32(std.hash.blake3("$i"))}.soret"), [0u8; 12])?
         }
-        std.sys.Fs.write_atomic("thumbs/keep", [1u8; 3])?
+        std.sys.Fs.write_atomic(soret.catalog.join_path("thumbs", "keep"), [1u8; 3])?
         trim("thumbs", 40, 5)?
         assert std.sys.Fs.list("thumbs")?.len() == 4
         trim("thumbs", 40, 1)?
-        assert std.sys.Fs.list("thumbs")?.len() == 2 && std.sys.Fs.exists("thumbs/keep")?
+        assert std.sys.Fs.list("thumbs")?.len() == 2 && std.sys.Fs.exists(soret.catalog.join_path("thumbs", "keep"))?
     }
 }
 
 test "local catalog, raster zoom, export and repeat folder opening preserve edits and trash" {
     provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("photos")?
-        std.sys.Fs.write_atomic("photos/source.jpg", example()?)?
+        std.sys.Fs.write_atomic(soret.catalog.join_path("photos", "source.jpg"), example()?)?
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local,
@@ -441,12 +451,12 @@ test "local catalog, raster zoom, export and repeat folder opening preserve edit
             assert rejected.contains("16383")
             let file = export_image(edited, "", Output { dir: "exports" })?
             let out = heme.codecs.decode_jpeg(std.sys.Fs.read(file)?, heme.codecs.DecodeOptions {})?
-            assert file == "exports/source.jpg" && out.image.meta.width == 48 && out.image.meta.height == 80
-            assert export_image(edited, "", Output { dir: "exports" })? == "exports/source (2).jpg"
+            assert file == soret.catalog.join_path("exports", "source.jpg") && out.image.meta.width == 48 && out.image.meta.height == 80
+            assert export_image(edited, "", Output { dir: "exports" })? == soret.catalog.join_path("exports", "source (2).jpg")
             for i in 1..FORMATS.len() {
                 let opts = Output { dir: "out", format: i, quality: 85, edge: 40 }
                 let saved = export_image(edited, "", opts)?
-                assert saved == "out/source.${FORMATS[i]}"
+                assert saved == soret.catalog.join_path("out", "source.${FORMATS[i]}")
                 let data = std.sys.Fs.read(saved)?
                 let decoded = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {})?
                 assert decoded.image.meta.width == 24 && decoded.image.meta.height == 40
@@ -830,6 +840,8 @@ test "closing the worker interrupts the active thumbnail and skips remaining ite
         defer std.sync.Channel.release(move jobs)
         let results = std.sync.Channel.new<Result>(1)
         defer std.sync.Channel.release(move results)
+        let notices = std.sync.Channel.new<str>(1)
+        defer std.sync.Channel.release(move notices)
         let first = soret.catalog.summary(fixture(std.enc.hex_32(std.hash.blake3("first"))))
         // An invalid second ID would immediately produce a failed tile if visited.
         let items: Vec<soret.catalog.PhotoSummary> = [move first, soret.catalog.summary(fixture("invalid"))]
@@ -837,7 +849,7 @@ test "closing the worker interrupts the active thumbnail and skips remaining ite
         std.test.with_temp_dir("soret-stop", { root =>
             provide { Remote(url.clone(), root.clone(), stop) } {
                 scope {
-                    let task = fork { worker(jobs, results, stop.token()) }
+                    let task = fork { worker(jobs, results, notices, stop.token()) }
                     defer std.tasks.Task.join_ok(move task)
                     errdefer std.sync.Channel.close(jobs)
                     errdefer stop.cancel()

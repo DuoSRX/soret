@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop (--server http://127.0.0.1:8090 [--cache DIR] | --data DIR [--import FOLDER] | FOLDER_OR_FILE) [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
 
 priv struct Config {
     server: str = "",
@@ -15,23 +15,57 @@ priv struct Config {
     split: bool = false,
     grade: bool = false,
     view: str = "",
-    editor: str = "Preview",
+    editor: str = default_editor(),
     mode: Mode = .Grid,
 }
 
+priv fn user_home() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        if std.sys.Env.var_non_empty("USERPROFILE") is .Some(profile) { return move profile }
+        if std.sys.Env.var_non_empty("HOMEDRIVE") is .Some(drive)
+            && std.sys.Env.var_non_empty("HOMEPATH") is .Some(path) { return "$drive$path" }
+    }
+    std.sys.Env.var_non_empty("HOME") ?? ""
+}
+
+priv fn default_cache_dir(home: str) -> str needs { std.sys.Env } {
+    let base = if std.os.windows() {
+        std.sys.Env.var_non_empty("LOCALAPPDATA") ?? {
+            if home == "" { return "soret-cache" }
+            soret.catalog.join_path(soret.catalog.join_path(home, "AppData"), "Local")
+        }
+    } else {
+        let cache = if std.os.linux() { std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "" } else { "" }
+        if std.path.is_abs_in(.Posix, cache) { cache }
+        else if home != "" { soret.catalog.join_path(home, ".cache") }
+        else { return "soret-cache" }
+    }
+    soret.catalog.join_path(base, "soret-desktop")
+}
+
+priv fn default_export_dir(home: str) -> str {
+    soret.catalog.join_path(soret.catalog.join_path(home, "Pictures"), "Soret Exports")
+}
+
+priv fn default_editor() -> str { if std.os.macos() { "Preview" } else { "" } }
+
 priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails { soret.catalog.Error } {
     let c = Config {}
+    let home = user_home()
     let path = ""
+    let sized = false
     let i = 0u64
     while i < args.len() {
         let key = args[i]
         i += 1
+        if std.os.macos() && key.starts_with("-psn_") { continue }
+        if key == "" { fail bad("Expected a nonempty folder or file") }
         if !key.starts_with("-") {
             if path != "" { fail bad("Expected one folder or file") }
-            path = key.clone()
+            path = expand_home(key, home)
             continue
         }
-        if i == args.len() || args[i] == "" { fail bad("Missing value for $key") }
+        if i == args.len() || (args[i] == "" && key != "--external-editor") { fail bad("Missing value for $key") }
         let value = args[i]
         i += 1
         match key {
@@ -39,13 +73,14 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 if !value.starts_with("http://") || value.len() <= 7 { fail bad("Expected an HTTP server URL") }
                 c.server = value.strip_suffix("/") ?? value.clone()
             },
-            "--data" => c.data = value.clone(),
-            "--import" => c.input = value.clone(),
-            "--cache" => c.cache = value.clone(),
+            "--data" => c.data = expand_home(value, home),
+            "--import" => c.input = expand_home(value, home),
+            "--cache" => c.cache = expand_home(value, home),
             "--external-editor" => c.editor = value.clone(),
-            "--export-dir" => c.export_dir = value.clone(),
+            "--export-dir" => c.export_dir = expand_home(value, home),
             "--headless-render" => c.out = value.clone(),
             "--headless-size" => {
+                sized = true
                 let dims = value.split_once("x") ?? fail bad("Expected WIDTHxHEIGHT")
                 let w = std.num.parse_u64(dims.before) ?? fail bad("Invalid width")
                 let h = std.num.parse_u64(dims.after) ?? fail bad("Invalid height")
@@ -67,21 +102,35 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             _ => fail bad("Unknown option $key"),
         }
     }
-    if c.export_dir == "" { c.export_dir = "${std.sys.Env.var_non_empty("HOME") ?? "."}/Pictures/Soret Exports" }
-    if c.cache == "" { c.cache = "${std.sys.Env.var_non_empty("HOME") ?? "."}/.cache/soret-desktop" }
+    if c.out == "" && sized { fail bad("Use --headless-size with --headless-render") }
+    if c.out == "" && c.view == "bw" { fail bad("Use --headless-render with the B&W preview") }
+    if c.export_dir == "" { c.export_dir = default_export_dir(home) }
+    if c.cache == "" { c.cache = default_cache_dir(home) }
     if c.server != "" {
         if c.data != "" || c.input != "" || path != "" { fail bad("Choose a server or a local catalog") }
     } else if path != "" {
         if c.data != "" || c.input != "" { fail bad("Choose a positional path or --data") }
         c.positional = true
         c.input = std.sys.Fs.resolve(path) ?? fail bad("Could not resolve $path")
-        c.data = "${c.cache}/catalogs/${std.enc.hex_32(std.hash.blake3(c.input))}"
-    } else if c.data == "" { fail bad("Choose a server, local catalog or image path") }
+        c.data = soret.catalog.join_path(soret.catalog.join_path(c.cache, "catalogs"), std.enc.hex_32(std.hash.blake3(c.input)))
+    } else if c.data == "" {
+        if home == "" { fail bad("Cannot locate your home folder. Choose a catalog with --data.") }
+        c.data = soret.catalog.join_path(soret.catalog.join_path(home, "Pictures"), "Soret Library")
+        if c.out != "" && c.input == "" && !(std.sys.Fs.exists(c.data) ?? false) {
+            fail bad("No default library. Choose an existing catalog with --data or import photos with --import.")
+        }
+    }
     move c
 }
 
 priv fn load_font(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
-    if win.font(ui.FACE_USER, "DIN Alternate", 0) { s.numerals = ui.FACE_USER }
+    let loaded = match std.os.target() {
+        .MacOs => win.font(ui.FACE_USER, "DIN Alternate", 0),
+        .Windows => win.font(ui.FACE_USER, "Bahnschrift", 0) || win.font(ui.FACE_USER, "Segoe UI", 0),
+        .Linux => win.font(ui.FACE_USER, "DejaVu Sans", 0) || win.font(ui.FACE_USER, "Liberation Sans", 0),
+        .Wasm => false,
+    }
+    s.numerals = if loaded { ui.FACE_USER } else { ui.FACE_SEMIBOLD }
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000 }
@@ -91,15 +140,17 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
     // Leave room for a foreground request immediately after a fire-and-forget warm.
     let jobs = std.sync.Channel.new<Work>(2)
     let results = std.sync.Channel.new<Result>(1)
+    let notices = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.release(move notices)
     let events = std.sync.Channel.new<bool>(8)
     let base = s.server.clone()
     let ready = false
     scope {
-        let task = fork { worker(jobs, results, stop.token()) }
+        let task = fork { worker(jobs, results, notices, stop.token()) }
         let listener = fork { listen(base, stop.token(), events) }
         let spec = ui.app.WindowSpec {
             kind: .Standard {
-                toolbar: .Unified { sidebar_w: 0.0 },
+                toolbar: if std.os.macos() { .Unified { sidebar_w: 0.0 } } else { .None },
                 initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H },
                 min: .Some(ui.Size { w: 1180.0, h: 720.0 }),
             }, capacity: 4096,
@@ -126,6 +177,10 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                         } else { s.resize(info) }
                         if results.try_recv() is .Ok(result) {
                             s.settle(mut lw.sh, move result, ms)
+                            changed = true
+                        }
+                        if notices.try_recv() is .Ok(message) {
+                            s.notice = move message
                             changed = true
                         }
                         if s.refresh_clipping(mut lw.sh) { changed = true }
@@ -191,7 +246,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
     let s = State { server: c.server.clone(), mode: c.mode, client: "desktop-${std.text.to_hex(token)}" }
-    s.home = std.sys.Env.var_non_empty("HOME") ?? ""
+    s.home = user_home()
     s.fields[5] = c.export_dir.clone()
     s.fields[13] = c.editor.clone()
     s.info = c.view == "info"
@@ -199,7 +254,6 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
     s.compare_on_open = c.view == "compare" || c.view == "compare1to1"
     if c.view == "bw" {
         s.panel = 2
-        if c.out == "" { fail bad("Use --headless-render with the B&W preview") }
         s.preview_bw = true
     }
     s.split = c.split
@@ -239,15 +293,20 @@ priv fn launch(move c: Config) -> u8 needs {
     if c.server != "" {
         provide { Remote(c.server.clone(), c.cache.clone(), stop) } { return run(c, stop)? }
     }
+    let dir = false
+    if c.input != "" {
+        let kind = std.sys.Fs.stat(c.input)?.kind
+        if kind != .Dir && kind != .File { fail bad("Choose a file or folder") }
+        dir = kind == .Dir
+    }
     std.sys.Fs.make_dir_all(c.data)?
-    let lock = std.sys.Fs.try_lock_path("${c.data}/sync.ndjson")? ?? fail bad("Catalog is open. Connect with --server to share it.")
+    let lock = std.sys.Fs.try_lock_path(soret.catalog.join_path(c.data, "sync.ndjson"))? ?? fail bad("Catalog is open. Connect with --server to share it.")
     defer std.sys.Fs.Lock.release(move lock)
     let log = soret.catalog.SyncLog.open(c.data)?
     provide {
         soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log), Local,
     } {
         if c.input != "" {
-            let dir = std.sys.Fs.stat(c.input)?.kind == .Dir
             let opts = soret.ingest.Options { restore_deleted: !c.positional }
             let report = if dir { import_folder(c.input, stop.token(), opts) } else { soret.ingest.ingest_file(c.input, opts) }
             std.sys.Stdio.eprintln("Imported ${report.added}, skipped ${report.skipped}, failed ${report.failed}")
@@ -258,26 +317,71 @@ priv fn launch(move c: Config) -> u8 needs {
     }
 }
 
+priv fn draw_error(message: str, mut v: ui.View<bool>) {
+    v.key(.Enter, ui.Mods {}, true)
+    v.key(.Escape, ui.Mods {}, true)
+    let panel = v.style(ui.Style { bg: .Some(hex(PANEL)) })
+    let body = v.style(ui.Style { color: .Some(hex(TEXT)), font: ui.Font.aligned(14.0,ui.FACE_REGULAR,.Left) })
+    v.col("error", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0,18.0), gap: 14.0, style: panel }) { mut v =>
+        v.scroll("details", ui.Box { h: .Fill }) { mut v =>
+            v.text_box("message",message,.Fill,.Hug,body)
+        }
+        v.row("actions", ui.Box { justify: .End }) { mut v => v.button("close","Close",true) }
+    }
+}
+
+@repr(transparent)
+@derive(Copy)
+priv struct ConsoleHandle { priv raw: u64 }
+
+priv extern service WinConsole {
+    @target(os: "windows")
+    fn get(stream: i32) -> Option<ConsoleHandle> = "GetStdHandle"
+    @target(os: "windows")
+    fn set(stream: i32, handle: Option<ConsoleHandle>) -> i32 = "SetStdHandle"
+    @target(os: "windows")
+    fn attach(pid: u32) -> i32 = "AttachConsole"
+}
+
+// A GUI executable has no console by default. Soret writes CLI diagnostics
+// to stderr only. Leave inherited pipes alone and never allocate a console.
+priv fn enable_stderr() needs { WinConsole } {
+    if !(std.os.target() is .Windows) { return }
+    if WinConsole.get(-12) is .Some(err) && err.raw != std.u64.MAX { return }
+    let input = WinConsole.get(-10)
+    let output = WinConsole.get(-11)
+    if WinConsole.attach(std.u32.MAX) == 0 { return }
+    if input is .Some(h) && h.raw != std.u64.MAX { let _ = WinConsole.set(-10,input) }
+    if output is .Some(h) && h.raw != std.u64.MAX { let _ = WinConsole.set(-11,output) }
+}
+
+priv fn report_error(interactive: bool, message: str, code: u8 = 1) -> u8 needs { ui.WindowHost, std.sys.Stdio, WinConsole } {
+    if interactive { enable_stderr() }
+    std.sys.Stdio.eprintln("soret-desktop: $message")
+    if code == 2 { std.sys.Stdio.eprintln(USAGE) }
+    if interactive {
+        // run returns immediately if the host cannot open a window. Preserve
+        // the original diagnostic and exit status even without a display.
+        let _ = ui.app.run("Soret", 460.0, 180.0, message.clone(), draw_error,
+            { mut _message, move _close, mut cmds => cmds.quit() })
+    }
+    code
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, WinConsole } {
         let args = std.os.args()
-        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+        let help = args.contains("--help") || args.contains("-h")
+        let interactive = !args.contains("--headless-render")
+        if help || !interactive { enable_stderr() }
+        if help { std.sys.Stdio.eprintln(USAGE); return 0u8 }
         try { launch(options(args)?)? } catch {
-            soret.catalog.Error.InvalidParameter { detail } => {
-                std.sys.Stdio.eprintln("soret-desktop: $detail\n$USAGE")
-                2u8
-            },
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("soret-desktop: $path ($kind)")
-                1u8
-            },
-            Transient { detail } => { std.sys.Stdio.eprintln("soret-desktop: $detail"); 1u8 },
-            soret.catalog.Error.MissingPhoto => { std.sys.Stdio.eprintln("Photo not found"); 1u8 },
-            soret.catalog.Error.CorruptLog { line } => { std.sys.Stdio.eprintln("Corrupt catalog at line $line"); 1u8 },
-            err => {
-                std.sys.Stdio.eprintln("soret-desktop: ${std.text.show(err)}")
-                1u8
-            },
+            soret.catalog.Error.InvalidParameter { detail } => report_error(interactive, detail, 2),
+            std.sys.IoError { path, kind } => report_error(interactive, "Cannot access $path ($kind)"),
+            Transient { detail } => report_error(interactive, detail),
+            soret.catalog.Error.MissingPhoto => report_error(interactive, "Photo not found"),
+            soret.catalog.Error.CorruptLog { line } => report_error(interactive, "Corrupt catalog at line $line"),
+            err => report_error(interactive, "${std.text.show(err)}"),
         }
     }
 }

@@ -68,8 +68,9 @@ priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
         v.on_click(.Hints)
         if !s.hints { return }
         v.col("hints", ui.Box { pad: ui.Insets { left: 20.0,right: 10.0,bottom: 15.0 },gap: 7.0 }) { mut v =>
-            v.text("panes","Tab  or  ⌘ / Ctrl + \\   Both panes",t.note)
-            v.text("sides","⌘ / Ctrl   [  Library    ]  Inspector",t.note)
+            let mod_key = if std.os.macos() { "⌘" } else { "Ctrl" }
+            v.text("panes","Tab  or  $mod_key + \\   Both panes",t.note)
+            v.text("sides","$mod_key   [  Library    ]  Inspector",t.note)
             v.text("reset","Double-click slider to reset",t.note)
             v.text("cull", "P  Pick     X  Reject     U  Clear", t.note)
             v.text("rate", "0–5  Rating      6–9  Label", t.note)
@@ -395,7 +396,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("center", ui.Box { w: fixed(l.w), h: .Fill }) { mut v =>
                 if s.items.is_empty() && s.pinned == "" {
                     v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        v.text("message", if s.busy { "Opening catalog…" } else { "No photos to display" }, t.title)
+                        if s.busy { v.text("message", "Opening catalog…", t.title) }
+                        else if s.query != "" { v.text("message", "No matching photos", t.title) }
+                        else if s.import_bar { v.text("message", "Enter a folder path above to import photos", t.title) }
+                        else { v.button_box("import-folder", "Import a folder…", fixed(156.0), fixed(36.0), t.primary, .Library(.ImportBar)) }
                     }
                 } else if s.mode == .Grid { grid(mut v, s, t, l) }
                 else {

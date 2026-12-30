@@ -34,34 +34,122 @@ priv struct ExportQueue {
     last_error: str = "",
 }
 
-priv fn editor_command(app: str, path: str) -> std.sys.Command fails { soret.catalog.Error } {
+priv fn safe_components(value: str) -> bool {
+    for c: u32 in value.chars() { if c < 32 || c == 127 { return false } }
+    for part in value.replace("\\", "/").split("/") { if part == ".." { return false } }
+    true
+}
+
+priv fn valid_executable(flavor: std.path.PathFlavor, name: str) -> bool {
+    let absolute = std.path.is_abs_in(flavor, name)
+    let windows = flavor == .Windows
+    if name == "." || name.starts_with("-") || name.ends_with("/") || name.contains("//") { return false }
+    if !absolute && (name.contains("/") || name.contains("\\") || name.contains(" ")) { return false }
+    if windows {
+        if absolute && !std.path.is_fully_qualified_win(name) { return false }
+        if (absolute || name.contains(".")) && !name.lower().ends_with(".exe") { return false }
+    }
+    let i = 0u64
+    for c: u32 in name.chars() {
+        let letter = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 128
+        let digit = c >= 48 && c <= 57
+        let separator = c == 47 || windows && (c == 92 || c == 58 && absolute && i == 1)
+        if !letter && !digit && !separator && c != 32 && c != 45 && c != 46 && c != 95 && c != 43 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn editor_name(app: str) -> str {
     let name = app.trim()
-    if name == "" || name.len() > 255 || name.starts_with("-") || name.contains("/") || name.contains("\\")
-        || name == "." || name == ".." || name.contains(":") {
-        fail bad("Enter an application name such as Preview")
+    if name.lower() == "default" { "" } else { move name }
+}
+
+priv fn editor_command_for(os: std.os.Os, app: str, path: str) -> std.sys.Command fails { soret.catalog.Error } {
+    let flavor: std.path.PathFlavor = if os == .Windows { .Windows } else { .Posix }
+    if !std.path.is_abs_in(flavor, path) || !path.ends_with(".tiff") || !safe_components(path)
+        || (os == .Windows && !std.path.is_fully_qualified_win(path)) { fail bad("Invalid TIFF path") }
+    let name = editor_name(app)
+    if !safe_components(app) || name.len() > 4096 { fail bad("Invalid editor") }
+    let program = if os == .MacOs {
+        if name.len() > 255 || name.starts_with("-") || name.contains("/") || name.contains("\\")
+            || name == "." || name.contains(":") { fail bad("Enter an application name such as Preview") }
+        "/usr/bin/open"
+    } else if name == "" {
+        if os == .Windows && path.contains(",") { fail bad("Explorer cannot open a path containing a comma. TIFF saved at $path") }
+        if os == .Windows { "explorer.exe" } else { "xdg-open" }
+    } else {
+        if !valid_executable(flavor, name) { fail bad("Enter an executable name or an absolute path") }
+        name.clone()
     }
-    if !path.starts_with("/") || !path.ends_with(".tiff") || path.contains("/../") { fail bad("Invalid TIFF path") }
-    for value in [name.clone(), path.clone()] {
-        for c: u32 in value.chars() { if c < 32 || c == 127 { fail bad("Invalid application name or path") } }
-    }
-    let cmd = std.sys.command("/usr/bin/open")
-    cmd.args = ["-a", move name, path.clone()]
-    cmd.timeout_ns = 15000000000
+    let cmd = std.sys.command(program)
+    if os == .MacOs && name != "" { cmd.args = ["-a", move name] }
+    cmd.args.push(path.clone())
     move cmd
 }
 
-priv fn launch_editor(app: str, path: str) needs { std.sys.Process } fails { soret.catalog.Error } {
+priv fn editor_command(app: str, path: str) -> std.sys.Command fails { soret.catalog.Error } {
+    editor_command_for(std.os.target(), app, path)?
+}
+
+// Reap exited children while Soret runs. Detach any surviving editors on
+// shutdown so the full-size TIFF remains open without blocking the worker.
+priv fn release_editor(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let result = child.detach()
+    match move result {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: pending, .. }) => pending.abort(),
+    }
+}
+
+priv struct Editor {
+    child: std.sys.IoChild,
+    path: str,
+    xdg: bool,
+}
+
+// xdg-open reports launch failure through its exit code. Explorer can return
+// nonzero on success, and an editor's eventual status is unrelated to launch.
+priv fn reap_editors(mut editors: Vec<Editor>, notices: std.sync.Channel<str>) needs { std.sys.Process } {
+    let i = editors.len()
+    while i > 0 {
+        i -= 1
+        if (try editors[i].child.try_wait()) is .Ok(.Some(status)) {
+            let editor = editors.swap_remove(i) ?? continue
+            if editor.xdg && status != (std.sys.Exit.Code { code: 0 }) {
+                let reason = match status {
+                    .Code { code } => "exited with code $code",
+                    .Signal { number } => "received signal $number",
+                    .Unknown => "failed",
+                }
+                let _ = notices.try_send("xdg-open $reason. TIFF saved at ${editor.path}")
+            }
+            release_editor(move editor.child)
+        }
+    }
+}
+
+priv fn launch_editor(app: str, path: str, mut editors: Vec<Editor>) needs { std.sys.Process } fails { soret.catalog.Error } {
     let cmd = editor_command(app,path)?
-    let _ = std.sys.Process.run(cmd) ?? fail bad("Could not open $app. TIFF saved at $path")
+    if std.os.macos() {
+        cmd.timeout_ns = 15000000000
+        let _ = std.sys.Process.run(cmd) ?? fail bad("Could not open the editor. TIFF saved at $path")
+        return
+    }
+    // A directly launched editor can outlive Soret. Never time it out or block the worker.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true,
+    }) ?? fail bad("Could not open the editor. TIFF saved at $path")
+    editors.push(Editor { child: move child, path: path.clone(), xdg: std.os.linux() && cmd.program == "xdg-open" })
 }
 
 pub fn State.queue_exports(mut s: State, editor: bool) {
     if s.navigating || s.record.meta.id == "" || !s.exports.ids.is_empty() { return }
     let ids = if !editor && s.marked.len() > 1 { s.marked.clone() } else { [s.id()].to_vec() }
     let opts = if editor {
-        let app = s.fields[13].trim()
-        let _ = editor_command(app,"/check.tiff") ?? { s.notice = "Enter a valid application name"; return }
-        Output { dir: "${s.cache}/edit-in", editor: move app, format: 5 }
+        let probe = if std.os.windows() { "C:\\check.tiff" } else { "/check.tiff" }
+        let _ = editor_command(s.fields[13],probe) ?? { s.notice = "Enter a valid application name"; return }
+        Output { dir: soret.catalog.join_path(s.cache, "edit-in"), edit_in: true, editor: editor_name(s.fields[13]), format: 5 }
     } else {
         let o = output(s.fields, s.format) ?? { s.notice = "Check export folder, quality (1–100) and pixel count"; return }
         o.dir = expand_home(o.dir,s.home)
@@ -84,6 +172,7 @@ pub fn State.complete_export(mut s: State, path: str, error: str) {
         s.notice = "Exported ${n-s.exports.failed} / $n. ${s.exports.last_error}"
     } else if n > 1 { s.notice = "Exported $n photos to ${s.exports.opts.dir}" }
     else if s.exports.opts.editor != "" { s.notice = "Opened in ${s.exports.opts.editor}" }
+    else if s.exports.opts.edit_in { s.notice = "Opened with the default application" }
     else { s.notice = "Saved $path" }
     s.exports = ExportQueue {}
 }
@@ -164,7 +253,7 @@ priv fn restore_exports(path: str, mut notice: str) -> Vec<ExportPreset> needs {
 pub fn State.save_exports(mut s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     if s.export_changes.is_empty() { return }
     std.sys.Fs.make_dir_all(s.cache)?
-    let path = "${s.cache}/export-presets.json"
+    let path = soret.catalog.join_path(s.cache, "export-presets.json")
     let lock = std.sys.Fs.lock_path(path)?
     defer std.sys.Fs.Lock.release(move lock)
     let merged = load_exports(path,mut s.notice)?

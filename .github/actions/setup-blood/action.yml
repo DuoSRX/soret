@@ -1,0 +1,102 @@
+name: Set up Blood and desktop dependencies
+description: Install the pinned toolchain, native UI dependencies and Wasm linker
+runs:
+  using: composite
+  steps:
+    - name: Install Clang, LLD 23 and Linux UI libraries
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        codename=$(lsb_release -cs)
+        curl -fsSL --retry 5 https://apt.llvm.org/llvm-snapshot.gpg.key |
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-23 main" |
+          sudo tee /etc/apt/sources.list.d/llvm-23.list
+        sudo apt-get update
+        sudo apt-get install -y clang-23 lld-23 pkg-config unzip patchelf desktop-file-utils \
+          libwayland-dev libx11-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+          libvulkan-dev mesa-vulkan-drivers libdbus-1-dev libharfbuzz-dev libfreetype-dev \
+          libfontconfig-dev fonts-dejavu-core fonts-liberation xdg-utils
+        echo "BLOOD_CC=$(command -v clang-23)" >> "$GITHUB_ENV"
+        echo "BLOOD_WASM_LD=$(command -v wasm-ld-23)" >> "$GITHUB_ENV"
+        echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
+        mkdir -p -m 700 "$RUNNER_TEMP/xdg"
+        echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+        desktop-file-validate scripts/soret.desktop
+
+    - name: Install wgpu-native v29 for Vulkan
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 5 -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+        curl -fsSL --retry 5 -o wgpu.LICENSE https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT
+        echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c -
+        echo "c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4  wgpu.LICENSE" | sha256sum -c -
+        unzip -q wgpu.zip 'include/webgpu/*' lib/libwgpu_native.so -d wgpu
+        sudo mkdir -p /usr/local/include/webgpu
+        sudo install -m 644 wgpu/include/webgpu/*.h /usr/local/include/webgpu/
+        sudo install -m 755 wgpu/lib/libwgpu_native.so /usr/local/lib/
+        sudo install -Dm644 wgpu.LICENSE /usr/local/share/licenses/wgpu-native/LICENSE.MIT
+        sudo ldconfig
+
+    - name: Install Wasm linker on macOS
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew list --versions lld || brew install lld
+        echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+    - name: Install Blood 0.0.26 on Unix
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -eo pipefail
+        curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Activate x64 Visual Studio C++ tools and Windows SDK
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      with:
+        arch: x64
+
+    - name: Install Blood 0.0.26 on Windows and verify SDK and LLVM
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $zip = Join-Path $env:RUNNER_TEMP 'blood-0.0.26-windows-x86_64.zip'
+        $dest = Join-Path $env:USERPROFILE '.blood\toolchains\v0.0.26'
+        Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip" -OutFile $zip
+        if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+          throw 'Unexpected Blood archive checksum'
+        }
+        Expand-Archive -Path $zip -DestinationPath $dest -Force
+        $blood = Get-ChildItem $dest -Recurse -Filter blood.exe | Select-Object -First 1
+        if (!$blood) { throw 'Missing blood.exe' }
+        $blood.DirectoryName >> $env:GITHUB_PATH
+        $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+        foreach ($exe in 'clang.exe','lld-link.exe','wasm-ld.exe') {
+          if (!(Test-Path "$llvm\$exe")) { throw "Missing $exe" }
+        }
+        $llvm >> $env:GITHUB_PATH
+        "BLOOD_CC=$llvm\clang.exe" >> $env:GITHUB_ENV
+        "BLOOD_WASM_LD=$llvm\wasm-ld.exe" >> $env:GITHUB_ENV
+        "BLOOD_UI_FORCE_WARP=1" >> $env:GITHUB_ENV
+        foreach ($lib in 'd3d12','dxgi','dwrite','dcomp','dwmapi','imm32','ole32','oleaut32','dxguid','user32','gdi32') {
+          if (!($env:LIB.Split(';') | Where-Object { $_ -and (Test-Path "$_\$lib.lib") })) {
+            throw "Windows SDK is missing $lib.lib"
+          }
+        }
+
+    - name: Fetch workspace packages
+      shell: bash
+      run: |
+        blood --version
+        for attempt in 1 2 3 4 5; do
+          blood pkg fetch && exit 0
+          sleep $((attempt * 5))
+        done
+        exit 1

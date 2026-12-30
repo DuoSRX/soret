@@ -139,7 +139,7 @@ pub struct State {
     format: u64 = 0,
     // Tag, album, preset name, quality, maximum edge and destination.
     // Title, caption, hours, minutes, smart album, import, export preset and editor.
-    fields: [str; 14] = ["", "", "", "92", "", "", "", "", "", "", "", "", "", "Preview"],
+    fields: [str; 14] = ["", "", "", "92", "", "", "", "", "", "", "", "", "", default_editor()],
     numerals: u8 = ui.FACE_SEMIBOLD,
     bounds: Layout = layout(WINDOW_W, WINDOW_H, 2.0, true, true),
     viewport: Viewport = Viewport {},
@@ -610,10 +610,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             } else { s.panes(s.saved_panes.0,s.saved_panes.1) }
         },
         .Hints => s.hints = !s.hints,
-        .Header(twice) => {
-            if twice { s.zoom.pending = true }
-            else { s.zoom.capture = true }
-        },
+        .Header(twice) => s.zoom.header(twice),
         .Sort => {
             s.sort = (s.sort + 1) % SORTS.len()
             s.offset = 0

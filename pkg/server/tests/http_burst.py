@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -14,6 +15,8 @@ import tempfile
 import threading
 import time
 import zlib
+
+SERVER = Path("soret-server.exe" if os.name == "nt" else "soret-server")
 
 
 def png(index):
@@ -105,7 +108,7 @@ def slow_upload(port, path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", type=Path, default=Path("./soret-server"))
+    parser.add_argument("--binary", type=Path, default=SERVER)
     parser.add_argument("--slow-raw", type=Path, help="also upload this RAW over 65 seconds")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="soret-http-") as root:

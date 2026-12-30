@@ -63,7 +63,7 @@ priv fn import_folder(dir: str, stop: std.tasks.CancelToken, options: soret.inge
         for entry in entries {
             if stop.is_cancelled() { return move report }
             if entry.name.starts_with(".") { continue }
-            let file = "$path/${entry.name}"
+            let file = soret.catalog.join_path(path, entry.name)
             if entry.kind == .Dir { dirs.push(move file); continue }
             if entry.kind != .File { report.ignored += 1; continue }
             let one = soret.ingest.ingest_file(file,options)
@@ -215,7 +215,7 @@ priv fn trim(dir: str, budget: u64, count: u64, keep_tiff: str = "") needs { std
     let used = 0u64
     for entry in std.sys.Fs.list(dir)? {
         if entry.kind != .File { continue }
-        let path = "$dir/${entry.name}"
+        let path = soret.catalog.join_path(dir, entry.name)
         if keep_tiff != "" {
             if !entry.name.ends_with(".tiff") || path == keep_tiff { continue }
         } else if !soret.catalog.valid_id(entry.name.strip_suffix(".soret") ?? "") { continue }
@@ -259,8 +259,8 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
         .Smart => ("smart", "smart-preview", 67108864u64, 536870912u64, 128u64),
         .Thumb => ("thumbs", "thumb?rev=${item.recipe_rev}", 4194304u64, 134217728u64, 1024u64),
     }
-    let dir = "$root/$bucket"
-    let path = "$dir/${cache_key(base, item, kind, epoch)}.soret"
+    let dir = soret.catalog.join_path(root, bucket)
+    let path = soret.catalog.join_path(dir, "${cache_key(base, item, kind, epoch)}.soret")
     if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File && st.len <= limit && st.len > 0 {
         if (try std.sys.Fs.read(path)) is .Ok(hit) {
             let valid = match kind {
@@ -299,7 +299,7 @@ priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource):
             let reply = fetch("$base/api/import/folder", cancel, .Import, body)?
             return std.json.decode_bytes<soret.catalog.IngestReport>(reply.data) ?? fail bad("Invalid import response")
         }
-        let name = if (try path.rsplit_once("/")) is .Ok(pair) { pair.after.clone() } else { path.clone() }
+        let name = if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(file) { file.to_owned() } else { fail bad("Invalid filename") }
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail bad("Cannot read $path")
         defer std.sys.Fs.close_quiet(move fd)
         let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 268435456) ?? fail bad("Choose a file of at most 256 MiB")

@@ -273,7 +273,7 @@ test "export presets merge, strip flags persist, external editor arguments stay 
         let s = sample_state()
         s.restore("prefs")
         s.fields[5] = "~/Pictures"
-        s.home = "/Users/test"
+        s.home = "home"
         s.apply(.Deliver(.Preset(0)))
         assert s.fields[3] == "85" && s.fields[4] == "2048" && s.strip_gps && !s.strip_metadata
         s.apply(.Deliver(.Preset(1)))
@@ -295,20 +295,145 @@ test "export presets merge, strip flags persist, external editor arguments stay 
         assert s.export_presets.is_empty()
         s.marked = ["a","b"]
         s.apply(.Export)
-        assert s.exports.opts.dir == "/Users/test/Pictures" && s.exports.opts.strip_metadata && s.exports.opts.strip_gps
+        assert s.exports.opts.dir == soret.catalog.join_path("home", "Pictures") && s.exports.opts.strip_metadata && s.exports.opts.strip_gps
         s.complete_export("","no space")
         assert s.notice.contains("2 / 2")
-        s.complete_export("/ok","")
+        s.complete_export("ok","")
         assert s.notice.contains("1 / 2") && s.notice.contains("no space")
         s.apply(.Deliver(.EditIn))
-        assert s.exports.ids.len() == 1 && s.exports.opts.editor == "Preview" && s.exports.opts.format == 5
-        assert s.exports.opts.edge == 0 && s.exports.opts.dir == "prefs/edit-in"
+        assert s.exports.ids.len() == 1 && s.exports.opts.edit_in && s.exports.opts.editor == default_editor() && s.exports.opts.format == 5
+        assert s.exports.opts.edge == 0 && s.exports.opts.dir == soret.catalog.join_path("prefs", "edit-in")
     }
-    let cmd = editor_command("Affinity Photo 2","/tmp/my photo.tiff")?
+}
+
+test "editor names and TIFFs stay separate on all desktop hosts" {
+    let path = "/Pictures/my photo.tiff"
+    let win = "C:\\My Pictures\\my photo.tiff"
+    let cmd = editor_command_for(.MacOs,"Affinity Photo 2",path)?
     assert cmd.program == "/usr/bin/open" && cmd.args.len() == 3 && cmd.args[0] == "-a"
-    assert cmd.args[1] == "Affinity Photo 2" && cmd.args[2] == "/tmp/my photo.tiff"
-    for app in ["", "-n", "../bad", "a\nb"] { assert (try editor_command(app,"/ok.tiff")) is .Err }
-    for path in ["../file.tiff", "-bad", "/file.jpg", "/tmp/../a.tiff"] { assert (try editor_command("Preview",path)) is .Err }
+    assert cmd.args[1] == "Affinity Photo 2" && cmd.args[2] == path
+    for app in ["","Default"," dEfAuLt "] {
+        let open = editor_command_for(.MacOs,app,path)?
+        assert open.program == "/usr/bin/open" && open.args.len() == 1 && open.args[0] == path
+        let windows = editor_command_for(.Windows,app,win)?
+        assert windows.program == "explorer.exe" && windows.args.len() == 1 && windows.args[0] == win
+        let linux = editor_command_for(.Linux,app,path)?
+        assert linux.program == "xdg-open" && linux.args.len() == 1 && linux.args[0] == path
+        let s = sample_state()
+        s.fields[13] = app.clone()
+        s.queue_exports(true)
+        s.complete_export(path,"")
+        assert s.notice == "Opened with the default application"
+    }
+    assert export_name("Smith,John.ARW",5) == "Smith_John.tiff"
+    assert windows_device("CONIN$") && windows_device("conout$.photo")
+    assert (try editor_command_for(.Windows,"","C:\\Smith,John\\photo.tiff")) is .Err
+    for app in ["mspaint", "paint.exe", "C:\\Program Files\\Photo Editor\\Photo.EXE"] {
+        let edit = editor_command_for(.Windows,app,win)?
+        assert edit.program == app && edit.args.len() == 1 && edit.args[0] == win
+    }
+    for app in ["gimp-3.0", "/opt/Photo Editor/editor"] {
+        let edit = editor_command_for(.Linux,app,path)?
+        assert edit.program == app && edit.args.len() == 1 && edit.args[0] == path
+    }
+}
+
+test "only a failed xdg-open launcher reports its exit and saved TIFF path" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let notices = std.sync.Channel.new<str>(2)
+        defer std.sync.Channel.release(move notices)
+        let editors = Vec.new_linear<Editor>()
+        defer editors.drain_with { move editor => release_editor(move editor.child) }
+        for xdg in [false,true] {
+            let child = std.sys.spawn_io(std.sys.command("/usr/bin/false"),std.sys.SpawnOptions {
+                stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true,
+            })?
+            editors.push(Editor { child: move child, path: "/Pictures/Smith_John.tiff", xdg })
+        }
+        for i in 0..editors.len() { assert editors[i].child.wait_within(2000000000)? is .Some }
+        reap_editors(mut editors,notices)
+        assert editors.is_empty()
+        assert notices.try_recv() is .Ok(message) && message.contains("xdg-open exited with code 1") && message.contains("/Pictures/Smith_John.tiff")
+        assert notices.try_recv() is .Err
+    }
+}
+
+test "editor commands reject traversal, unsafe executable names, controls and relative TIFFs" {
+    for app in ["-n", ".", "..", "file:app", "a/b", "a\\b", "a\nb", "Test\x7f"] {
+        assert (try editor_command_for(.MacOs,app,"/ok.tiff")) is .Err
+    }
+    for os in [std.os.Os.MacOs, .Linux, .Windows] {
+        let root = if os == .Windows { "C:\\" } else { "/" }
+        for path in ["../file.tiff", "a.tiff", "-bad", "$root/file.jpg", "$root../a.tiff",
+            "$root..\\a.tiff", "$root/a\\../b.tiff", "$root/a\nb.tiff", "$root/a\x7f.tiff"] {
+            assert (try editor_command_for(os,"",path)) is .Err
+        }
+        if os == .MacOs { continue }
+        for app in ["-n", "editor -a", "a/b", "a\\b", "..", "a\n", "a;whoami", "a&b", "a|b",
+            "a>b", "a<b", "a\"b", "a'b", "a%PATH%", "a^b", "a\x60b", "$(bad)", "$root../test.exe"] {
+            assert (try editor_command_for(os,app,"$root/photo.tiff")) is .Err
+        }
+    }
+    for app in ["C:paint.exe","C:\\Tools\\..\\paint.exe", "C:\\tools\\paint", "paint.bat", "paint.cmd"] {
+        assert (try editor_command_for(.Windows,app,"C:\\photo.tiff")) is .Err
+    }
+    assert (try editor_command_for(.Windows,"","C:relative.tiff")) is .Err
+}
+
+test "launch defaults to a persistent catalog, respects cache overrides and rejects conflicting inputs" {
+    provide { std.sys.Env.Test, std.sys.MemFs() } {
+        assert default_cache_dir("") == "soret-cache"
+        let home = if std.os.windows() { "D:\\Photos" } else { "/home/test" }
+        if std.os.windows() {
+            std.sys.Env.Test.set("HOMEDRIVE", "D:")
+            std.sys.Env.Test.set("HOMEPATH", "\\Photos")
+            assert user_home() == home
+            std.sys.Env.Test.set("USERPROFILE", "D:\\User")
+            assert user_home() == "D:\\User"
+            std.sys.Env.Test.set("USERPROFILE", home)
+            assert default_cache_dir(home) == "D:\\Photos\\AppData\\Local\\soret-desktop"
+        } else { std.sys.Env.Test.set("HOME", home) }
+        if !std.os.windows() { assert default_cache_dir(home) == "/home/test/.cache/soret-desktop" }
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "xdg")
+        if std.os.linux() { assert default_cache_dir(home) == "/home/test/.cache/soret-desktop" }
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/xdg")
+        std.sys.Env.Test.set("LOCALAPPDATA", "local")
+        let c = options([])?
+        let pictures = soret.catalog.join_path(home, "Pictures")
+        assert c.data == soret.catalog.join_path(pictures, "Soret Library") && !c.positional && c.server == "" && c.input == ""
+        assert c.export_dir == soret.catalog.join_path(pictures, "Soret Exports") && c.editor == default_editor()
+        let base = if std.os.windows() { "local" } else if std.os.linux() { "/xdg" } else { soret.catalog.join_path(home, ".cache") }
+        assert c.cache == soret.catalog.join_path(base, "soret-desktop")
+        if std.os.macos() { assert options(["-psn_0_1234"])?.data == c.data }
+        assert options(["--cache","custom"])?.cache == "custom"
+        let expanded = options(["--cache","~/cache","--data","~/db","--import","~/Pictures"])?
+        assert expanded.cache == soret.catalog.join_path(home, "cache")
+        assert expanded.data == soret.catalog.join_path(home, "db") && expanded.input == pictures
+        assert options(["--import","~/Pictures"])?.data == c.data
+        assert (try options([""])) is .Err
+        assert (try options(["--view","bw"])) is .Err
+        assert (try options(["--headless-size","1180x720"])) is .Err
+        assert (try options(["--headless-render","frame.png"])) is .Err
+        assert !std.sys.Fs.exists(c.data)?
+        assert options(["--external-editor",""])?.editor == ""
+        assert c.editor == (if std.os.macos() { "Preview" } else { "" })
+        assert (try options(["--server","http://local","--data","db"])) is .Err
+        assert (try options(["--data","db","other"])) is .Err
+        assert (try options(["--server","http://local","--import","photos"])) is .Err
+    }
+}
+
+test "startup errors show details and a visible Close button" {
+    let scene = ui.Scene.open<bool>(256,460.0,180.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with("Catalog is open. Connect with --server to share it.",mut shell,ui.OutlineText {},draw_error)
+    let root = ui.Id.root().child("error")
+    let message = scene.rect_of(root.child("details").child("message")) ?? fail bad("Missing error")
+    let close = scene.rect_of(root.child("actions").child("close")) ?? fail bad("Missing Close button")
+    assert message.w > 0.0 && message.h > 0.0 && close.y >= message.y + message.h
+    assert close.w > 0.0 && close.h > 0.0 && close.y + close.h <= 180.0
 }
 
 test "standalone import, virtual copy, metadata and batch TIFF export use the open catalog" {
@@ -322,12 +447,12 @@ test "standalone import, virtual copy, metadata and batch TIFF export use the op
             defer slot.close()
             let s = State { client: "editor", home: "photos", reload: false, sync: false }
             std.sys.Fs.make_dir_all("photos")?
-            std.sys.Fs.write_atomic("photos/test.jpg",example()?)?
+            std.sys.Fs.write_atomic(soret.catalog.join_path("photos", "test.jpg"),example()?)?
             s.apply(.Library(.ImportBar))
             s.apply(.Field(11,"~/test.jpg"))
             s.apply(.Library(.Import(false)))
             let work = s.take_work(1) ?? fail bad("No import")
-            assert work.job is .Import(path,false) && path == "photos/test.jpg"
+            assert work.job is .Import(path,false) && path == soret.catalog.join_path("photos", "test.jpg")
             s.settle(mut win,run_job(mut slot,work,stop.token()),2)
             assert s.notice.contains("Imported 1") && s.sync
             assert Catalog.import_path("photos",false,stop.token())?.skipped == 1
@@ -383,7 +508,7 @@ test "standalone import, virtual copy, metadata and batch TIFF export use the op
                 if i == 0 { assert s.notice.contains("2 / 2") }
             }
             assert s.notice.contains("Exported 2") && s.exports.ids.is_empty()
-            for file in ["out/test.tiff","out/test (2).tiff"] {
+            for file in [soret.catalog.join_path("out", "test.tiff"),soret.catalog.join_path("out", "test (2).tiff")] {
                 let img = heme.codecs.decode_image_parallel(std.sys.Fs.read(file)?,heme.codecs.DecodeOptions {})?
                 assert img.image.meta.format == .U16 && img.image.meta.width == 80 && img.metadata.exif.is_empty()
             }

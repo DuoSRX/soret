@@ -362,7 +362,7 @@ priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     rule(mut v,"line",t)
     v.text("editor","External Editor   ·   Full-size 16-bit TIFF",t.title)
     v.row("edit-in",ui.Box { gap: 5.0 }) { mut v =>
-        field(mut v,s,13,"Application name",.Deliver(.EditIn),order)
+        field(mut v,s,13,"System default",.Deliver(.EditIn),order)
         v.button_box("open","Edit In…",fixed(78.0),fixed(28.0),t.button,.Deliver(.EditIn))
     }
     rule(mut v,"line2",t)

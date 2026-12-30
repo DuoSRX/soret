@@ -9,8 +9,14 @@ pub shareable service BlobStore {
     fn delete(key: str) fails { std.sys.IoError, Error }
 }
 
+// Blood 0.0.26's unqualified path helpers use POSIX rules on every host.
+// Only filesystem paths use the host flavor. Blob keys always use '/'.
+pub fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
 pub fn valid_key(key: str) -> bool {
-    if key == "" || key.contains("..") || key.contains("\\") || key.contains("\x00") { return false }
+    if key == "" || key.contains(":") || key.contains("..") || key.contains("\\") || key.contains("\x00") { return false }
     for part in key.split("/") {
         if part == "" || part == "." { return false }
     }
@@ -32,7 +38,7 @@ priv fn local_path(root: str, key: str) -> str needs { std.sys.Fs } fails { Erro
     if !valid_key(key) { fail .InvalidParameter { detail: "invalid blob path" } }
     let path = root.clone()
     for part in key.split("/") {
-        path.push("/$part")
+        path = join_path(path, part)
         if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == .Symlink {
             fail .InvalidParameter { detail: "symlink in blob path" }
         }
@@ -42,8 +48,8 @@ priv fn local_path(root: str, key: str) -> str needs { std.sys.Fs } fails { Erro
 
 priv fn write_path(root: str, key: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let path = local_path(root, key)?
-    let parent = path.rsplit_once("/") ?? fail .InvalidParameter { detail: "invalid blob directory" }
-    std.sys.Fs.make_dir_all(parent.before)?
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? fail .InvalidParameter { detail: "invalid blob directory" }
+    std.sys.Fs.make_dir_all(parent)?
     move path
 }
 

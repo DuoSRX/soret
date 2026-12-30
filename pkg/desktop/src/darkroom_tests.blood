@@ -254,6 +254,11 @@ test "export options reject invalid input and sanitize server filenames" {
     assert export_name("../dir/sunset.raw.ARW", 0) == "sunset.raw.jpg"
     assert export_name("D:\\Pictures\\file.ARW", 3) == "file.avif"
     assert export_name(".hidden", 4) == "Photo.jxl"
+    assert windows_device("CON.photo") && windows_device("lpt9") && !windows_device("comfort")
+    if std.os.windows() {
+        assert export_name("CON.ARW", 5) == "_CON.tiff"
+        assert export_name("what?.jpg", 0) == "what_.jpg"
+    }
     fields[3] = "0"
     assert (try output(fields,0)) is .Err
     fields[3] = "92"
@@ -373,7 +378,7 @@ test "corrupt startup files are isolated and invalid presets skipped individuall
     provide { std.sys.MemFs() } {
         let s = State { server: "http://one" }
         std.sys.Fs.make_dir_all("cache")?
-        let file = "cache/presets.json"
+        let file = soret.catalog.join_path("cache", "presets.json")
         let path = outbox_file("cache",s.server)
         std.sys.Fs.write_atomic(file,b"[{\"name\":\"truncated\"")?
         s.restore("cache")
@@ -473,8 +478,10 @@ test "crop navigation guard, persistent split, curve delete and export folder" {
         s.key(k)
         assert s.record.state.recipe.curves.master.len() == 2 && !s.record.state.deleted
     }
-    assert expand_home("~/Photos","/Users/test") == "/Users/test/Photos"
-    assert expand_home("relative/~/Photos","/Users/test") == "relative/~/Photos"
+    assert expand_home("~","home") == "home"
+    assert expand_home("~/Photos","home") == soret.catalog.join_path("home", "Photos")
+    if std.os.windows() { assert expand_home("~\\Photos","home") == soret.catalog.join_path("home", "Photos") }
+    assert expand_home("relative/~/Photos","home") == "relative/~/Photos"
 }
 
 priv fn difference(a: u8, b: u8) -> f32 { std.f32.abs(a.to_f32()-b.to_f32()) }
