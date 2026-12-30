@@ -28,7 +28,7 @@ Lock {
       name: "heme.codecs"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "4655192aec6f7b5531103b67e67354bc52d3d0ff"
+      commit: "af1261e5735211ac7946b0db4192715d57ba7a15"
       hash: "blake3:70116ffb609eeee3266c5ef19995b0374227da1541f7d8bc3cfd0d54a1362a7d"
       path: "pkg/codecs"
       deps: ["heme.core", "heme.ops"]
@@ -38,7 +38,7 @@ Lock {
       name: "heme.core"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "4655192aec6f7b5531103b67e67354bc52d3d0ff"
+      commit: "af1261e5735211ac7946b0db4192715d57ba7a15"
       hash: "blake3:2b372bda4fc48b78d3d68c1b89655c7a5933aa41ae5d29a32b6b8fc9c015635b"
       path: "pkg/core"
       caps: [.Fs, .Scheduler]
@@ -47,7 +47,7 @@ Lock {
       name: "heme.develop"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "4655192aec6f7b5531103b67e67354bc52d3d0ff"
+      commit: "af1261e5735211ac7946b0db4192715d57ba7a15"
       hash: "blake3:8ba1520203a077d3825fbccd1f568e4f7178376cb07cf486c36efa2b9b32c8c3"
       path: "pkg/develop"
       deps: ["heme.codecs", "heme.core", "heme.ops"]
@@ -57,7 +57,7 @@ Lock {
       name: "heme.ops"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "4655192aec6f7b5531103b67e67354bc52d3d0ff"
+      commit: "af1261e5735211ac7946b0db4192715d57ba7a15"
       hash: "blake3:c13138d31f81e88c66920d60707bb20aa7695a994027bab144a4d591bca9a40d"
       path: "pkg/ops"
       deps: ["heme.core"]
@@ -67,7 +67,7 @@ Lock {
       name: "heme.raw"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "4655192aec6f7b5531103b67e67354bc52d3d0ff"
+      commit: "af1261e5735211ac7946b0db4192715d57ba7a15"
       hash: "blake3:3455654342573c2291aa3fd184e760bde9090c248dfab7f504652b3c0e24056e"
       path: "pkg/raw"
       deps: ["heme.codecs", "heme.core"]
