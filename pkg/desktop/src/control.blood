@@ -190,7 +190,7 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
     if !screenshot {
         if gesturing(s) || s.navigating || s.paste_request is .Some || s.preparing_paste
             || parked.any({ p => p.method != "ui_screenshot" }) || s.control_work is .Some || s.control_running
-            || !loaded(s) && !(r.method == "ui_navigate" && s.items.is_empty() && !s.busy && !s.reload)
+            || !loaded(s) && !(r.method == "ui_navigate" && s.items.is_empty() && s.cursor.epoch != "")
             || s.cropping
             || s.pair.active && r.method != "ui_navigate" { return .Some(busy(id)) }
         // A late result from a timed-out worker may have arrived since the

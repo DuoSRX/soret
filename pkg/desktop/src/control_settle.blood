@@ -58,7 +58,7 @@ priv fn finish_work(mut s: State, mut p: Waiting, move done: ControlDone) -> Opt
             p.result = .Some(move result)
         },
         .Located(page,offset,index) => {
-            if gesturing(s) || s.navigating || s.id() != p.expected_photo || s.cropping { return .Some(busy(p.req_id)) }
+            if gesturing(s) || s.navigating || p.expected_photo != "" && s.id() != p.expected_photo || s.cropping { return .Some(busy(p.req_id)) }
             if p.args.mode == "compare" && p.args.compare_photo_id == "" && page.total < 2 {
                 return .Some(rejected(p.req_id,"INVALID_PARAMS","Choose two photos to compare"))
             }

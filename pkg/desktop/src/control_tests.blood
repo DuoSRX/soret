@@ -266,3 +266,23 @@ test "only an orphaned Unix socket can be reclaimed for explicit control" {
         assert std.sys.Fs.read(path)? == b"keep me"
     }
 }
+
+test "ui_navigate on an empty opened grid tolerates background sync while startup still reports busy" {
+    provide { ui.WindowHost, std.sys.Random.Live } {
+        let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer runner.close()
+        let parked: Vec<Waiting> = []
+        let starting = State { query: "nomatch",sync: false,reload: true,busy: true }
+        let nav = test_call("ui_navigate","{\"query\":\"edited:false\"}")?
+        let early = begin_control(mut starting,mut runner,mut parked,nav,0)? ?? fail std.NotFound {}
+        assert early.error && early.json.contains("BUSY") && parked.is_empty()
+        let opened = State { query: "nomatch",sync: true,reload: true,busy: true,cursor: Cursor { epoch: "epoch" } }
+        let nav2 = test_call("ui_navigate","{\"query\":\"edited:false\"}")?
+        assert begin_control(mut opened,mut runner,mut parked,nav2,0)? is .None
+        assert parked.len() == 1 && opened.control_work is .Some(.Locate)
+        opened.control_work = .None
+        opened.browse(sample_page(["a"],1))
+        assert finish_work(mut opened,mut parked[0],.Located(sample_page(["a","b"],2),0,1)) is .None
+        assert opened.query == "edited:false" && opened.id() == "b"
+    }
+}
