@@ -205,12 +205,12 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
             if a.max_edge == 0 || a.max_edge > 8192 || a.format != "png" && a.format != "jpeg" { fail bad("invalid screenshot options") }
         },
         "ui_apply_recipe" => {
-            if !s.edits.is_empty() || s.open || s.reload || s.cursor.epoch == "" { return .Some(busy(id)) }
+            if !s.edits.is_empty() || s.reload || s.cursor.epoch == "" { return .Some(busy(id)) }
             if (a.recipe is .Some) == (a.patch is .Some) { fail bad("supply either recipe or patch") }
             let bytes = std.sys.Random.bytes(16) ?? fail bad("cannot allocate operation ID")
             p.op_id = "control-${std.enc.hex_str(bytes)}"
             p.epoch = s.cursor.epoch.clone()
-            if a.expected_recipe_rev is .Some(expected) && expected > s.record.state.recipe_rev {
+            if s.open || a.expected_recipe_rev is .Some(expected) && expected > s.record.state.recipe_rev {
                 // Read through the worker before patching so both the patch
                 // base and the Undo snapshot reflect the catalog revision.
                 s.control_work = .Some(.Refresh(s.id()))

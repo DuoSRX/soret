@@ -41,9 +41,11 @@ priv fn finish_work(mut s: State, mut p: Waiting, move done: ControlDone) -> Opt
         .Failed(code,message) => return .Some(rejected(p.req_id,code,message)),
         .Refreshed(record) => {
             if !loaded(s) || s.id() != record.meta.id || s.cursor.epoch != p.epoch || gesturing(s)
-                || s.cropping || s.pair.active || !s.edits.is_empty() || s.reload || s.open {
+                || s.cropping || s.pair.active || !s.edits.is_empty() || s.reload {
                 return .Some(busy(p.req_id))
             }
+            s.open = false
+            s.open_retry.clear(mut s.notice)
             s.sync = true
             if s.record.state.recipe != record.state.recipe { s.stale() }
             s.receive_record(move record)

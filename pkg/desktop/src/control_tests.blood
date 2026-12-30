@@ -286,3 +286,25 @@ test "ui_navigate on an empty opened grid tolerates background sync while startu
         assert opened.query == "edited:false" && opened.id() == "b"
     }
 }
+
+test "ui_apply_recipe refreshes instead of returning busy when SSE sync queued a record reopen" {
+    provide { ui.WindowHost, std.sys.Random.Live } {
+        let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer runner.close()
+        let parked: Vec<Waiting> = []
+        let s = sample_state()
+        s.cursor.epoch = "epoch"
+        s.open = true
+        let edit = test_call("ui_apply_recipe","{\"patch\":{\"wb\":{\"temp\":11}}}")?
+        assert begin_control(mut s,mut runner,mut parked,edit,0)? is .None
+        assert parked.len() == 1 && s.control_work is .Some(.Refresh(id)) && id == "a"
+        let fresh = fixture("a")
+        fresh.state.recipe_rev = 1
+        fresh.state.recipe.tone.contrast = 23.0
+        s.control_work = .None
+        assert finish_work(mut s,mut parked[0],.Refreshed(move fresh)) is .None
+        let .Some(.Save(_,input)) = s.control_work else { fail std.NotFound {} }
+        assert !s.open && input.expected_recipe_rev == 1
+        assert input.recipe.tone.contrast == 23.0 && input.recipe.wb.temp == 11.0
+    }
+}
