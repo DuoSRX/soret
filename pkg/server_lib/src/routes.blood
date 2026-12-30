@@ -1,4 +1,4 @@
-namespace soret.server
+namespace soret.server_lib
 
 priv const HEALTH: u32 = 1
 priv const PHOTOS: u32 = 2
@@ -31,12 +31,13 @@ priv const RENDER: u32 = 28
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
-    fn reply(req: http.Request) -> http.Response
+    fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response
+    fn disconnect(id: u64)
 }
 
 priv layer Workers: http.WorkerHandler needs { Api } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        .Reply(Api.reply(req))
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(Api.reply(meta,req))
     }
 }
 
@@ -115,6 +116,10 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         b.add_with_plan(.Get, "/*path", STATIC, read)?
     }
 
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == FOLDER || meta.route_id == BATCH_EXPORT { Api.disconnect(meta.request_id) }
+    }
+
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if !trusted_request(req, addr, port) { return .Reply(http.Response.status_json(403)) }
         .Proceed
@@ -122,7 +127,7 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.route_id() == EVENTS && req.method() == .Get { return connect(meta.conn_id) }
-        .Reply(Api.reply(req))
+        .Reply(Api.reply(meta,req))
     }
 }
 
@@ -411,8 +416,8 @@ priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
     }
 }
 
-priv fn dispatch(req: http.Request, web: str, roots: [str]) -> http.Response
-    needs { soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tasks.CancelToken>) -> http.Response
+    needs { soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.automation.Progress }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
     let route = req.route_id()
     if route == STATIC {
@@ -523,7 +528,7 @@ priv fn dispatch(req: http.Request, web: str, roots: [str]) -> http.Response
         let input = std.json.decode_bytes<FolderInput>(req.body_bytes())?
         if roots.is_empty() && (input.scan_only || input.selected_file is .Some) { fail bad("import roots required") }
         let report = if roots.is_empty() && input.allowed_roots is .None {
-            soret.ingest.ingest_folder(input.path, input.recursive, soret.ingest.Options { restore_deleted: input.restore_deleted })
+            soret.ingest.ingest_folder(input.path, input.recursive, soret.ingest.Options { restore_deleted: input.restore_deleted },stop)
         } else {
             let dir = soret.automation.confined_dir(input.path, roots, true)?
             if input.allowed_roots is .Some(extra) {
@@ -531,12 +536,10 @@ priv fn dispatch(req: http.Request, web: str, roots: [str]) -> http.Response
                 for path in extra { narrowed.push(soret.automation.canonical_dir(path)?) }
                 let _ = soret.automation.confined_dir(dir, narrowed, true)?
             }
-            provide { soret.automation.Quiet } {
-                let request = soret.automation.Import { path: move dir, allowed_roots: roots.to_vec(),
-                    recursive: input.recursive, restore_deleted: input.restore_deleted, selected_file: move input.selected_file }
-                if input.scan_only { return http.Response.json(200,soret.automation.scan_import(request)?) }
-                soret.automation.restricted_import(request)?
-            }
+            let request = soret.automation.Import { path: move dir, allowed_roots: roots.to_vec(),
+                recursive: input.recursive, restore_deleted: input.restore_deleted, selected_file: move input.selected_file }
+            if input.scan_only { return http.Response.json(200,soret.automation.scan_import(request)?) }
+            soret.automation.restricted_import(request)?
         }
         return http.Response.json(if report.storage_errors > 0 { 500 } else { 200 }, report)
     }
@@ -553,20 +556,46 @@ priv fn dispatch(req: http.Request, web: str, roots: [str]) -> http.Response
     http.Response.status_json(404)
 }
 
-priv layer Handlers(move web: str, move roots: Vec<str>): Api needs {
+// Worker requests can outlive their HTTP connection. Check both the
+// reactor's close notification and the Desktop stop token between files.
+priv layer RequestProgress(stop: std.tasks.CancelSource, active: std.sync.Mutex<Set<u64>>, id: u64): soret.automation.Progress
+    needs { std.tasks.Tasks } {
+    fn advance(_done: u64, _total: u64) {}
+    fn cancelled() -> bool {
+        if stop.is_cancelled() { return true }
+        !active.with({ mut ids => ids.contains(id) })
+    }
+}
+
+priv fn release_requests(move active: std.sync.Mutex<Set<u64>>) { let _ = std.sync.Mutex.into_inner(move active) }
+
+priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, move stop: std.tasks.CancelSource): Api needs {
     soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
 } {
     let exporting: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
-    fn reply(req: http.Request) -> http.Response {
+    let active: std.sync.Mutex<Set<u64>> = std.sync.Mutex.new(Set.new<u64>())
+    defer std.tasks.CancelSource.close(move stop)
+    defer release_requests(move active)
+
+    fn disconnect(id: u64) { let _ = active.with { mut ids => ids.remove(id) } }
+
+    fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
+        if meta.cancelled || stop.is_cancelled() { return http.Response.status_json(503) }
+        if req.route_id() == FOLDER && !unrestricted && roots.is_empty() {
+            return http.Response.error_json(403,"disabled","Desktop folder import requires --allow-import ROOT")
+        }
         let export = req.route_id() == EXPORT || req.route_id() == BATCH_EXPORT
         if export {
             let (_, admitted) = exporting.compare_exchange(false, true, .Acquire, .Relaxed)
             if !admitted { return http.Response.status_json(503).with_header("Retry-After", "2") }
         }
         defer { if export { exporting.store(false, .Release) } }
+        let tracked = req.route_id() == FOLDER || req.route_id() == BATCH_EXPORT
+        if tracked { let _ = active.with { mut ids => ids.insert(meta.request_id) } }
+        defer { if tracked { let _ = active.with { mut ids => ids.remove(meta.request_id) } } }
         try {
-            dispatch(req, web, roots)?
+            provide { RequestProgress(stop,active,meta.request_id) } { dispatch(req, web, roots,.Some(stop.token()))? }
         } catch {
             soret.catalog.Error.MissingPhoto => http.Response.status_json(404),
             soret.catalog.Error.InvalidParameter { detail } => http.Response.error_json(400, "invalid_parameter", detail),

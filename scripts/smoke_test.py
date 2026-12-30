@@ -44,7 +44,7 @@ def smoke(root, work, packaged):
     for tool in ("soret-mcp", "soret-cli"):
         help_text = subprocess.check_output([root / (tool + SUFFIX), "--help"], cwd=root,
                                             stderr=subprocess.STDOUT, timeout=15)
-        check(tool.encode() in help_text and b"--server" in help_text and b"--data" in help_text,
+        check(tool.encode() in help_text and b"--server" in help_text and b"--data" in help_text and b"--control" in help_text,
               f"Missing {tool} usage")
     desktop = root / ("soret-desktop" + SUFFIX)
     if sys.platform == "darwin":
@@ -79,7 +79,7 @@ def smoke(root, work, packaged):
         print(result.stdout.decode(errors="replace"), end="")
         result.check_returncode()
         if args[0] == "--help":
-            check(b"--headless-render" in result.stdout, "No help text on redirected output")
+            check(b"--headless-render" in result.stdout and b"--control" in result.stdout, "No help text on redirected output")
     check_png(out)
     web = root / "web" if packaged else None
     with server(data, root / ("soret-server" + SUFFIX), web) as (client, _):

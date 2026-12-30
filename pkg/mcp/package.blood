@@ -1,9 +1,10 @@
 Package {
     name: "soret.mcp"
+    ffi: Ffi {}
     entry: "soret.mcp.main"
     deps: [
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "soret.automation", source: .Path { path: "../automation" }, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process] }
+        Dep { name: "soret.automation", source: .Path { path: "../automation" }, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
         Dep { name: "jsonrpc", source: .Blood }

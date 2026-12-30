@@ -1,0 +1,177 @@
+namespace soret.desktop
+
+priv fn cancel_calls(s: State, mut parked: Vec<Waiting>, input: std.sync.Channel<ControlCall>,
+    replies: [std.sync.Channel<Answer>]) -> bool {
+    input.close()
+    let pending = !parked.is_empty()
+    for p in parked {
+        let answer = if acknowledged(p,s) { complete(p,s) }
+            else if unconfirmed(p,s) { rejected(p.req_id,"OUTCOME_UNKNOWN","Desktop closed before acknowledgement") }
+            else { rejected(p.req_id,"BUSY","Desktop closing") }
+        let _ = replies[p.slot].try_send(move answer)
+    }
+    parked.clear()
+    while input.try_recv() is .Ok(call) {
+        pending = true
+        let _ = replies[call.slot].try_send(rejected(call.request.id,"BUSY","Desktop closing"))
+    }
+    for reply in replies { reply.close() }
+    pending
+}
+
+priv fn take_calls(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, mut parked: Vec<Waiting>,
+    input: std.sync.Channel<ControlCall>, replies: [std.sync.Channel<Answer>], now: u64) -> bool
+    needs { ui.WindowHost, std.sys.Random } {
+    let changed = false
+    for _i in 0..CONTROL_SLOTS {
+        let .Ok(call) = input.try_recv() else { break }
+        let reply = try { begin_control(mut s,mut runner,mut parked,call,now)? } catch {
+            err => .Some(rejected(call.request.id,"INVALID_PARAMS",soret.automation.error_message(err))),
+        }
+        if reply is .Some(a) { let _ = replies[call.slot].try_send(move a) }
+        if call.request.method != "ui_inspect" { changed = true }
+    }
+    changed
+}
+
+priv fn finish_work(mut s: State, mut p: Waiting, move done: ControlDone) -> Option<Answer> {
+    p.work = false
+    p.refreshing = false
+    match move done {
+        .Failed(code,message) => return .Some(rejected(p.req_id,code,message)),
+        .Refreshed(record) => {
+            if !loaded(s) || s.id() != record.meta.id || s.cursor.epoch != p.epoch || gesturing(s)
+                || s.cropping || s.pair.active || !s.edits.is_empty() || s.reload || s.open {
+                return .Some(busy(p.req_id))
+            }
+            s.sync = true
+            if s.record.state.recipe != record.state.recipe { s.stale() }
+            s.receive_record(move record)
+            return try { queue_recipe(mut s,mut p)? } catch {
+                err => .Some(rejected(p.req_id,"INVALID_PARAMS",soret.automation.error_message(err))),
+            }
+        },
+        .Saved(_,_,result) => {
+            if result.error is .Some {
+                return .Some(Answer { id: p.req_id, error: true,json: std.json.encode(result) })
+            }
+            p.result = .Some(move result)
+        },
+        .Located(page,offset,index) => {
+            if gesturing(s) || s.navigating || s.id() != p.expected_photo || s.cropping { return .Some(busy(p.req_id)) }
+            if p.args.mode == "compare" && p.args.compare_photo_id == "" && page.total < 2 {
+                return .Some(rejected(p.req_id,"INVALID_PARAMS","Choose two photos to compare"))
+            }
+            if p.args.compare_photo_id != "" && (page.items.is_empty() || page.items[index].id == p.args.compare_photo_id) {
+                return .Some(rejected(p.req_id,"INVALID_PARAMS","Choose two different photos"))
+            }
+            let before = view_state(s)
+            if s.pair.active { s.leave_pair() }
+            s.query = p.args.query.clone() ?? s.query.clone()
+            s.collapse = p.args.collapse_stacks ?? s.collapse
+            s.offset = offset
+            s.keep_id = false
+            s.target = index
+            s.marked.clear()
+            s.anchor = ""
+            s.reload = p.capacity != s.capacity()
+            s.browse(move page)
+            if s.reload && s.capacity() != 0 {
+                let pos = offset+index
+                s.offset = pos/s.capacity()*s.capacity()
+                s.refresh(true,pos-s.offset)
+            }
+            navigate_view(mut s,p.args)
+            p.changed = view_state(s) != before
+            p.expected_photo = s.id()
+        },
+    }
+    p.target_gen = s.generation
+    .None
+}
+
+priv fn capture_live(win: ui.Window, a: UiArgs) -> Option<Capture> needs { ui.WindowHost } {
+    let size = win.pixel_size()
+    let count = size.w.to_u64()*size.h.to_u64()
+    if count == 0 || count > 67108864 { return .None }
+    let bgra = Vec.filled<u8>(count*4,0)
+    if win.read_pixels(mut bgra.view_of_mut()) != bgra.len() { return .None }
+    .Some(Capture { w: size.w,h: size.h,bgra: move bgra,edge: a.max_edge,jpeg: a.format == "jpeg" })
+}
+
+priv fn outbox_pending(s: State) -> bool {
+    !s.edits.is_empty() || s.sending != 0 || s.auto is .Some || s.adjusting || s.preparing_paste || s.paste_request is .Some
+}
+
+priv fn outbox_call(p: Waiting) -> bool {
+    p.method == "ui_trigger" || p.method == "ui_undo" || p.method == "ui_redo"
+}
+
+priv fn acknowledged(p: Waiting, s: State) -> bool {
+    p.result is .Some || outbox_call(p) && (p.stage != .Queued || !outbox_pending(s))
+}
+
+priv fn unconfirmed(p: Waiting, s: State) -> bool {
+    p.method == "ui_apply_recipe" && s.control_running && !p.refreshing
+        || outbox_call(p) && !acknowledged(p,s)
+}
+
+// Called once after Runner.next, never waits on a channel, disk or a worker.
+// Marking Rendered invalidates the window. Only the following iteration can
+// observe Presented, and intervening changes restart that barrier.
+priv fn advance_control(mut s: State, mut p: Waiting, win: ui.Window, now: u64, dirty: bool) -> Option<Answer>
+    needs { ui.WindowHost } {
+    let shot = p.method == "ui_screenshot"
+    // Consume a completion even on the deadline tick. A confirmed save can
+    // remove its own photo from a filtered grid before the next frame.
+    if p.work && s.control_done is .Some {
+        let done = std.mem.replace(mut s.control_done,.None) ?? return .None
+        if finish_work(mut s,mut p,move done) is .Some(failure) { return .Some(move failure) }
+        if !p.work && !p.args.wait_settled { return .Some(complete(p,s)) }
+    }
+    if now >= p.deadline {
+        if p.work { s.control_work = .None }
+        if acknowledged(p,s) { return .Some(complete(p,s)) }
+        return .Some(rejected(p.req_id,if unconfirmed(p,s) { "OUTCOME_UNKNOWN" } else { "TIMEOUT" },"Desktop did not settle before the deadline"))
+    }
+    if p.work { return .None }
+    if p.expected_photo != "" && p.expected_photo != s.id() {
+        if acknowledged(p,s) { return .Some(complete(p,s)) }
+        if outbox_call(p) { return .None }
+        return .Some(rejected(p.req_id,"BUSY","Selection changed before presentation"))
+    }
+    if p.args.wait_settled && outbox_pending(s) { return .None }
+    if p.track_serial && !outbox_pending(s) { p.changed = s.serial != p.start_serial }
+    if p.stage == .Queued { p.stage = .Saved }
+    if p.args.wait_settled && !settled(s) { p.stage = .Saved; return .None }
+    if s.generation < p.target_gen { return .None }
+    if p.stage == .Saved || dirty || s.generation != p.target_gen {
+        p.target_gen = s.generation
+        p.stage = .Rendered
+        return .None
+    }
+    p.stage = .Presented
+    if !shot { return .Some(complete(p,s)) }
+    if capture_live(win,p.args) is .Some(frame) {
+        return .Some(Answer { id: p.req_id,capture: .Some(move frame) })
+    }
+    if p.retried { return .Some(rejected(p.req_id,"CAPTURE_FAILED","No pixels after two presentations")) }
+    p.retried = true
+    p.stage = .Rendered
+    .None
+}
+
+priv fn tick_calls(mut s: State, mut parked: Vec<Waiting>, win: ui.Window, now: u64, dirty: bool,
+    replies: [std.sync.Channel<Answer>]) -> bool needs { ui.WindowHost } {
+    let i = parked.len()
+    let redraw = false
+    while i > 0 {
+        i -= 1
+        let slot = parked[i].slot
+        if advance_control(mut s,mut parked[i],win,now,dirty || redraw) is .Some(answer) {
+            let _ = replies[slot].try_send(move answer)
+            let _ = parked.remove(i) ?? return true
+        } else if parked[i].stage == .Rendered { redraw = true }
+    }
+    redraw
+}

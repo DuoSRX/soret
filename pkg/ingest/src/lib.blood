@@ -193,7 +193,7 @@ priv fn render(pipe: heme.core.Pipeline, root: heme.core.NodeId) -> heme.core.Ra
     move out
 }
 
-priv fn scaled(move image: heme.core.RasterImage, edge: u32) -> heme.core.RasterImage
+pub fn scaled(move image: heme.core.RasterImage, edge: u32) -> heme.core.RasterImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let pipe = heme.core.Pipeline.new()
     let root = pipe.add_raster(move image)?
@@ -317,7 +317,8 @@ priv fn read_candidate(path: str, options: Options) -> Option<std.bytes.Bytes>
     defer std.sys.Fs.close_quiet(move fd)
     let actual = std.sys.Fs.stat_fd(fd)?
     if actual.kind != .File || actual.len > options.max_bytes { return .None }
-    if options.require_canonical && (std.sys.Fs.resolve(path)? != path || std.sys.Fs.lstat(path)?.file_id() != actual.file_id()) {
+    if options.require_canonical && (!soret.catalog.same_resolved_path(std.sys.Fs.resolve(path)?,path)
+        || !soret.catalog.matches_file(path,actual.file_id())?) {
         fail std.sys.io(.Denied,path)
     }
     let header = std.sys.Fs.read_exact_at(fd, 0, std.num.min(actual.len, 4096u64))?
@@ -344,14 +345,16 @@ pub fn ingest_file(path: str, options: Options = Options {}) -> soret.catalog.In
     move report
 }
 
-pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}) -> soret.catalog.IngestReport
+pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}, stop: Option<std.tasks.CancelToken> = .None) -> soret.catalog.IngestReport
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
     let report = soret.catalog.IngestReport {}
     let dirs: Vec<str> = [dir.clone()]
     while !dirs.is_empty() {
+        if stop is .Some(token) && token.is_cancelled() { break }
         let path = dirs.pop() ?? break
         try {
             for entry in std.sys.Fs.list(path)? {
+                if stop is .Some(token) && token.is_cancelled() { return move report }
                 if entry.name.starts_with(".") { continue }
                 let file = soret.catalog.join_path(path, entry.name)
                 if entry.kind == .Dir && recursive { dirs.push(move file) }

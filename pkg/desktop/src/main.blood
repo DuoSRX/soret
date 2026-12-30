@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
 
 priv struct Config {
     server: str = "",
@@ -8,6 +8,8 @@ priv struct Config {
     input: str = "",
     positional: bool = false,
     cache: str = "",
+    control: str = "",
+    roots: Vec<str> = [],
     out: str = "",
     size_pt: ui.Size = ui.Size { w: WINDOW_W,h: WINDOW_H },
     export_dir: str = "",
@@ -19,30 +21,6 @@ priv struct Config {
     mode: Mode = .Grid,
 }
 
-priv fn user_home() -> str needs { std.sys.Env } {
-    if std.os.windows() {
-        if std.sys.Env.var_non_empty("USERPROFILE") is .Some(profile) { return move profile }
-        if std.sys.Env.var_non_empty("HOMEDRIVE") is .Some(drive)
-            && std.sys.Env.var_non_empty("HOMEPATH") is .Some(path) { return "$drive$path" }
-    }
-    std.sys.Env.var_non_empty("HOME") ?? ""
-}
-
-priv fn default_cache_dir(home: str) -> str needs { std.sys.Env } {
-    let base = if std.os.windows() {
-        std.sys.Env.var_non_empty("LOCALAPPDATA") ?? {
-            if home == "" { return "soret-cache" }
-            soret.catalog.join_path(soret.catalog.join_path(home, "AppData"), "Local")
-        }
-    } else {
-        let cache = if std.os.linux() { std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "" } else { "" }
-        if std.path.is_abs_in(.Posix, cache) { cache }
-        else if home != "" { soret.catalog.join_path(home, ".cache") }
-        else { return "soret-cache" }
-    }
-    soret.catalog.join_path(base, "soret-desktop")
-}
-
 priv fn default_export_dir(home: str) -> str {
     soret.catalog.join_path(soret.catalog.join_path(home, "Pictures"), "Soret Exports")
 }
@@ -51,7 +29,7 @@ priv fn default_editor() -> str { if std.os.macos() { "Preview" } else { "" } }
 
 priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails { soret.catalog.Error } {
     let c = Config {}
-    let home = user_home()
+    let home = soret.automation.user_home()
     let path = ""
     let sized = false
     let i = 0u64
@@ -75,6 +53,8 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             },
             "--data" => c.data = expand_home(value, home),
             "--import" => c.input = expand_home(value, home),
+            "--allow-import" => c.roots.push(soret.automation.canonical_dir(expand_home(value,home))?),
+            "--control" => c.control = expand_home(value,home),
             "--cache" => c.cache = expand_home(value, home),
             "--external-editor" => c.editor = value.clone(),
             "--export-dir" => c.export_dir = expand_home(value, home),
@@ -102,10 +82,12 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             _ => fail bad("Unknown option $key"),
         }
     }
+    if !c.roots.is_empty() && (c.control == "" || c.server != "") { fail bad("--allow-import requires a local --control listener") }
+    if c.out != "" && c.control != "" { fail bad("--control requires a live window") }
     if c.out == "" && sized { fail bad("Use --headless-size with --headless-render") }
     if c.out == "" && c.view == "bw" { fail bad("Use --headless-render with the B&W preview") }
     if c.export_dir == "" { c.export_dir = default_export_dir(home) }
-    if c.cache == "" { c.cache = default_cache_dir(home) }
+    if c.cache == "" { c.cache = soret.automation.default_cache_dir(home) }
     if c.server != "" {
         if c.data != "" || c.input != "" || path != "" { fail bad("Choose a server or a local catalog") }
     } else if path != "" {
@@ -135,15 +117,20 @@ priv fn load_font(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000 }
 
-priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>)
-    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process } {
+priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>,
+    base: str, controlled: bool, input: std.sync.Channel<ControlCall>, replies: [std.sync.Channel<Answer>])
+    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals } {
     // Leave room for a foreground request immediately after a fire-and-forget warm.
     let jobs = std.sync.Channel.new<Work>(2)
     let results = std.sync.Channel.new<Result>(1)
     let notices = std.sync.Channel.new<str>(8)
     defer std.sync.Channel.release(move notices)
     let events = std.sync.Channel.new<bool>(8)
-    let base = s.server.clone()
+    let parked: Vec<Waiting> = []
+    let watcher: Option<std.sys.SignalWatcher> = if controlled && !std.os.windows() {
+        try std.sys.Signals.open([.Term,.Int])
+    } else { .None }
+    defer { if move watcher is .Some(w) { w.close() ?? () } }
     let ready = false
     scope {
         let task = fork { worker(jobs, results, notices, stop.token()) }
@@ -157,6 +144,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
         }
         while runner.next(mut s, ({ _s, mut sh => sh.window_with(ui.app.MAIN, "Soret", spec) }),
             ({ _id, s, mut v => draw(s, mut v) }), ({ mut s, move msg, mut cmds => s.update(move msg, mut cmds) })) {
+            if watcher is .Some(w) && (std.sys.Signals.try_recv(w) ?? .None) is .Some { runner.request_quit(); break }
             let changed = !ready
             let ms = now_ms()
             if s.copy_source != "" { s.issue_copy(); changed = true }
@@ -165,6 +153,8 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                 if connected { s.sync = true; s.push_retry.after = 0 }
                 changed = true
             }
+            let tick = std.sys.Clock.now()/1000000
+            if controlled && take_calls(mut s,mut runner,mut parked,input,replies,tick) { changed = true }
             if runner.window(ui.app.MAIN) is .Some(info) {
                 if runner.find_slot(ui.app.MAIN) is .Some(ix) {
                     let leased = runner.take_slot(ix)
@@ -185,6 +175,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                         }
                         if s.refresh_clipping(mut lw.sh) { changed = true }
                         if changed || s.pair.release || !s.overlay.handle.is_none() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut lw.sh) }
+                        if !parked.is_empty() && tick_calls(mut s,mut parked,lw.sh,tick,changed,replies) { changed = true }
                         ready = true
                     }
                 }
@@ -198,9 +189,13 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                 let _ = jobs.try_send(move work)
             }
             let pending = !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
-            runner.set_idle_wait_ms(if s.busy { 4 } else if s.panning { 12 } else if pending { 25 }
+            runner.set_idle_wait_ms(if s.busy { 4 } else if s.panning { 12 } else if controlled { if parked.is_empty() { 40 } else { 16 } } else if pending { 25 }
                 else if base != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
             if changed { runner.invalidate(ui.app.MAIN) }
+        }
+        if cancel_calls(s,mut parked,input,replies) {
+            // Let waiting writers send their final frames before cancellation.
+            let _ = stop.token().wait_timeout(30000000)
         }
         stop.cancel()
         std.sync.Channel.close(jobs)
@@ -240,13 +235,13 @@ priv fn flush(mut s: State, ms: u64) -> str needs {
     move message
 }
 
-priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
+priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
     ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
-    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process,
+    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
     let s = State { server: c.server.clone(), mode: c.mode, client: "desktop-${std.text.to_hex(token)}" }
-    s.home = user_home()
+    s.home = soret.automation.user_home()
     s.fields[5] = c.export_dir.clone()
     s.fields[13] = c.editor.clone()
     s.info = c.view == "info"
@@ -267,7 +262,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
     s.restore(c.cache)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
-    drive(mut s, stop, mut runner)
+    interactive(mut s,c,url,stop,mut runner)?
     s.commit_slider()
     s.commit_name()
     s.flush_metadata()
@@ -286,12 +281,12 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs {
 
 priv fn launch(move c: Config) -> u8 needs {
     ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
-    std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process,
+    std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
     if c.server != "" {
-        provide { Remote(c.server.clone(), c.cache.clone(), stop) } { return run(c, stop)? }
+        provide { Remote(c.server.clone(), c.cache.clone(), stop) } { return run(c, stop,c.server)? }
     }
     let dir = false
     if c.input != "" {
@@ -303,8 +298,9 @@ priv fn launch(move c: Config) -> u8 needs {
     let lock = std.sys.Fs.try_lock_path(soret.catalog.join_path(c.data, "sync.ndjson"))? ?? fail bad("Catalog is open. Connect with --server to share it.")
     defer std.sys.Fs.Lock.release(move lock)
     let log = soret.catalog.SyncLog.open(c.data)?
+    let key = std.crypto.SipKey.random() ?? fail bad("Cannot initialize event hub")
     provide {
-        soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log), Local,
+        http.SseHub.MemoryWithKey(key,http.SseHubConfig {}), soret.server_lib.Broadcast, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log), Local,
     } {
         if c.input != "" {
             let opts = soret.ingest.Options { restore_deleted: !c.positional }
@@ -313,7 +309,16 @@ priv fn launch(move c: Config) -> u8 needs {
             for issue in report.errors { std.sys.Stdio.eprintln(issue) }
             if report.storage_errors > 0 || (!dir && report.added + report.skipped == 0) { fail bad("Import failed") }
         }
-        run(c, stop)?
+        if c.control == "" { return run(c,stop,"")? }
+        let listener = http.listen_on(http.LOOPBACK,0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { embedded(listener,c.roots,stop) }
+            defer std.tasks.Task.join_ok(move server)
+            defer stop.cancel()
+            return run(c,stop,"http://127.0.0.1:$port")?
+        }
     }
 }
 
@@ -369,10 +374,10 @@ priv fn report_error(interactive: bool, message: str, code: u8 = 1) -> u8 needs 
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, WinConsole } {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
         let args = std.os.args()
         let help = args.contains("--help") || args.contains("-h")
-        let interactive = !args.contains("--headless-render")
+        let interactive = !args.contains("--headless-render") && !args.contains("--control")
         if help || !interactive { enable_stderr() }
         if help { std.sys.Stdio.eprintln(USAGE); return 0u8 }
         try { launch(options(args)?)? } catch {

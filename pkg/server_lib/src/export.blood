@@ -1,4 +1,4 @@
-namespace soret.server
+namespace soret.server_lib
 
 priv fn check_export(record: soret.catalog.PhotoRecord, input: ExportInput) fails { soret.catalog.Error } {
     if record.meta.width.to_u64() * record.meta.height.to_u64() > soret.ingest.MAX_EXPORT_PIXELS {
@@ -37,7 +37,7 @@ priv fn entry_name(index: u64, filename: str, format: str) -> str {
 }
 
 priv fn export_batch(input: BatchExportInput) -> http.Response
-    needs { soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks }
+    needs { soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, soret.automation.Progress }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
     if input.photo_ids.is_empty() || input.photo_ids.len() > 200 { fail bad("expected 1 to 200 photos") }
     let options = ExportInput { format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
@@ -46,6 +46,7 @@ priv fn export_batch(input: BatchExportInput) -> http.Response
     // recipe snapshots for the size check and the subsequent renders.
     let records: Vec<soret.catalog.PhotoRecord> = []
     for id in input.photo_ids {
+        if soret.automation.Progress.cancelled() { return http.Response.status_json(503) }
         let record = try {
             soret.catalog.Library.photo(id)?
         } catch {
@@ -57,6 +58,7 @@ priv fn export_batch(input: BatchExportInput) -> http.Response
     }
     let pixels = 0u64
     for record in records {
+        if soret.automation.Progress.cancelled() { return http.Response.status_json(503) }
         check_export(record, options)?
         if input.format == "tiff" {
             let (w, h) = soret.ingest.export_dimensions(record.meta.width, record.meta.height, record.state.recipe.crop, input.max_edge)?
@@ -70,8 +72,10 @@ priv fn export_batch(input: BatchExportInput) -> http.Response
     }
     let zip = soret.ingest.StoredZip {}
     for i in 0..records.len() {
+        if soret.automation.Progress.cancelled() { return http.Response.status_json(503) }
         let record = records[i]
         let (bytes, _) = export_photo(record, options)?
+        if soret.automation.Progress.cancelled() { return http.Response.status_json(503) }
         zip.add(entry_name(i + 1, record.meta.filename, input.format), bytes)?
     }
     http.Response.bytes(200, soret.ingest.StoredZip.finish(move zip)).with_content_type("application/zip")

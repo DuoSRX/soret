@@ -1,0 +1,268 @@
+namespace soret.desktop
+
+test "control is opt-in, refuses long socket names and authenticates the Unix peer in both directions" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        assert options(["--data","test"])?.control == ""
+        assert (try options(["--control"])) is .Err
+        assert (try options(["--control","auto","--headless-render","out.png"])) is .Err
+        if std.os.windows() { return }
+        std.test.with_temp_dir("soret-control", { root =>
+            let e = soret.automation.Endpoint { pid: std.sys.Process.pid() }
+            let path = "/tmp/soret-control-test-${e.pid}/c.sock"
+            let dir = std.path.parent(path)?
+            let bound = bind_control(path,mut e)?
+            defer { std.os.rmdir(dir) ?? () }
+            defer { std.sys.Fs.remove(path) ?? () }
+            defer close_control(move bound)
+            let socket = std.os.lstat(path)?
+            assert (std.sys.stat_mode(socket) & 0o777) == 0o600
+            assert (std.sys.Fs.lstat(dir)?.mode & 0o777) == 0o700
+            let client = std.os.unix_connect(path)?
+            defer std.sys.Net.close_quiet(move client)
+            let peer = std.os.unix_accept(bound.fd)?
+            defer std.sys.Net.close_quiet(move peer)
+            assert soret.automation.same_user(client) && soret.automation.same_user(peer)
+            assert std.os.current_euid() == .Some(std.os.unix_peer(peer)?.uid())
+            let file = soret.catalog.join_path(root,"agent-control.json")
+            announce(file,e)?
+            assert (std.sys.Fs.lstat(file)?.mode & 0o777) == 0o600
+            withdraw(file,e)
+            assert !std.sys.Fs.exists(file)?
+            let too_long = "/${std.text.repeat("a",99)}"
+            let refused: Option<ControlListener> = try bind_control(too_long,mut e)
+            if move refused is .Some(extra) {
+                close_control(move extra)
+                fail std.NotFound {}
+            }
+        })?
+    }
+}
+
+priv fn test_call(method: str, args: str) -> ControlCall fails { std.json.Bad } {
+    ControlCall { slot: 0, request: soret.automation.ControlRequest { id: 7,method: method.clone(),params: std.json.Value.parse(args)? } }
+}
+
+test "Desktop rejects gestures, pending navigation and unloaded records before any control mutation" {
+    provide { ui.WindowHost, std.sys.Random.Live } {
+        let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer runner.close()
+        for i in 0..4u64 {
+            let s = sample_state()
+            s.dragging = i == 0
+            s.pan_drag = i == 1
+            s.navigating = i == 2
+            if i == 3 { s.unload_record() }
+            let parked: Vec<Waiting> = []
+            let call = test_call("ui_apply_recipe","{\"recipe\":{}}")?
+            let result = begin_control(mut s,mut runner,mut parked,call,0)? ?? fail std.NotFound {}
+            assert result.error && result.json.contains("BUSY")
+            assert parked.is_empty() && s.edits.is_empty() && s.past.is_empty() && s.control_work is .None
+        }
+    }
+}
+
+test "control settlement yields across saves, render and present and releases parked calls on quit" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = State { busy: true, sync: false, reload: false }
+        let p = Waiting { req_id: 3,slot: 0,method: "ui_navigate",args: UiArgs {},expected_photo: "",target_gen: 0,deadline: 100 }
+        assert advance_control(mut s,mut p,win,0,false) is .None
+        assert p.stage == .Saved
+        s.busy = false
+        assert advance_control(mut s,mut p,win,1,true) is .None && p.stage == .Rendered
+        s.generation += 1
+        assert advance_control(mut s,mut p,win,2,false) is .None
+        assert advance_control(mut s,mut p,win,3,false) is .Some(reply) && !reply.error && p.stage == .Presented
+        let input = std.sync.Channel.new<ControlCall>(2)
+        let replies = Vec.new_linear<std.sync.Channel<Answer>>()
+        for _ in 0..2u64 { replies.push_linear(std.sync.Channel.new<Answer>(1)) }
+        defer std.sync.Channel.release(move input)
+        defer { for reply in move replies { std.sync.Channel.release(move reply) } }
+        let parked = [move p].to_vec()
+        let next = test_call("ui_inspect","{}")?
+        next.slot = 1
+        assert input.try_send(move next) is .Ok
+        assert cancel_calls(s,mut parked,input,replies)
+        assert parked.is_empty() && input.is_closed()
+        assert replies[0].try_recv() is .Ok(a) && a.error && a.id == 3
+        assert replies[1].try_recv() is .Ok(b) && b.error && b.id == 7
+    }
+}
+
+test "control CAS records one native undo step without duplicating the committed operation" {
+    let s = sample_state()
+    s.cursor.epoch = "catalog"
+    let input = soret.automation.ConditionalRecipe { epoch: "catalog", op_id: "agent", client_id: "agent", expected_recipe_rev: 0,recipe: look(2) }
+    let ack = soret.catalog.RecipeCommit { status: "applied",seq: 1,current_recipe_rev: 1,updated_at_ms: 9 }
+    s.install_commit("a",input,ack)
+    s.install_commit("a",input,ack)
+    assert inspect(s).undo_depth == 1 && s.edits.is_empty() && s.record.state.recipe == look(2)
+    s.undo(false)
+    assert s.record.state.recipe.is_default() && inspect(s).redo_depth == 1
+    s.undo(true)
+    assert s.record.state.recipe == look(2)
+    for action in soret.automation.trigger_names() {
+        s.clipboard = .Some(look(2))
+        assert (try trigger(s,action)) is .Ok
+    }
+}
+
+test "control rechecks the gesture when a save is queued behind the foreground worker" {
+    provide { ui.WindowHost, std.sys.Random.Live } {
+        let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer runner.close()
+        let s = sample_state()
+        s.cursor.epoch = "catalog"
+        s.busy = true
+        let parked: Vec<Waiting> = []
+        let call = test_call("ui_apply_recipe","{\"patch\":{\"tone\":{\"contrast\":11}}}")?
+        assert begin_control(mut s,mut runner,mut parked,call,0)? is .None
+        assert parked.len() == 1 && s.take_work(1) is .None
+        s.busy = false
+        s.dragging = true
+        assert s.take_work(2) is .None && s.control_work is .None
+        assert s.control_done is .Some(.Failed(code,_)) && code == "BUSY"
+        assert s.past.is_empty() && s.edits.is_empty()
+    }
+}
+
+test "control framing rejects oversized input and preserves split UTF-8 frames" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let (a,b) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a,b"ab\xc3")?
+        std.sys.Net.send(a,b"\xa9\n")?
+        assert soret.automation.read_frame(b,4,1000,stop.token())? == "abé"
+        std.sys.Net.send(a,b"12345\n")?
+        assert (try soret.automation.read_frame(b,4,1000,stop.token())) is .Err
+    }
+}
+
+test "a confirmed filtered edit survives selection changes and deadline ticks" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let ack = soret.catalog.RecipeCommit { status: "applied",seq: 9,current_recipe_rev: 3,updated_at_ms: 7 }
+        for expired in [false,true] {
+            let s = sample_state()
+            s.query = "edited:false"
+            let p = Waiting { slot: 0, req_id: 1, method: "ui_apply_recipe",args: UiArgs {},
+                expected_photo: "a",target_gen: 0,deadline: 10,work: true }
+            s.control_done = .Some(.Saved("a",soret.automation.ConditionalRecipe {
+                epoch: "e",expected_recipe_rev: 2,op_id: "p",client_id: "c",recipe: look(1) },ack.clone()))
+            if !expired { s.browse(sample_page(["b"],1)) }
+            let reply = advance_control(mut s,mut p,win,if expired { 10 } else { 1 },true) ?? fail std.NotFound {}
+            let edit = std.json.decode<EditAck>(reply.json)?
+            assert !reply.error && !edit.presented && edit.current_recipe_rev == 3 && edit.seq == 9
+        }
+        let s = sample_state()
+        s.query = "flag:none"
+        s.apply(trigger(s,"toggle_pick")?)
+        let p = Waiting { slot: 0, req_id: 2, method: "ui_trigger",args: UiArgs { action: "toggle_pick" },
+            expected_photo: "a",target_gen: 0,deadline: 10 }
+        s.browse(sample_page(["b"],1))
+        assert !s.edits.is_empty() && advance_control(mut s,mut p,win,1,false) is .None
+        assert advance_control(mut s,mut p,win,10,false) is .Some(unknown) && unknown.json.contains("OUTCOME_UNKNOWN")
+        s.edits.clear()
+        assert advance_control(mut s,mut p,win,11,false) is .Some(saved) && !saved.error && saved.json.contains("\"presented\":false")
+    }
+}
+
+test "empty selection routes edits to HTTP and navigation cannot discard a crop draft" {
+    provide { ui.WindowHost, std.sys.Random.Live } {
+        let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer runner.close()
+        let parked: Vec<Waiting> = []
+        let s = State { query: "nomatch",sync: false,reload: false }
+        let photo = std.enc.hex_32(std.hash.blake3("photo"))
+        let edit = test_call("ui_apply_recipe","{\"photo_id\":\"$photo\",\"recipe\":{}}")?
+        let answer = begin_control(mut s,mut runner,mut parked,edit,0)? ?? fail std.NotFound {}
+        assert answer.error && answer.json.contains("NOT_ACTIVE") && parked.is_empty()
+        s = sample_state()
+        s.cropping = true
+        s.draft.box.left = 0.15
+        let nav = test_call("ui_navigate","{\"tool\":\"none\"}")?
+        assert begin_control(mut s,mut runner,mut parked,nav,0)? is .Some(busy) && busy.json.contains("BUSY")
+        assert s.cropping && s.draft.box.left == 0.15 && parked.is_empty()
+    }
+}
+
+test "background exports permit presentation and busy workers still block" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = State { sync: false,reload: false,busy: true }
+        let p = Waiting { slot: 0,req_id: 1,method: "ui_trigger",args: UiArgs {},expected_photo: "",target_gen: 0,deadline: 100 }
+        assert inspect(s).busy
+        s.exports.ids = ["a","b","c"]
+        s.exports.in_flight = true
+        assert !inspect(s).busy
+        assert advance_control(mut s,mut p,win,0,false) is .None && p.stage == .Rendered
+        assert advance_control(mut s,mut p,win,1,false) is .Some(reply) && !reply.error && p.stage == .Presented
+        p.method = "ui_screenshot"
+        p.stage = .Queued
+        assert advance_control(mut s,mut p,win,2,false) is .None && p.stage == .Rendered
+    }
+}
+
+test "a newer expected revision refreshes the patch base instead of conflicting with the cache" {
+    provide { ui.WindowHost, std.sys.Random.Live } {
+        let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer runner.close()
+        let parked: Vec<Waiting> = []
+        let s = sample_state()
+        s.cursor.epoch = "epoch"
+        let edit = test_call("ui_apply_recipe","{\"expected_recipe_rev\":1,\"patch\":{\"tone\":{\"contrast\":33}}}")?
+        assert begin_control(mut s,mut runner,mut parked,edit,0)? is .None
+        assert s.control_work is .Some(.Refresh(id)) && id == "a"
+        let fresh = fixture("a")
+        fresh.state.recipe_rev = 1
+        fresh.state.recipe.wb.temp = 13.0
+        s.control_work = .None
+        assert finish_work(mut s,mut parked[0],.Refreshed(move fresh)) is .None
+        let .Some(.Save(_,input)) = s.control_work else { fail std.NotFound {} }
+        assert input.expected_recipe_rev == 1 && input.recipe.wb.temp == 13.0 && input.recipe.tone.contrast == 33.0
+        assert s.record.state.recipe.wb.temp == 13.0 && s.sync
+    }
+}
+
+test "resize during navigation preserves reload and a no-op selection reports unchanged" {
+    let s = sample_state()
+    s.bounds.cols = 3
+    s.bounds.rows = 1
+    let p = Waiting { slot: 0,req_id: 1,method: "ui_navigate",args: UiArgs {},expected_photo: "a",
+        target_gen: 0,deadline: 100,capacity: s.capacity() }
+    assert finish_work(mut s,mut p,.Located(sample_page(["a","b","c"],3),0,0)) is .None
+    assert !p.changed && !s.reload
+    s.resize(ui.WindowInfo { w: 1600.0,h: 1000.0,scale: 2.0 })
+    assert s.capacity() != p.capacity && s.reload
+    assert finish_work(mut s,mut p,.Located(sample_page(["a","b","c"],3),0,1)) is .None
+    assert p.changed && s.reload && s.keep_id && s.id() == "b"
+}
+
+test "only an orphaned Unix socket can be reclaimed for explicit control" {
+    if std.os.windows() { return }
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let e = soret.automation.Endpoint { pid: std.sys.Process.pid() }
+        let dir = "/tmp/soret-rebind-${e.pid}"
+        let path = "$dir/control.sock"
+        let first = bind_control(path,mut e)?
+        defer { std.os.rmdir(dir) ?? () }
+        defer { std.sys.Fs.remove(path) ?? () }
+        let conflict: Option<ControlListener> = try bind_control(path,mut e)
+        close_control(move first)
+        if move conflict is .Some(extra) { close_control(move extra); fail std.NotFound {} }
+        let restarted = bind_control(path,mut e)?
+        close_control(move restarted)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write_atomic(path,b"keep me")?
+        let occupied: Option<ControlListener> = try bind_control(path,mut e)
+        if move occupied is .Some(extra) { close_control(move extra); fail std.NotFound {} }
+        assert std.sys.Fs.read(path)? == b"keep me"
+    }
+}

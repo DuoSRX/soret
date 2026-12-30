@@ -25,6 +25,21 @@ Use `--cache DIR` to move the download cache. The default depends on the operati
 
 The client prunes the oldest entries by write time before each atomic insertion. If caching fails, it logs a warning and uses the downloaded bytes directly. The limits are 128 MiB or 1,024 thumbnails, 512 MiB or 128 smart previews, and 2 GiB or 32 originals. Content IDs identify originals. Derivative keys also include the server and catalog epoch, smart preview availability and, for thumbnails, the recipe revision.
 
+## Live control
+
+Start an interactive window with `--control auto` to opt in. A local window keeps the exclusive catalog lock and serves the shared HTTP router on `127.0.0.1` at an automatically assigned port. A window opened with `--server URL` advertises that server instead. The HTTP API has no authentication, so other processes on this computer can access the catalog. Folder import through the embedded server is disabled unless you pass `--allow-import ROOT` on Desktop. Configure the same allowed directory on the MCP client. Exports still require a permitted destination on the client.
+
+Desktop publishes `agent-control.json` and `agent-control-<pid>.json` in its cache and removes its own entries on clean exit. With `--control auto`, clients check the per-process files newest first, skip missing or refused endpoints and then try `agent-control.json`. Pass a specific discovery file to select one window by PID. On macOS and Linux an explicit `--control PATH` can also name a Unix socket. Use an absolute path shorter than 100 bytes under a private directory owned by your account with mode `0700`. The socket and discovery files use mode `0600`. Both ends check the peer UID. On Windows the path names a discovery file. The loopback TCP connection requires the file's random 256-bit token within two seconds. Keep the cache and token private.
+
+The seven live tools work alongside the [catalog tools](../../README.md#catalog-automation).
+
+- `ui_inspect` reads the active photo, recipe revision, query, panes, flags, zoom and Undo/Redo depths.
+- `ui_navigate` sets the view (`grid`, `loupe`, `pixels`, `compare`), selection, comparison photo, panel, tool, query, stack collapse, panes and overlays. Use `tool: "none"` to leave a tool. An open crop draft returns `BUSY` until the user applies or cancels it. Set `wait_settled: false` to return before presentation.
+- `ui_apply_recipe` accepts a full `recipe` or a global `patch` and an optional `expected_recipe_rev`. A saved change adds one native Undo step. A successful response with `presented: false` confirms the edit even if a filter changed the selection before presentation. Catalog patch, reset, spot, mask and applied auto edits to the active photo take the same path. During a gesture or navigation a mutation can return `BUSY`. Wait for the user to finish and inspect again.
+- `ui_undo` and `ui_redo` accept `steps` from 1 to 1024.
+- `ui_screenshot` captures the presented window as PNG or JPEG with an optional `max_edge`. Request lines are limited to 1 MiB and replies to 16 MiB including base64. Reduce the edge or choose JPEG for large displays. The CLI infers JPEG from `.jpg` and `.jpeg` unless you pass `--format`.
+- `ui_trigger` accepts `auto_tone`, `auto_wb`, `reset_recipe`, `toggle_pick`, `toggle_reject`, `clear_flag`, `copy_recipe`, `paste_recipe`, `toggle_rail`, `toggle_inspector`, `toggle_panes`, `toggle_clipping`, `toggle_before`, `toggle_split` and `toggle_bw`. Flag and paste actions follow the current Desktop selection.
+
 ## Standalone use
 
 ```sh
@@ -165,6 +180,6 @@ make desktop
 
 Headless rendering defaults to 1440 × 920 points at 2× scale. Use `--headless-size WIDTHxHEIGHT` to change the logical size. The headless `spots` and `masks` views add a temporary example if the photo has none. Use `linear` or `radial` for a specific gradient, or `spots1to1`, `masks1to1` and `radial1to1` to inspect a full-resolution tile. These examples leave the saved recipe unchanged.
 
-Additional headless views include `compare`, `compare1to1`, `bw`, `clipping` and `info`. The B&W preview runs only in headless mode and leaves the saved recipe unchanged.
+Additional headless views include `compare`, `compare1to1`, `bw`, `clipping` and `info`. The headless B&W preview leaves the saved recipe unchanged.
 
 The loopback test uses the workspace server binary or builds a temporary one. The RAW test measures five 1600 × 1000 pans on each Sony fixture when present in the directory selected by `SORET_RAWS_DIR`. The 61 MP Retina benchmark uses `DSC07311.ARW` and `DSC01459.ARW` from the same directory. For an 1800 × 1632 viewport, it reports median times for five RCD settles after draft pans, seven exposure slider ticks and nine 64-pixel pans inside the warmed cache. It runs a neutral recipe and a recipe with Clarity 25 and Sharpen 40. The foreground timings exclude decoding, background cache preparation and GPU upload. Synthetic images check exact pixel values without those fixtures. Headless mode uses the same scene and image uploads as the visible window and checks texture availability and frame contrast before writing PNG.

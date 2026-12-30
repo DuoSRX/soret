@@ -1,6 +1,6 @@
 namespace soret.cli
 
-priv const USAGE: str = "soret-cli (--server URL | --data DIR [--init]) [--client-id ID] [--json] [--allow-export ROOT]...\n  info | query [Q] [--limit N --offset N --sort SORT] | get ID | controls [SECTION]\n  render ID -o OUT.jpg [--max-edge N --quality N] [--set path=JSON]...\n  contact --ids ID,ID... -o OUT.jpg [--cols N --tile-px N]\n  develop ID --set path=JSON... [--dry-run] | auto ID --mode wb|tone|both [--apply]\n  copy ID [--label TEXT] | export --ids ID,ID... --out DIR [--format jpeg|png|webp|avif|jxl|tiff]"
+priv const USAGE: str = "soret-cli (--server URL | --data DIR [--init] | --control auto|PATH [--cache DIR] [--when-closed error | --when-closed headless --data DIR]) [--client-id ID] [--json] [--allow-export ROOT]...\n  info | query [Q] [--limit N --offset N --sort SORT] | get ID | controls [SECTION]\n  render ID -o OUT.jpg [--max-edge N --quality N] [--set path=JSON]...\n  contact --ids ID,ID... -o OUT.jpg [--cols N --tile-px N]\n  develop ID --set path=JSON... [--dry-run] | auto ID --mode wb|tone|both [--apply]\n  copy ID [--label TEXT] | export --ids ID,ID... --out DIR [--format jpeg|png|webp|avif|jxl|tiff]\n  cull --ids ID,... [--rating N --flag Pick|Reject|None --color-label COLOR --add-tags TAG,...]\n  trash|restore --ids ID,... | stack [stack|unstack|auto_stack|set_cover] [--ids ID,... --stack-id ID --cover-id ID]\n  ui inspect | ui navigate [--mode grid|loupe|pixels|compare --photo-id ID --panel NAME --tool NAME]\n  ui undo|redo [--steps N] | ui trigger ACTION | ui screenshot -o OUT.png [--format png|jpeg --max-edge N]"
 
 priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
 
@@ -48,8 +48,14 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
         if key == "--json" { compact = true; continue }
         if !key.starts_with("-") { positional.push(key.clone()); continue }
         let flag = std.text.replace(key.strip_prefix("--") ?? key.clone(),"-","_")
-        if key == "--dry-run" || key == "--apply" || key == "--strip-gps" || key == "--strip-metadata" || key == "--collapse-stacks" {
+        if key == "--dry-run" || key == "--apply" || key == "--strip-gps" || key == "--strip-metadata" || key == "--unstack-all" {
             fields.push("\"$flag\":true")
+            continue
+        }
+        if ["--collapse-stacks","--wait-settled","--rail","--inspector","--before","--split","--clipping","--bw"].to_vec().contains(key) {
+            let value = "true"
+            if i < args.len() && (args[i] == "true" || args[i] == "false") { value = args[i].clone(); i += 1 }
+            fields.push("\"$flag\":$value")
             continue
         }
         if i >= args.len() { fail bad("missing value for $key") }
@@ -76,28 +82,44 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
             },
             "--out" => fields.push("\"out_dir\":${std.json.encode(value)}"),
             "--label" => fields.push("\"copy_label\":${std.json.encode(value)}"),
-            "--mode" | "--sort" | "--format" => {
+            "--add-tags" | "--remove-tags" | "--add-albums" | "--remove-albums" => {
+                fields.push("\"$flag\":${std.json.encode(value.split(","))}")
+            },
+            "--mode" | "--sort" | "--format" | "--flag" | "--color-label" | "--title" | "--caption" | "--captured-at"
+                | "--action" | "--stack-id" | "--cover-id" | "--photo-id" | "--compare-photo-id" | "--panel" | "--tool" | "--query" => {
                 if key == "--format" { format = true }
                 fields.push("\"$flag\":${std.json.encode(value)}")
             },
-            "--max-edge" | "--quality" | "--offset" | "--limit" | "--tile-px" | "--cols" | "--expected-recipe-rev" => {
+            "--max-edge" | "--quality" | "--offset" | "--limit" | "--tile-px" | "--cols" | "--expected-recipe-rev" | "--rating" | "--steps" | "--threshold-secs" => {
                 let n = std.num.parse_u64(value) ?? fail bad("invalid integer for $key")
                 fields.push("\"$flag\":$n")
             },
             _ => fail bad("unknown option $key"),
         }
     }
-    if positional.is_empty() || positional.len() > 2 { fail bad(USAGE.clone()) }
+    let ui = positional.len() >= 2 && positional[0] == "ui"
+    if positional.is_empty() || positional.len() > (if ui { 3 } else { 2 }) { fail bad(USAGE.clone()) }
     let name = match positional[0] {
+        "cull" => "batch_cull", "trash" => "trash_photos", "restore" => "restore_photos", "stack" => "manage_stacks",
+        "ui" => {
+            if !ui { fail bad(USAGE.clone()) }
+            match positional[1] {
+                "inspect" | "navigate" | "undo" | "redo" | "screenshot" | "trigger" => "ui_${positional[1]}",
+                _ => fail bad("unknown ui subcommand"),
+            }
+        },
         "info" => "catalog_info", "query" => "query_photos", "get" => "get_photo", "controls" => "list_controls",
         "render" => "render_preview", "contact" => "render_contact_grid", "develop" => "patch_recipe",
         "auto" => "auto_develop", "copy" => "create_virtual_copy", "export" => "export_photos",
         _ => fail bad(USAGE.clone()),
     }
-    if (name == "render_preview" || name == "render_contact_grid") != (file != "") { fail bad("-o is required only for render and contact") }
-    if positional.len() == 2 {
+    if (name == "render_preview" || name == "render_contact_grid" || name == "ui_screenshot") != (file != "") { fail bad("-o is required only for render, contact and ui screenshot") }
+    if ui && positional.len() == 3 {
+        if name != "ui_trigger" { fail bad("unexpected positional argument") }
+        fields.push("\"action\":${std.json.encode(positional[2])}")
+    } else if !ui && positional.len() == 2 {
         let key = match name {
-            "query_photos" => "query", "list_controls" => "section", "create_virtual_copy" => "source_photo_id",
+            "manage_stacks" => "action", "query_photos" => "query", "list_controls" => "section", "create_virtual_copy" => "source_photo_id",
             _ => "photo_id",
         }
         fields.push("\"$key\":${std.json.encode(positional[1])}")
@@ -106,15 +128,17 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
         let key = if name == "render_preview" { "recipe_patch" } else { "patch" }
         fields.push("\"$key\":${patch(sets)?}")
     }
+    if name == "manage_stacks" && positional.len() == 1 && !args.contains("--action") { fields.push("\"action\":\"stack\"") }
     if !ids.is_empty() { fields.push("\"photo_ids\":${std.json.encode(ids)}") }
-    if name == "export_photos" && !format { fields.push("\"format\":\"jpeg\"") }
+    let jpeg = file.lower().ends_with(".jpg") || file.lower().ends_with(".jpeg")
+    if !format && (name == "export_photos" || name == "ui_screenshot" && jpeg) { fields.push("\"format\":\"jpeg\"") }
     let args_json = "{${std.text.join(fields,",")}}"
     Command { name: move name, args: std.json.Value.parse(args_json) ?? fail bad("invalid arguments"), file: move file, compact }
 }
 
 priv fn run(c: soret.automation.Config, cmd: Command) -> u8 needs {
     soret.automation.Backend, soret.automation.Progress, std.sys.Clock, std.sys.Random,
-    std.sys.Stdio, std.sys.Fs, std.tasks.Tasks,
+    std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, soret.automation.Desktop,
 } fails { soret.catalog.Error } {
     let info = soret.automation.initial_info()?
     let result = soret.automation.call(c,info.epoch,cmd.name,cmd.args)?
@@ -128,23 +152,24 @@ priv fn run(c: soret.automation.Config, cmd: Command) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, soret.automation.Quiet } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, soret.automation.Quiet } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
         try {
             let rest: Vec<str> = []
             let c = soret.automation.options(args,mut rest)?
+            if c.headless_fallback { std.sys.Stdio.eprintln("Desktop is closed. Opening headless catalog ${c.data}") }
             let cmd = parse(rest)?
             if c.server != "" {
                 let stop = std.tasks.CancelSource.new()
                 defer stop.close()
-                provide { soret.automation.HttpBackend(c.server.clone(),stop) } { return run(c,cmd)? }
+                provide { soret.automation.Connected, soret.automation.HttpBackend(c.server.clone(),stop) } { return run(c,cmd)? }
             }
             let lock = soret.automation.lock_catalog(c.data,c.init)?
             defer std.sys.Fs.Lock.release(move lock)
             let log = soret.catalog.SyncLog.open(c.data) ?? fail bad("cannot open catalog")
             provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log),
-                soret.automation.LocalBackend } { run(c,cmd)? }
+                soret.automation.Offline, soret.automation.LocalBackend } { run(c,cmd)? }
         } catch {
             err => { std.sys.Stdio.eprintln("soret-cli: ${soret.automation.error_message(err)}"); 2u8 },
         }

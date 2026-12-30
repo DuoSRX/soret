@@ -22,6 +22,7 @@ priv enum Asset { Thumb, Smart, Original }
 
 // A remote session never interprets a server-supplied path as a local path.
 priv shareable service Catalog {
+    fn commit(id: str, input: soret.automation.ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, Transient }
     fn auto_stack(client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, Transient }
     fn import_path(path: str, upload: bool, cancel: std.tasks.CancelToken) -> soret.catalog.IngestReport fails { soret.catalog.Error, Transient }
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, Transient }
@@ -99,6 +100,11 @@ priv layer Local: Catalog needs { soret.catalog.Library, soret.catalog.BlobStore
 
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error } {
         soret.catalog.Library.photo(id)?
+    }
+
+    fn commit(id: str, input: soret.automation.ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error } {
+        soret.catalog.Library.apply_recipe_if_rev(id,input.epoch,input.expected_recipe_rev,input.recipe,input.op_id,input.client_id)
+            ?? fail bad("Cannot commit Desktop edit")
     }
 
     fn push(ops: [soret.catalog.SyncOp], _epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error } {
@@ -316,6 +322,18 @@ priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource):
         let r = json<soret.catalog.PhotoRecord>("$base/api/photos/$id", stop.token())?
         if r.meta.id != id { fail bad("Photo identity mismatch") }
         move r
+    }
+
+    fn commit(id: str, input: soret.automation.ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, Transient } {
+        let req = request("$base/api/photos/$id/recipe",std.json.encode(input))?
+        let reply = soret.automation.exchange(move req,stop.token(),timeout_for(.Normal),1048576)
+            ?? fail Transient { detail: "Desktop save response lost. Inspect the active photo." }
+        if reply.status == 200 || reply.status == 409 || reply.status == 412 {
+            return std.json.decode_bytes<soret.catalog.RecipeCommit>(reply.data)
+                ?? fail Transient { detail: "Invalid conditional save response" }
+        }
+        if reply.status >= 500 { fail Transient { detail: "Server failed during save" } }
+        fail bad(soret.automation.http_detail(reply.status,reply.data))
     }
 
     fn push(ops: [soret.catalog.SyncOp], epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error, Transient } {

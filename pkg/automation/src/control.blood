@@ -1,0 +1,286 @@
+namespace soret.automation
+
+pub const CONTROL_REQUEST: u64 = 1048576
+pub const CONTROL_RESPONSE: u64 = 16777216
+
+@derive(std.Json)
+pub struct Endpoint {
+    pub version: u64 = 1,
+    pub pid: u32 = 0,
+    pub transport: str = "unix",
+    pub socket_path: str = "",
+    pub port: u16 = 0,
+    @std.Json(omit_empty)
+    pub token: Option<str> = .None,
+    pub mode: str = "",
+    pub http_url: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ControlRequest {
+    pub id: u64,
+    pub method: str,
+    pub params: std.json.Value,
+    pub epoch: str = "",
+}
+
+@derive(std.Json)
+pub struct ControlReply {
+    pub id: u64,
+    pub result: std.json.Value,
+    pub error: bool = false,
+    pub image: str = "",
+    pub mime_type: str = "image/png",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Auth { pub auth: str }
+
+pub fn same_user(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let uid = std.os.current_euid() ?? return false
+    let peer = std.os.unix_peer(fd) ?? return false
+    peer.uid() == uid
+}
+
+// Exactly one RPC per connection. The Windows auth frame is acknowledged
+// before the caller sends the request, so no following frame can be lost.
+pub fn read_frame(fd: std.os.Fd, limit: u64, ms: u64, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { RuntimeFailure } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now()+ms*1000000
+    while bytes.len() <= limit && std.sys.Clock.now() < deadline && !stop.is_cancelled() {
+        let start = bytes.len()
+        let count = try {
+            std.sys.Net.recv_upto(fd,mut bytes,std.num.min(65536u64,limit+1-start))?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { let _ = stop.wait_timeout(2000000); continue },
+            _ => fail runtime("control read failed"),
+        }
+        if count == 0 { fail runtime("control connection closed") }
+        if std.bytes.find_byte_opt(bytes.view_of()[start..],10) is .Some(i) {
+            if start+i+1 != bytes.len() { fail runtime("unexpected data after frame") }
+            return bytes.to_str_range(0,start+i) ?? fail runtime("invalid UTF-8 frame")
+        }
+    }
+    fail runtime("oversized or incomplete control frame")
+}
+
+pub fn write_frame(fd: std.os.Fd, line: str, stop: std.tasks.CancelToken) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let tx = std.text.into_bytes("$line\n")
+    let at = 0u64
+    let deadline = std.sys.Clock.now()+5000000000
+    while at < tx.len() && std.sys.Clock.now() < deadline && !stop.is_cancelled() {
+        let n = try { std.sys.Net.send_from(fd,tx,at)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { let _ = stop.wait_timeout(2000000); continue },
+            std.sys.IoError { .. } => return false,
+        }
+        if n == 0 { return false }
+        at += n
+    }
+    at == tx.len()
+}
+
+priv fn unix_lock_held(socket: str) -> bool needs { std.sys.Fs } {
+    let lock_path = "$socket.lock"
+    if !(std.sys.Fs.exists(lock_path) ?? false) { return false }
+    match try std.sys.Fs.try_lock_path(lock_path) {
+        .Ok(.None) => true,
+        .Ok(.Some(lock)) => { std.sys.Fs.Lock.release(move lock); false },
+        .Err(_) => true,
+    }
+}
+
+priv fn dial(e: Endpoint) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks, std.os.Libc } fails { RuntimeFailure } {
+    if std.os.windows() {
+        let token = e.token ?? fail runtime("missing auth token")
+        if e.transport != "tcp" || e.port == 0 || token.len() != 64 || !std.enc.is_lower_hex(token) {
+            fail runtime("invalid TCP endpoint")
+        }
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK),e.port)
+        // Winsock can retry a loopback refusal for several seconds. A
+        // timeout must remain distinguishable from WSAECONNREFUSED (10061).
+        return try { std.sys.Net.connect(addr,.Some(std.os.Timespec { sec: 5,nsec: 0 }))? } catch {
+            std.sys.IoError { kind: .Other { code }, .. } => {
+                if code == std.os.ECONNREFUSED || code == 10061 { fail closed() }
+                fail runtime("Desktop connection failed")
+            },
+            _ => fail runtime("Desktop connection failed or timed out"),
+        }
+    }
+    if e.transport != "unix" || e.socket_path.len() >= 100 || e.socket_path.contains("\x00") { fail runtime("invalid socket path") }
+    let pause = std.tasks.CancelSource.new()
+    defer pause.close()
+    // macOS returns ECONNREFUSED when a Unix socket's accept backlog is full.
+    // Retry briefly, then check the exclusive socket lock before concluding
+    // that Desktop is closed.
+    for attempt in 0..5u64 {
+        match try std.os.unix_connect_nonblocking(e.socket_path) {
+            .Ok(fd) => return move fd,
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT { fail closed() }
+                if code == std.os.ECONNREFUSED {
+                    if attempt < 4 { let _ = pause.token().wait_timeout(10000000); continue }
+                    if unix_lock_held(e.socket_path) { fail runtime("Desktop control is busy") }
+                    fail closed()
+                }
+                fail runtime("Desktop connection failed")
+            },
+        }
+    }
+    fail runtime("Desktop connection failed")
+}
+
+priv fn rpc(e: Endpoint, epoch: str, method: str, params: std.json.Value) -> Output
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { RuntimeFailure } {
+    let id = std.sys.Clock.now()
+    let request = std.json.encode(ControlRequest { id, method: method.clone(), params: params.clone(), epoch: epoch.clone() })
+    if request.len() > CONTROL_REQUEST { fail runtime("control request exceeds 1 MiB") }
+    let fd = dial(e)?
+    defer std.sys.Net.close_quiet(move fd)
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    std.sys.Net.set_nonblocking(fd,true) ?? fail runtime("cannot configure socket")
+    if std.os.windows() {
+        let token = e.token ?? fail runtime("missing auth token")
+        if !write_frame(fd,std.json.encode(Auth { auth: token.clone() }),stop.token())
+            || read_frame(fd,128,2000,stop.token())? != "{\"ok\":true}" { fail runtime("desktop authentication failed") }
+    } else if !same_user(fd) { fail runtime("desktop UID mismatch") }
+    let mutating = method != "hello" && method != "ui_inspect" && method != "ui_screenshot"
+    // No reconnect or HTTP fallback after a possibly delivered mutation.
+    let lost = if mutating { unknown("Desktop reply lost. Run ui_inspect before deciding whether to retry.") }
+        else { runtime("Desktop reply lost") }
+    if !write_frame(fd,request,stop.token()) { fail move lost }
+    let raw = read_frame(fd,CONTROL_RESPONSE,if method == "hello" { 2500 } else { 40000 },stop.token()) ?? fail move lost
+    let reply = std.json.decode<ControlReply>(raw) ?? fail move lost
+    if reply.id != id || !(reply.result is .Object) { fail move lost }
+    Output { json: reply.result.encode(), error: reply.error, image: move reply.image, mime_type: move reply.mime_type }
+}
+
+// Only the connect syscall can report a closed endpoint. Never infer this
+// from an authentication failure, an untrusted reply, or a missed deadline.
+priv fn closed() -> RuntimeFailure {
+    RuntimeFailure { code: "DESKTOP_CLOSED",message: "Desktop control is closed" }
+}
+
+priv fn discovery_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { soret.catalog.Error } {
+    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        _ => fail bad("Cannot inspect Desktop discovery path $path"),
+    }
+}
+
+priv fn verify_private(path: str, st: std.sys.Stat) needs { std.os.Libc } fails { soret.catalog.Error } {
+    let info = std.os.lstat(path) ?? fail bad("Cannot verify Desktop discovery owner")
+    if std.os.current_euid() != .Some(std.sys.stat_uid(info)) { fail bad("Desktop discovery UID mismatch") }
+    if (st.mode & 0o777) != 0o600 { fail bad("Desktop discovery requires mode 0600") }
+}
+
+pub fn discover(path: str, pid: u64 = 0) -> Option<Endpoint>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { soret.catalog.Error } {
+    let st = discovery_stat(path)? ?? return .None
+    if !std.os.windows() { verify_private(path,st)? }
+    let e = if st.kind == .File {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? fail bad("Cannot read Desktop discovery file")
+        let entry = std.json.decode_bytes<Endpoint>(raw.view_of()) ?? fail bad("Invalid Desktop discovery file")
+        if entry.pid == 0 || pid != 0 && entry.pid.to_u64() != pid { fail bad("Desktop discovery PID mismatch") }
+        move entry
+    } else {
+        if std.os.windows() || pid != 0 || (st.mode & 0o170000) != 0o140000 { fail bad("Expected a discovery file or Unix socket") }
+        Endpoint { socket_path: path.clone() }
+    }
+    if e.version != 1 { fail bad("Unsupported Desktop control version") }
+    if !std.os.windows() {
+        if e.transport != "unix" || !std.path.is_abs_in(.Posix,e.socket_path) || e.socket_path.len() >= 100
+            || e.socket_path.contains("\x00") { fail bad("Invalid Desktop socket path") }
+        if st.kind == .File {
+            let socket = discovery_stat(e.socket_path)? ?? return .None
+            verify_private(e.socket_path,socket)?
+            if (socket.mode & 0o170000) != 0o140000 { fail bad("Expected a Unix socket") }
+        }
+    }
+    let empty = std.json.Value.parse("{}") ?? fail bad("Invalid handshake")
+    let hello = try { rpc(e,"","hello",empty)? } catch {
+        RuntimeFailure { code, message } => {
+            if code == "DESKTOP_CLOSED" { return .None }
+            fail bad(move message)
+        },
+    }
+    if hello.error { fail bad("Desktop handshake rejected") }
+    let live = std.json.decode<Endpoint>(hello.json) ?? fail bad("Invalid Desktop handshake")
+    if live.version != 1 || live.pid == 0 || live.http_url == "" || (e.pid != 0 && (e.pid != live.pid || e.http_url != live.http_url)) {
+        fail bad("Mismatched Desktop handshake")
+    }
+    e.pid = live.pid
+    e.http_url = move live.http_url
+    e.mode = move live.mode
+    .Some(move e)
+}
+
+priv struct Candidate { path: str, pid: u64, modified: i64 }
+
+priv fn discover_auto(cache: str) -> Option<Endpoint>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { soret.catalog.Error } {
+    let entries = try { std.sys.Fs.list(cache)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail bad("Cannot read Desktop cache $cache"),
+    }
+    let candidates: Vec<Candidate> = []
+    for entry in entries {
+        let tail = entry.name.strip_prefix("agent-control-") ?? continue
+        let number = tail.strip_suffix(".json") ?? continue
+        let pid = std.num.parse_u64(number) ?? continue
+        if pid == 0 || pid > 4294967295 { continue }
+        let path = soret.catalog.join_path(cache,entry.name)
+        let info = discovery_stat(path)? ?? continue
+        candidates.push(Candidate { path: move path, pid, modified: info.modified.ns })
+    }
+    candidates.sort_by_key { candidate => candidate.modified }
+    while !candidates.is_empty() {
+        let c = candidates.pop() ?? break
+        if discover(c.path,c.pid)? is .Some(e) { return .Some(move e) }
+    }
+    discover(soret.catalog.join_path(cache,"agent-control.json"))?
+}
+
+pub fn control_tools() -> Vec<Tool> {
+    [
+        Tool { name: "ui_inspect", description: "Read the live Desktop selection, view, flags, undo history depths and busy state.", read_only: true, idempotent: true },
+        Tool { name: "ui_navigate", description: "Set Desktop view and selection. Wait for presentation by default.",
+            fields: "mode photo_id compare_photo_id panel tool query collapse_stacks rail inspector before split clipping bw wait_settled" },
+        Tool { name: "ui_apply_recipe", description: "Apply a validated recipe or patch to the active photo in one Undo step.",
+            fields: "photo_id recipe patch expected_recipe_rev" },
+        Tool { name: "ui_undo", description: "Undo edits to the active photo.", fields: "steps" },
+        Tool { name: "ui_redo", description: "Redo edits to the active photo.", fields: "steps" },
+        Tool { name: "ui_screenshot", description: "Capture the live Desktop window after presentation.", fields: "max_edge format wait_settled", read_only: true, idempotent: true },
+        Tool { name: "ui_trigger", description: "Run a named Desktop action.", fields: "!action" },
+    ].to_vec()
+}
+
+pub fn trigger_names() -> Vec<str> {
+    ["auto_tone","auto_wb","reset_recipe","toggle_pick","toggle_reject","clear_flag","copy_recipe","paste_recipe",
+        "toggle_rail","toggle_inspector","toggle_panes","toggle_clipping","toggle_before","toggle_split","toggle_bw"].to_vec()
+}
+
+pub fn validate_control(method: str, params: std.json.Value) fails { soret.catalog.Error } {
+    if !method.starts_with("ui_") { fail bad("unknown desktop method") }
+    validate_args(method,params)?
+}
+
+pub shareable service Desktop default Offline {
+    fn invoke(e: Endpoint, epoch: str, method: str, params: std.json.Value) -> Output fails { RuntimeFailure }
+}
+
+pub layer Offline: Desktop {
+    fn invoke(_e: Endpoint, _epoch: str, _method: str, _params: std.json.Value) -> Output fails { RuntimeFailure } {
+        fail runtime("Desktop is not connected")
+    }
+}
+
+pub layer Connected: Desktop needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    fn invoke(e: Endpoint, epoch: str, method: str, params: std.json.Value) -> Output fails { RuntimeFailure } {
+        rpc(e,epoch,method,params)?
+    }
+}

@@ -1,4 +1,4 @@
-namespace soret.server
+namespace soret.server_lib
 
 priv struct Entry { key: str, data: Vec<u8> }
 priv struct Cache {

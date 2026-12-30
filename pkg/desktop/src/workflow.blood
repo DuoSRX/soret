@@ -22,7 +22,6 @@ priv struct PasteRequest {
     mask: soret.catalog.RecipeMask,
     ids: Vec<str>,
     recipe: soret.catalog.Recipe,
-    loaded: Option<Snapshot> = .None,
 }
 
 priv fn look(i: u64) -> soret.catalog.Recipe {
@@ -174,23 +173,15 @@ pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.
         s.edit(.SetRecipe(s.record.state.recipe.apply_masked(recipe, mask)))
         return
     }
-    // A grid summary can lag the catalog, even at revision zero. Keep the
-    // loaded recipe in case the selection moves while the worker reads.
-    let missing: Vec<str> = []
-    let request = PasteRequest { mask, ids: move ids, recipe: recipe.clone() }
-    for id in request.ids {
-        if id == s.record.meta.id {
-            request.loaded = .Some(Snapshot { id: id.clone(), recipe: s.record.state.recipe.clone() })
-        } else { missing.push(id.clone()) }
-    }
-    s.paste_request = .Some((move request, move missing))
+    // Even the loaded target may have been superseded by an HTTP edit.
+    // Fetch every base in the worker and overlay only pending local writes.
+    s.paste_request = .Some(PasteRequest { mask, ids: move ids, recipe: recipe.clone() })
 }
 
 pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapshot]) {
     let originals: Vec<Snapshot> = []
     for id in request.ids {
         let original: Option<soret.catalog.Recipe> = .None
-        if request.loaded is .Some(item) && item.id == id { original = .Some(item.recipe.clone()) }
         for item in previous { if item.id == id { original = .Some(item.recipe.clone()); break } }
         let old = original ?? { s.notice = "Could not read all paste targets"; return }
         for op in s.edits {
@@ -198,10 +189,14 @@ pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapsh
             if op.kind is .SetRecipe(r) { old = r.clone() }
             if op.kind is .ResetRecipe { old = soret.catalog.Recipe {} }
         }
-        if id == s.record.meta.id { old = s.record.state.recipe.clone() }
         originals.push(Snapshot { id: id.clone(), recipe: move old })
     }
     for item in originals {
+        if item.id == s.record.meta.id {
+            if s.record.state.recipe != item.recipe { s.remember(item.id,s.record.state.recipe) }
+        } else if pop_for(mut s.last_seen,item.id) is .Some(seen) && seen.recipe != item.recipe {
+            s.remember(item.id,seen.recipe)
+        }
         s.remember(item.id, item.recipe)
         s.enqueue(item.id, .SetRecipe(item.recipe.apply_masked(request.recipe, request.mask)))
     }

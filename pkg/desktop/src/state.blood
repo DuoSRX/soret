@@ -55,6 +55,10 @@ priv struct SliderPress {
 }
 
 pub struct State {
+    control_work: Option<ControlWork> = .None,
+    adjusting: bool = false,
+    control_done: Option<ControlDone> = .None,
+    control_running: bool = false,
     server: str = "",
     live: bool = false,
     client: str = "",
@@ -127,7 +131,7 @@ pub struct State {
     // The active photo lives in record. Keep one snapshot per recently closed photo.
     last_seen: Vec<Snapshot> = [],
     clipboard: Option<soret.catalog.Recipe> = .None,
-    paste_request: Option<(PasteRequest, Vec<str>)> = .None,
+    paste_request: Option<PasteRequest> = .None,
     presets: Vec<Preset> = [],
     cache: str = "",
     outbox_dirty: bool = false,
@@ -388,7 +392,7 @@ pub fn State.commit_slider(mut s: State) {
 
 // Capture the ID at edit time. A delayed commit can never follow selection
 // into the next photo. Only coalesce slider samples that haven't been sent.
-pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind) {
+pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind, committed: bool = false) {
     s.commit_slider()
     let id = s.id()
     if s.navigating || id == "" { return }
@@ -410,7 +414,12 @@ pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind) {
             s.drag_recorded = s.dragging
         }
     }
-    s.enqueue(id, move kind)
+    if committed {
+        overlay_op(mut s.record.state,kind)
+        s.check_selection()
+        s.before = false
+        s.stale()
+    } else { s.enqueue(id, move kind) }
 }
 
 priv fn State.overlay_summary(mut s: State, id: str, kind: soret.catalog.SyncOpKind) {

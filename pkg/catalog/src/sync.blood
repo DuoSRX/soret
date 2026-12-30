@@ -615,6 +615,13 @@ pub struct RecipeCommit {
     pub updated_at_ms: u64,
     @std.Json(omit_empty)
     pub error: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub code: Option<str> = .None,
+}
+
+pub fn recipe_conflict(rev: u64, updated_at_ms: u64, seq: u64 = 0) -> RecipeCommit {
+    RecipeCommit { status: "conflict", error: .Some("CONFLICT"), code: .Some("CONFLICT"),
+        current_recipe_rev: rev, updated_at_ms, seq }
 }
 
 // The database mutex covers the precondition, durable append and returned
@@ -646,9 +653,7 @@ pub fn SyncLog.apply_recipe_if_rev(mut log: SyncLog, photo_id: str, epoch: str, 
         current_recipe_rev: log.records[i].state.recipe_rev, updated_at_ms: log.records[i].state.updated_at_ms }
     if prior is .Some { return move result }
     if result.current_recipe_rev != expected_recipe_rev {
-        result.status = "conflict"
-        result.error = .Some("CONFLICT")
-        return move result
+        return recipe_conflict(result.current_recipe_rev,result.updated_at_ms,result.seq)
     }
     recipe.validate()?
     let key = "$photo_id/recipe"

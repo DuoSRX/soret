@@ -49,23 +49,7 @@ priv fn options(args: [str]) -> Config fails { soret.catalog.Error } {
     move config
 }
 
-priv const MAX_IN_FLIGHT: u64 = 64
-
-priv fn worker_config() -> http.WorkerConfig needs { std.tasks.Tasks } {
-    http.WorkerConfig {
-        workers: std.num.min(4u64, http.WorkerPool.max_workers()),
-        offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) },
-        // A 100 MP, 16-bit RGB TIFF can occupy 600 MB before headers.
-        max_response_bytes: 671088640,
-    }
-}
-
-priv fn serve_options(host: u32) -> http.ServeOptions {
-    // idle_ms is a hard deadline for the whole request, even during a read.
-    http.ServeOptions {
-        addr: host, config: http.Config { max_body: MAX_BODY, idle_ms: 1800000, read_progress_ms: 120000 },
-    }
-}
+priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
 
 priv fn serve(move config: Config) needs {
     std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
@@ -80,29 +64,19 @@ priv fn serve(move config: Config) needs {
     }
     for i in 0..config.roots.len() { config.roots[i] = soret.automation.canonical_dir(config.roots[i])? }
     let key = std.crypto.SipKey.random() ?? fail bad("could not initialize event hub")
-    let pool = http.WorkerPool.new(worker_config()) ?? fail bad("HTTP worker limit exceeded")
-    defer pool.release()
+    let listener = http.listen_on(config.host,config.port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
     provide {
-        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), http.Ticker.None,
-        http.PipeLane.None, http.WorkerLane.FromPool(pool),
-        Broadcast, soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
-        CachedPreviews, Handlers(move config.web, move config.roots), Workers, Routes(config.host, config.port),
+        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), soret.server_lib.Broadcast,
+        soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
     } {
         if config.folder != "" {
             let report = soret.ingest.ingest_folder(config.folder, true)
             std.sys.Stdio.eprintln(std.json.encode(report))
         }
-        scope {
-            let workers = fork { pool.run() }
-            defer std.tasks.Task.join_ok(move workers)
-            defer pool.close()
-            try {
-                http.serve_exchange(config.port, serve_options(config.host))?
-            } catch {
-                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-                err => fail bad(std.text.show(err)),
-            }
-        }
+        soret.server_lib.serve(listener,config.host,move config.web,move config.roots,stop)?
     }
 }
 

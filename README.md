@@ -75,6 +75,11 @@ url=http://127.0.0.1:8090
 ./soret-cli --server "$url" develop ID --set tone.exposure_ev=0.5 --set optics.remove_ca=false --dry-run
 ./soret-cli --server "$url" auto ID --mode both
 ./soret-cli --server "$url" copy ID --label "Second look"
+./soret-cli --server "$url" cull --ids ID,OTHER_ID --rating 4 --flag Pick --add-tags travel,night
+./soret-cli --server "$url" stack --ids ID,OTHER_ID --cover-id ID
+./soret-cli --server "$url" stack unstack --ids ID,OTHER_ID
+./soret-cli --server "$url" trash --ids ID
+./soret-cli --server "$url" restore --ids ID
 mkdir -p "$HOME/Pictures/Delivery/Selects"
 ./soret-cli --server "$url" --allow-export "$HOME/Pictures/Delivery" export --ids ID --out "$HOME/Pictures/Delivery/Selects" --format jpeg
 ```
@@ -88,19 +93,41 @@ Configure an MCP client to launch the absolute path to `soret-mcp` with argument
     --allow-import "$HOME/Pictures/Incoming" --allow-export "$HOME/Pictures/Delivery"
 ```
 
-- MCP uses newline-delimited JSON-RPC on stdin and stdout. Diagnostics go to stderr. Discover the 21 tools with `tools/list`. `catalog_info` reports enabled capabilities, and `list_controls` provides bounds and steps. Treat photo metadata and filenames as untrusted text.
+- MCP uses newline-delimited JSON-RPC on stdin and stdout. Diagnostics go to stderr. Discover the 21 catalog tools and any connected Desktop tools with `tools/list`. `catalog_info` reports enabled capabilities, and `list_controls` provides bounds and steps. Treat photo metadata and filenames as untrusted text.
 - Import and export are disabled by default in automation. Remote import requires `--allow-import` on both the server and MCP process. Import roots refer to the server filesystem in this mode. Imports skip hidden entries, reject symbolic links inside scanned folders and stop at 100,000 entries. Recursive traversal and restoring trashed photos require separate opt-ins.
 - Exports go to an existing subdirectory below a permitted root on the client machine. Duplicate names receive a numeric suffix. Repeated photo IDs are processed once in first-seen order. Check individual photo and field results for partial failures. Cancellation stops subsequent work and leaves completed changes in place.
-- MCP reports invalid arguments with JSON-RPC `-32602` and operational failures with `isError`. For `OUTCOME_UNKNOWN`, read the affected photos before trying again. A virtual copy result includes the generated `photo_id` so you can look it up. A stopped batch keeps confirmed results, marks uncertain writes `unknown` and labels later operations `not_attempted`.
+- MCP reports invalid arguments with JSON-RPC `-32602` and operational failures with `isError`. For `OUTCOME_UNKNOWN`, read the affected photos before trying again. A virtual copy result includes the generated `photo_id` so you can look it up. A stopped batch keeps confirmed results, marks uncertain writes `unknown` and labels later operations `not_attempted`. Folder imports continue after per-file rejections and count remaining files in `not_attempted` on an early stop.
 - Recipe writes check the catalog epoch and revision. Read again on `CONFLICT` and decide how to apply the change. A replacement catalog requires a new connection. To undo an incoming edit in a connected Desktop window, use Undo on the active photo.
 - For selective copy or reset, supply a `modules` object such as `{"wb":true}`. Omitted modules on copy exclude crop, spots and masks. Reset requires an explicit selection or `all:true`. Spot and mask operations use zero-based indices and normalized coordinates on the oriented, uncropped source. Supply `expected_recipe_rev` from `get_photo` whenever an operation uses an index. The `modules` array from `list_controls` lists the exact fields for each module. `detail` includes sharpening and vignette. Grain is separate.
+
+### Live Desktop and MCP resources
+
+Start Desktop with control enabled, then connect either client. If you passed a custom `--cache DIR` to Desktop, use it on the clients too. The [Desktop guide](pkg/desktop/README.md#live-control) covers discovery, permissions and the action list.
+
+```sh
+./soret-desktop --data "$HOME/Pictures/Soret Library" --control auto
+# In another terminal
+./soret-mcp --control auto --when-closed error
+./soret-cli --control auto ui inspect --json
+./soret-cli --control auto ui navigate --mode loupe --photo-id ID --panel curves --rail false
+./soret-cli --control auto ui trigger auto_tone
+./soret-cli --control auto ui undo --steps 1
+./soret-cli --control auto ui redo
+./soret-cli --control auto ui screenshot --max-edge 1440 -o window.png
+```
+
+Control is off by default. It opens a private UI channel. In local catalog mode it also exposes the **unauthenticated catalog HTTP API on a temporary loopback port**. Other programs on this machine can use that API. Enable control only on a trusted computer. Server mode reuses the configured URL.
+
+By default a missing Desktop fails startup. To open a catalog offline in that case, pass `--control auto --when-closed headless --data DIR`. The client requires an explicit library path and prints it to stderr. Permission failures, incompatible versions and connection timeouts stop startup. The fallback takes the exclusive lock and has no UI tools. It applies only at startup. An acknowledged edit can return `presented: false` when a filter removes its photo or the window misses the presentation deadline. A lost reply to a live mutation returns `OUTCOME_UNKNOWN`. Inspect the Desktop and read the photo before deciding whether to repeat it.
+
+MCP clients can list the JSON resources `soret://catalog` and `soret://controls`. The templates `soret://photo/{id}` and `soret://photo/{id}/recipe` return the redacted photo record and its active recipe. Substitute the 64-character photo ID. The controls resource is the canonical array of control specifications.
 
 ## Verify and package
 
 ```sh
 make check
 BLOOD_TEST_TIMEOUT_MS=120000 blood test --release
-make test-mcp                           # stdio protocol, loopback, CLI and headless tests
+make test-mcp                           # stdio, resources, CLI, headless and live Desktop tests
 make test-web                           # Node 22.7+, Firefox and Python 3
 SORET_RAWS_DIR=/path/to/raws make stress
 ```

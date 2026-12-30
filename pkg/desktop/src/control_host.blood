@@ -1,0 +1,65 @@
+namespace soret.desktop
+
+priv fn interactive(mut s: State, c: Config, url: str, stop: std.tasks.CancelSource,
+    mut runner: ui.app.Runner<ui.app.Main,Msg>) needs {
+    ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+    std.sys.Dns, std.sys.Random, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
+} fails { soret.catalog.Error, std.sys.IoError } {
+    let input = std.sync.Channel.new<ControlCall>(CONTROL_SLOTS)
+    defer std.sync.Channel.release(move input)
+    let replies = Vec.new_linear<std.sync.Channel<Answer>>()
+    defer { for reply in move replies { std.sync.Channel.release(move reply) } }
+    if c.control == "" {
+        drive(mut s,stop,mut runner,c.server,false,input,replies)
+        return
+    }
+    for _ in 0..CONTROL_SLOTS { replies.push_linear(std.sync.Channel.new<Answer>(1)) }
+    let e = soret.automation.Endpoint { pid: std.sys.Process.pid(), http_url: url.clone(),
+        mode: if c.server == "" { "local" } else { "server" } }
+    let bound = bind_control(c.control,mut e)?
+    let listener = move bound.fd
+    let lock = move bound.lock
+    let lock_path = move bound.lock_path
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        if move lock is .Some(held) {
+            if lock_path != "" { std.sys.Fs.remove(lock_path) ?? () }
+            std.sys.Fs.Lock.release(move held)
+        }
+    }
+    defer { if e.socket_path != "" { std.sys.Fs.remove(e.socket_path) ?? () } }
+    if std.os.windows() { e.port = std.sys.Net.local_port(listener)? }
+    std.sys.Net.set_nonblocking(listener,true)?
+    std.sys.Fs.make_dir_all(c.cache)?
+    let current = soret.catalog.join_path(c.cache,"agent-control.json")
+    let specific = soret.catalog.join_path(c.cache,"agent-control-${e.pid}.json")
+    let custom = std.os.windows() && c.control != "auto" && c.control != current && c.control != specific
+    if custom { reserve_discovery(c.control,e)? }
+    defer { if custom { withdraw(c.control,e) } }
+    announce(specific,e)?
+    defer withdraw(specific,e)
+    announce(current,e)?
+    defer withdraw(current,e)
+    let sockets = std.sync.Channel.new<std.os.Fd>(CONTROL_SLOTS)
+    defer std.sync.Channel.close_drain(move sockets, { move fd => std.sys.Net.close_quiet(move fd) })
+    scope {
+        let accept = fork { control_listener(listener,stop.token(),sockets) }
+        let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for i in 0..CONTROL_SLOTS {
+            let task = fork { control_worker(sockets,e,stop.token(),i,input,replies[i]) }
+            workers.push_linear(move task)
+        }
+        drive(mut s,stop,mut runner,url,true,input,replies)
+        std.tasks.Task.join_ok(move accept)
+        for task in move workers { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+priv fn embedded(listener: std.os.Fd, roots: Vec<str>, stop: std.tasks.CancelSource) needs {
+    http.SseHub, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.tasks.Tasks, std.sys.Stdio,
+} {
+    try { soret.server_lib.serve(listener,http.LOOPBACK,"",roots.clone(),stop,true)? } catch {
+        _ => std.sys.Stdio.eprintln("Desktop HTTP listener stopped"),
+    }
+}

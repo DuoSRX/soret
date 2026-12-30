@@ -28,7 +28,7 @@ pub fn exchange(move request: http.ClientRequest, stop: std.tasks.CancelToken, t
 priv struct Health { photos: u64, seq: u64, capabilities: Capabilities = Capabilities {} }
 
 @derive(Copy, Eq)
-priv enum Wire { Read, Ops, Recipe, Import, Stack, Export }
+priv enum Wire { Read, Photo, Ops, Recipe, Import, Stack, Export }
 
 priv fn url_part(value: str) -> str {
     let out = ""
@@ -97,6 +97,7 @@ priv fn send(url: str, stop: std.tasks.CancelToken, kind: Wire = .Read, body: st
         let detail = http_detail(status,response.data)
         if lost_reply && write_request(kind) { fail unknown(move detail) }
         if status == 400 { fail bad(move detail) }
+        if status == 404 && kind == .Photo { fail RuntimeFailure { code: "NOT_FOUND", message: move detail } }
         if status == 409 { fail RuntimeFailure { message: move detail, code: "CATALOG_CHANGED" } }
         if status == 412 { fail RuntimeFailure { message: move detail, code: "CONFLICT" } }
         if status >= 500 && (kind == .Ops || kind == .Recipe) { fail unknown(move detail) }
@@ -132,7 +133,7 @@ pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
 
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure } {
         if !soret.catalog.valid_id(id) { fail bad("invalid photo ID") }
-        let r = read<soret.catalog.PhotoRecord>("$base/api/photos/$id",stop.token())?
+        let r = read<soret.catalog.PhotoRecord>("$base/api/photos/$id",stop.token(),.Photo)?
         if r.meta.id != id { fail runtime("photo identity mismatch") }
         r.meta.source_path = .None
         move r
@@ -187,7 +188,7 @@ pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
         let report = soret.catalog.IngestReport { ignored: plan.ignored }
         request.scan_only = false
         for i in 0..plan.files.len() {
-            if Progress.cancelled() { break }
+            if Progress.cancelled() { report.not_attempted = plan.files.len()-i; break }
             request.selected_file = .Some(plan.files[i].clone())
             try {
                 let one = read<soret.catalog.IngestReport>(url,stop.token(),.Import,std.json.encode(request))?
@@ -196,11 +197,12 @@ pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
                 RuntimeFailure { message, code } => {
                     report.code = .Some(move code)
                     import_failure(mut report,plan.files[i],message)
+                    report.not_attempted = plan.files.len()-i-1
                     break
                 },
                 err => {
+                    // A per-file 400 rejects only this entry.
                     import_failure(mut report,plan.files[i],error_message(err))
-                    break
                 },
             }
             Progress.advance(i+1,plan.files.len())

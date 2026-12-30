@@ -29,11 +29,17 @@ test "stale zero revision paste reads real crops and preserves undo across selec
             s.apply(.MarkAll)
             s.apply(.Selective)
             let work = s.take_work(1) ?? fail bad("Missing paste")
-            assert work.job is .PreparePaste(_,ids) && ids.len() == 1 && ids[0] == other
+            assert work.job is .PreparePaste(req) && req.ids.len() == 2 && req.ids.contains(other)
+            let edited = old.clone()
+            edited.crop.turns = 2
+            let update = soret.catalog.SyncOp { op_id: "other-2",client_id: "other",timestamp_ms: now_ms(),
+                photo_id: first.clone(),kind: .SetRecipe(edited.clone()) }
+            assert Catalog.push([update],"")?.applied.len() == 1
             s.select(1)
             s.settle(mut win,run_job(mut slot,work,stop.token()),2)
-            assert s.edits.len() == 2 && s.past.len() == 2 && s.past[0].id == first
-            assert s.past[1].id == other && s.past[1].recipe == old
+            assert s.edits.len() == 2 && s.past.len() == 3 && s.past[0].id == first
+            assert s.past[1].recipe == edited && s.edits[0].kind is .SetRecipe(fresh) && fresh.crop == edited.crop
+            assert s.past[2].id == other && s.past[2].recipe == old
             let .SetRecipe(pasted) = s.edits[1].kind else { fail bad("No destination recipe") }
             assert pasted.crop == old.crop && pasted.wb == look(1).wb
             let r = Catalog.photo(other)?
@@ -534,4 +540,28 @@ test "desktop export removes a partial file without disturbing earlier exports" 
             assert export_image(photo,"",opts)? == soret.catalog.join_path("out","big (2).png")
         }
     }
+}
+
+test "multi-photo paste preserves an intervening foreign edit to an inactive target" {
+    let s = sample_state()
+    s.edit(.SetRecipe(look(1)))
+    s.edits.clear()
+    s.select(1)
+    s.receive_record(fixture("b"))
+    s.marked = ["a","b"]
+    s.mode = .Grid
+    s.clipboard = .Some(look(3))
+    s.paste()
+    let request = std.mem.replace(mut s.paste_request,.None) ?? fail std.NotFound {}
+    s.finish_paste(request,[Snapshot { id: "a",recipe: look(2) },Snapshot { id: "b",recipe: s.record.state.recipe.clone() }])
+    s.select(0)
+    let pasted = fixture("a")
+    pasted.state.recipe = look(3)
+    s.receive_record(move pasted)
+    s.undo(false)
+    assert s.record.state.recipe == look(2)
+    s.undo(false)
+    assert s.record.state.recipe == look(1)
+    s.undo(false)
+    assert s.record.state.recipe.is_default()
 }

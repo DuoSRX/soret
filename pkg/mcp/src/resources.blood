@@ -1,0 +1,50 @@
+namespace soret.mcp
+
+priv fn resources() -> Vec<mcp.Resource> {
+    [
+        mcp.Resource { uri: "soret://catalog", name: "Catalog", mime_type: .Some("application/json") },
+        mcp.Resource { uri: "soret://controls", name: "Controls", mime_type: .Some("application/json") },
+    ].to_vec()
+}
+
+// Queue the same read as a tool, retaining the original URI for the response.
+// Neither network access nor the catalog mutex belongs on the stdio loop.
+priv fn resource_call(r: mcp.Resource.Read) -> Option<mcp.Tool.Call> {
+    let name = "catalog_info"
+    let args = "{}"
+    if r.uri == "soret://controls" { name = "list_controls" }
+    else if r.uri != "soret://catalog" {
+        let path = r.uri.strip_prefix("soret://photo/") ?? return .None
+        let id = path.strip_suffix("/recipe") ?? path.clone()
+        if !soret.catalog.valid_id(id) { return .None }
+        name = "get_photo"
+        args = "{\"photo_id\":\"$id\"}"
+    }
+    .Some(mcp.Tool.Call { id: r.id, name: move name, arguments_raw: move args, meta: r.meta.clone() })
+}
+
+priv fn resource_text(uri: str, json: str) -> str fails { std.NotFound } {
+    if uri == "soret://controls" {
+        let obj = std.json.Value.parse(json) ?? fail std.NotFound {}
+        return obj.get("controls")?.encode()
+    }
+    if uri.ends_with("/recipe") {
+        let obj = std.json.Value.parse(json) ?? fail std.NotFound {}
+        return obj.get("state")?.get("recipe")?.encode()
+    }
+    json.clone()
+}
+
+priv fn reply_resource(mut session: mcp.Session, id: mcp.CallId, uri: str, move result: std.Result<soret.automation.Output,soret.catalog.Error>) {
+    if move result is .Ok(out) {
+        if !out.error && (try resource_text(uri,out.json)) is .Ok(text) {
+            let _ = session.reply_resource_contents(id,[.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: move text }])
+            return
+        }
+        if (try std.json.decode<soret.automation.RuntimeFailure>(out.json)) is .Ok(err) && err.code == "NOT_FOUND" {
+            let _ = session.reply_error(id,mcp.resource_not_found(uri))
+            return
+        }
+    }
+    let _ = session.reply_error(id,jsonrpc.RpcError.internal_error("Resource read failed"))
+}

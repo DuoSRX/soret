@@ -28,7 +28,7 @@ mcp:
 cli:
 	BLOOD_CPU=$(CPU) $(BLOOD) build soret.cli.main $(NATIVE_TARGET) --opt 3 --lto thin -o ./soret-cli
 
-test-mcp: server mcp cli
+test-mcp: server desktop mcp cli
 	$(BLOOD) test pkg/automation
 	$(BLOOD) test pkg/mcp
 	python3 pkg/mcp/tests/protocol_test.py

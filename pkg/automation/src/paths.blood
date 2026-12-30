@@ -12,10 +12,10 @@ pub fn canonical_dir(path: str) -> str needs { std.sys.Fs } fails { soret.catalo
     move dir
 }
 
-priv fn inside(path: str, roots: [str], allow_equal: bool) -> bool {
-    let full = portable(path)
+priv fn inside(path: str, roots: [str], allow_equal: bool, flavor: std.path.PathFlavor = std.path.host_flavor()) -> bool {
+    let full = soret.catalog.resolved_path_key(path,flavor)
     for root in roots {
-        let base = portable(root)
+        let base = soret.catalog.resolved_path_key(root,flavor)
         if full == base {
             if allow_equal { return true }
             continue
@@ -43,15 +43,16 @@ pub fn scan_import(input: Import) -> ImportPlan needs { std.sys.Fs, Progress } f
     if input.selected_file is .Some(name) {
         return ImportPlan { files: [name.clone()], ignored: 0 }
     }
-    let dirs = [root.clone()].to_vec()
+    let dirs: Vec<(str,str)> = [(root.clone(),"")]
     let files: Vec<str> = []
     let count = 0u64
     let ignored = 0u64
     while !dirs.is_empty() {
-        let dir = dirs.pop() ?? break
+        let (dir,prefix) = dirs.pop() ?? break
         if Progress.cancelled() { fail bad("cancelled") }
-        if canonical_dir(dir)? != dir { fail bad("directory changed while scanning") }
+        if !soret.catalog.same_resolved_path(canonical_dir(dir)?,dir) { fail bad("directory changed while scanning") }
         for entry in std.sys.Fs.list(dir) ?? fail bad("cannot list import directory") {
+            if Progress.cancelled() { fail bad("cancelled") }
             count += 1
             if count > 100000 { fail bad("import scan exceeds 100000 entries") }
             if entry.name.starts_with(".") { continue }
@@ -60,10 +61,11 @@ pub fn scan_import(input: Import) -> ImportPlan needs { std.sys.Fs, Progress } f
             if st.kind == .Symlink { fail bad("symlinks are not allowed in import folders") }
             let real = std.sys.Fs.resolve(child) ?? fail bad("cannot resolve import entry")
             if !inside(real, [root.clone()], false) { fail bad("import entry outside folder") }
+            let name = soret.catalog.join_path(prefix,entry.name)
             if st.kind == .Dir {
-                if input.recursive { dirs.push(move real) }
+                if input.recursive { dirs.push((move real,move name)) }
             } else if st.kind == .File {
-                files.push(std.path.relative_in(std.path.host_flavor(),root,real))
+                files.push(move name)
             }
             else { ignored += 1 }
         }
@@ -82,7 +84,7 @@ priv fn accumulate(mut report: soret.catalog.IngestReport, move one: soret.catal
 }
 
 priv fn import_failure(mut report: soret.catalog.IngestReport, name: str, message: str) {
-    let leaf = std.path.file_name(name) ?? "file"
+    let leaf = std.path.file_name_in(std.path.host_flavor(),name) ?? "file"
     report.failed += 1
     report.errors.push("$leaf: $message")
 }
@@ -102,7 +104,8 @@ priv fn checked_import_file(root: str, name: str) -> str needs { std.sys.Fs } fa
         }
     }
     // ingest_file additionally opens the final component with no-follow.
-    if (std.sys.Fs.resolve(file) ?? "") != file || !inside(file,[root.clone()],false) { fail bad("file changed while importing") }
+    let real = std.sys.Fs.resolve(file) ?? fail bad("cannot resolve import file")
+    if !soret.catalog.same_resolved_path(real,file) || !inside(real,[root.clone()],false) { fail bad("file changed while importing") }
     move file
 }
 
@@ -113,7 +116,7 @@ pub fn restricted_import(input: Import) -> soret.catalog.IngestReport
     let plan = scan_import(input)?
     let report = soret.catalog.IngestReport { ignored: plan.ignored }
     for i in 0..plan.files.len() {
-        if Progress.cancelled() { break }
+        if Progress.cancelled() { report.not_attempted = plan.files.len()-i; break }
         let name = plan.files[i]
         let file = try { checked_import_file(root,name)? } catch {
             err => {
@@ -160,7 +163,8 @@ pub fn write_exclusive(dir: str, filename: str, format: str, data: [u8]) -> str
 }
 
 priv fn cleanup_export(path: str, identity: Option<std.sys.FileId>) needs { std.sys.Fs } {
-    if identity is .Some && (try std.sys.Fs.lstat(path)) is .Ok(entry) && entry.file_id() == identity {
+    if soret.catalog.same_resolved_path(std.sys.Fs.resolve(path) ?? return,path)
+        && (soret.catalog.matches_file(path,identity) ?? false) {
         std.sys.Fs.remove(path) ?? ()
     }
 }
@@ -169,8 +173,9 @@ priv fn cleanup_export(path: str, identity: Option<std.sys.FileId>) needs { std.
 // exclusively, including against concurrent exports from another window.
 pub fn write_named_export(dir: str, filename: str, data: [u8]) -> str
     needs { std.sys.Fs } fails { soret.catalog.Error, std.sys.IoError } {
-    if canonical_dir(dir)? != dir { fail bad("export directory changed") }
-    if filename.contains("/") || filename.contains("\\") { fail bad("invalid export filename") }
+    if !soret.catalog.same_resolved_path(canonical_dir(dir)?,dir) { fail bad("export directory changed") }
+    if filename.contains("/") || filename.contains("\\") || filename.contains("\x00")
+        || std.os.windows() && filename.contains(":") { fail bad("invalid export filename") }
     let parts = filename.rsplit_once(".") ?? fail bad("invalid export filename")
     for n in 1..10001u64 {
         let name = if n == 1 { "${parts.before}.${parts.after}" } else { "${parts.before} ($n).${parts.after}" }
@@ -185,7 +190,7 @@ pub fn write_named_export(dir: str, filename: str, data: [u8]) -> str
         // Close before cleanup for Windows file sharing. Compare with the
         // opened descriptor again before removing a possibly replaced entry.
         try {
-            if std.sys.Fs.resolve(path)? != path || std.sys.Fs.lstat(path)?.file_id() != identity {
+            if !soret.catalog.same_resolved_path(std.sys.Fs.resolve(path)?,path) || !soret.catalog.matches_file(path,identity)? {
                 fail std.sys.io(.Denied,path)
             }
             std.sys.Fs.write_all(fd,data)?

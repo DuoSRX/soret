@@ -24,7 +24,33 @@ pub layer Quiet: Progress {
     fn cancelled() -> bool { false }
 }
 
+pub fn user_home() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        if std.sys.Env.var_non_empty("USERPROFILE") is .Some(profile) { return move profile }
+        if std.sys.Env.var_non_empty("HOMEDRIVE") is .Some(drive)
+            && std.sys.Env.var_non_empty("HOMEPATH") is .Some(path) { return "$drive$path" }
+    }
+    std.sys.Env.var_non_empty("HOME") ?? ""
+}
+
+pub fn default_cache_dir(home: str) -> str needs { std.sys.Env } {
+    let base = if std.os.windows() {
+        std.sys.Env.var_non_empty("LOCALAPPDATA") ?? {
+            if home == "" { return "soret-cache" }
+            soret.catalog.join_path(soret.catalog.join_path(home, "AppData"), "Local")
+        }
+    } else {
+        let cache = if std.os.linux() { std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "" } else { "" }
+        if std.path.is_abs_in(.Posix, cache) { cache }
+        else if home != "" { soret.catalog.join_path(home, ".cache") }
+        else { return "soret-cache" }
+    }
+    soret.catalog.join_path(base, "soret-desktop")
+}
+
 pub struct Config {
+    pub headless_fallback: bool = false,
+    pub desktop: Option<Endpoint> = .None,
     pub server: str = "",
     pub data: str = "",
     pub init: bool = false,
@@ -34,18 +60,24 @@ pub struct Config {
 }
 
 pub fn options(args: [str], mut rest: Vec<str>) -> Config
-    needs { std.sys.Fs } fails { soret.catalog.Error } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { soret.catalog.Error } {
     let c = Config {}
+    let control = ""
+    let fallback = ""
+    let cache = ""
     let i = 0u64
     while i < args.len() {
         let key = args[i]
         i += 1
         match key {
             "--init" => c.init = true,
-            "--server" | "--data" | "--allow-export" | "--allow-import" | "--client-id" => {
+            "--control" | "--when-closed" | "--cache" | "--server" | "--data" | "--allow-export" | "--allow-import" | "--client-id" => {
                 if i >= args.len() || args[i].trim() == "" { fail bad("missing value for $key") }
                 let v = args[i]
                 match key {
+                    "--control" => control = v.clone(),
+                    "--when-closed" => fallback = v.clone(),
+                    "--cache" => cache = v.clone(),
                     "--server" => c.server = v.strip_suffix("/") ?? v.clone(),
                     "--data" => c.data = v.clone(),
                     "--client-id" => c.client = v.trim(),
@@ -57,9 +89,26 @@ pub fn options(args: [str], mut rest: Vec<str>) -> Config
             _ => rest.push(key.clone()),
         }
     }
-    if (c.server == "") == (c.data == "") { fail bad("choose exactly one of --server URL or --data DIR") }
+    if control != "" {
+        if c.init && c.data == "" { fail bad("--init requires an explicit --data fallback") }
+        if c.server != "" || (c.data != "" && fallback != "headless") { fail bad("use --control alone or with --when-closed headless --data DIR") }
+        if fallback != "" && fallback != "error" && fallback != "headless" { fail bad("expected --when-closed error|headless") }
+        let home = user_home()
+        if cache == "" { cache = default_cache_dir(home) }
+        let found = if control == "auto" { discover_auto(cache)? } else { discover(control)? }
+        if found is .Some(endpoint) {
+            c.server = endpoint.http_url.clone()
+            c.desktop = .Some(move endpoint)
+            c.data = ""
+        } else {
+            if fallback != "headless" { fail bad("No live Desktop control endpoint") }
+            if c.data == "" { fail bad("--when-closed headless requires an explicit --data DIR") }
+            c.headless_fallback = true
+        }
+    } else if fallback != "" || cache != "" { fail bad("--when-closed and --cache require --control") }
+    if (c.server == "") == (c.data == "") { fail bad("choose --control auto|PATH, --server URL or --data DIR") }
     if c.server != "" {
-        if c.init { fail bad("--init requires --data DIR") }
+        if c.init && c.desktop is .None { fail bad("--init requires --data DIR") }
         let host = c.server.strip_prefix("http://") ?? fail bad("expected http://host:port")
         if host == "" || host.contains("/") || host.contains("@") || host.contains("?") || host.contains("#") {
             fail bad("expected http://host:port")

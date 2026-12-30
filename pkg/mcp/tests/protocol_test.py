@@ -12,7 +12,10 @@ import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
+import sys
+import zlib
 import tempfile
 import threading
 import time
@@ -189,6 +192,7 @@ def race(port, photo, epoch):
     winner = next(i for i, res in enumerate(replies) if res[0] == 200)
     stale = replies[1-winner][1]
     assert stale["current_recipe_rev"] == rev+1 and stale["updated_at_ms"] > 0
+    assert stale["error"] == stale["code"] == "CONFLICT"
     assert api(port, path, bodies[winner])[1]["status"] == "duplicate"
     assert "op_id" in api(port, path, dict(bodies[winner], recipe={}), (400,))[1]["message"]
     api(port, path, dict(bodies[winner], epoch="other", op_id="other"), (409,))
@@ -372,11 +376,13 @@ def transport(work):
             data = json.loads(body)
             if self.path == "/api/import/folder":
                 if data["scan_only"]:
-                    return self.respond(200, dict(files=["one.jpg", "two.jpg", "three.jpg"], ignored=4))
+                    return self.respond(200, dict(files=["one.jpg", "two.jpg", "three.jpg", "four.jpg"], ignored=4))
                 imports.append(data["selected_file"])
                 if len(imports) == 1:
                     return self.respond(200, dict(added=1, skipped=2, storage_errors=0, failed=1,
                                                   photo_ids=[source], errors=["previous error"]))
+                if len(imports) == 2:
+                    return self.respond(400, {"message": "file changed"})
                 return self.respond(503, {"message": "import busy"})
             assert data["epoch"] == "pinned"
             if state["fault"]:
@@ -467,9 +473,10 @@ def transport(work):
                 assert len(attempts) == 5 and len(set(attempts[1:])) == 1
                 state["fault"] = None
                 report = s.call("import_folder", path=str(work), tool_error=True)
-                assert imports == ["one.jpg", "two.jpg"] and report["photo_ids"] == [source]
-                assert (report["added"], report["skipped"], report["failed"], report["ignored"]) == (1, 2, 2, 4)
-                assert report["errors"] == ["previous error", "two.jpg: import busy"]
+                assert imports == ["one.jpg", "two.jpg", "three.jpg"] and report["photo_ids"] == [source]
+                assert (report["added"], report["skipped"], report["failed"], report["ignored"]) == (1, 2, 3, 4)
+                assert report["not_attempted"] == 1
+                assert report["errors"] == ["previous error", "two.jpg: file changed", "three.jpg: import busy"]
                 state["busy"] = True
                 token = s.send("tools/call", dict(name="export_photos", arguments=dict(
                     photo_ids=ids[:1], out_dir=str(dest), format="jpeg")))
@@ -510,6 +517,390 @@ def offline_checks(work, data):
             if proc.poll() is None:
                 proc.kill()
     print("PASS offline initialization safeguards and broken-stdout lock release")
+
+
+def resources(s, photo):
+    items = s.request("resources/list", {})["resources"]
+    assert {r["uri"] for r in items} == {"soret://catalog", "soret://controls"}
+    templates = s.request("resources/templates/list", {})["resourceTemplates"]
+    assert {t["uriTemplate"] for t in templates} == {"soret://photo/{id}", "soret://photo/{id}/recipe"}
+
+    def read(uri):
+        content, = s.request("resources/read", dict(uri=uri))["contents"]
+        assert content["mimeType"] == "application/json" and content["uri"] == uri
+        return json.loads(content["text"])
+
+    assert read("soret://catalog") == s.call("catalog_info")
+    assert read("soret://controls") == s.call("list_controls")["controls"]
+    record = read("soret://photo/" + photo)
+    assert "source_path" not in record["meta"] and record == s.call("get_photo", photo_id=photo)
+    assert read(f"soret://photo/{photo}/recipe") == record["state"]["recipe"]
+    for uri in ("soret://other", "soret://photo/" + "0"*64, "soret://photo/invalid/recipe",
+                f"soret://photo/{photo}/extra"):
+        s.request("resources/read", dict(uri=uri), -32002)
+
+
+def lost_control_reply(url):
+    if os.name == "nt":
+        return
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="soret-rpc-") as root, socket.socket(socket.AF_UNIX) as sock:
+        path = str(Path(root)/"test.sock")
+        sock.bind(path)
+        os.chmod(path, 0o600)
+        sock.listen(5)
+        sock.settimeout(10)
+        calls = []
+
+        def disconnect():
+            with sock.accept()[0] as client:
+                request = json.loads(client.makefile("rb").readline())
+                assert request["method"] == "hello"
+                endpoint = dict(version=1, pid=os.getpid(), transport="unix", socket_path=path,
+                                mode="server", http_url=url)
+                client.sendall(json.dumps(dict(id=request["id"], result=endpoint)).encode() + b"\n")
+            with sock.accept()[0] as client:
+                calls.append(json.loads(client.makefile("rb").readline())["method"])
+            sock.settimeout(1)
+            try:
+                with sock.accept()[0] as client:
+                    calls.append("unexpected retry")
+            except socket.timeout:
+                pass
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            completed = pool.submit(disconnect)
+            with Session("--control", path) as s:
+                result = s.call("ui_trigger", action="toggle_pick", tool_error=True)
+                assert result["code"] == "OUTCOME_UNKNOWN" and "ui_inspect" in result["message"]
+            completed.result(timeout=15)
+        assert calls == ["ui_trigger"]
+    print("PASS Unix socket mid-write disconnect reports OUTCOME_UNKNOWN without replay")
+
+
+def check_capture(png, w, h):
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and struct.unpack_from(">II", png, 16) == (w, h)
+    assert png[24:26] == b"\x08\x02"  # RGB8
+    chunks = []
+    offset = 8
+    while offset < len(png):
+        length, name = struct.unpack_from(">I4s", png, offset)
+        if name == b"IDAT":
+            chunks.append(png[offset+8:offset+8+length])
+        offset += length+12
+    raw = zlib.decompress(b"".join(chunks))
+    assert len(raw) == h*(3*w+1)
+    # Even with PNG row filters, a uniform framebuffer has no more than
+    # three channel values plus the filter codes and a few edge residuals.
+    assert len(set(raw)) > 32, "blank live window"
+
+
+def discovery_errors(work, data):
+    cache = work/"discovery-errors"
+    cache.mkdir()
+    args = [CLI, "--control", "auto", "--cache", cache, "--when-closed", "headless"]
+    missing = subprocess.run([*args, "info"], capture_output=True, timeout=10)
+    assert missing.returncode and b"--data" in missing.stderr
+    fallback = [*args, "--data", data, "info"]
+    absent = subprocess.run(fallback, capture_output=True, timeout=10)
+    assert absent.returncode == 0 and b"headless" in absent.stderr and os.fsencode(data) in absent.stderr
+    entry = cache/"agent-control.json"
+    entry.write_text(json.dumps(dict(version=999, pid=5)))
+    entry.chmod(0o600)
+    mismatch = subprocess.run(fallback, capture_output=True, timeout=10)
+    assert mismatch.returncode and b"version" in mismatch.stderr and not mismatch.stdout, mismatch
+    if os.name != "nt":
+        entry.chmod(0o644)
+        insecure = subprocess.run(fallback, capture_output=True, timeout=10)
+        assert insecure.returncode and b"0600" in insecure.stderr and not insecure.stdout, insecure
+        entry.chmod(0o600)
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as stalled:
+            path = str(Path(tmp)/"stalled.sock")
+            stalled.bind(path)
+            os.chmod(path, 0o600)
+            stalled.listen()
+            entry.write_text(json.dumps(dict(version=1, pid=5, socket_path=path)))
+            timeout = subprocess.run(fallback, capture_output=True, timeout=8)
+            assert timeout.returncode and not timeout.stdout and b"headless" not in timeout.stderr, timeout
+    print("PASS explicit headless fallback, private discovery, version and handshake errors")
+
+
+def parked_control(work, desktop):
+    if os.name == "nt":
+        return
+    # Leave the first catalog browse pending so captures cannot settle.
+    cache = work/"parked-cache"
+    with socket.socket() as catalog, contextlib.ExitStack() as clients:
+        catalog.bind(("127.0.0.1", 0))
+        catalog.listen()
+        url = f"http://127.0.0.1:{catalog.getsockname()[1]}"
+        proc = subprocess.Popen([desktop, "--server", url, "--cache", cache, "--control", "auto"],
+                                stdout=subprocess.DEVNULL)
+        try:
+            current = cache/"agent-control.json"
+            for _ in range(300):
+                assert proc.poll() is None, proc.returncode
+                if current.exists():
+                    break
+                time.sleep(.05)
+            path = json.loads(current.read_bytes())["socket_path"]
+
+            def call(method, request_id):
+                sock = clients.enter_context(socket.socket(socket.AF_UNIX))
+                sock.settimeout(2)
+                sock.connect(path)
+                sock.sendall(json.dumps(dict(method=method, id=request_id, params={})).encode()+b"\n")
+                return clients.enter_context(sock.makefile("rb"))
+
+            waiting = [call("ui_screenshot", i) for i in range(2)]
+            assert json.loads(call("hello", 2).readline())["result"]["pid"] == proc.pid
+            assert json.loads(call("ui_inspect", 3).readline())["result"]["busy"]
+            proc.terminate()
+            for i, client in enumerate(waiting):
+                answer = json.loads(client.readline())
+                assert answer["id"] == i and answer["error"] and answer["result"]["code"] == "BUSY"
+            assert proc.wait(timeout=4) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    print("PASS hello, inspect and quit frames with two parked captures")
+
+
+def multiple_windows(work, desktop, cache, discovery):
+    args = ["--control", "auto", "--cache", cache]
+    with contextlib.ExitStack() as idle:
+        for _ in range(6):
+            if os.name == "nt":
+                idle.enter_context(socket.create_connection(("127.0.0.1", discovery["port"]), timeout=4))
+            else:
+                sock = idle.enter_context(socket.socket(socket.AF_UNIX))
+                sock.settimeout(4)
+                sock.connect(discovery["socket_path"])
+        started = time.monotonic()
+        assert "busy" in cli(args, "ui", "inspect")
+        assert time.monotonic()-started < 2
+    # Reclaim a dead explicit endpoint, publish a newer PID and then leave
+    # the older window as the only live instance, without the current alias.
+    with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp:
+        path = Path(tmp)/"second"
+        if os.name != "nt":
+            with socket.socket(socket.AF_UNIX) as stale:
+                stale.bind(str(path))
+                path.chmod(0o600)
+        else:
+            with socket.socket() as stale:
+                stale.bind(("127.0.0.1", 0))
+                path.write_text(json.dumps(dict(discovery, port=stale.getsockname()[1])))
+        second = subprocess.Popen([desktop, "--control", path, "--cache", cache, "--data", work/"second-db"],
+                                  stdout=subprocess.DEVNULL)
+        try:
+            specific = cache/f"agent-control-{second.pid}.json"
+            for _ in range(300):
+                assert second.poll() is None, second.returncode
+                if specific.exists():
+                    break
+                time.sleep(.05)
+            assert specific.exists()
+            assert cli(args, "info")["total"] == 0
+            assert cli(["--control", path], "info")["total"] == 0
+        finally:
+            second.terminate()
+            second.wait(timeout=10)
+        if os.name != "nt":
+            assert not (cache/"agent-control.json").exists()
+            # A killed process leaves both a PID file and an orphan socket.
+            with socket.socket(socket.AF_UNIX) as stale:
+                stale.bind(str(path))
+                path.chmod(0o600)
+            specific.write_text(json.dumps(dict(discovery, pid=second.pid, socket_path=str(path))))
+            specific.chmod(0o600)
+        result = cli([*args, "--when-closed", "headless", "--data", work/"second-db"], "info")
+        assert result["total"] == 1 and result["capabilities"]["desktop_control"]
+    print("PASS idle connections, stale endpoint recovery and newest live Desktop discovery")
+
+
+def filtered_control(s, photo, copy):
+    s.call("ui_navigate", mode="grid", photo_id=photo, query="")
+    assert not s.call("ui_navigate", photo_id=photo)["changed"]
+    s.call("ui_navigate", query="nomatch")
+    assert s.call("ui_inspect")["photo_id"] == ""
+    assert s.call("patch_recipe", photo_id=photo, patch={"tone":{"contrast":21}})["status"] == "applied"
+    assert s.call("reset_recipe", photo_id=photo, all=True)["status"] == "applied"
+    s.call("ui_navigate", query="edited:false", photo_id=photo)
+    assert not s.call("ui_trigger", action="reset_recipe")["changed"]
+    result = s.call("patch_recipe", photo_id=photo, patch={"tone":{"contrast":19}})
+    assert result["status"] == "applied" and result["presented"] is False, result
+    s.call("ui_navigate", query="flag:none", photo_id=photo)
+    result = s.call("ui_trigger", action="toggle_pick")
+    assert result["changed"] and result["presented"] is False, result
+    assert s.call("get_photo", photo_id=photo)["state"]["flag"] == "Pick"
+    s.call("ui_navigate", query="", photo_id=photo)
+    paste = s.call("copy_paste_recipe", source_photo_id=copy, target_photo_ids=[photo], modules={"tone":True})
+    assert paste["results"][0]["status"] == "applied"
+    changed = s.call("patch_recipe", photo_id=photo, patch={"wb":{"temp":11}})
+    assert changed["status"] == "applied" and changed["recipe"]["tone"]["contrast"] == 23
+    assert changed["recipe"]["wb"]["temp"] == 11
+    print("PASS filtered edit acknowledgement, inactive HTTP fallback and paste immediately followed by patch")
+
+
+def live_control(work, server_url=None):
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("SKIP live GPU window without a display")
+        return
+    desktop = ROOT / ("soret-desktop" + SUFFIX)
+    if server_url:
+        parked_control(work, desktop)
+    cache = work/("remote-cache" if server_url else "local-cache")
+    data = work/"live-catalog"
+    args = ["--control", "auto", "--cache", cache]
+    source = ["--server", server_url] if server_url else ["--data", data, "--import", ROOT/"scripts/ci_fixture.png"]
+    proc = subprocess.Popen([desktop, *args, *source], stdout=subprocess.DEVNULL)
+    current = cache/"agent-control.json"
+    specific = cache/f"agent-control-{proc.pid}.json"
+    try:
+        for _ in range(300):
+            assert proc.poll() is None, proc.returncode
+            if current.exists():
+                break
+            time.sleep(.05)
+        discovery = json.loads(current.read_bytes())
+        assert json.loads(specific.read_bytes()) == discovery and discovery["version"] == 1
+        assert discovery["pid"] == proc.pid
+        if os.name != "nt":
+            path = Path(discovery["socket_path"])
+            assert discovery["transport"] == "unix" and len(os.fsencode(path)) < 100
+            assert path.stat().st_mode & 0o777 == 0o600
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            assert all(f.stat().st_mode & 0o777 == 0o600 for f in (specific, current))
+            assert "token" not in discovery
+        else:
+            assert discovery["transport"] == "tcp" and len(bytes.fromhex(discovery["token"])) == 32
+            with socket.create_connection(("127.0.0.1", discovery["port"]), timeout=4) as client:
+                client.sendall(b'{"auth":"wrong"}\n')
+                assert not client.recv(16)
+        if server_url:
+            assert discovery["http_url"] == server_url and discovery["mode"] == "server"
+        else:
+            assert discovery["mode"] == "local" and discovery["http_url"].startswith("http://127.0.0.1:")
+            port = int(discovery["http_url"].split(":")[-1])
+            assert api(port, "/health")[1]["photos"] == 1
+            multiple_windows(work, desktop, cache, discovery)
+            api(port, "/api/import/folder", {"path":str(work)}, (403,))
+            locked = subprocess.run([CLI, "--data", data, "info"], capture_output=True, timeout=10)
+            assert locked.returncode != 0 and b"locked" in locked.stderr
+        with Session(*args, "--allow-export", work) as s:
+            tools = {t["name"]: t for t in s.request("tools/list", {})["tools"]}
+            assert TOOLS | set("ui_inspect ui_navigate ui_apply_recipe ui_undo ui_redo ui_screenshot ui_trigger".split()) == set(tools)
+            for name in ("ui_inspect", "ui_screenshot"):
+                assert tools[name]["annotations"]["readOnlyHint"]
+            for name in ("ui_undo", "ui_redo"):
+                assert not tools[name]["annotations"]["idempotentHint"]
+            info = s.call("catalog_info")
+            assert info["capabilities"]["desktop_control"] and info["mode"] == discovery["mode"]
+            s.call("ui_trigger", action="unknown", invalid=True)
+            for _ in range(300):
+                state = s.call("ui_inspect")
+                if state["loaded"] and not state["busy"]:
+                    break
+                time.sleep(.05)
+            assert state["loaded"] and not state["busy"], state
+            photo = state["photo_id"]
+            record = s.call("get_photo", photo_id=photo)
+            initial = record["state"]["recipe"]
+            rev = record["state"]["recipe_rev"]
+            target = -13 if initial["tone"]["contrast"] != -13 else 8
+            assert s.call("ui_navigate", mode="loupe", photo_id=photo, panel="curves",
+                          query="", clipping=True, rail=False, wait_settled=True)["state"]["panel"] == "curves"
+            result = s.call("ui_apply_recipe", photo_id=photo, expected_recipe_rev=rev, patch={"tone":{"contrast":target}})
+            assert result["current_recipe_rev"] == rev+1 and result["changed"], result
+            assert result["state"]["undo_depth"] == 1
+            conflict = s.call("ui_apply_recipe", expected_recipe_rev=rev, recipe=initial, tool_error=True)
+            assert conflict["code"] == conflict["error"] == "CONFLICT"
+            assert conflict["current_recipe_rev"] == rev+1 and conflict["updated_at_ms"] > 0
+            assert s.call("ui_undo")["redo_depth"] == 1
+            assert s.call("get_photo", photo_id=photo)["state"]["recipe"] == initial
+            assert s.call("ui_redo")["undo_depth"] == 1
+            assert s.call("get_photo", photo_id=photo)["state"]["recipe"]["tone"]["contrast"] == target
+            assert s.call("patch_recipe", photo_id=photo, patch={"tone":{"contrast":17}})["status"] == "applied"
+            assert s.call("ui_inspect")["undo_depth"] == 2
+            assert cli(["--control", specific], "ui", "undo")["redo_depth"] == 1
+            assert cli(args, "ui", "redo")["undo_depth"] == 2
+            assert cli(args, "ui", "trigger", "toggle_rail")["state"]["rail"]
+            assert not s.call("ui_trigger", action="toggle_clipping")["state"]["clipping"]
+            if server_url:
+                print("PASS server-mode Desktop URL, conditional control edit and Undo")
+                return
+            for name, params in (("reset_recipe", dict(all=True)),
+                                 ("edit_spots", dict(ops=[dict(action="add", x=.3, y=.3, src_x=.6, src_y=.6, radius=.04)])),
+                                 ("edit_masks", dict(ops=[dict(action="add", name="Sky",
+                                    components=[dict(shape={"Linear": dict(x0=.2,y0=.1,x1=.5,y1=.7)})])])),
+                                 ("auto_develop", dict(mode="tone",apply=True))):
+                before = s.call("ui_inspect")["undo_depth"]
+                result = s.call(name, photo_id=photo, **params)
+                assert result["status"] == "applied", result
+                assert s.call("ui_inspect")["undo_depth"] == before + bool(result["diff"])
+            s.call("render_contact_grid", photo_ids=[photo], image=True)
+            dest = work/"live-export"
+            dest.mkdir()
+            exported = s.call("export_photos",photo_ids=[photo],out_dir=str(dest),format="jpeg",max_edge=128)
+            assert Path(exported["results"][0]["path"]).is_file()
+            cli(args, "ui", "navigate", "--mode", "loupe", "--tool", "masks", "--inspector", "true")
+            assert cli(args, "ui", "inspect")["tool"] == "masks"
+            result = s.request("tools/call", dict(name="ui_screenshot",arguments=dict(max_edge=640)))
+            content = result["content"][1]
+            assert content["mimeType"] == "image/png"
+            stats = result["structuredContent"]
+            assert max(stats["width"],stats["height"]) == 640
+            check_capture(base64.b64decode(content["data"]), stats["width"], stats["height"])
+            s.call("ui_screenshot", image=True, format="jpeg", max_edge=300)
+            shot = work/"live.png"
+            size = cli(args,"ui","screenshot","-o",shot,"--max-edge","440")
+            check_capture(shot.read_bytes(),size["width"],size["height"])
+            jpg = work/"live.JpEg"
+            assert cli(args,"ui","screenshot","-o",jpg,"--max-edge","200")["format"] == "jpeg"
+            assert jpg.read_bytes().startswith(b"\xff\xd8")
+            assert cli(args,"ui","screenshot","-o",jpg,"--max-edge","200","--format","png")["format"] == "png"
+            assert jpg.read_bytes().startswith(b"\x89PNG")
+            copy = s.call("create_virtual_copy", source_photo_id=photo)["photo_id"]
+            depth = s.call("ui_inspect")["undo_depth"]
+            inactive = s.call("patch_recipe", photo_id=copy, patch={"tone":{"contrast":23}})
+            assert inactive["status"] == "applied" and s.call("ui_inspect")["undo_depth"] == depth
+            pair = s.call("ui_navigate", mode="compare", photo_id=photo, compare_photo_id=copy, wait_settled=True)["state"]
+            assert pair["compare_photo_id"] == copy and pair["mode"] == "compare"
+            s.call("ui_navigate",mode="grid")
+            cli(args,"cull","--ids",copy,"--rating","4","--flag","Pick","--add-tags","agent,test")
+            assert s.call("get_photo",photo_id=copy)["state"]["rating"] == 4
+            cli(args,"stack","--ids",f"{photo},{copy}","--cover-id",photo)
+            cli(args,"stack","unstack","--ids",f"{photo},{copy}")
+            cli(args,"trash","--ids",copy)
+            assert s.call("get_photo",photo_id=copy)["state"]["deleted"]
+            cli(args,"restore","--ids",copy)
+            assert not s.call("get_photo",photo_id=copy)["state"]["deleted"]
+            filtered_control(s, photo, copy)
+        if os.name != "nt":
+            with socket.create_connection(("127.0.0.1", port), timeout=4) as partial:
+                partial.sendall(f"POST /api/ops HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{{".encode())
+                assert api(port, "/health")[0] == 200
+                proc.terminate()
+                proc.wait(timeout=3)
+        print("PASS live control, local catalog lock, async settlement, active edits, CLI and GPU screenshots")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+        if os.name != "nt" and proc.returncode == 0:
+            assert not specific.exists() and not current.exists() and not path.exists()
+    if os.name != "nt":
+        assert proc.returncode == 0
+    with Session(*args, "--when-closed", "headless", "--data", data) as s:
+        assert not s.call("catalog_info")["capabilities"]["desktop_control"]
+        assert len(s.request("tools/list", {})["tools"]) == len(TOOLS)
+
 
 
 def run(work):
@@ -559,6 +950,7 @@ def run(work):
                     raise AssertionError("missing SSE wake")
             photo = s.call("query_photos")["items"][0]["id"]
             assert "source_path" not in s.call("get_photo",photo_id=photo)["meta"]
+            resources(s,photo)
             race(port,photo,info["epoch"])
             copy = exercise(s,photo,root,out)
             verify_sync(port,info["epoch"])
@@ -575,7 +967,10 @@ def run(work):
             assert cli(args,"develop",copy,"--set","tone.exposure_ev=1","--set","tone.contrast=5","--dry-run")["status"] == "preview"
             cli(args,"render",photo,"-o",work/"preview.jpg","--max-edge","128","--quality","91")
             assert (work/"preview.jpg").read_bytes()[:2] == b"\xff\xd8"
+        lost_control_reply(args[1])
+        live_control(work,args[1])
     with Session("--data",data,"--allow-import",root,"--allow-export",root) as s:
+        resources(s,photo)
         r = s.call("get_photo",photo_id=photo)
         assert "source_path" not in r["meta"]
         s.call("import_folder",path=str(work),invalid=True)
@@ -584,6 +979,8 @@ def run(work):
         s.call("render_preview",photo_id=photo,image=True,max_edge=128)
         s.call("patch_recipe",photo_id=photo,patch={"tone":{"contrast":-1}})
     assert cli(["--data",data],"get",photo)["state"]["recipe"]["tone"]["contrast"] == -1
+    discovery_errors(work,data)
+    live_control(work)
     print(f"PASS MCP framing, tools, loopback CAS/SSE, headless lock, CLI and {fixture.name}")
 
 

@@ -1,0 +1,271 @@
+namespace soret.desktop
+
+priv const PANEL_NAMES: [str; 11] = ["basic","curves","color","grade","presets","metadata","export","paste","optics","spots","masks"]
+
+@derive(std.Json)
+priv struct UiArgs {
+    mode: str = "", photo_id: str = "", compare_photo_id: str = "", panel: str = "", tool: str = "",
+    query: Option<str> = .None, collapse_stacks: Option<bool> = .None,
+    rail: Option<bool> = .None, inspector: Option<bool> = .None, before: Option<bool> = .None,
+    split: Option<bool> = .None, clipping: Option<bool> = .None, bw: Option<bool> = .None,
+    steps: u64 = 1, action: str = "", max_edge: u32 = 8192, format: str = "png", wait_settled: bool = true,
+    expected_recipe_rev: Option<u64> = .None, recipe: Option<soret.catalog.Recipe> = .None, patch: Option<std.json.Value> = .None,
+}
+
+@derive(Copy, std.Json)
+priv struct ZoomRect { x: i64, y: i64, width: u32, height: u32 }
+
+@derive(std.Json)
+priv struct Inspection {
+    mode: str, photo_id: str, loaded: bool, compare_photo_id: str, marked_ids: Vec<str>,
+    panel: str, tool: str, query: str, sort: str, collapse_stacks: bool, rail: bool, inspector: bool,
+    before: bool, split: bool, clipping: bool, bw: bool, flag: soret.catalog.Flag, rating: u8, zoom: ZoomRect,
+    undo_depth: u64, redo_depth: u64, busy: bool, notice: str, recipe_rev: u64, generation: u64,
+}
+
+priv fn gesturing(s: State) -> bool {
+    s.dragging || s.pan_drag || s.slider_press is .Some || s.local.name_draft is .Some || s.local.handle != .None
+}
+
+priv fn loaded(s: State) -> bool { s.id() != "" && s.record.meta.id == s.id() && !s.navigating }
+
+priv fn settled(s: State) -> bool {
+    if s.busy && !s.exports.in_flight || gesturing(s) || s.navigating || s.panning || s.reload || s.sync || s.open || !s.edits.is_empty()
+        || s.control_work is .Some || s.auto is .Some || s.paste_request is .Some || s.preparing_paste
+        || s.clipping_retry || s.pair.pending || s.id() != s.record.meta.id { return false }
+    if s.id() == "" { return true }
+    if s.mode != .Grid && (s.render || s.shown != s.id() || s.developed.handle.is_none()) { return false }
+    if s.pair.active && (s.pair.record.meta.id == "" || s.pair.texture.handle.is_none()) { return false }
+    if !s.pair.active && (s.mode == .Grid || s.film) {
+        for item in s.items { if s.tile(tile_key(item)) is .None { return false } }
+    }
+    true
+}
+
+priv fn inspect(s: State) -> Inspection {
+    let id = s.id()
+    let mode = match s.mode { .Grid => "grid", .Loupe => "loupe", .Pixels => "pixels" }
+    let tool = if s.cropping { "crop" } else if s.eye { "wb" }
+        else if s.local_mode() { PANEL_NAMES[s.panel].clone() } else { "none" }
+    Inspection { mode: if s.pair.active { "compare" } else { move mode }, photo_id: id.clone(), loaded: loaded(s),
+        compare_photo_id: if s.pair.active { s.pair.requested.clone() } else { "" }, marked_ids: s.marked.clone(),
+        panel: PANEL_NAMES[s.panel].clone(), tool: move tool, query: s.query.clone(), sort: SORTS[s.sort].clone(),
+        collapse_stacks: s.collapse, rail: s.rail, inspector: s.inspector, before: s.before, split: s.split,
+        clipping: s.clipping, bw: s.preview_bw || s.record.state.recipe.color.bw,
+        flag: s.record.state.flag, rating: s.record.state.rating,
+        zoom: ZoomRect { x: s.area.x,y: s.area.y,width: s.viewport.w,height: s.viewport.h },
+        undo_depth: s.past.count { item => item.id == id }, redo_depth: s.future.count { item => item.id == id },
+        busy: !settled(s), notice: s.notice.clone(), recipe_rev: s.record.state.recipe_rev, generation: s.generation }
+}
+
+priv fn validate_view(a: UiArgs) fails { soret.catalog.Error } {
+    match a.mode { "" | "grid" | "loupe" | "pixels" | "compare" => {}, _ => fail bad("invalid mode") }
+    match a.tool { "" | "none" | "crop" | "wb" | "spots" | "masks" => {}, _ => fail bad("invalid tool") }
+    if a.panel != "" && !PANEL_NAMES.to_vec().contains(a.panel) { fail bad("invalid panel") }
+    if a.compare_photo_id != "" && !soret.catalog.valid_id(a.compare_photo_id) { fail bad("invalid comparison ID") }
+    let tool = a.tool != "" && a.tool != "none" || a.panel == "spots" || a.panel == "masks"
+    let overlay = a.before == .Some(true) || a.split == .Some(true)
+    if a.before == .Some(true) && a.split == .Some(true) || tool && overlay
+        || (a.mode == "grid" || a.mode == "compare" || a.compare_photo_id != "") && (overlay || tool)
+        || a.mode == "grid" && a.compare_photo_id != "" { fail bad("incompatible view options") }
+}
+
+priv fn navigate_view(mut s: State, a: UiArgs) {
+    if s.pair.active && (a.mode != "" || a.compare_photo_id != "" || a.tool != "") { s.leave_pair() }
+    match a.mode {
+        "grid" => s.apply(.Mode(.Grid)), "pixels" => s.apply(.Mode(.Pixels)),
+        "loupe" | "compare" => s.apply(.Mode(.Loupe)), _ => {},
+    }
+    if a.mode == "compare" || a.compare_photo_id != "" {
+        if a.compare_photo_id != "" {
+            let marks = std.mem.replace(mut s.marked,[s.id(),a.compare_photo_id.clone()])
+            s.enter_pair()
+            s.marked = move marks
+        } else { s.enter_pair() }
+    }
+    let tool = if a.panel == "spots" || a.panel == "masks" { a.panel.clone() } else { a.tool.clone() }
+    if a.panel != "" && a.panel != "spots" && a.panel != "masks" {
+        for i in 0..PANEL_NAMES.len() { if PANEL_NAMES[i] == a.panel { s.apply(.Panel(i)) } }
+    }
+    match tool {
+        "none" => { s.leave_local(); s.eye = false },
+        "spots" => if s.panel != SPOTS { s.apply(.Local(.Spots)) },
+        "masks" => if s.panel != MASKS { s.apply(.Local(.Masks)) },
+        "crop" => s.start_crop(),
+        "wb" => if !s.eye { s.apply(.Eye) },
+        _ => {},
+    }
+    if a.rail is .Some(on) && on != s.rail { s.apply(.ToggleRail) }
+    if a.inspector is .Some(on) && on != s.inspector { s.apply(.ToggleInspector) }
+    if a.clipping is .Some(on) && on != s.clipping { s.apply(.Clipping) }
+    if a.bw is .Some(on) && on != s.preview_bw { s.preview_bw = on; s.stale() }
+    if s.mode == .Grid && (a.before == .Some(true) || a.split == .Some(true)) { s.switch_mode(.Loupe) }
+    if a.before is .Some(on) && on != s.before { s.apply(.Compare) }
+    if a.split is .Some(on) && on != s.split { s.apply(.Split) }
+}
+
+priv fn trigger(s: State, name: str) -> Msg fails { soret.catalog.Error } {
+    let flag = s.record.state.flag
+    match name {
+        "auto_tone" => .Auto(false), "auto_wb" => .Auto(true), "reset_recipe" => .Reset,
+        "toggle_pick" => .Flag(if flag == .Pick { .None } else { .Pick }),
+        "toggle_reject" => .Flag(if flag == .Reject { .None } else { .Reject }),
+        "clear_flag" => .Flag(.None), "copy_recipe" => .Copy,
+        "paste_recipe" => if s.clipboard is .Some { .Paste } else { fail bad("Copy a recipe first") },
+        "toggle_rail" => .ToggleRail, "toggle_inspector" => .ToggleInspector, "toggle_panes" => .TogglePanes,
+        "toggle_clipping" => .Clipping, "toggle_before" => .Compare,
+        "toggle_split" => .Split, "toggle_bw" => .Develop(.Bw),
+        _ => fail bad("unknown Desktop action"),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Queued, Saved, Rendered, Presented }
+
+priv struct Waiting {
+    req_id: u64, slot: u64, method: str, args: UiArgs, expected_photo: str, target_gen: u64,
+    stage: Stage = .Queued, deadline: u64, retried: bool = false, changed: bool = true,
+    start_serial: u64 = 0, track_serial: bool = false,
+    capacity: u64 = 0, op_id: str = "", epoch: str = "",
+    refreshing: bool = false, work: bool = false, result: Option<soret.catalog.RecipeCommit> = .None,
+}
+
+@derive(std.Json)
+priv struct EditAck {
+    status: str, seq: u64, current_recipe_rev: u64, updated_at_ms: u64, changed: bool, presented: bool, state: Inspection,
+}
+
+priv fn complete(p: Waiting, s: State) -> Answer {
+    let presented = p.stage == .Presented
+    if p.result is .Some(ack) {
+        return Answer { id: p.req_id,json: std.json.encode(EditAck { status: ack.status.clone(), seq: ack.seq,
+            current_recipe_rev: ack.current_recipe_rev,updated_at_ms: ack.updated_at_ms,changed: p.changed,presented,state: inspect(s) }) }
+    }
+    let state = inspect(s)
+    let json = "{\"changed\":${p.changed},\"presented\":$presented,\"undo_depth\":${state.undo_depth},\"redo_depth\":${state.redo_depth},\"state\":${std.json.encode(state)}}"
+    Answer { id: p.req_id,json: move json }
+}
+
+priv fn busy(id: u64) -> Answer { rejected(id,"BUSY","Desktop is loading, navigating or handling a user gesture") }
+
+// Compare the requested view independently of transient loading and rendering.
+priv fn view_state(s: State) -> str {
+    let view = inspect(s)
+    view.loaded = false
+    view.busy = false
+    view.generation = 0
+    std.json.encode(view)
+}
+
+priv fn queue_recipe(mut s: State, mut p: Waiting) -> Option<Answer> fails { soret.catalog.Error } {
+    let a = p.args
+    let rev = s.record.state.recipe_rev
+    if a.expected_recipe_rev is .Some(expected) && expected != rev {
+        return .Some(Answer { id: p.req_id,error: true,
+            json: std.json.encode(soret.catalog.recipe_conflict(rev,s.record.state.updated_at_ms)) })
+    }
+    let recipe = if a.patch is .Some(patch) { soret.automation.patch_recipe(s.record.state.recipe,patch)? }
+        else { a.recipe.clone() ?? fail bad("missing recipe") }
+    recipe.validate()?
+    p.changed = recipe != s.record.state.recipe
+    let input = soret.automation.ConditionalRecipe { recipe: move recipe, expected_recipe_rev: rev,
+        epoch: p.epoch.clone(), op_id: p.op_id.clone(), client_id: s.client.clone() }
+    s.control_work = .Some(.Save(s.id(),move input))
+    p.work = true
+    .None
+}
+
+priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, mut parked: Vec<Waiting>,
+    call: ControlCall, now: u64) -> Option<Answer> needs { ui.WindowHost, std.sys.Random } fails { soret.catalog.Error } {
+    let r = call.request
+    let id = r.id
+    soret.automation.validate_control(r.method,r.params)?
+    if r.method == "ui_inspect" { return .Some(Answer { id,json: std.json.encode(inspect(s)) }) }
+    let a = std.json.decode<UiArgs>(r.params.encode()) ?? fail bad("invalid Desktop arguments")
+    let screenshot = r.method == "ui_screenshot"
+    if r.method == "ui_apply_recipe" && a.photo_id != "" && a.photo_id != s.id() {
+        return .Some(rejected(id,"NOT_ACTIVE","Photo is not active"))
+    }
+    if parked.len() >= CONTROL_SLOTS-2 { return .Some(busy(id)) }
+    if !screenshot {
+        if gesturing(s) || s.navigating || s.paste_request is .Some || s.preparing_paste
+            || parked.any({ p => p.method != "ui_screenshot" }) || s.control_work is .Some || s.control_running
+            || !loaded(s) && !(r.method == "ui_navigate" && s.items.is_empty() && !s.busy && !s.reload)
+            || s.cropping
+            || s.pair.active && r.method != "ui_navigate" { return .Some(busy(id)) }
+        // A late result from a timed-out worker may have arrived since the
+        // caller disconnected. It cannot acknowledge this request.
+        s.control_done = .None
+        if r.epoch != "" && r.epoch != s.cursor.epoch { return .Some(rejected(id,"CATALOG_CHANGED","Catalog epoch changed")) }
+    }
+    let p = Waiting { req_id: id, slot: call.slot, method: r.method.clone(), args: a.clone(),
+        expected_photo: s.id(), target_gen: s.generation, deadline: now+30000 }
+    match r.method {
+        "ui_screenshot" => {
+            if a.max_edge == 0 || a.max_edge > 8192 || a.format != "png" && a.format != "jpeg" { fail bad("invalid screenshot options") }
+        },
+        "ui_apply_recipe" => {
+            if !s.edits.is_empty() || s.open || s.reload || s.cursor.epoch == "" { return .Some(busy(id)) }
+            if (a.recipe is .Some) == (a.patch is .Some) { fail bad("supply either recipe or patch") }
+            let bytes = std.sys.Random.bytes(16) ?? fail bad("cannot allocate operation ID")
+            p.op_id = "control-${std.enc.hex_str(bytes)}"
+            p.epoch = s.cursor.epoch.clone()
+            if a.expected_recipe_rev is .Some(expected) && expected > s.record.state.recipe_rev {
+                // Read through the worker before patching so both the patch
+                // base and the Undo snapshot reflect the catalog revision.
+                s.control_work = .Some(.Refresh(s.id()))
+                p.refreshing = true
+                p.work = true
+            } else if queue_recipe(mut s,mut p)? is .Some(answer) { return .Some(move answer) }
+        },
+        "ui_navigate" => {
+            validate_view(a)?
+            if a.mode == "compare" && a.compare_photo_id == "" && a.query is .None && s.total < 2 {
+                fail bad("choose two photos to compare")
+            }
+            if a.compare_photo_id != "" && a.compare_photo_id == (if a.photo_id == "" { s.id() } else { a.photo_id.clone() }) {
+                fail bad("choose two different photos")
+            }
+            if a.query is .Some || a.collapse_stacks is .Some || a.photo_id != "" || a.compare_photo_id != "" {
+                p.capacity = s.capacity()
+                let q = s.query_page(0,p.capacity)
+                q.text = a.query.clone() ?? s.query.clone()
+                q.collapse_stacks = a.collapse_stacks ?? s.collapse
+                let target = if a.photo_id == "" && a.query is .None && a.collapse_stacks is .None { s.id() } else { a.photo_id.clone() }
+                s.control_work = .Some(.Locate(move q,move target,a.compare_photo_id.clone()))
+                p.work = true
+            } else {
+                let before = view_state(s)
+                navigate_view(mut s,a)
+                p.changed = view_state(s) != before
+            }
+        },
+        "ui_undo" | "ui_redo" | "ui_trigger" => {
+            if a.action == "toggle_bw" && s.preview_bw { s.preview_bw = false; s.stale() }
+            else {
+                if a.steps == 0 || a.steps > 1024 { fail bad("expected 1..1024 steps") }
+                let serial = s.serial
+                let before_view = view_state(s)
+                let before_clip = s.clipboard.clone()
+                for _i in 0..a.steps {
+                    let msg = if r.method == "ui_trigger" { trigger(s,a.action)? } else { Msg.Undo(r.method == "ui_redo") }
+                    if s.mode == .Grid && (msg is .Split | .Compare) { s.switch_mode(.Loupe) }
+                    if !runner.send(mut s,ui.app.MAIN,move msg,({ mut s,move msg,mut cmds => s.update(move msg,mut cmds) })) {
+                        return .Some(busy(id))
+                    }
+                }
+                p.changed = s.serial != serial || view_state(s) != before_view || s.clipboard != before_clip
+                if r.method == "ui_trigger" && (a.action == "auto_tone" || a.action == "auto_wb" || a.action == "paste_recipe") {
+                    p.start_serial = serial
+                    p.track_serial = true
+                }
+            }
+        },
+        _ => fail bad("unknown method"),
+    }
+    p.target_gen = s.generation
+    p.expected_photo = s.id()
+    if !screenshot && !p.work && !a.wait_settled { return .Some(complete(p,s)) }
+    parked.push(move p)
+    .None
+}

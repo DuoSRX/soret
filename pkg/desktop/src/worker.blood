@@ -19,6 +19,7 @@ pub fn Backoff.clear(mut b: Backoff, mut notice: str) {
 }
 
 priv enum Job {
+    Control(ControlWork),
     Auto(soret.catalog.PhotoRecord, bool),
     ReleasePixels, WarmPan,
     Browse(Query, Cursor, bool),
@@ -31,7 +32,7 @@ priv enum Job {
     Sample(str, Mode, Region, soret.catalog.Recipe, f32, f32),
     Export(str, Option<soret.catalog.PhotoRecord>, Output),
     Import(str, bool), AutoStack(str), Unstack(Vec<str>), Shift(Vec<str>, i64),
-    PreparePaste(PasteRequest, Vec<str>),
+    PreparePaste(PasteRequest),
 }
 
 priv struct Work {
@@ -42,6 +43,7 @@ priv struct Work {
 }
 
 priv enum Done {
+    Control(ControlDone),
     Page(Cursor, Option<soret.catalog.Page>),
     Record(soret.catalog.PhotoRecord),
     Committed(str),
@@ -57,7 +59,7 @@ priv enum Done {
     Prepared(PasteRequest, Vec<Snapshot>),
 }
 
-priv enum Retry { None, Peer, Paste(PasteRequest, Vec<str>), Browse(bool), Open(str), Render(str, Mode) }
+priv enum Retry { None, Peer, Paste(PasteRequest), Browse(bool), Open(str), Render(str, Mode) }
 
 priv struct Result {
     retry: Retry = .None,
@@ -88,7 +90,8 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> 
     let name = export_name(r.meta.filename, opts.format)
     let dir = std.sys.Fs.resolve(opts.dir) ?? fail bad("Cannot resolve ${opts.dir}")
     let saved = soret.automation.write_named_export(dir,name,data) ?? fail bad("Cannot save $name")
-    let path = soret.catalog.join_path(opts.dir,std.path.file_name(saved) ?? fail bad("Invalid export path"))
+    let leaf = std.path.file_name_in(std.path.host_flavor(),saved) ?? fail bad("Invalid export path")
+    let path = soret.catalog.join_path(opts.dir,leaf)
     if opts.edit_in { trim(opts.dir,2147483648,7,path) ?? () }
     move path
 }
@@ -114,6 +117,7 @@ priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applie
 priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
     needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
     match work.job {
+        .Control(job) => .Control(perform_control(job,stop)),
         .WarmPan => .Released,
         .ReleasePixels => {
             slot.release_pixels()
@@ -225,9 +229,9 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
             let skipped = ids.len()-dates.len()
             .Shifted(move dates,skipped)
         },
-        .PreparePaste(req, missing) => {
+        .PreparePaste(req) => {
             let previous: Vec<Snapshot> = []
-            for id in missing {
+            for id in req.ids {
                 if stop.is_cancelled() { fail bad("Paste cancelled") }
                 let r = Catalog.photo(id)?
                 previous.push(Snapshot { id: id.clone(), recipe: move r.state.recipe })
@@ -246,7 +250,7 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Resu
         Transient { detail } => {
             let retry: Retry = match work.job {
                 .Peer(_) => .Peer,
-                .PreparePaste(req,ids) => Retry.Paste(req.clone(),ids.clone()),
+                .PreparePaste(req) => Retry.Paste(req.clone()),
                 .Browse(_, _, reload) => Retry.Browse(reload),
                 .Open(id) => .Open(id.clone()),
                 .Render(r, mode, _, _) => .Render(r.meta.id.clone(), mode),
@@ -408,6 +412,17 @@ priv fn next_export(mut queue: ExportQueue) -> Job {
 }
 
 priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
+    if std.mem.replace(mut s.control_work,.None) is .Some(work) {
+        // A control request can sit behind a slow foreground render. Recheck
+        // the selection and gesture immediately before submitting a write.
+        if work is .Save(id,input) && (!loaded(s) || gesturing(s) || s.id() != id || s.cropping
+            || !s.edits.is_empty() || s.record.state.recipe_rev != input.expected_recipe_rev || s.cursor.epoch != input.epoch) {
+            s.control_done = .Some(.Failed("BUSY","Active edit changed before submission"))
+            return .None
+        }
+        s.control_running = true
+        return .Some(.Control(move work))
+    }
     if s.pair.release { s.pair.release = false; return .Some(.ReleasePeer) }
     if s.release_pixels {
         s.release_pixels = false
@@ -452,6 +467,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         return .Some(.Open(s.id()))
     }
     if !s.navigating && s.record.meta.id != "" && std.mem.replace(mut s.auto,.None) is .Some(wb) {
+        s.adjusting = true
         return .Some(.Auto(s.record.clone(),wb))
     }
     if render {
@@ -470,9 +486,9 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     let exporting = s.exports.index < s.exports.ids.len() && !s.exports.cancelling && !s.exports.in_flight
         && (s.edits.is_empty() || s.exports.ids.len() == 1)
     if exporting && s.exports.index == 0 { return .Some(next_export(mut s.exports)) }
-    if ms >= s.paste_retry.after && std.mem.replace(mut s.paste_request, .None) is .Some((req, ids)) {
+    if ms >= s.paste_retry.after && std.mem.replace(mut s.paste_request, .None) is .Some(req) {
         s.preparing_paste = true
-        return .Some(.PreparePaste(move req, move ids))
+        return .Some(.PreparePaste(move req))
     }
     if ready { return .Some(.Push(pending_batch(mut s,ms))) }
     if s.sync && !s.reload && !s.navigating && (s.edits.is_empty() || retrying) && ms >= s.browse_retry.after {
@@ -546,6 +562,7 @@ priv fn present_region(mut visible: Region, mut viewport: Viewport, move area: R
 pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
     needs { ui.WindowHost } {
     s.busy = false
+    s.adjusting = false
     s.preparing_paste = false
     s.shifting = false
     let current = result.generation == s.generation
@@ -569,8 +586,8 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                         s.pair.reload = true
                         s.pair.retry.wait(ms,detail)
                     },
-                    .Paste(req,ids) => {
-                        s.paste_request = .Some((req.clone(),ids.clone()))
+                    .Paste(req) => {
+                        s.paste_request = .Some(req.clone())
                         detail = "Paste queued. Retrying when online. $detail"
                         s.paste_retry.wait(ms,detail)
                     },
@@ -598,6 +615,11 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         .Ok(done) => move done,
     }
     match move value {
+        .Control(done) => {
+            s.control_running = false
+            if done is .Saved(id,input,ack) { s.install_commit(id,input,ack) }
+            s.control_done = .Some(move done)
+        },
         .Released => {},
         .Page(at, page) => {
             s.browse_retry.clear(mut s.notice)

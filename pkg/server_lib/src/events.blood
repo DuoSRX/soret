@@ -1,4 +1,4 @@
-namespace soret.server
+namespace soret.server_lib
 
 priv const TOPIC: str = "catalog"
 
@@ -6,7 +6,7 @@ priv fn event(name: str, seq: u64) -> http.SseFrame {
     http.SseFrame { event: name.clone(), id: "$seq", data: "{\"seq\":$seq}" }
 }
 
-priv layer Broadcast: soret.catalog.Changes needs { http.SseHub } {
+pub layer Broadcast: soret.catalog.Changes needs { http.SseHub } {
     fn notify(seq: u64) {
         let _ = http.SseHub.publish(TOPIC, event("sync", seq))
     }

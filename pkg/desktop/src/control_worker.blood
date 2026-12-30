@@ -1,0 +1,68 @@
+namespace soret.desktop
+
+// Expensive catalog work is serialized with the normal desktop worker.
+// A control write never enters the ordinary LWW outbox.
+priv enum ControlWork {
+    Refresh(str),
+    Save(str,soret.automation.ConditionalRecipe),
+    Locate(Query,str,str),
+}
+
+priv enum ControlDone {
+    Refreshed(soret.catalog.PhotoRecord),
+    Saved(str,soret.automation.ConditionalRecipe,soret.catalog.RecipeCommit),
+    Located(soret.catalog.Page,u64,u64),
+    Failed(str,str),
+}
+
+priv fn locate(q: Query, id: str, peer: str, stop: std.tasks.CancelToken) -> ControlDone
+    needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    if peer != "" { let _ = Catalog.photo(peer)? }
+    let query = q.clone()
+    if id == "" { return .Located(Catalog.page(query)?,query.offset,0) }
+    query.offset = 0
+    query.limit = 500
+    while !stop.is_cancelled() {
+        let page = Catalog.page(query)?
+        for i in 0..page.items.len() {
+            if page.items[i].id != id { continue }
+            let pos = query.offset+i
+            query.offset = pos/q.limit*q.limit
+            query.limit = q.limit
+            let selected = Catalog.page(query)?
+            let index = pin(selected.items,id,0)
+            if !selected.items.is_empty() && selected.items[index].id == id {
+                return .Located(move selected,query.offset,index)
+            }
+            return .Failed("BUSY","Results changed during navigation")
+        }
+        query.offset += page.items.len()
+        if page.items.is_empty() || query.offset >= page.total { break }
+    }
+    .Failed("NOT_FOUND","Photo is outside the requested query")
+}
+
+priv fn perform_control(job: ControlWork, stop: std.tasks.CancelToken) -> ControlDone needs { Catalog, std.tasks.Tasks } {
+    try {
+        match job {
+            .Locate(query,id,peer) => locate(query,id,peer,stop)?,
+            .Refresh(id) => .Refreshed(Catalog.photo(id)?),
+            .Save(id,input) => .Saved(id.clone(),input.clone(),Catalog.commit(id,input)?),
+        }
+    } catch {
+        Transient { detail } => .Failed(if job is .Save { "OUTCOME_UNKNOWN" } else { "RUNTIME_ERROR" },move detail),
+        err => .Failed("RUNTIME_ERROR",soret.automation.error_message(err)),
+    }
+}
+
+pub fn State.install_commit(mut s: State, id: str, input: soret.automation.ConditionalRecipe, result: soret.catalog.RecipeCommit) {
+    s.sync = true
+    if result.error is .Some || s.record.meta.id != id || s.id() != id || s.navigating || s.dragging || s.pan_drag
+        || s.slider_press is .Some || s.cursor.epoch != input.epoch || s.record.state.recipe_rev != input.expected_recipe_rev
+        || !s.edits.is_empty() { return }
+    // The commit already won CAS. Reuse the native edit/Undo path while
+    // suppressing the second, unconditional save of this very same recipe.
+    s.edit(.SetRecipe(input.recipe.clone()),true)
+    s.record.state.recipe_rev = result.current_recipe_rev
+    s.record.state.updated_at_ms = result.updated_at_ms
+}

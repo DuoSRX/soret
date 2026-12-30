@@ -179,3 +179,54 @@ test "duplicate IDs preserve their first positions and index edits require a rev
         validate_args(name,std.json.Value.parse("{\"photo_id\":\"$a\",\"ops\":$ops,\"expected_recipe_rev\":0}")?)?
     }
 }
+
+test "Windows resolution accepts native joins, drive case and extended UNC paths without widening roots" {
+    let joined = std.path.join_in(.Windows,"out","Image.jpg")
+    assert soret.catalog.same_resolved_path("out/Image.jpg",joined,.Windows)
+    assert std.path.file_name_in(.Windows,joined)? == "Image.jpg"
+    assert soret.catalog.same_resolved_path("\\\\?\\C:\\Photos\\One.jpg","c:/photos/one.JPG",.Windows)
+    assert inside("\\\\?\\UNC\\NAS\\Share\\In\\a.jpg",["//nas/share/in"],false,.Windows)
+    assert !inside("C:\\photos-old\\img.jpg",["c:/photos"],false,.Windows)
+    assert !inside("C:\\Photos",["c:/photos"],false,.Windows)
+    assert !inside("D:\\photos\\img.jpg",["c:/photos"],false,.Windows)
+    assert !soret.catalog.same_resolved_path("/out/a","/out/A",.Posix)
+    assert !soret.catalog.same_resolved_path("out/a","out\\a",.Posix)
+}
+
+test "export cleanup rejects missing identity, replacement and symlink" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("photo.jpg",b"old".to_vec())?
+        let original = std.sys.Fs.stat("photo.jpg")?.file_id()
+        cleanup_export("photo.jpg",.None)
+        std.sys.Fs.rename("photo.jpg","kept.jpg")?
+        std.sys.Fs.write("photo.jpg",b"replacement".to_vec())?
+        cleanup_export("photo.jpg",original)
+        assert std.sys.Fs.read("photo.jpg")? == b"replacement"
+        std.sys.Fs.symlink("kept.jpg","link.jpg")?
+        assert !soret.catalog.matches_file("link.jpg",original)?
+    }
+}
+
+priv layer MetadataOnly: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let entry = std.sys.Fs.stat(path)?
+        entry.inode = 0
+        entry.inode_hi = 0
+        entry
+    }
+    ..
+}
+
+test "missing path IDs use no-follow handle identity for validation and cleanup" {
+    provide { std.sys.MemFs(), MetadataOnly } {
+        std.sys.Fs.make_dir_all("out")?
+        let dir = canonical_dir("out")?
+        provide { BrokenExport(true) } {
+            let failed: Option<str> = try write_exclusive(dir,"photo.raw","jpeg",b"data")
+            assert failed is .None
+        }
+        assert std.sys.Fs.list(dir)?.is_empty()
+        let path = write_exclusive(dir,"photo.raw","jpeg",b"data")?
+        assert std.sys.Fs.read(path)? == b"data"
+    }
+}

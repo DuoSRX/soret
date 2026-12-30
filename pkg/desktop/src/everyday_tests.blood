@@ -171,13 +171,13 @@ test "selective paste snapshots its mask for off-page destinations and preserves
     assert s.record.state.recipe.detail.grain_amount == 0.0
     s.marked = ["a","d"]
     s.apply(.Selective)
-    let .Some((req,missing)) = std.mem.replace(mut s.paste_request,.None) else { fail bad("Expected off-page target") }
-    assert missing.len() == 1 && missing[0] == "d"
+    let .Some(req) = std.mem.replace(mut s.paste_request,.None) else { fail bad("Expected off-page target") }
+    assert req.ids.len() == 2 && req.ids.contains("d")
     s.apply(.Module(12))
     let other = soret.catalog.Recipe {}
     other.crop.turns = 1
     other.detail.grain_amount = 12.0
-    s.finish_paste(req,[Snapshot { id: "d", recipe: move other }])
+    s.finish_paste(req,[Snapshot { id: "a",recipe: s.record.state.recipe.clone() },Snapshot { id: "d", recipe: move other }])
     assert s.edits[s.edits.len()-1].kind is .SetRecipe(r) && r.crop.turns == 1 && r.detail.grain_amount == 12.0 && r.color.bw
     s.marked.clear()
     s.apply(.Paste)
@@ -383,20 +383,20 @@ test "editor commands reject traversal, unsafe executable names, controls and re
 
 test "launch defaults to a persistent catalog, respects cache overrides and rejects conflicting inputs" {
     provide { std.sys.Env.Test, std.sys.MemFs() } {
-        assert default_cache_dir("") == "soret-cache"
+        assert soret.automation.default_cache_dir("") == "soret-cache"
         let home = if std.os.windows() { "D:\\Photos" } else { "/home/test" }
         if std.os.windows() {
             std.sys.Env.Test.set("HOMEDRIVE", "D:")
             std.sys.Env.Test.set("HOMEPATH", "\\Photos")
-            assert user_home() == home
+            assert soret.automation.user_home() == home
             std.sys.Env.Test.set("USERPROFILE", "D:\\User")
-            assert user_home() == "D:\\User"
+            assert soret.automation.user_home() == "D:\\User"
             std.sys.Env.Test.set("USERPROFILE", home)
-            assert default_cache_dir(home) == "D:\\Photos\\AppData\\Local\\soret-desktop"
+            assert soret.automation.default_cache_dir(home) == "D:\\Photos\\AppData\\Local\\soret-desktop"
         } else { std.sys.Env.Test.set("HOME", home) }
-        if !std.os.windows() { assert default_cache_dir(home) == "/home/test/.cache/soret-desktop" }
+        if !std.os.windows() { assert soret.automation.default_cache_dir(home) == "/home/test/.cache/soret-desktop" }
         std.sys.Env.Test.set("XDG_CACHE_HOME", "xdg")
-        if std.os.linux() { assert default_cache_dir(home) == "/home/test/.cache/soret-desktop" }
+        if std.os.linux() { assert soret.automation.default_cache_dir(home) == "/home/test/.cache/soret-desktop" }
         std.sys.Env.Test.set("XDG_CACHE_HOME", "/xdg")
         std.sys.Env.Test.set("LOCALAPPDATA", "local")
         let c = options([])?

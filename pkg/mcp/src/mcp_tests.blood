@@ -29,3 +29,31 @@ test "first-party session advertises closed schemas and transports a full-size b
     let frames = session.take_outbound()
     assert frames.len() == 1 && frames[0].bytes.len() > 4194304
 }
+
+test "resources list, templates, read projection and resource not found use the MCP session" {
+    let session = mcp.Session.new(mcp.Session.Config.new("soret","test"),catalog(true)?)?
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"},\"capabilities\":{}}}")
+    let _ = session.take_outbound()
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}")
+    let list = session.take_outbound()
+    let items = std.json.Value.parse_bytes(list[0].bytes.view_of())?.get("result")?.get("resources")?
+    assert items.len() == 2
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/templates/list\"}")
+    let templates = session.take_outbound()
+    let result = std.json.Value.parse_bytes(templates[0].bytes.view_of())?.get("result")?
+    assert result.get("resourceTemplates")?.len() == 2
+    let read = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"soret://controls\"}}")
+    let .Some(.ReadResource { request }) = read else { fail std.NotFound {} }
+    assert resource_call(request) is .Some(call) && call.name == "list_controls"
+    reply_resource(mut session,request.id,request.uri,.Ok(soret.automation.Output { json: "{\"controls\":[1,2]}" }))
+    let response = session.take_outbound()
+    let content = std.json.Value.parse_bytes(response[0].bytes.view_of())?.get("result")?.get("contents")?.at(0)?
+    assert content.get("text")?.as_str() == .Some("[1,2]")
+    let missing = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"soret://bad\"}}")
+    let .Some(.ReadResource { request: unknown }) = missing else { fail std.NotFound {} }
+    assert resource_call(unknown) is .None
+    let _ = session.reply_error(unknown.id,mcp.resource_not_found(unknown.uri))
+    let error = session.take_outbound()
+    assert std.json.Value.parse_bytes(error[0].bytes.view_of())?.get("error")?.get("code")?.as_i64() == .Some(-32002)
+}

@@ -6,6 +6,7 @@ Workspace {
         "pkg/automation"
         "pkg/mcp"
         "pkg/cli"
+        "pkg/server_lib"
         "pkg/server"
         "pkg/wasm"
         "pkg/desktop"

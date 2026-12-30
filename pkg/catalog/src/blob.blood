@@ -15,6 +15,45 @@ pub fn join_path(base: str, child: str) -> str {
     std.path.join_in(std.path.host_flavor(), base, child)
 }
 
+priv fn ascii_lower(path: str) -> str {
+    let out = Vec.with_capacity<u8>(path.len())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? path.clone()
+}
+
+// Compare canonical names without changing the spelling passed to the OS.
+// Windows joins with '\\', while MemFs.resolve always returns '/'.
+// Fold ASCII letters only so Unicode lookalikes (e.g. Kelvin sign U+212A) never match.
+pub fn resolved_path_key(path: str, flavor: std.path.PathFlavor) -> str {
+    if flavor != .Windows { return path.clone() }
+    let key = ascii_lower(std.text.replace(path,"\\","/"))
+    if (try key.strip_prefix("//?/unc/")) is .Ok(rest) { return "//$rest" }
+    if (try key.strip_prefix("//?/")) is .Ok(rest) && rest.len() >= 3 && rest.byte(1) == 58 && rest.byte(2) == 47 {
+        return move rest
+    }
+    move key
+}
+
+pub fn same_resolved_path(a: str, b: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> bool {
+    a == b || resolved_path_key(a,flavor) == resolved_path_key(b,flavor)
+}
+
+// A missing path ID is not evidence of a match. Some Windows metadata
+// queries lack the ID, so compare handles in that case. Never follow links.
+pub fn matches_file(path: str, identity: Option<std.sys.FileId>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entry = std.sys.Fs.lstat(path)?
+    if entry.kind != .File || identity is .None { return false }
+    if entry.file_id() is .Some { return entry.file_id() == identity }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let actual = std.sys.Fs.stat_fd(fd)?
+    actual.kind == .File && actual.file_id() == identity
+}
+
 pub fn valid_key(key: str) -> bool {
     if key == "" || key.contains(":") || key.contains("..") || key.contains("\\") || key.contains("\x00") { return false }
     for part in key.split("/") {

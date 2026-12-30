@@ -3,6 +3,7 @@ namespace soret.automation
 pub struct Output {
     pub json: str,
     pub image: str = "",
+    pub mime_type: str = "image/jpeg",
     pub error: bool = false,
 }
 
@@ -50,9 +51,9 @@ priv fn commit_recipe(c: Config, epoch: str, r: soret.catalog.PhotoRecord, recip
 }
 
 priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, a: std.json.Value)
-    -> Output needs { Backend, std.sys.Random, Progress } fails { soret.catalog.Error, RuntimeFailure } {
+    -> Output needs { Backend, std.sys.Random, Progress, Desktop } fails { soret.catalog.Error, RuntimeFailure } {
     if optional<u64>(a,"expected_recipe_rev")? is .Some(expected) && expected != r.state.recipe_rev {
-        return Output { error: true, json: "{\"status\":\"conflict\",\"error\":\"CONFLICT\",\"current_recipe_rev\":${r.state.recipe_rev},\"updated_at_ms\":${r.state.updated_at_ms}}" }
+        return Output { error: true, json: std.json.encode(soret.catalog.recipe_conflict(r.state.recipe_rev,r.state.updated_at_ms)) }
     }
     let base = r.state.recipe
     let apply = true
@@ -88,11 +89,29 @@ priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, 
         _ => fail bad("unknown tool"),
     }
     next.validate()?
+    let presentation = ""
     let status = "preview"
     let rev = r.state.recipe_rev
     if apply {
         if Progress.cancelled() { fail runtime("cancelled") }
-        let result = commit_recipe(c,epoch,r,next)?
+        let result = if c.desktop is .Some(endpoint) {
+            // Check selection and dispatch in one UI tick. Only an explicit
+            // inactive-photo acknowledgement permits the HTTP CAS fallback.
+            let args = object()
+            args.push("photo_id",encoded(r.meta.id)?)
+            args.push("expected_recipe_rev",encoded(rev)?)
+            args.push("recipe",encoded(next)?)
+            let reply = Desktop.invoke(endpoint,epoch,"ui_apply_recipe",std.json.ObjectBuilder.finish(move args))?
+            if reply.error {
+                let failure = std.json.decode<RuntimeFailure>(reply.json) ?? return move reply
+                if failure.code != "NOT_ACTIVE" { return move reply }
+                commit_recipe(c,epoch,r,next)?
+            } else {
+                if (try std.json.Value.parse(reply.json)) is .Ok(body) && body.get_view("presented") is .Some(v)
+                    && v.as_bool() is .Some(presented) { presentation = ",\"presented\":$presented" }
+                std.json.decode<soret.catalog.RecipeCommit>(reply.json) ?? fail unknown("Invalid Desktop acknowledgement. Run ui_inspect.")
+            }
+        } else { commit_recipe(c,epoch,r,next)? }
         if result.error is .Some { return Output { json: std.json.encode(result), error: true } }
         rev = result.current_recipe_rev
         status = move result.status
@@ -111,7 +130,7 @@ priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, 
         }
     }
     let changes = std.json.ObjectBuilder.finish(move diff).encode()
-    Output { json: "{\"status\":\"$status\",\"recipe_rev\":$rev,\"recipe\":${value.encode()},\"diff\":$changes}" }
+    Output { json: "{\"status\":\"$status\",\"recipe_rev\":$rev,\"recipe\":${value.encode()},\"diff\":$changes$presentation}" }
 }
 
 priv fn sample(r: soret.catalog.PhotoRecord, recipe: soret.catalog.Recipe, a: std.json.Value)
@@ -185,7 +204,7 @@ priv fn export_photos(c: Config, a: std.json.Value) -> Output
             let data = Backend.export_one(r,input)?
             if Progress.cancelled() { break }
             let checked = confined_dir(dir,c.exports,false)?
-            if checked != dir { fail runtime("export destination changed") }
+            if !soret.catalog.same_resolved_path(checked,dir) { fail runtime("export destination changed") }
             item.path = write_exclusive(dir,r.meta.filename,input.format,data) ?? fail runtime("cannot save export")
             item.bytes = data.len()
             item.status = "exported"
