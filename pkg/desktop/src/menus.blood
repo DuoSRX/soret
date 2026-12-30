@@ -1,0 +1,91 @@
+namespace soret.desktop
+
+@derive(Copy, Eq)
+priv enum Menu { Sort, Balance, NewMask, Append(soret.catalog.MaskOp) }
+
+@derive(Copy)
+priv struct Popup {
+    menu: Menu,
+    rect: ui.Rect,
+    cursor: Option<u64> = .None,
+}
+
+priv fn menu_count(menu: Menu) -> u64 {
+    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), _ => SHAPES.len() }
+}
+
+pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
+    match menu {
+        .Sort => s.apply(.Sort(i)),
+        .Balance => s.apply(.Develop(.Wb(i))),
+        .NewMask => s.apply(.Local(.Create(SHAPES[i]))),
+        .Append(op) => {
+            s.apply(.Local(.Operation(op)))
+            s.apply(.Local(.Append(SHAPES[i])))
+        },
+    }
+}
+
+priv fn menu_button(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing, menu: Menu, t: Theme) {
+    if menu is .Append(.Intersect) {
+        let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),radius: 5.0 })
+        v.row(key,ui.Box { w: width,h: fixed(27.0),justify: .Center,align: .Center,gap: 5.0,style }) { mut v =>
+            v.canvas_static("intersection",ui.Size { w: 12.0,h: 12.0 }) { mut c =>
+                let stroke = ui.canvas.StrokeStyle { ink: hex(TEXT),width: 1.5 }
+                c.arc(ui.canvas.Pt.new(6.0,6.0),4.5,std.f32.PI,std.f32.TAU,stroke)
+                for x in [1.5f32,10.5] { c.line(ui.canvas.Pt.new(x,6.0),ui.canvas.Pt.new(x,11.0),stroke) }
+            }
+            v.text("label","$label  ▾",t.body)
+        }
+        v.on_click(.Popup(menu,ui.Rect.zero()))
+        v.describe(0,label)
+    } else { v.button_box(key,"$label  ▾",width,fixed(27.0),t.button,.Popup(menu,ui.Rect.zero())) }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        if ev.kind is .Down { button: .Left,.. } { return .Send(Msg.Popup(menu,ev.rect)) }
+        .Pass
+    }
+}
+
+// The overlay belongs to the window, outside the inspector scroll clip.
+priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
+    let width = 172.0f32
+    let height = 10.0+28.0*menu_count(p.menu).to_f32()
+    let vp = v.vp()
+    let anchor = p.rect
+    let x = if anchor.w == 0.0 { (vp.w-width)/2.0 } else { std.f32.clamp(anchor.x,8.0,vp.w-width-8.0) }
+    let below = anchor.y+anchor.h+4.0
+    let y = if anchor.h == 0.0 { (vp.h-height)/2.0 } else if below+height <= vp.h-8.0 { below } else { anchor.y-height-4.0 }
+    let layer = v.style(ui.Style { overlay: true,blocks_input: true })
+    v.stack("popup",ui.Box.fill().with_style(layer)) { mut v =>
+        v.key(.Escape,ui.Mods {},.Dismiss)
+        v.key(.Up,ui.Mods {},.MenuStep(false))
+        v.key(.Down,ui.Mods {},.MenuStep(true))
+        if p.cursor is .Some(index) { v.key(.Enter,ui.Mods {},.MenuItem(index)) }
+        v.rect("outside",ui.Box.fill())
+        v.on_click(.Dismiss)
+        v.decorative()
+        v.col("anchor",at(x,y)) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),radius: 9.0,border_w: t.pixel,
+                border: .Some(hex(0x515864)),shadow_blur: 16.0,shadow_dy: 5.0,shadow_alpha: 0.4 })
+            v.col("list",ui.Box { w: fixed(width),pad: ui.Insets.all(5.0),style }) { mut v =>
+                for i in 0..menu_count(p.menu) {
+                    let label = match p.menu {
+                        .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), _ => SHAPE_NAMES[i].clone(),
+                    }
+                    let on = match p.menu {
+                        .Sort => s.sort == i, .Balance => wb_index(s.record.state.recipe.wb) == i, _ => false,
+                    }
+                    let item = v.style(ui.Style { bg: .Some(hex(if p.cursor == .Some(i) { HOVER } else { CONTROL })),
+                        hover_bg: .Some(hex(0x394151)),radius: 5.0 })
+                    v.row(label,ui.Box { style: item,h: fixed(28.0),align: .Center,pad: ui.Insets.xy(7.0,0.0),gap: 6.0 }) { mut v =>
+                        if on { symbol(mut v,"check","checkmark",13.0,t.body) }
+                        else { v.spacer("gap",fixed(13.0),fixed(1.0)) }
+                        v.text("label",label,t.body)
+                    }
+                    v.on_click(.MenuItem(i))
+                    v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },label)
+                }
+            }
+        }
+    }
+}

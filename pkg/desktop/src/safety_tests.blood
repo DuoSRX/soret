@@ -1,0 +1,308 @@
+namespace soret.desktop
+
+test "app history follows Auto-Advance back through mixed flags ratings labels and trash" {
+    for mode in [Mode.Grid,Mode.Loupe] {
+        let s = sample_state()
+        s.mode = mode
+        s.advance = true
+        s.apply(.Flag(.Reject))
+        assert s.id() == "b" && s.toast.text == "Rejected a.jpg" && s.toast.undo
+        s.apply(.Rate(4))
+        assert s.id() == "c" && inspect(s).undo_depth == 2
+        s.undo(false)
+        assert s.id() == "b" && s.items[1].rating == 0 && inspect(s).redo_depth == 1
+        s.undo(false)
+        assert s.id() == "a" && s.items[0].flag == .None && s.future.len() == 2
+        s.undo(true)
+        s.undo(true)
+        assert s.id() == "b" && s.items[0].flag == .Reject && s.items[1].rating == 4
+        s.receive_record(fixture("b"))
+        s.apply(.Color(.Green))
+        s.apply(.Delete)
+        assert s.record.state.deleted
+        s.undo(false)
+        assert !s.record.state.deleted && s.record.state.color_label == .Green
+        s.undo(false)
+        assert s.record.state.color_label == .None
+        s.apply(.Flag(.Pick))
+        assert s.future.is_empty()
+    }
+}
+
+test "undo remains available after the last photo leaves the grid" {
+    let s = sample_state()
+    s.apply(.Delete)
+    s.browse(sample_page([],0))
+    assert s.id() == "" && inspect(s).undo_depth == 1
+    s.undo(false)
+    assert s.mode == .Grid && s.history_focus == "a" && s.edits[1].kind == .SetDeleted(false)
+    s.browse(sample_page(["a"],1))
+    assert s.id() == "a"
+    s.undo(true)
+    assert s.edits[2].kind == .SetDeleted(true)
+}
+
+test "Loupe and Grid paste the same selection in one step and protect all spatial edits" {
+    for mode in [Mode.Grid,Mode.Loupe] {
+        let s = sample_state()
+        s.apply(.MarkAll)
+        s.switch_mode(mode)
+        s.fields[5] = "out"
+        s.apply(.Export)
+        assert s.exports.ids == s.marked
+        s.apply(.Rate(3))
+        assert s.past.len() == 1 && s.past[0].changes.len() == 3
+        let base = look(2)
+        base.crop.turns = 3
+        base.spots.push(s.local.defaults)
+        base.masks.push(soret.catalog.Mask { name: "Local" })
+        s.record.state.recipe = base.clone()
+        s.clipboard = .Some(look(1))
+        s.apply(.Paste)
+        let req = std.mem.replace(mut s.paste_request,.None) ?? fail bad("Expected paste")
+        let previous: Vec<Snapshot> = []
+        for id in req.ids { previous.push(Snapshot { id: id.clone(),recipe: base.clone() }) }
+        s.finish_paste(req,previous)
+        let pasted = s.record.state.recipe.clone()
+        assert pasted.crop == base.crop && pasted.spots == base.spots && pasted.masks == base.masks
+        assert pasted.wb == look(1).wb && s.past.len() == 2 && s.toast.text == "Pasted settings to 3 photos"
+        s.undo(false)
+        assert s.record.state.recipe == base && s.edits.len() == 9 && s.id() == "a"
+        s.undo(true)
+        for i in 0..3u64 {
+            assert s.edits[6+i].photo_id == req.ids[i] && s.edits[6+i].kind == .SetRecipe(base.clone())
+            assert s.edits[9+i].photo_id == req.ids[i] && s.edits[9+i].kind == .SetRecipe(pasted.clone())
+        }
+        s.apply(.MarkAll)
+        s.apply(.Delete)
+        assert s.edits.len() == 15 && s.toast.text == "3 photos moved to Trash"
+        s.undo(false)
+        assert s.edits.len() == 18 && !s.record.state.deleted
+    }
+}
+
+test "metadata drafts membership edits and saved object deletes round trip" {
+    let s = sample_state()
+    s.apply(.Field(6,"Title"))
+    s.apply(.Field(7,"Caption"))
+    s.flush_metadata()
+    s.undo(false)
+    assert s.fields[6] == "" && s.fields[7] == "" && s.record.state.title == ""
+    s.undo(true)
+    assert s.fields[6] == "Title" && s.record.state.caption == "Caption"
+    for album in [false,true] {
+        s.apply(.Membership(album,true,"Trip"))
+        s.apply(.Membership(album,false,"Trip"))
+        s.undo(false)
+        assert if album { s.record.state.albums.contains("Trip") } else { s.record.state.tags.contains("Trip") }
+        s.undo(false)
+        assert s.record.state.albums.is_empty() && s.record.state.tags.is_empty()
+    }
+    s.facets.smart_albums.push(soret.catalog.SmartAlbum { name: "Keep",query: "flag:pick" })
+    s.apply(.Library(.Remove("Keep")))
+    assert s.toast.undo && s.toast.text.contains("Deleted smart album")
+    s.undo(false)
+    assert s.facets.smart_albums[0].query == "flag:pick"
+    s.undo(true)
+    assert s.facets.smart_albums.is_empty()
+    s.presets.push(Preset { name: "Soft",recipe: look(4) })
+    s.apply(.DeletePreset(0))
+    assert s.toast.undo && s.toast.text.contains("Deleted preset")
+    s.undo(false)
+    assert s.presets.len() == 1 && s.presets[0].recipe == look(4)
+    s.undo(true)
+    assert s.presets.is_empty()
+    s.export_presets.push(ExportPreset { name: "Small",edge: 400 })
+    s.apply(.Deliver(.Delete(0)))
+    s.undo(false)
+    assert s.export_presets[0].edge == 400
+    s.fields[5] = "output"
+    s.fields[12] = "Small"
+    s.fields[4] = "800"
+    s.apply(.Deliver(.Save))
+    assert s.future.is_empty() && s.export_presets[0].edge == 800
+    s.undo(false)
+    assert s.export_presets[0].edge == 400
+    s.undo(true)
+    assert s.export_presets[0].edge == 800
+}
+
+test "batch membership undo keeps pre-existing tags and handles delayed worker responses" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.apply(.MarkAll)
+        s.apply(.Membership(false,true,"Trip"))
+        assert s.take_work(100) is .Some(work) && work.job is .Batch && outbox_pending(s)
+        let changes: Vec<Change> = []
+        for id in ["a","b","c"] {
+            changes.push(Change { id: id.clone(),before: if id == "b" { .AddTag("Trip") } else { .RemoveTag("Trip") },after: .AddTag("Trip") })
+        }
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Batch(move changes)) },120)
+        assert s.edits.len() == 2 && s.past.len() == 1
+        s.undo(false)
+        assert s.edits.len() == 4 && s.edits[2].kind == .RemoveTag("Trip") && s.edits[3].kind == .RemoveTag("Trip")
+        for op in s.edits { assert op.photo_id != "b" }
+    }
+}
+
+test "toast survives refresh and offers an inline undo until its timer expires" {
+    let s = sample_state()
+    s.apply(.Rate(5))
+    assert !s.expire_toast(100)
+    s.browse(sample_page(["a","b"],2))
+    s.notice = ""
+    assert s.toast.text.contains("a.jpg") && !s.expire_toast(4000)
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let undo = panel_rect(scene,["feedback","toast","undo"])
+    assert undo.y > WINDOW_H-120.0 && undo.x > WINDOW_W/2.0
+    clicks_at(mut scene,mut s,mut shell,undo,1)
+    assert s.items[0].rating == 0 && s.past.is_empty()
+    assert !s.expire_toast(5000) && s.expire_toast(9500) && s.toast.text == ""
+}
+
+test "native picker requests distinguish upload folder and export and cancellation is inert" {
+    provide { ui.desktop.Host.Memory,std.sys.SystemProcess } {
+        let s = State {}
+        s.apply(.Library(.Choose(.Folder)))
+        s.pick_path()
+        assert s.import_request is .None && !s.import_bar
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["Photos"]))
+        s.apply(.Library(.Choose(.Folder)))
+        s.pick_path()
+        assert s.import_request == .Some(("Photos",false))
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["Output"]))
+        s.apply(.Library(.Choose(.Destination)))
+        s.pick_path()
+        assert s.fields[5] == "Output"
+        let remote = State { server: "http://server" }
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["one.jpg"]))
+        remote.apply(.Library(.Choose(.File)))
+        remote.pick_path()
+        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls[0].can_choose_directories && !calls[0].can_choose_files && calls[2].can_choose_directories
+        assert calls[3].can_choose_files && !calls[3].can_choose_directories && remote.import_request == .Some(("one.jpg",true))
+    }
+}
+
+test "import progress survives unrelated changes and cancel stops between files" {
+    provide { ui.WindowHost } {
+        let s = sample_state()
+        for item in s.items { s.tiles.push(Tile { key: tile_key(item),texture: Texture {} }) }
+        s.imports = ImportQueue { files: ["a.jpg","b.jpg","c.jpg"],total: 3 }
+        let win = ui.Window.headless(.Dark)
+        assert s.take_work(10) is .Some(w) && w.job is .Import
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Imported(soret.catalog.IngestReport { added: 1 })) },20)
+        assert s.importing() && s.imports.done == 1 && s.imports.total == 3
+        assert s.take_work(25) is .Some(w) && w.job is .Browse
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Page(Cursor {},.None)) },27)
+        assert s.take_work(30) is .Some(w) && w.job is .Import
+        s.apply(.Flag(.Pick))
+        s.apply(.Library(.CancelImport))
+        assert s.imports.cancelling && s.importing()
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Imported(soret.catalog.IngestReport { added: 1 })) },40)
+        assert !s.importing() && s.toast.text.contains("cancelled") && s.toast.text.contains("Imported 2")
+    }
+}
+
+test "layout persists with export presets and invalid fields fail independently" {
+    provide { std.sys.MemFs() } {
+        let s = State {}
+        s.restore("prefs")
+        s.resize(ui.WindowInfo { w: 1320.0,h: 812.0,scale: 2.0 })
+        s.apply(.Panel(6))
+        s.apply(.ToggleRail)
+        s.apply(.ToggleInspector)
+        s.apply(.Sort(1))
+        s.fields[5] = "out"
+        s.fields[12] = "Mine"
+        s.apply(.Deliver(.Save))
+        s.checkpoint(1)?
+        let restored = State {}
+        restored.restore("prefs")
+        assert restored.window.w == 1320.0 && restored.window.h == 812.0 && !restored.rail && !restored.inspector
+        assert restored.panel == 6 && restored.sort == 1 && restored.export_presets[0].name == "Mine"
+        let path = soret.catalog.join_path("prefs","preferences.json")
+        std.sys.Fs.write_atomic(path,b"{\"width\":0,\"height\":823,\"rail\":false,\"inspector\":33,\"sort\":999,\"panel\":\"bad\"}")?
+        let partial = State {}
+        partial.restore("prefs")
+        assert partial.window.w == WINDOW_W && partial.window.h == 823.0 && !partial.rail && partial.inspector
+        assert partial.sort == 0 && partial.panel == 0
+    }
+}
+
+test "numeric slider input commits decimals on Enter and blur and Escape discards them" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let readout = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","readout"])
+    clicks_at(mut scene,mut s,mut shell,readout,1)
+    route(mut scene,mut s,mut shell,.Commit { text: "0.35" })
+    route(mut scene,mut s,mut shell,.Key { key: .Enter })
+    assert s.number is .None && std.f32.abs(s.record.state.recipe.tone.exposure_ev-0.35) < 0.001
+    clicks_at(mut scene,mut s,mut shell,readout,1)
+    route(mut scene,mut s,mut shell,.Commit { text: "-1" })
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert s.past.len() == 1 && s.number is .None && s.mode == .Loupe
+    clicks_at(mut scene,mut s,mut shell,readout,1)
+    route(mut scene,mut s,mut shell,.Commit { text: "-0.5" })
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","search","query"]),1)
+    assert s.number is .None && s.record.state.recipe.tone.exposure_ev == -0.5 && s.past.len() == 2
+    assert scene.focused() == window_root().child("root").child("header").child("search").child("query")
+}
+
+test "Option drag is relative at one fifth sensitivity and Shift arrows move ten steps" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let hit = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","control","hit"])
+    for (kind,dx) in [(ui.engine.EV_DOWN,0.0f32),(ui.engine.EV_MOVE,3.6),(ui.engine.EV_UP,3.6)] {
+        let ev = ui.engine.HostEvent { kind,mods: 4,a: ((hit.x+30.0+dx)*16.0).to_i32(),b: ((hit.y+13.0)*16.0).to_i32(),t_ns: 1000 }
+        assert ui.engine.dispatch_host_event_with(ev,mut scene,mut s,draw,{ mut state,move msg,move cmds =>
+            state.update(move msg,mut cmds)
+            move cmds
+        })
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    }
+    assert !s.dragging && s.fine is .None && std.f32.abs(s.record.state.recipe.tone.exposure_ev-0.05) < 0.001
+    assert scene.focused().is_none()
+    // Keyboard adjustments still work while the control owns focus.
+    route(mut scene,mut s,mut shell,.Down { x: hit.x+78.0,y: hit.y+13.0 })
+    route(mut scene,mut s,mut shell,.Key { key: .Right,mods: ui.Mods { shift: true } })
+    assert std.f32.abs(s.record.state.recipe.tone.exposure_ev-0.55) < 0.001
+    route(mut scene,mut s,mut shell,.Key { key: .Left })
+    assert s.record.state.recipe.tone.exposure_ev == 0.5
+}
+
+test "standard shortcuts focus Search and respect the active text editor" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let mods = ui.Mods { cmd: true }
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 102 },mods })
+    assert scene.focused() == window_root().child("root").child("header").child("search").child("query")
+    route(mut scene,mut s,mut shell,.Commit { text: "abc" })
+    for ch in [99u32,97,105,101] { route(mut scene,mut s,mut shell,.Key { key: .Char { ch },mods }) }
+    assert s.clipboard is .None && s.panel == 0 && s.marked.is_empty()
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 122 },mods })
+    assert s.query == ""
+    route(mut scene,mut s,mut shell,.Key { key: .Enter })
+    s.browse(sample_page(["a","b"],2))
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 105 },mods })
+    assert s.panel == 5
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 101 },mods })
+    assert s.panel == 6
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 99 },mods })
+    assert s.clipboard is .Some
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 105 },mods: ui.Mods { cmd: true,shift: true } })
+    assert s.picker == .Some(.Folder)
+}

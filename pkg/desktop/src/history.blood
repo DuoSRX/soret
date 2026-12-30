@@ -1,0 +1,324 @@
+namespace soret.desktop
+
+// A history entry owns both directions. Replaying it never depends on the
+// selected photo, the current filter, or the lifetime of a worker result.
+priv struct Change {
+    id: str,
+    before: soret.catalog.SyncOpKind,
+    after: soret.catalog.SyncOpKind,
+    // Writing membership retires the old cover, even on an unstack.
+    restore_cover: bool = false,
+}
+
+priv enum PresetChange {
+    Look(u64, Option<Preset>, Option<Preset>),
+    Export(u64, Option<ExportPreset>, Option<ExportPreset>),
+}
+
+priv struct Action {
+    seq: u64 = 0,
+    undo_focus: str = "",
+    title: str,
+    changes: Vec<Change> = [],
+    preset: Option<PresetChange> = .None,
+}
+
+priv struct Toast {
+    text: str = "",
+    undo: bool = false,
+    reveal: str = "",
+    until: u64 = 0,
+}
+
+pub fn State.expire_toast(mut s: State, now: u64) -> bool {
+    if s.toast.text == "" { return false }
+    if s.toast.until == 0 { s.toast.until = now+4200 }
+    if now < s.toast.until { return false }
+    s.toast = Toast {}
+    true
+}
+
+// A commit (including Redo) takes its place in history when applied.
+// Queued reads retain their original place through dispatch and retries.
+pub fn State.next_history_seq(mut s: State) -> u64 {
+    s.history_seq += 1
+    s.history_seq
+}
+
+pub fn State.record_action(mut s: State, move action: Action, notify: bool = true) {
+    if action.changes.is_empty() && action.preset is .None { return }
+    s.history_focus = ""
+    s.future.clear()
+    if s.past.len() >= 1024 { let _ = s.past.remove(0) ?? return }
+    s.toast = if notify { Toast { text: action.title.clone(),undo: true } } else { Toast {} }
+    action.seq = s.next_history_seq()
+    s.past.push(move action)
+}
+
+priv fn recipe_change(id: str, before: soret.catalog.Recipe, after: soret.catalog.Recipe) -> Change {
+    Change { id: id.clone(),before: .SetRecipe(before.clone()),after: .SetRecipe(after.clone()) }
+}
+
+pub fn State.remember(mut s: State, id: str, previous: soret.catalog.Recipe, next: soret.catalog.Recipe) {
+    s.record_action(Action { title: "Edited ${s.photo_name(id)}",changes: [recipe_change(id,previous,next)] },false)
+}
+
+pub fn State.photo_name(s: State, id: str) -> str {
+    if s.record.meta.id == id { return s.record.meta.filename.clone() }
+    if s.pair.active && s.pair.record.meta.id == id { return s.pair.record.meta.filename.clone() }
+    for p in s.items { if p.id == id { return p.filename.clone() } }
+    "photo"
+}
+
+priv fn label_name(c: soret.catalog.ColorLabel) -> str {
+    match c {
+        .None => "Clear label", .Red => "Red", .Yellow => "Yellow", .Green => "Green", .Blue => "Blue", .Purple => "Purple",
+    }
+}
+
+priv fn action_title(kind: soret.catalog.SyncOpKind, what: str) -> str {
+    match kind {
+        .SetRating(n) => if n == 0 { "Cleared rating on $what" } else { "Rated $what  $n★" },
+        .SetFlag(f) => match f { .Pick => "Picked $what", .Reject => "Rejected $what", .None => "Unflagged $what" },
+        .SetColorLabel(c) => if c == .None { "Cleared label on $what" } else { "Labeled $what ${label_name(c)}" },
+        .SetDeleted(d) => if d { "$what moved to Trash" } else { "Restored $what" },
+        .AddTag(name) => "Tagged $what with $name",
+        .RemoveTag(name) => "Removed $name from $what",
+        .AddToAlbum(name) => "Added $what to $name",
+        .RemoveFromAlbum(name) => "Removed $what from $name",
+        .SetCapturedAt(_) => "Shifted capture time for $what",
+        _ => "Updated metadata for $what",
+    }
+}
+
+priv fn previous_value(state: soret.catalog.PhotoState, kind: soret.catalog.SyncOpKind) -> soret.catalog.SyncOpKind {
+    match kind {
+        .SetRating(_) => .SetRating(state.rating),
+        .SetFlag(_) => .SetFlag(state.flag),
+        .SetColorLabel(_) => .SetColorLabel(state.color_label),
+        .SetDeleted(_) => .SetDeleted(state.deleted),
+        .SetTitle(_) => .SetTitle(state.title.clone()),
+        .SetCaption(_) => .SetCaption(state.caption.clone()),
+        .SetCapturedAt(_) => .SetCapturedAt(state.captured_at.clone()),
+        .AddTag(name) | .RemoveTag(name) => if state.tags.contains(name) { .AddTag(name.clone()) } else { .RemoveTag(name.clone()) },
+        .AddToAlbum(name) | .RemoveFromAlbum(name) => if state.albums.contains(name) { .AddToAlbum(name.clone()) } else { .RemoveFromAlbum(name.clone()) },
+        _ => kind.clone(),
+    }
+}
+
+priv struct QueuedEdit { seq: u64, msg: Msg }
+priv struct ShiftRequest { seq: u64, ids: Vec<str>, seconds: i64 }
+priv struct BatchRequest { seq: u64, ids: Vec<str>, kind: soret.catalog.SyncOpKind }
+
+priv fn queued_toast(name: str, count: u64) -> Toast {
+    let what = if count == 1 { "1 photo" } else { "$count photos" }
+    Toast { text: "Queued $name for $what",undo: true }
+}
+
+priv fn queued_edit(msg: Msg) -> str {
+    match msg {
+        .Membership(album,_,_) => if album { "album edit" } else { "tag edit" },
+        .Rate(_) => "rating", .Flag(_) => "flag edit", .Color(_) => "label edit",
+        .Library(.Shift) => "capture time shift",
+        .Paste | .Selective => "paste", .Delete => "Trash edit", .Export | .Deliver => "export",
+        _ => "batch edit",
+    }
+}
+
+priv fn batch_name(kind: soret.catalog.SyncOpKind) -> str {
+    match kind {
+        .AddTag(_) | .RemoveTag(_) => "tag edit",
+        .AddToAlbum(_) | .RemoveFromAlbum(_) => "album edit",
+        _ => "batch edit",
+    }
+}
+
+pub fn State.cancel_pending_edit(mut s: State) -> bool {
+    // Only the tail of each FIFO can be newer than all other pending edits.
+    let latest = std.num.max(s.worker_edit_seq,s.stacking_seq)
+    if s.selection is .Some(load) && !load.queued.is_empty() {
+        latest = std.num.max(latest,load.queued[load.queued.len()-1].seq)
+    }
+    if !s.batches.is_empty() { latest = std.num.max(latest,s.batches[s.batches.len()-1].seq) }
+    if s.paste_request is .Some(req) { latest = std.num.max(latest,req.seq) }
+    if s.shift is .Some(req) { latest = std.num.max(latest,req.seq) }
+    if s.copy_source is .Some((seq,_)) { latest = std.num.max(latest,seq) }
+    if s.unstack is .Some((seq,_)) { latest = std.num.max(latest,seq) }
+    if latest == 0 || !s.past.is_empty() && latest <= s.past[s.past.len()-1].seq { return false }
+
+    let name = "library edit"
+    if latest == s.worker_edit_seq {
+        s.worker_edit_seq = 0
+        if s.stack_running { s.undo_stack = true }
+        else {
+            s.cancel_read = true
+            if s.preparing_batch { name = s.batch_name.clone(); s.batch_retry.clear(mut s.notice) }
+            if s.preparing_paste { name = "paste"; s.paste_retry.clear(mut s.notice) }
+            if s.shifting { name = "capture time shift" }
+        }
+    } else if !s.batches.is_empty() && latest == s.batches[s.batches.len()-1].seq {
+        let req = s.batches.pop() ?? return false
+        if s.batches.is_empty() { s.batch_retry.clear(mut s.notice) }
+        name = batch_name(req.kind)
+    } else if s.paste_request is .Some(req) && latest == req.seq {
+        s.paste_request = .None
+        s.paste_retry.clear(mut s.notice)
+        name = "paste"
+    } else if s.shift is .Some(req) && latest == req.seq {
+        s.shift = .None
+        name = "capture time shift"
+    } else if s.copy_source is .Some((seq,_)) && latest == seq { s.copy_source = .None }
+    else if s.unstack is .Some((seq,_)) && latest == seq { s.unstack = .None }
+    else if latest == s.stacking_seq { s.stacking_seq = 0 }
+    else {
+        let load = std.mem.replace(mut s.selection,.None) ?? return false
+        let edit = load.queued.pop() ?? return false
+        s.selection = .Some(move load)
+        name = queued_edit(edit.msg)
+    }
+    s.toast = Toast { text: "Cancelled pending $name" }
+    true
+}
+
+priv fn State.old_value(s: State, id: str, kind: soret.catalog.SyncOpKind) -> Option<soret.catalog.SyncOpKind> {
+    if s.record.meta.id == id { return .Some(previous_value(s.record.state,kind)) }
+    if s.pair.active && s.pair.record.meta.id == id { return .Some(previous_value(s.pair.record.state,kind)) }
+    for p in s.items {
+        if p.id != id { continue }
+        match kind {
+            .SetRating(_) => return .Some(.SetRating(p.rating)),
+            .SetFlag(_) => return .Some(.SetFlag(p.flag)),
+            .SetColorLabel(_) => return .Some(.SetColorLabel(p.color_label)),
+            .SetDeleted(_) => if !s.query.contains("deleted:all") {
+                let deleted = s.in_trash()
+                for op in s.edits { if op.photo_id == id && op.kind is .SetDeleted(d) { deleted = d } }
+                return .Some(.SetDeleted(deleted))
+            },
+            _ => {},
+        }
+    }
+    if s.offpage.lookup(id) is .Some(cull) {
+        match kind {
+            .SetRating(_) => return .Some(.SetRating(cull.rating)),
+            .SetFlag(_) => return .Some(.SetFlag(cull.flag)),
+            .SetColorLabel(_) => return .Some(.SetColorLabel(cull.color)),
+            _ => {},
+        }
+    }
+    .None
+}
+
+// Summaries omit membership and capture overrides. Read missing bases on
+// the worker before applying a batch, so Undo preserves existing tags.
+pub fn State.change_photos(mut s: State, move ids: Vec<str>, move kind: soret.catalog.SyncOpKind) {
+    let changes: Vec<Change> = []
+    for id in ids {
+        let before = s.old_value(id,kind) ?? {
+            s.toast = queued_toast(batch_name(kind),ids.len())
+            let seq = s.next_history_seq()
+            s.batches.push(BatchRequest { seq,ids: ids.clone(),kind: kind.clone() })
+            return
+        }
+        if before != kind { changes.push(Change { id: id.clone(),before: move before,after: kind.clone() }) }
+    }
+    s.submit_changes(move changes)
+}
+
+pub fn State.submit_changes(mut s: State, move changes: Vec<Change>) {
+    if changes.is_empty() { return }
+    let what = if changes.len() == 1 { s.photo_name(changes[0].id) } else { "${changes.len()} photos" }
+    let title = action_title(changes[0].after,what)
+    for change in changes { s.enqueue(change.id,change.after.clone()) }
+    s.record_action(Action { title: move title,changes: move changes })
+}
+
+priv fn State.focus_action(mut s: State, id: str) {
+    if id == soret.catalog.CATALOG_OP_ID { return }
+    s.clear_marks()
+    s.anchor = ""
+    if s.pair.active {
+        if id == s.pair.record.meta.id || id == s.id() {
+            s.pair.focus_peer = id == s.pair.record.meta.id
+            return
+        }
+        s.request_candidate(id.clone(),s.pair.position)
+        s.locate_candidate()
+        return
+    }
+    if s.mode == .Grid { s.history_focus = id.clone() }
+    if s.mode == .Grid || s.navigating {
+        s.navigating = false
+        s.refresh(true,s.selected)
+    }
+    if s.id() == id {
+        if s.mode == .Grid { s.reveal(s.offset+s.selected) }
+        return
+    }
+    for i in 0..s.items.len() {
+        if s.items[i].id == id { s.select(i); return }
+    }
+    // A restored Grid item may not exist in the current result until
+    // after Push. Let Browse resolve it against the refreshed query.
+    if s.mode == .Grid { return }
+    s.leave_local()
+    s.unload_record()
+    s.pinned = id.clone()
+    s.shown = ""
+    s.open = true
+    s.open_retry.clear(mut s.notice)
+    s.center()
+}
+
+priv fn State.replay_preset(mut s: State, change: PresetChange, redo: bool) {
+    match change {
+        .Look(i,before,after) => {
+            let p = before ?? (after ?? return)
+            s.presets.retain { item => item.name != p.name }
+            let next = if redo { after } else { before }
+            if next is .Some(item) { s.presets.insert(std.num.min(i,s.presets.len()),item.clone()) ?? return }
+            let _ = s.preset_changes.insert(p.name.clone())
+        },
+        .Export(i,before,after) => {
+            let p = before ?? (after ?? return)
+            s.export_presets.retain { item => item.name != p.name }
+            let next = if redo { after } else { before }
+            if next is .Some(item) { s.export_presets.insert(std.num.min(i,s.export_presets.len()),item.clone()) ?? return }
+            let _ = s.export_changes.insert(p.name.clone())
+        },
+    }
+}
+
+pub fn State.change_preset(mut s: State, move title: str, move change: PresetChange) {
+    s.replay_preset(change,true)
+    s.record_action(Action { title: move title,preset: .Some(move change) })
+}
+
+pub fn State.undo(mut s: State, redo: bool) {
+    if s.cropping && !redo { s.end_crop(false); s.toast = Toast { text: "Discarded crop" }; return }
+    if s.dragging || s.cropping { return }
+    s.commit_slider()
+    s.commit_name()
+    s.flush_metadata()
+    if !redo && s.cancel_pending_edit() { return }
+    let entry: Option<Action> = if redo { try s.future.pop() } else { try s.past.pop() }
+    let action = entry ?? { s.toast = Toast { text: if redo { "Nothing to redo" } else { "Nothing to undo" } }; return }
+    if action.preset is .Some(change) { s.replay_preset(change,redo) }
+    if !redo && action.undo_focus != "" { s.focus_action(action.undo_focus) }
+    else if !action.changes.is_empty() { s.focus_action(action.changes[0].id) }
+    for change in action.changes {
+        let op = if redo { change.after.clone() } else { change.before.clone() }
+        if change.id == s.record.meta.id {
+            if op is .SetRecipe(r) && r.crop != s.record.state.recipe.crop { s.center() }
+            if op is .SetTitle(title) { s.fields[6] = title.clone() }
+            if op is .SetCaption(caption) { s.fields[7] = caption.clone() }
+        }
+        s.enqueue(change.id,move op)
+        if !redo && change.restore_cover { s.enqueue(change.id,.SetStackCover(true)) }
+    }
+    s.slider_edit = .None
+    s.toast = Toast { text: if redo { "Redid · ${action.title}" } else { "Undid · ${action.title}" },undo: redo }
+    if redo {
+        action.seq = s.next_history_seq()
+        s.past.push(move action)
+    } else { s.future.push(move action) }
+}

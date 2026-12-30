@@ -245,7 +245,7 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
     let route = req.route_id()
     let rev = r.state.recipe_rev
-    let developed = !r.state.recipe.is_default()
+    let developed = !r.state.recipe.is_default() || r.meta.smart_preview_key is .Some && r.meta.neutral_preview != .Some(true)
     let smart: Option<SmartPreview> = if route == PREVIEW || (route == THUMB && developed) { Previews.smart(r.meta)? } else { .None }
     let version = source_version(smart)
     let tag = if route == PREVIEW { "\"${r.meta.id}-preview-$rev-$edge-$version\"" }

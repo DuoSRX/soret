@@ -1,0 +1,78 @@
+namespace soret.desktop
+
+// Normalized positions refer to the final, cropped and turned photograph.
+// Resolve them only after the worker knows the true decoded dimensions.
+priv fn zoom_axis(origin: i64, focus: f32, size: i64, visible: i64) -> i64 {
+    if origin >= 0 || focus < 0.0 { return position(origin,size-visible) }
+    std.num.clamp(std.f32.round(focus*size.to_f32()-visible.to_f32()/2.0).to_i64(),0i64,size-visible)
+}
+
+pub fn State.pan_by(mut s: State, dx: f32, dy: f32) {
+    if s.mode != .Pixels || s.local.handle != .None { return }
+    let peer = s.pair.active && s.pair.focus_peer
+    let v = if peer { s.pair.viewport } else { s.viewport }
+    let area = if peer { s.pair.area } else { s.area }
+    let x = if v.x < 0 { area.x } else { v.x }
+    let y = if v.y < 0 { area.y } else { v.y }
+    s.pan(x+std.f32.round(dx).to_i64(),y+std.f32.round(dy).to_i64())
+}
+
+priv fn shape_center(shape: soret.catalog.MaskShape) -> Option<(f32,f32)> {
+    match shape {
+        .Linear { x0,y0,x1,y1 } => .Some(((x0+x1)/2.0,(y0+y1)/2.0)),
+        .Radial { cx,cy,.. } => .Some((cx,cy)),
+        .Brush { points,.. } => {
+            if points.is_empty() { return .None }
+            let x = 0.0f32
+            let y = 0.0f32
+            for p in points { x += p.x; y += p.y }
+            .Some((x/points.len().to_f32(),y/points.len().to_f32()))
+        },
+        _ => .None,
+    }
+}
+
+pub fn State.tool_center(s: State) -> Option<(f32,f32)> {
+    let r = s.record.state.recipe
+    let point: Option<(f32,f32)> = .None
+    if s.panel == SPOTS && s.local.spot is .Some(i) && i < r.spots.len() {
+        point = .Some((r.spots[i].x,r.spots[i].y))
+    }
+    if s.panel == MASKS && s.local.mask < r.masks.len() {
+        let parts = r.masks[s.local.mask].components
+        if s.local.component < parts.len() { point = shape_center(parts[s.local.component].shape) }
+    }
+    let (x,y) = point ?? return .None
+    let at = s.projection().screen(ui.Size { w: 1.0,h: 1.0 },x,y)
+    .Some((unit(at.x),unit(at.y)))
+}
+
+pub fn State.zoom_gesture(mut s: State, ev: ui.DragEvent) {
+    if s.mode == .Grid || s.cropping || s.eye || s.split || s.local_mode() || s.pair.active { return }
+    let dx = ev.x-ev.start_x
+    let dy = ev.y-ev.start_y
+    if ev.kind == .Start {
+        s.zoom_click = .None
+        let tex = if s.before && !s.original.handle.is_none() { s.original } else { s.developed }
+        if s.shown == s.id() && !tex.handle.is_none() {
+            let size = fit(tex,ev.rect.w-36.0,ev.rect.h-36.0,if s.mode == .Pixels { s.bounds.scale } else { 0.0 })
+            let u = (ev.x-ev.rect.x-ev.rect.w/2.0)/size.w+0.5
+            let v = (ev.y-ev.rect.y-ev.rect.h/2.0)/size.h+0.5
+            if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 { s.zoom_click = .Some((u,v)) }
+        }
+        if s.mode == .Pixels { s.apply(.Drag(true,0.0,0.0)) }
+        return
+    }
+    if dx*dx+dy*dy > 9.0 { s.zoom_click = .None }
+    if ev.kind is .End | .Cancel {
+        let click = s.zoom_click
+        s.end_pan()
+        if ev.kind == .End && click is .Some((u,v)) {
+            if s.mode == .Pixels { s.switch_mode(.Loupe) }
+            else {
+                s.switch_mode(.Pixels)
+                s.viewport = Viewport { x: -1,y: -1,u,v,..s.viewport }
+            }
+        }
+    } else if s.mode == .Pixels && s.zoom_click is .None { s.apply(.Drag(false,dx,dy)) }
+}

@@ -1,0 +1,148 @@
+namespace soret.desktop
+
+priv fn window_root() -> ui.Id { ui.Id.root().child("window") }
+
+priv struct Hover {
+    id: ui.Id = ui.Id.none(),
+    title: str = "",
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    show_at: u64 = 0,
+    visible: bool = false,
+    cursor: ui.PointerCursor = .Default,
+}
+
+priv fn tooltip_text(id: ui.Id) -> str {
+    let root = window_root().child("root")
+    let head = root.child("header")
+    let views = head.child("views")
+    let strip = root.child("body").child("center").child("strip")
+    let rack = root.child("body").child("rack")
+    let actions = rack.child("actions")
+    let mod_key = if std.os.macos() { "⌘" } else { "Ctrl+" }
+    for (key,text) in [("library","Toggle Library   ${mod_key}["),("inspector","Toggle Inspector   ${mod_key}]"),
+        ("advance","Auto-advance after flags and ratings   A"),("sort","Change sort order"),
+        ("import-path","Import a file or enter a path"),("save-search","Save search as a smart album"),("import-toggle","Import   ${mod_key}Shift+I")] {
+        if id == head.child(key) { return text.clone() }
+    }
+    for (key,text) in [("Grid","Grid   G"),("Loupe","Loupe   E"),("Fit","Fit to window"),
+        ("1:1","Actual pixels   Z"),("compare","Compare photos   Shift+C")] {
+        if id == views.child(key) { return text.clone() }
+    }
+    for (key,text) in [("info","Photo information   I"),("film","Filmstrip   F"),("spots","Spots   Q"),
+        ("masks","Masks   M"),("split","Split comparison"),("compare","Before and after")] {
+        if id == strip.child(key) { return text.clone() }
+    }
+    for (key,text) in [("Edit","Develop settings"),("Spots","Remove spots   Q"),("Masks","Local adjustments   M"),
+        ("Info","Metadata and tags   ${mod_key}I"),("Export","Export selected photos   ${mod_key}E")] {
+        if id == rack.child("panels").child("primary").child(key) { return text.clone() }
+    }
+    if id == strip.child("navigation").child("previous") { return "Previous photo   ←" }
+    if id == strip.child("navigation").child("next") { return "Next photo   →" }
+    for (key,text) in [("copy","Copy settings   ${mod_key}C"),("paste","Paste look without crop, spots or masks"),
+        ("selective","Choose settings to paste"),("virtual","Create a virtual copy"),("Reset","Reset develop settings")] {
+        if id == actions.child("clipboard").child(key) { return text.clone() }
+    }
+    if id == actions.child("export") { return "Export selected photos" }
+    ""
+}
+
+priv fn hover_info(scene: ui.Scene<Msg>, id: ui.Id, now: u64) -> Hover {
+    let h = Hover { id,show_at: now+450 }
+    if id.is_none() { return move h }
+    let rect = scene.rect_of(id) ?? return move h
+    let d = scene.slab.v.decl
+    let n = d.find(id) ?? return move h
+    let parent = d.parent[n.to_u64()].to_u64()
+    if parent >= d.id.len() { return move h }
+    let scope = d.id[parent]
+    if scene.field_route(id) is .Some {
+        h.cursor = .Text
+        if scope.child("readout") == id { h.title = "Drag to adjust · Click to type · Esc to cancel" }
+    } else if scope.child("hit") == id || scope.child("divider") == id {
+        h.cursor = .ResizeEW
+        if scope.child("hit") == id {
+            h.title = if std.os.macos() { "Option-drag for precision · Double-click to reset" }
+                else { "Alt-drag for precision · Double-click to reset" }
+        }
+    } else if scope.child("drag") != id {
+        h.cursor = .Pointer
+        h.title = tooltip_text(id)
+        if scope.child("delete") == id { h.title = "Delete" }
+        if scope.child("expand") == id { h.title = "Expand or collapse" }
+    }
+    h.x = std.f32.clamp(rect.x,8.0,scene.vp().w-290.0)
+    h.y = if rect.y+rect.h+40.0 < scene.vp().h { rect.y+rect.h+6.0 } else { rect.y-32.0 }
+    move h
+}
+
+pub fn State.hover_tick(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window, now: u64) -> bool needs { ui.WindowHost } {
+    let id = scene.hovered()
+    if id != s.hover.id {
+        let redraw = s.hover.visible
+        s.hover = hover_info(scene,id,now)
+        let _ = win.set_cursor(s.hover.cursor)
+        return redraw
+    }
+    if !scene.pressed().is_none() || scene.is_dragging() || s.dragging {
+        s.hover.show_at = now+450
+        return std.mem.replace(mut s.hover.visible,false)
+    }
+    if !s.hover.visible && s.hover.title != "" && now >= s.hover.show_at {
+        s.hover.visible = true
+        return true
+    }
+    false
+}
+
+priv fn feedback(mut v: ui.View<Msg>, s: State, t: Theme) {
+    if s.toast.text != "" {
+        let style = v.style(ui.Style { bg: .Some(hex(0x303641,0.97)),radius: 10.0,overlay: true,blocks_input: false,
+            border_w: 1.0,border: .Some(hex(0x505867)),shadow_alpha: 0.25,shadow_blur: 10.0,shadow_dy: 3.0 })
+        v.col("feedback",ui.Box { h: .Fill,justify: .End,align: .Center,pad: ui.Insets { bottom: STRIP_H+12.0+(if s.film && s.mode != .Grid && !s.pair.active { 74.0 } else { 0.0 }) } }) { mut v =>
+            v.row("toast",ui.Box { w: .Hug,h: fixed(42.0),gap: 12.0,pad: ui.Insets.xy(14.0,0.0),align: .Center,style }) { mut v =>
+                v.text_box("message",s.toast.text,if s.toast.text.len() > 50 { fixed(330.0) } else { .Hug },fixed(18.0),t.body)
+                if s.toast.reveal != "" {
+                    let label = match std.os.target() {
+                        .MacOs => "Reveal in Finder", .Windows => "Show in Explorer", _ => "Open Folder",
+                    }
+                    v.button_box("reveal",label,fixed(124.0),fixed(26.0),t.on,.Reveal)
+                }
+                if s.toast.undo {
+                    v.button_box("undo","Undo",fixed(54.0),fixed(26.0),t.on,.Undo(false))
+                }
+            }
+        }
+    }
+    if s.hover.visible {
+        v.col("help",at(s.hover.x,s.hover.y)) { mut v => ui.kit.tooltip(mut v,"tooltip",s.hover.title,.Dark) }
+    }
+}
+
+priv fn welcome(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.col("empty",ui.Box { h: .Fill,align: .Center,justify: .Center,gap: 18.0 }) { mut v =>
+        if s.importing() {
+            emblem(mut v,2.5)
+            v.text("headline","Import Progress",ink(mut v,TEXT,24.0,ui.FACE_SEMIBOLD))
+            v.row("progress",ui.Box { w: .Hug,align: .Center,gap: 14.0 }) { mut v =>
+                v.text("count",import_progress(s.imports),t.title)
+                cancel_button(mut v,s,t)
+            }
+            return
+        }
+        if s.query != "" { v.text("message","No matching photos",t.title); return }
+        if s.cursor.epoch == "" && s.busy { v.text("message","Opening catalog…",t.title); return }
+        emblem(mut v,2.5)
+        v.text("headline","Your Soret library is empty",ink(mut v,TEXT,24.0,ui.FACE_SEMIBOLD))
+        let style = v.style(ui.Style { bg: .Some(hex(ACCENT)),hover_bg: .Some(hex(0x457cc3)),radius: 8.0 })
+        let file = s.server != ""
+        let label = if file { "Import a file…" } else { "Import a folder…" }
+        v.row("import-folder",ui.Box.fixed(176.0,40.0).with_style(style).with_align(.Center).with_justify(.Center)) { mut v =>
+            let title = v.style(ui.Style { text_trim: .Cap,color: .Some(hex(0xffffff)),font: ui.Font.aligned(14.0,ui.FACE_SEMIBOLD,.Center) })
+            v.text_box("label",label,.Fill,.Fill,title)
+        }
+        v.on_click(.Library(.Choose(if file { .File } else { .Folder })))
+        v.describe(0,label)
+        v.text("formats","Sony ARW, Bayer DNG, JPEG, PNG, AVIF, JXL, TIFF — plus Canon, Nikon & Fuji RAWs with LibRaw",t.note)
+    }
+}

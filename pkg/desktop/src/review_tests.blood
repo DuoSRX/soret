@@ -1,0 +1,421 @@
+namespace soret.desktop
+
+test "Undo restores deleted Grid selection and follows edits across page boundaries" {
+    let s = sample_state()
+    s.select(1)
+    s.receive_record(fixture("b"))
+    s.apply(.Delete)
+    s.browse(sample_page(["a","c"],2))
+    s.undo(false)
+    assert s.mode == .Grid && s.history_focus == "b" && s.pinned == ""
+    s.browse(sample_page(["a","b","c"],3))
+    assert s.mode == .Grid && s.id() == "b" && s.selected == 1 && s.history_focus == ""
+
+    let grid = State { reload: false,sync: false }
+    grid.browse(burst(0,PAGE_SIZE,300))
+    grid.select(127)
+    grid.apply(.Rate(3))
+    grid.navigate(1)
+    assert grid.position() == 129 && grid.navigating
+    grid.browse(burst(128,PAGE_SIZE,300))
+    assert grid.id() == "photo128"
+    grid.undo(false)
+    assert grid.mode == .Grid && grid.history_focus == "photo127" && grid.reload
+    grid.browse(burst(0,PAGE_SIZE,300))
+    assert grid.id() == "photo127" && grid.position() == 128 && grid.mode == .Grid
+    let visible = grid.window_span(0)
+    assert visible.first <= 127 && visible.end > 127
+}
+
+test "Undo returns to the Compare candidate without disturbing the anchored pane" {
+    let s = sample_state()
+    s.enter_pair()
+    s.pair.record = fixture("b")
+    s.apply(.Pair(.Flag(true,.Pick)))
+    s.navigate(1)
+    s.pair.record = fixture("c")
+    let serial = s.pair.serial
+    s.undo(false)
+    assert s.pair.active && s.id() == "a" && s.pair.focus_peer && s.pair.serial > serial
+    assert s.pair.requested == "b" && s.pair.position == 1 && s.pair.pending && s.pair.reload
+    assert s.edits[1].photo_id == "b" && s.edits[1].kind == .SetFlag(.None)
+    s.apply(.Pair(.Flag(false,.Reject)))
+    s.undo(false)
+    assert s.pair.active && !s.pair.focus_peer && s.record.state.flag == .None
+}
+
+test "Undo cancels a pending tag before the prior rating during selection, queue and worker read" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        for stage in 0..3u64 {
+            let s = sample_state()
+            if stage == 0 { s.total = 150 }
+            s.apply(.Rate(4))
+            s.apply(.MarkAll)
+            s.apply(.Membership(false,true,"Trip"))
+            assert s.toast.text.contains("Queued tag edit")
+            if stage == 2 {
+                s.edits.clear()
+                assert s.take_work(1) is .Some(w) && w.job is .Batch
+            }
+            s.apply(.Undo(false))
+            assert s.toast.text == "Cancelled pending tag edit" && s.batches.is_empty()
+            if stage == 0 { assert s.selection is .Some(load) && load.queued.is_empty() }
+            if stage == 2 {
+                let change = Change { id: "a",before: .RemoveTag("Trip"),after: .AddTag("Trip") }
+                s.settle(mut win,Result { generation: 0,value: .Ok(.Batch([move change])) },2)
+            }
+            assert s.past.len() == 1 && s.record.state.rating == 4 && s.record.state.tags.is_empty()
+            for op in s.edits { assert op.kind == .SetRating(4) }
+        }
+    }
+}
+
+test "empty import replaces welcome, allows cancellation and yields to browsing and thumbnails" {
+    let s = State { reload: false,sync: false }
+    s.imports = ImportQueue { total: 500,done: 137,files: ["a.jpg","b.jpg"] }
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,["root","body","center","empty","import-folder"]).w == 0.0
+    assert panel_rect(scene,["root","body","center","strip"]).h == 0.0
+    assert import_progress(s.imports) == "Importing 138 / 500…"
+    let cancel = panel_rect(scene,["root","body","center","empty","progress","cancel-import"])
+    assert cancel.w > 0.0
+    s.imported(soret.catalog.IngestReport { added: 1 })
+    assert next_job(mut s,2) is .Some(.Browse)
+    s.browse(sample_page(["a"],1))
+    assert next_job(mut s,3) is .Some(.Open)
+    assert next_job(mut s,4) is .Some(.Thumbs)
+    s.imports.done = 143
+    s.imported(soret.catalog.IngestReport { added: 1 })
+    assert next_job(mut s,5) is .Some(.Browse)
+    s.apply(.Library(.CancelImport))
+    assert !s.importing() && s.reload
+}
+
+test "mouse slider release returns arrows and Backspace to photo commands and produces no toast" {
+    for key in [ui.KeyIn.Right,.Backspace] {
+        let s = sample_state()
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let hit = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","control","hit"])
+        pointer_drag(mut scene,mut s,mut shell,hit.x+90.0,hit.y+10.0,20.0,0.0)
+        assert scene.focused().is_none() && s.toast.text == "" && s.record.state.recipe.tone.exposure_ev > 0.0
+        route(mut scene,mut s,mut shell,.Key { key })
+        if key == .Right { assert s.id() == "b" }
+        else { assert s.record.state.deleted && s.record.state.recipe.tone.exposure_ev > 0.0 }
+    }
+}
+
+test "numeric readout click accepts decimal comma and horizontal scrub groups history" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let box = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","readout"])
+    clicks_at(mut scene,mut s,mut shell,box,1)
+    route(mut scene,mut s,mut shell,.Commit { text: "1,5" })
+    route(mut scene,mut s,mut shell,.Key { key: .Enter })
+    assert s.record.state.recipe.tone.exposure_ev == 1.5 && s.number is .None
+    pointer_drag(mut scene,mut s,mut shell,box.x+12.0,box.y+9.0,36.0,0.0)
+    assert s.record.state.recipe.tone.exposure_ev > 1.5 && !s.dragging && scene.focused().is_none()
+    s.undo(false)
+    assert s.record.state.recipe.tone.exposure_ev == 1.5
+}
+
+test "disabled controls retain the enabled button geometry and label box" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let copy = panel_rect(scene,["root","body","rack","actions","clipboard","copy"])
+    for key in ["paste","Reset"] {
+        let button = panel_rect(scene,["root","body","rack","actions","clipboard",key.clone()])
+        let label = panel_rect(scene,["root","body","rack","actions","clipboard",key.clone(),"label"])
+        assert button.w > 0.0 && button.h == copy.h && button.y == copy.y
+        assert label.h == button.h && label.y == button.y
+    }
+    let back = panel_rect(scene,["root","body","center","strip","navigation","previous"])
+    let next = panel_rect(scene,["root","body","center","strip","navigation","next"])
+    assert back.h == next.h && back.w == next.w && back.y == next.y
+    clicks_at(mut scene,mut s,mut shell,back,1)
+    assert s.id() == "a" && s.edits.is_empty()
+}
+
+test "labels use display names and transient feedback stays above Filmstrip without moving Loupe controls" {
+    let s = local_state()
+    s.film = true
+    for (color,name) in [(soret.catalog.ColorLabel.Red,"Red"),(.Yellow,"Yellow"),(.Green,"Green"),(.Blue,"Blue"),(.Purple,"Purple"),(.None,"Cleared label")] {
+        s.apply(.Color(color))
+        assert s.toast.text.contains(name) && !s.toast.text.contains("ColorLabel")
+    }
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let film = panel_rect(scene,["root","body","center","film"])
+    let toast = panel_rect(scene,["feedback","toast"])
+    assert toast.h > 0.0 && toast.y+toast.h < film.y
+    let button = panel_rect(scene,["root","body","center","strip","info"])
+    s.apply(.Copy)
+    assert s.notice == "" && s.toast.text == "Recipe copied" && !s.expire_toast(100)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,["root","body","center","strip","metadata","top","file"]).w > 0.0
+    assert panel_rect(scene,["root","body","center","strip","info"]).y == button.y
+    assert s.expire_toast(4500)
+    s.apply(.Set(.Exposure,1.0))
+    assert s.toast.text == ""
+    s.apply(.Reset)
+    assert s.toast.undo && s.toast.text.contains("Reset") && s.notice == ""
+}
+
+test "stack membership cover and unstack replay original values as single actions" {
+    let s = sample_state()
+    s.marked = ["a","b"]
+    s.apply(.Library(.Stack))
+    let stack = s.items[0].stack_id.clone()
+    assert stack is .Some && s.items[0].stack_cover && s.past.len() == 1
+    s.undo(false)
+    assert s.items[0].stack_id is .None && s.items[1].stack_id is .None && !s.items[0].stack_cover
+    s.undo(true)
+    assert s.items[0].stack_id == stack && s.items[1].stack_id == stack && s.items[0].stack_cover
+    s.select(1)
+    s.apply(.Library(.Cover))
+    assert s.items[1].stack_cover
+    s.undo(false)
+    assert !s.items[1].stack_cover && s.items[0].stack_cover
+    s.undo(true)
+    s.apply(.Library(.Unstack))
+    assert s.items[1].stack_id is .None
+    s.undo(false)
+    assert s.items[1].stack_id == stack && s.items[1].stack_cover
+    s.undo(true)
+    assert s.items[1].stack_id is .None && !s.items[1].stack_cover
+}
+
+test "neighbor cache remains visible until the current replacement arrives" {
+    let s = State {}
+    s.browse(burst(0,PAGE_SIZE,300))
+    let epoch = s.window_epoch
+    s.install_window(epoch,burst(128,PAGE_SIZE,300))
+    s.refresh(true,0)
+    s.browse(burst(0,PAGE_SIZE,300))
+    assert s.photo_at(128) is .Some(item) && item.id == "photo128"
+    assert s.load_window(Span { first: 125,end: 136 }) is .Some(.Window(q,e)) && q.offset == 128 && e != epoch
+    let fresh = burst(128,PAGE_SIZE,300)
+    fresh.items[0].rating = 5
+    s.install_window(s.window_epoch,move fresh)
+    s.install_window(epoch,burst(128,PAGE_SIZE,300))
+    assert s.pages.len() == 1 && s.photo_at(128) is .Some(item) && item.rating == 5
+}
+
+test "Search escapes in two steps, metadata Escape discards and Compare shortcuts return to visible controls" {
+    let s = sample_state()
+    s.enter_pair()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let mods = ui.Mods { cmd: true }
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 102 },mods })
+    assert !s.pair.active && s.typing && !scene.focused().is_none()
+    route(mut scene,mut s,mut shell,.Commit { text: "photo" })
+    assert s.query == "photo"
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert s.query == "" && !scene.focused().is_none()
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert scene.focused().is_none() && !s.typing
+    s.browse(sample_page(["a","b"],2))
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 112 } })
+    assert s.record.state.flag == .Pick
+    s.enter_pair()
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 101 },mods })
+    assert !s.pair.active && s.inspector && s.panel == 6
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 105 },mods })
+    for i in [6u64,7] {
+        let field = panel_rect(scene,["root","body","rack","panel5","field$i"])
+        clicks_at(mut scene,mut s,mut shell,field,1)
+        route(mut scene,mut s,mut shell,.Commit { text: "unsaved" })
+        assert s.fields[i] == "unsaved"
+        route(mut scene,mut s,mut shell,.Key { key: .Escape })
+        assert s.fields[i] == "" && !s.typing && s.edits.len() == 1 && scene.focused().is_none()
+    }
+}
+
+test "Undo discards the active crop draft without walking past it" {
+    let s = sample_state()
+    s.apply(.Rate(4))
+    s.apply(.Crop)
+    s.apply(.Set(.Angle,5.0))
+    s.undo(false)
+    assert !s.cropping && s.record.state.recipe.crop.angle_deg == 0.0 && s.past.len() == 1 && s.record.state.rating == 4
+}
+
+test "thumb drag checkpoints coalesce and shutdown forces the last preference" {
+    provide { std.sys.MemFs() } {
+        let s = State { cache: "prefs" }
+        for i in 0..40u64 {
+            s.apply(.ThumbSize(120+i))
+            s.checkpoint(10*i)?
+            assert s.saved_preferences is .None
+        }
+        s.checkpoint(640)?
+        assert s.saved_preferences is .Some(p) && p.thumb == 159
+        s.apply(.ThumbSize(190))
+        s.checkpoint(650,true)?
+        let restored = State { cache: "prefs" }
+        restored.restore_preferences()
+        assert restored.thumb == 190
+    }
+}
+
+test "worker locates an uncached Undo target in the refreshed Grid query" {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("history")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("history"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let slot = Slot {}
+            defer slot.close()
+            for i in 0..130u64 {
+                let meta = soret.catalog.PhotoMeta { id: std.enc.hex_32(std.hash.blake3("photo-$i")),filename: "$i.jpg",
+                    width: 80,height: 48,original_key: "originals/$i.jpg",preview_key: "previews/$i.jpg",thumb_key: "thumbs/$i.jpg" }
+                assert soret.catalog.Library.ingest(meta,b"source",b"preview",b"thumb",b"")?
+            }
+            let s = State { client: "history",reload: false,sync: false,offset: PAGE_SIZE }
+            s.browse(Catalog.page(s.query_page(PAGE_SIZE,PAGE_SIZE))?)
+            let id = s.id()
+            s.apply(.Rate(4))
+            s.offset = 0
+            s.browse(Catalog.page(s.query_page(0,PAGE_SIZE))?)
+            assert s.id() != id
+            s.undo(false)
+            let push = s.take_work(now_ms()) ?? fail bad("No rating reversal")
+            assert push.job is .Push
+            s.settle(mut win,run_job(mut slot,push,stop.token()),now_ms())
+            let browse = s.take_work(now_ms()) ?? fail bad("No refresh")
+            assert browse.job is .Browse && browse.history_focus == id
+            s.settle(mut win,run_job(mut slot,browse,stop.token()),now_ms())
+            assert s.mode == .Grid && s.id() == id && s.offset == PAGE_SIZE && s.position() == 129
+            assert s.history_focus == "" && s.items[0].rating == 0
+        }
+    }
+}
+
+test "Cmd+Z cancels a queued multi-photo paste before the preceding rating" {
+    let s = sample_state()
+    s.busy = true
+    s.clipboard = .Some(look(1))
+    s.apply(.Rate(4))
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    for ch in [65u32,86] { route(mut scene,mut s,mut shell,.Key { key: .Char { ch },mods: ui.Mods { cmd: true } }) }
+    assert s.paste_request is .Some(req) && req.ids.len() == 3 && s.toast.text == "Queued paste for 3 photos" && s.toast.undo
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 90 },mods: ui.Mods { cmd: true } })
+    assert s.paste_request is .None && s.toast.text == "Cancelled pending paste"
+    assert s.past.len() == 1 && s.record.state.rating == 4 && s.edits.len() == 1 && s.edits[0].kind == .SetRating(4)
+}
+
+test "Undo cancels a queued capture time shift before the preceding rating" {
+    let s = sample_state()
+    s.busy = true
+    s.apply(.Rate(4))
+    s.fields[8] = "1"
+    s.apply(.Library(.Shift))
+    assert s.shift is .Some && s.toast.text == "Queued capture time shift for 1 photo" && s.toast.undo
+    s.apply(.Undo(false))
+    assert s.shift is .None && s.toast.text == "Cancelled pending capture time shift"
+    assert s.past.len() == 1 && s.record.state.rating == 4 && s.edits.len() == 1 && s.edits[0].kind == .SetRating(4)
+}
+
+test "Undo removes the newer rating and preserves an older queued or running tag batch" {
+    for running in [false,true] {
+        let s = sample_state()
+        s.busy = !running
+        s.apply(.MarkAll)
+        s.apply(.Membership(false,true,"Trip"))
+        if running { assert s.take_work(1) is .Some(w) && w.job is .Batch }
+        s.key(.Escape)
+        s.navigate(1)
+        s.apply(.Rate(5))
+        assert s.id() == "b" && s.items[1].rating == 5
+        s.apply(.Undo(false))
+        assert s.items[1].rating == 0 && s.past.is_empty() && s.future.len() == 1
+        if running { assert s.preparing_batch && !s.cancel_read }
+        else { assert s.batches.len() == 1 && s.batches[0].ids.len() == 3 && s.batches[0].kind == .AddTag("Trip") }
+        s.apply(.Undo(false))
+        assert s.toast.text == "Cancelled pending tag edit" && s.batches.is_empty()
+    }
+}
+
+test "cancelled paste and capture time reads discard late results and offline retries" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        for offline in [false,true] {
+            let s = sample_state()
+            s.apply(.MarkAll)
+            s.clipboard = .Some(look(1))
+            s.apply(.Paste)
+            let work = s.take_work(1) ?? fail bad("Expected paste")
+            let .PreparePaste(req) = move work.job else { fail bad("Expected paste read") }
+            s.apply(.Undo(false))
+            if offline {
+                s.settle(mut win,Result { generation: 0,retry: .Paste(move req),value: .Err(bad("Offline")) },2)
+            } else {
+                let bases: Vec<Snapshot> = []
+                for id in req.ids { bases.push(Snapshot { id: id.clone(),recipe: soret.catalog.Recipe {} }) }
+                s.settle(mut win,Result { generation: 0,value: .Ok(.Prepared(move req,move bases)) },2)
+            }
+            assert !s.preparing_paste && s.paste_request is .None && s.notice == "" && s.edits.is_empty() && s.past.is_empty()
+        }
+        let s = sample_state()
+        s.fields[8] = "1"
+        s.apply(.Library(.Shift))
+        assert s.take_work(1) is .Some(w) && w.job is .Shift
+        s.apply(.Undo(false))
+        let change = Change { id: "a",before: .SetCapturedAt(.None),after: .SetCapturedAt(.Some("2025-01-02T03:04:05")) }
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Shifted([move change],0)) },2)
+        assert !s.shifting && s.record.state.captured_at is .None && s.edits.is_empty() && s.past.is_empty()
+    }
+}
+
+test "Undo of a virtual copy in Loupe focuses its source and trashes only the copy" {
+    provide { std.sys.Random.Live } {
+        let s = local_state()
+        s.apply(.Library(.Virtual))
+        s.issue_copy()
+        let copy = s.edits[0].photo_id.clone()
+        s.undo(false)
+        assert s.mode == .Loupe && s.id() == "a" && s.pinned == "" && s.record.meta.id == "a"
+        assert s.edits[1].photo_id == copy && s.edits[1].kind == .SetDeleted(true)
+        s.undo(true)
+        s.undo(false)
+        assert s.id() == "a" && s.pinned == "" && s.edits[3].photo_id == copy
+    }
+}
+
+test "query changes immediately drop neighbors and reject late pages even with the same result count" {
+    for msg in [Msg.Search("stars:>=4"),.Library(.Collapse),.Library(.Expand("xyz")),.Sort(1)] {
+        let s = State { query: "stack:xyz",collapse: true,sort: 0 }
+        s.browse(burst(0,PAGE_SIZE,300))
+        let epoch = s.window_epoch
+        s.install_window(epoch,burst(128,PAGE_SIZE,300))
+        s.apply(msg.clone())
+        assert s.pages.is_empty() && s.window_epoch != epoch
+        s.browse(burst(0,PAGE_SIZE,300))
+        s.install_window(epoch,burst(128,PAGE_SIZE,300))
+        assert s.photo_at(128) is .None
+    }
+}

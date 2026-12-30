@@ -25,23 +25,24 @@ priv fn source_rect(tile: SourceTile, source: heme.core.TileRect) -> heme.core.T
 
 // Heme's histogram is defined on RGB. Use the same sRGB Y coefficients and
 // normalization on the visible RGBA bytes, without allocating another raster.
-priv fn visible_histogram(data: [u8]) -> heme.develop.Histogram needs { std.tasks.Tasks } {
+priv fn visible_histogram(data: [u8], channels: u64 = 4, warnings_only: bool = false) -> heme.develop.Histogram needs { std.tasks.Tasks } {
     let count = std.num.min(32u64,std.tasks.Tasks.width())
-    let n = data.len()/4
+    let n = data.len()/channels
     let parts = std.tasks.for_n_bounded(count,count,{ part =>
         let hist = heme.develop.Histogram {}
         for j in part*n/count..(part+1)*n/count {
-            let r = data[4*j]
-            let g = data[4*j+1]
-            let b = data[4*j+2]
+            let r = data[channels*j]
+            let g = data[channels*j+1]
+            let b = data[channels*j+2]
+            if shadow_clip(r,g,b) { hist.clipped_shadows += 1 }
+            if highlight_clip(r,g,b) { hist.clipped_highlights += 1 }
+            if warnings_only { continue }
             let k = 1.0f32/255.0f32
             let y = 0.21263901f32*(r.to_f32()*k)+0.71516868f32*(g.to_f32()*k)+0.07219232f32*(b.to_f32()*k)
             hist.r[r.to_u64()] += 1
             hist.g[g.to_u64()] += 1
             hist.b[b.to_u64()] += 1
             hist.luma[heme.core.f32_to_u8_round(y).to_u64()] += 1
-            if r == 0 || g == 0 || b == 0 { hist.clipped_shadows += 1 }
-            if r == 255 || g == 255 || b == 255 { hist.clipped_highlights += 1 }
         }
         move hist
     })

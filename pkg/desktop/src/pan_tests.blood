@@ -136,7 +136,7 @@ test "pan end and keyboard idle supersede in-flight drafts, including a locked p
         assert rest.job is .Render(_,_,_,flags) && !flags.interactive
         if pair { assert rest.linked is .Some(p) && !p.interactive }
         s.busy = false
-        s.key(.Right)
+        s.apply(.PanBy(128.0,0.0))
         assert s.take_work(510) is .Some(job) && job.job is .Render(_,_,_,flags) && flags.interactive
         s.busy = false
         assert s.take_work(629) is .None && s.panning

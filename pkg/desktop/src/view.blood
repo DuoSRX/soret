@@ -7,11 +7,11 @@ priv fn section(mut v: ui.View<Msg>, key: str, title: str, t: Theme) {
 }
 
 priv fn filter(mut v: ui.View<Msg>, key: str, name: str, icon: str, on: bool, query: str, count: str, t: Theme) {
-    let style = v.style(ui.Style { bg: .Some(hex(if on { 0x2c262e } else { PANEL })),
+    let style = v.style(ui.Style { bg: .Some(hex(if on { 0x232e3e } else { PANEL })),
         hover_bg: .Some(hex(CONTROL)), radius: 5.0, clip_children: true })
     v.row(key, ui.Box { h: fixed(32.0), style, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         if icon != "" {
-            symbol(mut v, "glyph", icon, 14.0, if on { ink(mut v, CORAL, 12.0) } else { t.note })
+            symbol(mut v, "glyph", icon, 14.0, if on { ink(mut v,if query == "flag:pick" { GREEN } else if query == "flag:reject" { CORAL } else { BLUE },12.0) } else { t.note })
         }
         v.text_box("name", name, .Fill, fixed(16.0), if on { t.title } else { t.body })
         if count != "" { v.text("count", count, t.note) }
@@ -27,7 +27,10 @@ priv fn facets(mut v: ui.View<Msg>, s: State, key: str, title: str, list: [soret
             let q = "$key:${std.json.encode(f.name)}"
             filter(mut v, "f$i", f.name, "", s.query == q, q, "${f.count}", t)
         }
-        if list.is_empty() { v.text("empty", "    No matches", t.note) }
+        if list.is_empty() {
+            let label = match key { "album" => "No albums yet", "tag" => "No tags yet", _ => "No matches" }
+            v.text("empty","    $label",t.note)
+        }
     }
 }
 
@@ -71,15 +74,22 @@ priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
             let mod_key = if std.os.macos() { "⌘" } else { "Ctrl" }
             v.text("panes","Tab  or  $mod_key + \\   Both panes",t.note)
             v.text("sides","$mod_key   [  Library    ]  Inspector",t.note)
+            v.text("find","$mod_key F  Search    $mod_key E  Export",t.note)
+            v.text("import","$mod_key I  Info    Shift+$mod_key I  Import",t.note)
+            v.text("copy","$mod_key C / V  Copy / paste settings",t.note)
+            v.text("undo","$mod_key Z  Undo    Shift+$mod_key Z  Redo",t.note)
             v.text("reset","Double-click slider to reset",t.note)
             v.text("cull", "P  Pick     X  Reject     U  Clear", t.note)
             v.text("rate", "0–5  Rating      6–9  Label", t.note)
             v.text("zoom", "Z  1:1     \\  Before     G  Grid", t.note)
             v.text("develop", "W  WB picker     J  Clipping", t.note)
-            v.text("view", "V  B&W     I  Info", t.note)
+            v.text("view", "V  B&W     I  Info     |  Split", t.note)
             v.text("local", "Q  Spots     M  Masks", t.note)
             v.text("pins", "O  Overlay     H  Hide pins", t.note)
-            v.text("pair", "Shift+C  Compare", t.note)
+            v.text("pair", "Shift+C  Compare   ← →  Candidate", t.note)
+            v.text("select","$mod_key A  Select all matches",t.note)
+            v.text("step","← →  Photos    Click  Fit / 1:1",t.note)
+            v.text("pan","Pan  Drag, scroll or Shift+arrows",t.note)
         }
     }
 }
@@ -100,12 +110,12 @@ priv fn chip(mut v: ui.View<Msg>, word: str, t: Theme) {
     }
 }
 
-priv fn grid_tile(mut v: ui.View<Msg>, i: u64, s: State, t: Theme, w: f32, h: f32) {
-    let p = s.items[i]
-    let on = if s.marked.is_empty() { i == s.selected } else { s.marked.contains(p.id) }
+priv fn grid_tile(mut v: ui.View<Msg>, i: u64, p: soret.catalog.PhotoSummary, s: State, t: Theme, w: f32, h: f32) {
+    let active = p.id == s.id()
+    let on = active || s.marked.contains(p.id)
     let border = v.style(ui.Style {
-        bg: .Some(hex(if on { 0x282226 } else { 0x1b1e23 })), border_w: if on { 2.0 } else { 1.0 },
-        border: .Some(hex(if on { ACCENT } else { LINE })), hover_border: .Some(hex(if on { CORAL } else { MUTED })),
+        bg: .Some(hex(if on { 0x222b38 } else { 0x1b1e23 })), border_w: if active { 3.0 } else if on { 2.0 } else { 1.0 },
+        border: .Some(hex(if active { BLUE } else if on { 0x496890 } else { LINE })), hover_border: .Some(hex(if active { 0xbcd9ff } else if on { ACCENT } else { MUTED })),
         radius: 6.0, clip_children: true,
     })
     let mw = w - 16.0
@@ -120,7 +130,12 @@ priv fn grid_tile(mut v: ui.View<Msg>, i: u64, s: State, t: Theme, w: f32, h: f3
                 } else { v.text("loading", "…", t.note) }
             }
             if p.is_raw {
-                v.col("raw", at(6.0, 6.0)) { mut v => chip(mut v, "RAW", t) }
+                v.col("raw",at(6.0,6.0)) { mut v =>
+                    let badge = v.style(ui.Style { bg: .Some(hex(0x090b10,0.78)),radius: 9.0 })
+                    v.row("badge",ui.Box { w: .Hug,h: fixed(19.0),pad: ui.Insets.xy(7.0,0.0),align: .Center,style: badge }) { mut v =>
+                        v.text("label","RAW",ink(mut v,0xf4f6fa,10.5,ui.FACE_SEMIBOLD))
+                    }
+                }
             }
             if p.source_id is .Some {
                 v.col("virtual", at(if p.is_raw { 55.0 } else { 6.0 }, 6.0)) { mut v => chip(mut v, "VC", t) }
@@ -142,7 +157,7 @@ priv fn grid_tile(mut v: ui.View<Msg>, i: u64, s: State, t: Theme, w: f32, h: f3
         }
         v.row("caption", ui.Box { h: fixed(24.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
             v.text_box("file", p.filename, .Fill, fixed(16.0), t.body)
-            v.text("iso", iso_label(p.iso), t.note)
+            if w >= 200.0 { v.text("iso", iso_label(p.iso), t.note) }
         }
         v.row("rating", ui.Box { h: fixed(16.0), align: .Center, gap: 3.0, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
             for star in 0..5u64 {
@@ -154,11 +169,10 @@ priv fn grid_tile(mut v: ui.View<Msg>, i: u64, s: State, t: Theme, w: f32, h: f3
             dot(mut v, "color", label_color(p.color_label), 7.0)
         }
     }
-    v.on_input { move ev =>
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
         match ev.kind {
             .Down { button: .Left, clicks } => {
-                if ev.mods.shift || ev.mods.cmd || ev.mods.ctrl { .Send(Msg.Mark(i, ev.mods.shift)) }
-                else { .Send(Msg.Select(i, clicks >= 2)) }
+                .Send(Msg.Choose(i,clicks >= 2,ev.mods.cmd || ev.mods.ctrl,ev.mods.shift))
             },
             _ => .Pass,
         }
@@ -166,16 +180,13 @@ priv fn grid_tile(mut v: ui.View<Msg>, i: u64, s: State, t: Theme, w: f32, h: f3
 }
 
 priv fn grid(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
-    let gap = 12.0f32
-    let w = std.f32.floor((l.w - 32.0 + gap) / l.cols.to_f32() - gap)
-    let rows = std.num.clamp((s.items.len() + l.cols - 1) / l.cols, 1u64, l.rows)
-    let h = std.f32.floor(std.f32.min(1.30 * w, (l.h - 105.0 + gap) / rows.to_f32() - gap))
+    let gap = GRID_GAP
     v.col("grid", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap }) { mut v =>
         v.row("overview", ui.Box { h: fixed(30.0), align: .Center, gap: 10.0 }) { mut v =>
-            v.text("scope", if s.query == "" { "All Photos" } else { "Search results" }, t.title)
-            v.text("count", "${s.total} photos", t.note)
-            if !s.marked.is_empty() { v.text("marked", "${s.marked.len()} selected", ink(mut v, CORAL, 12.0)) }
-            v.space()
+            v.text_box("scope",scope_title(s),.Fill,fixed(18.0),t.title)
+            v.text("count",if s.total == 1 { "1 photo" } else { "${s.total} photos" },t.note)
+            if s.selection is .Some { v.text("progress","Selecting…",t.note) }
+            if !s.marked.is_empty() { v.text("marked", "${s.marked.len()} selected", ink(mut v, BLUE, 12.0)) }
             if s.marked.len() >= 2 {
                 v.button_box("stack","Stack Selected",fixed(104.0),fixed(25.0),t.button,.Library(.Stack))
             }
@@ -185,24 +196,12 @@ priv fn grid(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                 }
                 v.button_box("unstack","Unstack",fixed(68.0),fixed(25.0),t.button,.Library(.Unstack))
             }
-            if s.total > s.capacity() {
-                v.text("range", "${s.offset + 1}–${s.offset + s.items.len()} of ${s.total}", t.note)
-                v.button_box("back", "‹", fixed(26.0), fixed(23.0), t.button, .Move(-s.capacity().to_i64()))
-                v.button_box("more", "›", fixed(26.0), fixed(23.0), t.button, .Move(s.capacity().to_i64()))
-            }
+            thumbnail_slider(mut v,s.thumb,t)
         }
         grid_filters(mut v,s,t)
-        for row in 0..l.rows {
-            if row * l.cols >= s.items.len() { break }
-            v.row_at("row", row, ui.Box { h: fixed(h), gap }) { mut v =>
-                for col in 0..l.cols {
-                    let i = row * l.cols + col
-                    if i < s.items.len() { grid_tile(mut v, i, s, t, w, h) }
-                }
-            }
-        }
+        grid_window(mut v,s,l,t)
     }
-    v.on_input { move ev =>
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
         match ev.kind {
             .Wheel { dy, precise, .. } => .Send(Msg.Scroll(if precise { dy } else { dy * 60.0 })),
             _ => .Pass,
@@ -215,6 +214,19 @@ priv fn spot_hint(count: u64) -> str {
     else { "$count distant spots shown only in Fit and Export" }
 }
 
+priv fn zoom_label(s: State, l: Layout) -> str {
+    if s.mode == .Pixels { return "100%" }
+    let before = s.before && !s.original.handle.is_none()
+    let c = if before { soret.catalog.Crop {} } else { s.record.state.recipe.crop }
+    let m = s.record.meta
+    let w = if c.turns%2 == 0 { m.width } else { m.height }
+    if w == 0 || s.developed.w == 0 || s.developed.h == 0 { return "Fit" }
+    let (_,pixels) = extent(w,c.left,c.right)
+    let size = fit(if before { s.original } else { s.developed },l.w-36.0,l.h-36.0,0.0)
+    let percent = std.f32.round(size.w*l.scale*100.0/pixels.to_f32()).to_u64()
+    "Fit  ·  $percent%"
+}
+
 priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
     let zoom = s.mode == .Pixels
     v.stack("loupe", ui.Box.fixed(l.w, l.h).with_style(v.style(ui.Style { clip_children: true }))) { mut v =>
@@ -225,7 +237,7 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                 v.stack("frame", ui.Box.fixed(size.w,size.h)) { mut v =>
                     v.image("image", size, tex.handle)
                     if s.eye {
-                        v.on_input { move ev =>
+                        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
                             if ev.kind is .Down { button: .Left, .. } && ev.rect.w > 0.0 && ev.rect.h > 0.0 {
                                 return .Send(Msg.Sample(unit(ev.x/ev.rect.w),unit(ev.y/ev.rect.h)))
                             }
@@ -241,8 +253,7 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
         if s.shown != "" && !s.cropping {
             if s.info { info_overlay(mut v,s,t,l) }
             v.col("hud", at(16.0, 15.0)) { mut v =>
-                let label = if zoom { "1:1  ·  (${s.area.x}, ${s.area.y})  ·  ${ms(s.elapsed)} ms" }
-                    else { "Fit  ·  ${s.developed.w} × ${s.developed.h}  ·  ${ms(s.elapsed)} ms" }
+                let label = zoom_label(s,l)
                 chip(mut v, if s.eye { "White balance   ·   Click a neutral area    Esc to cancel" } else { label }, t)
                 if zoom && s.record.state.recipe.detail.dehaze != 0.0 {
                     v.text("dehaze", "Dehaze is shown in Fit and Export only", t.note)
@@ -257,15 +268,22 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
             }
         }
     }
-    if zoom && !s.split && !s.eye && !s.local_mode() {
-        v.on_drag { ev =>
-            if ev.kind is .Cancel | .End { return .Some(Msg.EndPan) }
-            .Some(Msg.Drag(ev.kind == .Start, ev.x - ev.start_x, ev.y - ev.start_y))
+    if zoom {
+        let scale = l.scale
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            if ev.kind is .Wheel { dx,dy,precise } {
+                let step = if precise { scale } else { scale*48.0 }
+                return .Send(Msg.PanBy(dx*step,dy*step))
+            }
+            .Pass
         }
+    }
+    if !s.cropping && !s.split && !s.eye && !s.local_mode() {
+        v.on_drag { ev => .Some(Msg.ZoomGesture(ev)) }
     }
 }
 
-priv fn exif(m: soret.catalog.PhotoMeta, compact: bool = false) -> str {
+priv fn exif(m: soret.catalog.PhotoMeta, compact: bool = false, exposure_only: bool = false) -> str {
     let parts: Vec<str> = []
     if m.focal_length_mm is .Some(n) { parts.push("${std.text.fmt_f64_fixed(n, 0)} mm") }
     if m.f_number is .Some(n) { parts.push("ƒ/${std.text.fmt_f64_fixed(n, 1)}") }
@@ -273,6 +291,7 @@ priv fn exif(m: soret.catalog.PhotoMeta, compact: bool = false) -> str {
         if n == 1 { parts.push("1/$d s") } else { parts.push("${std.text.fmt_f64_fixed(n.to_f64()/d.to_f64(), 2)} s") }
     }
     if m.iso is .Some { parts.push(iso_label(m.iso)) }
+    if exposure_only { return std.text.join(parts,"  ·  ") }
     parts.push("${m.width} × ${m.height}")
     if compact { return std.text.join(parts, " · ") }
     parts.push("${std.text.fmt_f64_fixed(m.byte_size.to_f64() / 1048576.0, 1)} MB")
@@ -280,18 +299,45 @@ priv fn exif(m: soret.catalog.PhotoMeta, compact: bool = false) -> str {
 }
 
 priv fn cancel_button(mut v: ui.View<Msg>, s: State, t: Theme) {
-    if s.exports.ids.len() > 1 && !s.exports.cancelling {
+    if s.importing() && !s.imports.cancelling && !(s.imports.running && s.imports.total == 0) {
+        v.button_box("cancel-import","Cancel",fixed(66.0),fixed(23.0),t.on,.Library(.CancelImport))
+    }
+    if !s.exports.ids.is_empty() && !s.exports.cancelling {
         v.button_box("cancel-export","Cancel Export",fixed(102.0),fixed(23.0),t.on,.Deliver(.Cancel))
     }
 }
 
+priv fn import_progress(q: ImportQueue) -> str {
+    if q.cancelling { "Cancelling import…" } else if q.scanning { "Looking for photos…" }
+    else if q.total == 0 { "Importing…" } else { "Importing ${q.done+1} / ${q.total}…" }
+}
+
+pub fn State.position(s: State) -> u64 {
+    if s.total == 0 { return 0 }
+    std.num.min(s.total,s.offset+(if s.navigating { s.target } else { s.selected })+1)
+}
+
 priv fn strip_status(mut v: ui.View<Msg>, s: State, t: Theme) {
-    if s.exports.cancelling {
+    if s.importing() {
+        v.text_box("import-progress",import_progress(s.imports),.Fill,fixed(18.0),t.title)
+    } else if s.exports.cancelling {
         v.text_box("progress","Cancelling…",.Fill,fixed(18.0),t.title)
     } else if !s.exports.ids.is_empty() {
         v.text_box("progress","Exporting ${s.exports.index+1} / ${s.exports.ids.len()}…",.Fill,fixed(18.0),t.title)
     } else {
         let text = s.notice.replace("\n"," ").replace("\r"," ")
+        let width = layout(v.vp().w,v.vp().h,s.bounds.scale,s.rail,s.inspector,s.thumb).w
+        let reserve = if s.mode == .Grid { 230.0f32 } else if s.inspector { 440.0f32 } else { 560.0f32 }
+        let limit = std.f32.max(100.0,width-reserve)
+        let font = ui.Font.sized(12.0,ui.FACE_REGULAR)
+        if v.measure_text(text,font) > limit {
+            let short = ""
+            for c: u32 in text.chars() {
+                short.push_scalar(c)
+                if v.measure_text(short,font) >= limit-18.0 { break }
+            }
+            text = "$short…"
+        }
         v.text_box("notice",text,.Fill,fixed(18.0),ink(mut v,GOLD,12.0))
         v.describe(0,s.notice)
     }
@@ -299,35 +345,29 @@ priv fn strip_status(mut v: ui.View<Msg>, s: State, t: Theme) {
 
 priv fn strip(mut v: ui.View<Msg>, s: State, t: Theme) {
     let m = s.record.meta
-    let status = s.exports.cancelling || !s.exports.ids.is_empty() || s.notice != ""
-    let separate = status && s.mode != .Grid
+    let status = s.importing() || s.exports.cancelling || !s.exports.ids.is_empty() || s.notice != ""
     let wide = v.vp().w >= 1280.0 || !s.inspector || !s.rail
     let pad = ui.Insets.xy(12.0,0.0)
     rule(mut v,"strip-line",t)
-    if separate {
-        v.row("status",ui.Box { h: fixed(24.0),style: t.panel,align: .Center,gap: 6.0,pad }) { mut v =>
-            strip_status(mut v,s,t)
-            cancel_button(mut v,s,t)
-        }
-    }
-    v.row("strip", ui.Box { h: fixed(STRIP_H-t.pixel-(if separate { 24.0 } else { 0.0 })), style: t.panel,
+    v.row("strip", ui.Box { h: fixed(STRIP_H-t.pixel), style: t.panel,
         align: .Center, gap: if s.mode == .Grid { 12.0 } else { 6.0 }, pad }) { mut v =>
         v.col("metadata", ui.Box { gap: 2.0 }) { mut v =>
-            if status {
-                if !separate { strip_status(mut v,s,t) }
-            } else if m.id != "" {
+            if m.id != "" {
                 v.row("top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                    v.text_box("file",m.filename,fixed(125.0),fixed(17.0),t.title)
+                    let natural = v.measure_text(m.filename,ui.Font.sized(13.0,ui.FACE_SEMIBOLD))+3.0
+                    let reserve = if s.mode == .Grid { 290.0f32 } else if !s.inspector { 635.0f32 } else { 492.0f32 }
+                    let limit = std.f32.max(100.0,s.bounds.w-reserve)
+                    v.text_box("file",m.filename,fixed(std.f32.min(natural,limit)),fixed(17.0),t.title)
                     let camera = "${m.make} ${m.model}"
                     v.text_box("lens", if wide || s.mode == .Grid { "$camera  ·  ${m.lens}" } else { camera }, .Fill, fixed(15.0), t.note)
                 }
             }
-            if m.id != "" && !separate {
+            if status { strip_status(mut v,s,t) } else if m.id != "" {
                 let details = if !wide && s.mode != .Grid { "${iso_label(m.iso)}  ·  ${m.width} × ${m.height}" } else { exif(m,true) }
                 v.text_box("exif",details,.Fill,fixed(17.0),t.note)
             }
         }
-        if !separate { cancel_button(mut v,s,t) }
+        cancel_button(mut v,s,t)
         let pill = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),color: .Some(hex(TEXT)),
             font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Center),radius: 12.0,pad: ui.Insets.xy(0.0,5.0) })
         let on = v.style(ui.Style { bg: .Some(hex(0x373e49)),hover_bg: .Some(hex(0x444c5a)),color: .Some(hex(TEXT)),
@@ -342,26 +382,34 @@ priv fn strip(mut v: ui.View<Msg>, s: State, t: Theme) {
                 v.button_box("masks","Masks",fixed(50.0),fixed(27.0),if s.panel == MASKS { on } else { pill },.Local(.Masks))
             }
             v.button_box("split", "Split", fixed(47.0), fixed(27.0), if s.split { on } else { pill }, .Split)
-            v.button_box("compare", if s.before { "After" } else { "Before" }, fixed(60.0), fixed(27.0),
+            v.button_box("compare", "Before", fixed(60.0), fixed(27.0),
                 if s.before { on } else { pill }, .Compare)
         }
         if s.mode != .Grid && wide { v.spacer("stepper-gap",fixed(12.0),fixed(1.0)) }
         v.row("navigation", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
             let arrows = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),color: .Some(hex(TEXT)),
                 font: ui.Font.aligned(17.0,ui.FACE_MEDIUM,.Center),radius: 8.0,pad: ui.Insets.xy(0.0,2.0) })
-            v.button_box("previous","‹",fixed(29.0),fixed(27.0),arrows,.Move(-1))
-            let pos = if s.items.is_empty() { 0u64 } else { s.offset + s.selected + 1 }
+            let pos = s.position()
+            tool_button(mut v,"previous","‹",29.0,27.0,arrows,.Move(-1),pos > 1)
             v.text("position", if s.pinned != "" { "Pinned" } else { "$pos / ${s.total}" }, t.number)
-            v.button_box("next","›",fixed(29.0),fixed(27.0),arrows,.Move(1))
+            tool_button(mut v,"next","›",29.0,27.0,arrows,.Move(1),pos < s.total)
         }
     }
 }
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let vp = v.vp()
-    let l = layout(vp.w, vp.h, s.bounds.scale, s.rail,s.inspector)
-    let t = theme(mut v, s.numerals,l.scale)
+    let inspector_visible = s.inspector && (!s.items.is_empty() || s.pinned != "")
+    let l = layout(vp.w, vp.h, s.bounds.scale, s.rail,inspector_visible,s.thumb)
+    let t = theme(mut v,l.scale)
     for k in [ui.KeyIn.Left, .Right, .Up, .Down, .Enter, .Escape, .Backspace, .Delete] { v.key(k, ui.Mods {}, .Key(k)) }
+    if s.mode == .Pixels {
+        let shift = ui.Mods { shift: true }
+        v.key(.Left,shift,.PanBy(-128.0,0.0))
+        v.key(.Right,shift,.PanBy(128.0,0.0))
+        v.key(.Up,shift,.PanBy(0.0,-128.0))
+        v.key(.Down,shift,.PanBy(0.0,128.0))
+    }
     for ch in [81u32,113,77,109,79,111,72,104,91,93,65,97,73,105,74,106,86,118,87,119,48,49,50,51,52,53,54,55,56,57,92,67,68,69,70,71,80,85,88,90,99,100,101,102,103,112,117,120,122,124] {
         let k = ui.KeyIn.Char { ch }
         v.key(k, ui.Mods {}, .Key(k))
@@ -370,7 +418,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     for ch in [65u32,97] { v.key(.Char { ch }, ui.Mods { shift: true }, .Auto(false)) }
     for ch in [92u32,124] { v.key(.Char { ch }, ui.Mods { shift: true }, .Split) }
     v.key(.Tab,ui.Mods {},.TogglePanes)
+    // Blood routes field edits first. Suppress window bindings as well
+    // for keys such as Copy with no text selected, which fall through.
     for cmd in [true, false] {
+        if s.typing || s.number is .Some { break }
         let plain = ui.Mods { cmd, ctrl: !cmd }
         v.key(.Char { ch: 91 },plain,.ToggleRail)
         v.key(.Char { ch: 93 },plain,.ToggleInspector)
@@ -381,10 +432,18 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             v.key(.Char { ch: base+25 }, plain, .Undo(false))
             v.key(.Char { ch: base+25 }, shift, .Undo(true))
             v.key(.Char { ch: base+24 }, plain, .Undo(true))
+            v.key(.Char { ch: base+5 },plain,.Find)
+            v.key(.Char { ch: base+4 },plain,.Panel(6))
+            v.key(.Char { ch: base+8 },plain,.Panel(5))
+            v.key(.Char { ch: base+8 },shift,.Library(.Choose(if s.server == "" { .Folder } else { .File })))
+            v.key(.Char { ch: base+2 },plain,.Copy)
+            v.key(.Char { ch: base+21 },plain,.Paste)
             v.key(.Char { ch: base+2 }, shift, .Copy)
             v.key(.Char { ch: base+21 }, shift, .Paste)
         }
     }
+    let layer = v.open_stack("window",ui.Box.fill())
+    defer v.end(move layer)
     v.col("root", ui.Box { h: .Fill, style: t.ground }) { mut v =>
         header(mut v, s, t)
         if s.pair.active { compare_view(mut v,s,t,vp.w,l.h); return }
@@ -395,23 +454,22 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.col("center", ui.Box { w: fixed(l.w), h: .Fill }) { mut v =>
                 if s.items.is_empty() && s.pinned == "" {
-                    v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        if s.busy { v.text("message", "Opening catalog…", t.title) }
-                        else if s.query != "" { v.text("message", "No matching photos", t.title) }
-                        else if s.import_bar { v.text("message", "Enter a folder path above to import photos", t.title) }
-                        else { v.button_box("import-folder", "Import a folder…", fixed(156.0), fixed(36.0), t.primary, .Library(.ImportBar)) }
+                    if s.query != "" && l.w >= 590.0 {
+                        v.col("empty-filters",ui.Box { pad: ui.Insets.xy(16.0,10.0) }) { mut v => grid_filters(mut v,s,t) }
                     }
+                    welcome(mut v,s,t)
                 } else if s.mode == .Grid { grid(mut v, s, t, l) }
                 else {
                     loupe(mut v, s, t, Layout { h: s.image_height(l.h), ..l })
                     if s.film { filmstrip(mut v, s, t, l.w) }
                 }
-                strip(mut v, s, t)
+                if s.id() != "" || !s.importing() && (s.notice != "" || !s.exports.ids.is_empty()) { strip(mut v, s, t) }
             }
-            if s.inspector {
+            if inspector_visible {
                 v.rect("rack-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
                 inspector(mut v,s,t)
             }
         }
     }
+    if s.popup is .Some(p) { popup_menu(mut v,s,p,t) } else { feedback(mut v,s,t) }
 }

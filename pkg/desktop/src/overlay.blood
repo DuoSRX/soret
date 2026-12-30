@@ -48,8 +48,12 @@ priv fn crop_overlay(mut v: ui.View<Msg>, box: soret.catalog.Crop, size: ui.Size
             for u in [x,(x+r)*0.5,r] {
                 for t in [y,(y+b)*0.5,b] {
                     if u != x && u != r && t != y && t != b { continue }
-                    c.line(ui.canvas.Pt.new(u-4.0,t),ui.canvas.Pt.new(u+4.0,t),
-                        ui.canvas.StrokeStyle { width: 9.0, ink: hex(0xffffff) })
+                    let cx = std.f32.clamp(u,5.0,w-5.0)
+                    let cy = std.f32.clamp(t,5.0,h-5.0)
+                    let a = ui.canvas.Pt.new(cx-2.0,cy)
+                    let d = ui.canvas.Pt.new(cx+2.0,cy)
+                    c.line(a,d,ui.canvas.StrokeStyle { width: 7.0,ink: hex(CANVAS,0.72) })
+                    c.line(a,d,ui.canvas.StrokeStyle { width: 5.0,ink: hex(0xffffff) })
                 }
             }
         }
@@ -86,22 +90,41 @@ priv fn split_overlay(mut v: ui.View<Msg>, s: State, size: ui.Size) {
 }
 
 priv fn filmstrip(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
-    let count = std.num.min(s.items.len(), (w/86.0).to_u64())
-    let first = std.num.min(s.items.len()-count, std.num.max(s.selected,count/2)-count/2)
-    v.row("film", ui.Box { h: fixed(74.0), align: .Center, justify: .Center, style: t.panel, gap: 5.0 }) { mut v =>
-        for i in first..first+count {
-            let p = s.items[i]
-            let selected = p.id == s.id()
-            let st = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 4.0, border_w: 1.5,
-                border: .Some(hex(if selected { ACCENT } else { LINE })), hover_border: .Some(hex(TEXT)) })
-            v.row_at("thumb", i, ui.Box.fixed(80.0,60.0).with_align(.Center).with_justify(.Center).with_style(st)) { mut v =>
-                if s.tile(tile_key(p)) is .Some(index) && !s.tiles[index].texture.handle.is_none() {
-                    let tex = s.tiles[index].texture
-                    v.image("photo", fit(tex,74.0,54.0,0.0), tex.handle)
-                } else { v.text("pending", "…", t.note) }
+    let span = s.window_span(0)
+    let shift = s.film_scroll-span.first.to_f32()*FILM_STEP
+    let style = v.style(ui.Style { bg: .Some(hex(PANEL)),clip_children: true })
+    v.row("film",ui.Box { h: fixed(74.0),align: .Center,style,
+        justify: if s.total.to_f32()*FILM_STEP < w { .Center } else { .Start } }) { mut v =>
+        for i in span.first..span.end {
+            // End justification lets the leading tile slide under the left clip.
+            let width = if i == span.first { FILM_STEP-shift } else { FILM_STEP }
+            v.row_at("cell",i,ui.Box { w: fixed(width),justify: .End,align: .Center }) { mut v =>
+                let p = s.photo_at(i) ?? return
+                let selected = p.id == s.id()
+                let st = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 4.0, border_w: if selected { 3.0 } else { 1.5 },
+                    border: .Some(hex(if selected { BLUE } else if s.marked.contains(p.id) { 0x496890 } else { LINE })), hover_border: .Some(hex(TEXT)) })
+                v.row_at("thumb", i, ui.Box.fixed(80.0,60.0).with_align(.Center).with_justify(.Center).with_style(st)) { mut v =>
+                    if s.tile(tile_key(p)) is .Some(index) && !s.tiles[index].texture.handle.is_none() {
+                        let tex = s.tiles[index].texture
+                        v.image("photo", fit(tex,74.0,54.0,0.0), tex.handle)
+                    } else { v.text("pending", "…", t.note) }
+                }
+                v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                    if ev.kind is .Down { button: .Left,.. } {
+                        return .Send(Msg.Choose(i,false,ev.mods.cmd || ev.mods.ctrl,ev.mods.shift))
+                    }
+                    .Pass
+                }
+                v.describe(0,p.filename)
+                v.spacer("gap",fixed(5.0),fixed(1.0))
             }
-            v.on_click(.Select(i,false))
-            v.describe(0,p.filename)
         }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        if ev.kind is .Wheel { dx,dy,precise } {
+            let delta = if std.f32.abs(dx) > std.f32.abs(dy) { dx } else { dy }
+            return .Send(Msg.FilmScroll(if precise { delta } else { delta*FILM_STEP }))
+        }
+        .Pass
     }
 }

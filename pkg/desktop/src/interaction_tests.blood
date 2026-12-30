@@ -81,11 +81,11 @@ test "panes resize immediately and Tab restores either asymmetric layout" {
         let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
         let mods = ui.Mods { cmd,ctrl: !cmd }
         route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 93 },mods })
-        assert s.rail && !s.inspector && s.viewport.w == 1920 && s.bounds.cols == 3
+        assert s.rail && !s.inspector && s.viewport.w == 1920 && s.bounds.cols == 4
         assert panel_rect(scene,["root","body","rack"]).w == 0.0
         assert panel_rect(scene,["root","body","center"]).w == 960.0
         route(mut scene,mut s,mut shell,.Key { key: .Tab })
-        assert !s.rail && !s.inspector && s.viewport.w == 2360 && s.bounds.cols == 4
+        assert !s.rail && !s.inspector && s.viewport.w == 2360 && s.bounds.cols == 5
         assert panel_rect(scene,["root","body","center"]).w == 1180.0
         route(mut scene,mut s,mut shell,.Key { key: .Tab })
         assert s.rail && !s.inspector
@@ -121,7 +121,7 @@ test "two to four rapid slider clicks leave one reset or preserve a neutral Undo
                 let start = s.record.state.recipe.clone()
                 let redo = start.clone()
                 redo.tone.contrast = 27.0
-                s.future.push(Snapshot { id: s.id(),recipe: redo.clone() })
+                s.future.push(Action { title: "Edit",changes: [recipe_change(s.id(),start,redo)] })
                 let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
                 let track = if local { panel_rect(scene,["root","body","rack","panel9","Opacity","control","hit"]) }
                     else { panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","control","hit"]) }
@@ -133,7 +133,7 @@ test "two to four rapid slider clicks leave one reset or preserve a neutral Undo
                     assert s.past.len() == 1 && s.future.is_empty() && s.edits.len() == 1
                     s.undo(false)
                 } else {
-                    assert s.future.len() == 1 && s.future[0].recipe == redo
+                    assert s.future.len() == 1 && s.future[0].changes[0].after == .SetRecipe(redo.clone())
                     assert s.edits.is_empty() && s.serial == 0
                 }
                 assert s.past.is_empty() && s.record.state.recipe == start
@@ -143,7 +143,7 @@ test "two to four rapid slider clicks leave one reset or preserve a neutral Undo
     }
 }
 
-test "slider labels and numeric readouts reset to the defined neutral and the dock retains selective paste" {
+test "slider labels reset while numeric readouts edit the value and the dock retains selective paste" {
     for target in ["label","readout"] {
         let s = local_state()
         s.panel = 3
@@ -154,7 +154,12 @@ test "slider labels and numeric readouts reset to the defined neutral and the do
         let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
         assert panel_rect(scene,["root","body","rack","actions","clipboard","selective"]).w > 50.0
         let rect = panel_rect(scene,["root","body","rack","panel3","Blending",target.clone()])
-        clicks_at(mut scene,mut s,mut shell,rect)
+        if target == "readout" {
+            clicks_at(mut scene,mut s,mut shell,rect,1)
+            assert s.number == .Some(.Global(.Blending)) && s.record.state.recipe.color.grade.blending == 13.0
+            route(mut scene,mut s,mut shell,.Commit { text: "50" })
+            route(mut scene,mut s,mut shell,.Key { key: .Enter })
+        } else { clicks_at(mut scene,mut s,mut shell,rect) }
         assert s.record.state.recipe.color.grade.blending == 50.0 && s.past.len() == 1
         s.undo(false)
         assert s.record.state.recipe.color.grade.blending == 13.0
@@ -249,7 +254,7 @@ test "Tab cycles Info and Export fields in both directions and only toggles pane
             assert s.rail == open && s.inspector == open
         }
         let first = if panel == 5 { panel_rect(scene,["root","body","rack","panel5","field6"]) }
-            else { panel_rect(scene,["root","body","rack","panel6","options","field3"]) }
+            else { panel_rect(scene,["root","body","rack","panel6","Quality","readout"]) }
         assert first.w > 0.0
         pointer_drag(mut scene,mut s,mut shell,first.x+6.0,first.y+10.0,0.0,0.0)
         let order: Vec<u64> = if panel == 5 { [6,7,8,9,0,1] } else { [3,4,5,13,12] }
@@ -257,8 +262,13 @@ test "Tab cycles Info and Export fields in both directions and only toggles pane
             for i in 0..order.len() {
                 let field = order[if shift { (order.len()-i)%order.len() } else { i }]
                 let n = s.fields[field].len()
-                route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 97+field.to_u32() } })
-                assert s.fields[field].len() == n+1
+                if field == 3 {
+                    route(mut scene,mut s,mut shell,.Commit { text: "77" })
+                    assert s.number == .Some(.Quality) && s.number_text == "77"
+                } else {
+                    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 97+field.to_u32() } })
+                    assert s.fields[field].len() == n+1
+                }
                 route(mut scene,mut s,mut shell,.Key { key: .Tab,mods: ui.Mods { shift } })
                 assert s.rail && s.inspector && !scene.focused().is_none()
             }
@@ -310,9 +320,11 @@ test "Compare header omits pane controls and Before waits for a comparison textu
     scene.invalidate()
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     assert panel_rect(scene,before).w > 0.0
+    let brand = panel_rect(scene,["root","header","brand"])
     s.enter_pair()
     scene.invalidate()
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,["root","header","brand"]).x == brand.x
     assert panel_rect(scene,["root","header","library"]).w == 0.0
     assert panel_rect(scene,["root","header","inspector"]).w == 0.0
 }
@@ -374,7 +386,11 @@ test "empty local library offers an import action and opens the folder field" {
     let s = State { reload: false, sync: false }
     s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    assert panel_rect(scene,["root","body","rack"]).w == 0.0
+    assert panel_rect(scene,["root","body","center","empty","headline"]).w > 100.0
     let button = panel_rect(scene,["root","body","center","empty","import-folder"])
+    let label = panel_rect(scene,["root","body","center","empty","import-folder","label"])
+    assert std.f32.abs(button.y+button.h/2.0-label.y-label.h/2.0) < 1.0
     clicks_at(mut scene,mut s,mut shell,button,1)
     assert s.import_bar && panel_rect(scene,["root","header","import","go"]).w > 0.0
 }

@@ -1,0 +1,232 @@
+namespace soret.desktop
+
+// The active page stays resident even when the user scrolls away. Only
+// pages intersecting the viewport and its prefetch margin are kept beside it.
+priv const PAGE_SIZE: u64 = 128
+priv const FILM_STEP: f32 = 85.0
+priv const GRID_GAP: f32 = 10.0
+priv const GRID_CHROME: f32 = 97.0
+
+priv struct Chunk {
+    epoch: u64 = 0,
+    offset: u64,
+    items: Vec<soret.catalog.PhotoSummary>,
+}
+
+@derive(Copy)
+priv struct Span { first: u64, end: u64 }
+
+// Keep the summary fields needed to undo culling and stack changes.
+// Metadata and recipes still go through the catalog worker when needed.
+priv struct CullValues {
+    rating: u8,flag: soret.catalog.Flag,color: soret.catalog.ColorLabel,
+    stack: Option<str> = .None,cover: bool = false,
+}
+
+priv fn cull_values(item: soret.catalog.PhotoSummary) -> CullValues {
+    CullValues { rating: item.rating,flag: item.flag,color: item.color_label,stack: item.stack_id.clone(),cover: item.stack_cover }
+}
+
+pub fn State.clear_marks(mut s: State) {
+    s.marked.clear()
+    s.offpage.clear()
+}
+
+pub fn State.retain_culling(mut s: State) {
+    if s.marked.is_empty() { return }
+    for p in s.items {
+        if s.marked.contains(p.id) { s.offpage.insert(p.id.clone(),cull_values(p)) }
+    }
+}
+
+priv struct SelectionLoad {
+    bases: Map<str,CullValues> = Map.new<str,CullValues>(),
+    first: u64, end: u64, ids: Vec<str> = [],
+    seq: Option<u64> = .None,
+    queued: Vec<QueuedEdit> = [],
+}
+
+pub fn Layout.tile_width(l: Layout) -> f32 {
+    std.f32.floor((l.w-44.0+GRID_GAP)/l.cols.to_f32()-GRID_GAP)
+}
+
+pub fn Layout.pitch(l: Layout) -> f32 { std.f32.round((l.tile_width()-16.0)*0.72)+56.0+GRID_GAP }
+
+pub fn Layout.grid_height(l: Layout) -> f32 { l.h-GRID_CHROME }
+
+pub fn State.grid_limit(s: State) -> f32 {
+    let rows = (s.total+s.bounds.cols-1)/s.bounds.cols
+    std.f32.max(0.0,rows.to_f32()*s.bounds.pitch()-s.bounds.grid_height())
+}
+
+pub fn State.film_limit(s: State) -> f32 { std.f32.max(0.0,s.total.to_f32()*FILM_STEP-s.bounds.w) }
+
+pub fn State.reveal(mut s: State, pos: u64) {
+    let l = s.bounds
+    let y = (pos/l.cols).to_f32()*l.pitch()
+    s.scroll = std.f32.clamp(s.scroll,std.f32.max(0.0,y+l.pitch()-l.grid_height()),y)
+    s.scroll = std.f32.min(s.scroll,s.grid_limit())
+    s.film_scroll = std.f32.clamp((pos.to_f32()+0.5)*FILM_STEP-l.w/2.0,0.0,s.film_limit())
+}
+
+pub fn State.window_span(s: State, margin: u64) -> Span {
+    let grid = s.mode == .Grid
+    if s.pair.active || !grid && !s.film { return Span { first: 0,end: 0 } }
+    let step = if grid { s.bounds.pitch() } else { FILM_STEP }
+    let pos = if grid { s.scroll } else { s.film_scroll }
+    let length = if grid { s.bounds.grid_height() } else { s.bounds.w }
+    let n = if grid { s.bounds.cols } else { 1u64 }
+    Span { first: (pos/step).to_u64().saturating_sub(margin)*n,
+        end: std.num.min(s.total,(std.f32.ceil((pos+length)/step).to_u64()+margin)*n) }
+}
+
+pub fn State.photo_at(s: State, pos: u64) -> Option<soret.catalog.PhotoSummary> {
+    if s.navigating { return .None }
+    if pos >= s.offset && pos < s.offset+s.items.len() { return .Some(s.items[pos-s.offset].clone()) }
+    for page in s.pages {
+        if pos >= page.offset && pos < page.offset+page.items.len() { return .Some(page.items[pos-page.offset].clone()) }
+    }
+    .None
+}
+
+pub fn State.load_window(mut s: State, span: Span) -> Option<Job> {
+    if span.first >= span.end { return .None }
+    let start = span.first/PAGE_SIZE*PAGE_SIZE
+    let pos = start
+    while pos < span.end {
+        if pos != s.offset && !s.pages.any({ p => p.offset == pos && p.epoch == s.window_epoch }) {
+            return .Some(.Window(s.query_page(pos,PAGE_SIZE),s.window_epoch))
+        }
+        pos += PAGE_SIZE
+    }
+    .None
+}
+
+pub fn State.install_window(mut s: State, epoch: u64, move page: soret.catalog.Page) {
+    if epoch != s.window_epoch || s.navigating || page.offset == s.offset { return }
+    if page.total != s.total || page.items.is_empty() {
+        s.refresh(true,s.selected)
+        return
+    }
+    for op in s.edits { overlay_items(mut page.items,op.photo_id,op.kind) }
+    s.pages.retain { p => p.offset != page.offset }
+    s.pages.push(Chunk { epoch,offset: page.offset,items: move page.items })
+}
+
+pub fn State.activate_page(mut s: State, pos: u64) -> bool {
+    if pos >= s.offset && pos < s.offset+s.items.len() { return true }
+    for i in 0..s.pages.len() {
+        let start = s.pages[i].offset
+        if pos < start || pos >= start+s.pages[i].items.len() { continue }
+        let page = s.pages.swap_remove(i) ?? return false
+        s.retain_culling()
+        let old = std.mem.replace(mut s.items,move page.items)
+        s.pages.push(Chunk { epoch: s.window_epoch,offset: s.offset,items: move old })
+        if page.epoch != s.window_epoch { s.refresh(true,pos-start) }
+        s.offset = start
+        return true
+    }
+    false
+}
+
+priv fn choose_at(mut s: State, pos: u64, twice: bool, mark: bool, range: bool) {
+    if s.navigating || pos >= s.total { return }
+    let active = s.id()
+    if mark && !range && s.photo_at(pos) is .Some(item) && item.id != active && s.marked.contains(item.id) {
+        // Removing a distant tile must not change the active page or
+        // discard all remaining marks when the first one is off screen.
+        s.marked.retain { id => id != item.id }
+        return
+    }
+    let anchor = if s.anchor == "" { s.offset+s.selected } else { s.anchor_pos }
+    if mark && !range && s.marked.is_empty() && s.selected < s.items.len() {
+        s.offpage.insert(active.clone(),cull_values(s.items[s.selected]))
+    }
+    if !s.activate_page(pos) { return }
+    s.selection = .None
+    let i = pos-s.offset
+    if range {
+        let anchor_id = if s.anchor == "" { active.clone() } else { s.anchor.clone() }
+        let first = std.num.min(anchor,pos)
+        let end = std.num.max(anchor,pos)+1
+        s.select(i)
+        s.anchor = move anchor_id
+        s.anchor_pos = anchor
+        s.select_range(first,end)
+    } else if mark {
+        if s.marked.is_empty() { s.marked.push(move active) }
+        s.mark(i,false)
+        s.anchor_pos = s.offset+s.selected
+    } else { s.apply(.Select(i,twice)) }
+    s.keep_id = true
+    s.target = s.selected
+}
+
+pub fn State.select_range(mut s: State, first: u64, end: u64) {
+    s.clear_marks()
+    s.selection = .None
+    if first >= s.offset && end <= s.offset+s.items.len() {
+        for i in first-s.offset..end-s.offset { s.marked.push(s.items[i].id.clone()) }
+        return
+    }
+    s.selection = .Some(SelectionLoad { first,end })
+    s.selection_serial += 1
+}
+
+pub fn State.selection_job(s: State) -> Option<Job> {
+    let .Some(load) = s.selection else { return .None }
+    let offset = load.first+load.ids.len()
+    .Some(.SelectIds(s.query_page(offset,std.num.min(500u64,load.end-offset)),s.selection_serial))
+}
+
+pub fn State.install_ids(mut s: State, serial: u64, move page: soret.catalog.Page) {
+    if s.selection_serial != serial { return }
+    let load = std.mem.replace(mut s.selection,.None) ?? return
+    if page.items.is_empty() || page.total != s.total || page.offset != load.first+load.ids.len()
+        || load.seq is .Some(seq) && seq != page.seq {
+        s.notice = "Results changed. Select again."
+        return
+    }
+    load.seq = .Some(page.seq)
+    for item in move page.items {
+        if load.bases.lookup(item.id) is .Some { s.notice = "Results changed. Select again."; return }
+        load.bases.insert(item.id.clone(),cull_values(item))
+        load.ids.push(move item.id)
+    }
+    if load.first+load.ids.len() < load.end { s.selection = .Some(move load); return }
+    if load.bases.lookup(s.id()) is .None { s.notice = "Results changed. Select again."; return }
+    s.offpage = move load.bases
+    for op in s.edits { s.overlay_summary(op.photo_id,op.kind) }
+    s.marked = move load.ids
+    for edit in move load.queued { s.apply(move edit.msg) }
+}
+
+pub fn State.tiles_ready(s: State) -> bool {
+    let span = s.window_span(0)
+    for i in span.first..span.end {
+        let item = s.photo_at(i) ?? return false
+        if s.tile(tile_key(item)) is .None { return false }
+    }
+    true
+}
+
+// Only meter the active RAW at Fit resolution. Measuring the lossy 400px
+// thumbnail changes the clipped pixel counts and even the shape of the graph.
+pub fn State.meter_key(s: State) -> str {
+    "${s.record.meta.id}/${s.record.state.recipe_rev}/${std.num.max(s.viewport.w,s.viewport.h)}"
+}
+
+pub fn State.grid_pending(s: State) -> bool {
+    s.mode == .Grid && s.inspector && s.record.meta.smart_preview_key is .Some && s.record.meta.id == s.id()
+        && s.meter != s.meter_key()
+}
+
+pub fn State.thumb_job(s: State, span: Span) -> Option<Job> {
+    let missing: Vec<soret.catalog.PhotoSummary> = []
+    for i in span.first..span.end {
+        let item = s.photo_at(i) ?? continue
+        if s.tile(tile_key(item)) is .None { missing.push(move item) }
+        if missing.len() == 4 { break }
+    }
+    if missing.is_empty() { .None } else { .Some(.Thumbs(move missing)) }
+}

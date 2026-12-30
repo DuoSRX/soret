@@ -118,25 +118,6 @@ pub fn build_smart_preview_for_raw(raw_bytes: [u8]) -> Vec<u8>
     encode_smart(fallback_raster(raw_bytes, false)?.image)?
 }
 
-priv fn preview_jpeg(jpeg: [u8], orientation: heme.core.ExifOrientation)
-    -> Option<heme.core.RasterImage> needs { std.tasks.Tasks } {
-    if !jpeg.starts_with(b"\xff\xd8") { return .None }
-    let decoded = heme.codecs.decode_image_parallel(jpeg, heme.codecs.DecodeOptions {}) ?? return .None
-    if std.num.max(decoded.image.meta.width, decoded.image.meta.height) < 320
-        || (try convert_profile(mut decoded)) is .Err { return .None }
-    // The JPEG may lack APP1. Apply the capture orientation once.
-    decoded.image.meta.orientation = orientation
-    .Some(move decoded.image)
-}
-
-priv fn raw_image(bytes: [u8], orientation: heme.core.ExifOrientation, move linear: heme.core.RasterImage)
-    -> heme.core.RasterImage needs { std.tasks.Tasks } {
-    if heme.raw.extract_preview_jpeg(bytes) is .Some(jpeg)
-        && preview_jpeg(jpeg, orientation) is .Some(image) { return move image }
-    // Already auto-oriented. Reuse the linear frame if there is no usable JPEG.
-    move linear
-}
-
 priv fn preview_image(mut decoded: heme.codecs.DecodedImage, mut meta: soret.catalog.PhotoMeta)
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     meta.width = decoded.image.meta.width
@@ -183,7 +164,7 @@ priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8
         smart = encode_smart(linear)?
         meta.smart_preview_key = .Some(soret.catalog.blob_key("smart", meta.id, "hsp1")?)
         meta.smart_preview_size = .Some(smart.len())
-        return raw_image(bytes, frame.probe.info.orientation, move linear)
+        return move linear
     }
     if fallback_format(bytes, meta.filename) is .Some(ext) {
         meta.is_raw = true
@@ -245,6 +226,7 @@ priv fn intact(key: str, expected: u64) -> bool
 priv fn intact_smart(meta: soret.catalog.PhotoMeta) -> bool
     needs { soret.catalog.BlobStore } fails { std.sys.IoError, soret.catalog.Error } {
     let key = meta.smart_preview_key ?? return !meta.is_raw || meta.smart_preview_size == .Some(0)
+    if meta.neutral_preview != .Some(true) { return false }
     if !intact(key, meta.smart_preview_size ?? 0)? { return false }
     let bytes = soret.catalog.BlobStore.get(key)?
     let data = bytes.view_of()
@@ -274,7 +256,12 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
         preview_key: soret.catalog.blob_key("previews", id, "jpg")?,
     }
     let smart: Vec<u8> = []
-    let preview = scaled(source(bytes, mut meta, mut smart)?, 2048)?
+    // Sensor decoders return an oriented linear raster. Keep the camera's
+    // picture profile out of both derivatives, including LibRaw imports.
+    let image = source(bytes, mut meta, mut smart)?
+    if !smart.is_empty() { meta.neutral_preview = .Some(true) }
+    let preview = if meta.neutral_preview == .Some(true) { develop(image, soret.catalog.Recipe {}, 2048)? }
+        else { scaled(move image, 2048)? }
     let encoded = jpeg_bytes(preview, 88)?
     let thumb = scaled(move preview, 400)?
     meta.phash = heme.ops.compute_phash(thumb)?

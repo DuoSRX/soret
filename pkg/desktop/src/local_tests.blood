@@ -164,9 +164,7 @@ test "local scene excludes letterboxing, handles 128 targets and guards new shor
     route(mut scene,mut s,mut shell,.Key { key: .Delete })
     assert s.record.state.recipe.spots.len() == 127
     route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 109 } })
-    let add = ui.Id.root().child("root").child("body").child("rack").child("panel10").child("new").child("shapes").index(0).child("Radial")
-    let btn = scene.rect_of(add) ?? fail bad("Missing Radial button")
-    pointer_drag(mut scene,mut s,mut shell,btn.x+6.0,btn.y+8.0,0.0,0.0)
+    choose_shape(mut scene,mut s,mut shell,"Radial")
     assert s.record.state.recipe.masks.len() == 1 && s.panel == MASKS
     for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) { assert f.rule != .CanvasOverflow }
     let field = panel_rect(scene,["root","body","rack","panel10","rename","name0"])
@@ -350,7 +348,7 @@ test "local selective paste protects spots and masks by default and accepts eith
     s.apply(.Selective)
     assert s.record.state.recipe.spots == before.spots && s.record.state.recipe.masks == from.masks
     s.apply(.Paste)
-    assert s.record.state.recipe == from
+    assert s.record.state.recipe.spots == before.spots && s.record.state.recipe.masks == from.masks
 }
 
 test "local color re-pick meters the active mask input on both Fit and panned tiles" {
@@ -516,14 +514,11 @@ test "local native scene at minimum size routes direct spot, mask and slider ges
     assert s.current_spot().opacity < 40.0 && s.past.len() == 3 && !s.dragging
     let masks = panel_rect(scene,["root","body","rack","panels","primary","Masks"])
     pointer_drag(mut scene,mut s,mut shell,masks.x+10.0,masks.y+12.0,0.0,0.0)
-    let row = ui.Id.root().child("root").child("body").child("rack").child("panel10").child("new").child("shapes").index(0)
-    let linear = scene.rect_of(row.child("Linear")) ?? fail bad("Missing Linear")
-    pointer_drag(mut scene,mut s,mut shell,linear.x+5.0,linear.y+5.0,0.0,0.0)
+    choose_shape(mut scene,mut s,mut shell,"Linear")
     pointer_drag(mut scene,mut s,mut shell,cx,cy,box.w*0.2,0.0)
     assert s.record.state.recipe.masks[0].components[0].shape is .Linear { x0,x1,.. } && x0 > 0.69 && x1 > 0.69
     assert s.past.len() == 5 && !s.dragging
-    let brush = scene.rect_of(row.child("Brush")) ?? fail bad("Missing Brush")
-    pointer_drag(mut scene,mut s,mut shell,brush.x+5.0,brush.y+5.0,0.0,0.0)
+    choose_shape(mut scene,mut s,mut shell,"Brush")
     pointer_drag(mut scene,mut s,mut shell,cx,cy,box.w*0.75,0.0)
     assert s.record.state.recipe.masks[1].components[0].shape is .Brush { points,.. } && points.len() == 2 && points[1].x == 1.0
     assert s.past.len() == 7 && !s.dragging
@@ -727,7 +722,7 @@ test "local Name field commits twelve characters once on Enter or blur without l
             let search = panel_rect(scene,["root","header","search","query"])
             assert search.w > 0.0
             pointer_drag(mut scene,mut s,mut shell,search.x+10.0,search.y+10.0,0.0,0.0)
-            assert scene.focused() == ui.Id.root().child("root").child("header").child("search").child("query")
+            assert scene.focused() == window_root().child("root").child("header").child("search").child("query")
         }
         assert s.local.name_draft is .None && s.record.state.recipe.masks[0].name == "Mask 1abcdefghijkl"
         assert s.past.len() == n+1 && s.serial == serial+1
@@ -747,14 +742,14 @@ test "local mask drafts commit to the old mask and old photo on selection or pag
         assert s.local.name_draft is .None && s.record.state.recipe.masks[1].name == "Subject" && s.past.len() == 3
         s.apply(.Local(.Name("Sky")))
         if page { s.total = 20; s.navigate(10) } else { s.select(1) }
-        assert s.local.name_draft is .None && s.past.len() == 4 && s.past[3].id == "a"
+        assert s.local.name_draft is .None && s.past.len() == 4 && s.past[3].changes[0].id == "a"
         assert s.edits.len() == 1 && s.edits[0].photo_id == "a" && s.edits[0].kind is .SetRecipe(r)
             && r.masks[0].name == "Sky" && r.masks[1].name == "Subject"
     }
 }
 
 test "local pointer capture ends immediately on page, sort and search navigation" {
-    for action in [Msg.Move(10),.Sort,.Search("test")] {
+    for action in [Msg.Move(10),.Sort(1),.Search("test")] {
         let s = local_state()
         s.total = 20
         s.apply(.Local(.Masks))
@@ -838,9 +833,11 @@ test "local Loupe status fits export progress, cancel and notices at the minimum
             scene.invalidate()
             let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
             let label = if exporting { "progress" } else { "notice" }
-            let status = panel_rect(scene,["root","body","center","status",label])
-            assert status.w >= 490.0 && status.h == 18.0 && status.y >= 668.0 && status.y+status.h <= 692.0
-            let cancel = panel_rect(scene,["root","body","center","status","cancel-export"])
+            let status = panel_rect(scene,["root","body","center","strip","metadata",label])
+            let file = panel_rect(scene,["root","body","center","strip","metadata","top","file"])
+            assert file.w > 0.0 && file.y >= 668.0 && file.y+file.h <= status.y
+            assert status.w >= 90.0 && status.h == 18.0 && status.y+status.h <= 720.0
+            let cancel = panel_rect(scene,["root","body","center","strip","cancel-export"])
             if exporting { assert cancel.w == 102.0 && cancel.x >= status.x+status.w }
             let spots = panel_rect(scene,["root","body","center","strip","spots"])
             let masks = panel_rect(scene,["root","body","center","strip","masks"])

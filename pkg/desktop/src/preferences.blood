@@ -1,0 +1,47 @@
+namespace soret.desktop
+
+@derive(Copy,Eq,std.Json)
+priv struct Preferences {
+    width: u64, height: u64, rail: bool, inspector: bool, sort: u64, panel: u64, thumb: u64,
+}
+
+pub fn State.preferences(s: State) -> Preferences {
+    Preferences { width: std.f32.round(s.window.w).to_u64(),height: std.f32.round(s.window.h).to_u64(),
+        rail: s.rail,inspector: s.inspector,sort: s.sort,panel: s.panel,thumb: s.thumb }
+}
+
+// Validate fields independently. An unknown panel or corrupt dimension
+// shouldn't cost the user the rest of their saved layout.
+pub fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
+    let path = soret.catalog.join_path(s.cache,"preferences.json")
+    let bytes = std.sys.Fs.read(path) ?? return
+    let obj = std.json.decode_bytes<std.json.Value>(bytes) ?? return
+    if obj.get_view("width") is .Some(v) && v.as_u64() is .Some(n) && n >= 1180 && n <= 16384 { s.window.w = n.to_f32() }
+    if obj.get_view("height") is .Some(v) && v.as_u64() is .Some(n) && n >= 720 && n <= 16384 { s.window.h = n.to_f32() }
+    if obj.get_view("sort") is .Some(v) && v.as_u64() is .Some(n) && n < SORTS.len() { s.sort = n }
+    if obj.get_view("panel") is .Some(v) && v.as_u64() is .Some(n) && n < PANEL_NAMES.len() { s.panel = n }
+    if obj.get_view("rail") is .Some(v) && v.as_bool() is .Some(b) { s.rail = b }
+    if obj.get_view("inspector") is .Some(v) && v.as_bool() is .Some(b) { s.inspector = b }
+    if obj.get_view("thumb") is .Some(v) && v.as_u64() is .Some(n) && n >= 120 && n <= 320 { s.thumb = n }
+    s.bounds = layout(s.window.w,s.window.h,s.window.scale,s.rail,s.inspector,s.thumb)
+    s.saved_preferences = .Some(s.preferences())
+}
+
+// A thumb drag produces a new layout on every sample. Keep outbox
+// checkpoints independent and flush the final size on shutdown.
+pub fn State.preferences_due(mut s: State, ms: u64) -> bool {
+    if s.thumb_changed {
+        s.thumb_changed = false
+        s.preferences_at = ms+250
+    }
+    ms >= s.preferences_at
+}
+
+pub fn State.save_preferences(mut s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefs = s.preferences()
+    if s.cache == "" || s.saved_preferences == .Some(prefs) || prefs.width < 1180 || prefs.height < 720 { return }
+    std.sys.Fs.make_dir_all(s.cache)?
+    let path = soret.catalog.join_path(s.cache,"preferences.json")
+    std.sys.Fs.write_atomic(path,std.json.encode(prefs))?
+    s.saved_preferences = .Some(prefs)
+}

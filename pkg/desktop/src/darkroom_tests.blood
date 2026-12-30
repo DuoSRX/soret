@@ -115,7 +115,7 @@ test "all HSL bands, wheels, detail and reset actions preserve v1 LUT strength" 
     assert s.record.state.recipe == recipe
 }
 
-test "recipe history coalesces drags per photo, supports redo and clears only the edited branch" {
+test "recipe history coalesces drags per photo, supports redo and clears the app-wide redo branch" {
     let s = sample_state()
     for i in 1..40u64 { s.apply(.Slide(.Contrast,i.to_f32())) }
     s.apply(.Blur)
@@ -137,7 +137,7 @@ test "recipe history coalesces drags per photo, supports redo and clears only th
     s.record = fixture("a")
     s.record.state.recipe.tone.contrast = 39.0
     s.undo(true)
-    assert s.record.state.recipe.is_default()
+    assert s.record.state.recipe.tone.contrast == 39.0 && s.future.is_empty()
 }
 
 test "grid ranges and toggles submit a single batch with membership, culling, paste and trash" {
@@ -153,6 +153,14 @@ test "grid ranges and toggles submit a single batch with membership, culling, pa
     s.apply(.MarkAll)
     s.apply(.Membership(false,true,"  Blue hour  "))
     s.apply(.Membership(true,true,"Trip"))
+    assert s.batches.len() == 2
+    for req in std.mem.replace(mut s.batches,[]) {
+        let changes: Vec<Change> = []
+        for id in req.ids {
+            changes.push(Change { id: id.clone(),before: previous_value(fixture(id).state,req.kind),after: req.kind.clone() })
+        }
+        s.submit_changes(move changes)
+    }
     assert s.record.state.tags.contains("Blue hour") && s.record.state.albums.contains("Trip")
     s.apply(.Rate(5))
     s.apply(.Color(.Blue))
@@ -161,7 +169,7 @@ test "grid ranges and toggles submit a single batch with membership, culling, pa
     let .Some(req) = std.mem.replace(mut s.paste_request,.None) else { fail bad("Missing paste read") }
     assert req.ids.len() == 3
     s.finish_paste(req,[Snapshot { id: "a",recipe: s.record.state.recipe.clone() },Snapshot { id: "b",recipe: soret.catalog.Recipe {} },Snapshot { id: "c",recipe: soret.catalog.Recipe {} }])
-    assert s.past.len() == 3 && s.record.state.recipe == look(1)
+    assert s.past.len() == 5 && s.past[4].changes.len() == 3 && s.record.state.recipe == look(1)
     s.apply(.Delete)
     assert s.marked.is_empty() && s.edits.len() == 18
     for i in 0..3u64 {
@@ -269,7 +277,7 @@ test "export options reject invalid input and sanitize server filenames" {
 }
 
 priv fn panel_rect(scene: ui.Scene<Msg>, names: [str]) -> ui.Rect {
-    let id = ui.Id.root()
+    let id = window_root()
     for name in names { id = id.child(name) }
     scene.rect_of(id) ?? ui.Rect.zero()
 }
@@ -320,7 +328,7 @@ test "native scene routes curve, wheel, crop, wipe, filmstrip and modified short
     pointer_drag(mut scene, mut s, mut shell, image.x+image.w/2.0,image.y+image.h/2.0, 105.0,0.0)
     assert s.divider > 0.6
     route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 102 } })
-    assert s.film && s.visible(tile_key(s.items[1]))
+    assert s.film && s.window_span(0).end == 3
     assert panel_rect(scene, ["root","body","center","film"]).h == 74.0
     route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 99 }, mods: ui.Mods { ctrl: true, shift: true } })
     assert s.clipboard is .Some
@@ -421,8 +429,8 @@ test "offline paste retries without starving browse and preserves off-page targe
     provide { ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
-        s.total = 40
         s.apply(.MarkAll)
+        s.total = 40
         s.apply(.Scroll(70.0))
         s.browse(sample_page(["c","d","e"],40))
         s.switch_mode(.Loupe)
@@ -458,14 +466,14 @@ test "offline paste retries without starving browse and preserves off-page targe
     }
 }
 
-test "crop navigation guard, persistent split, curve delete and export folder" {
+test "crop navigation commit, persistent split, curve delete and export folder" {
     let s = sample_state()
     s.apply(.Crop)
     s.apply(.Set(.Angle,10.0))
-    let draft = s.draft.box
-    for k in [ui.KeyIn.Right,.Left,.Delete,.Backspace] { s.key(k) }
-    assert s.cropping && s.id() == "a" && s.edits.is_empty() && s.draft.box == draft
-    s.apply(.ApplyCrop)
+    s.key(.Right)
+    assert !s.cropping && s.id() == "b" && s.edits.len() == 1 && s.past.len() == 1
+    s.key(.Left)
+    s.receive_record(fixture("a"))
     s.apply(.Split)
     s.key(.Char { ch: 122 })
     assert s.split && !s.split_ready

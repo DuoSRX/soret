@@ -1,0 +1,123 @@
+namespace soret.desktop
+
+@derive(Copy, Eq)
+priv enum Picker { Folder, File, Destination }
+
+priv fn choose_path(picker: Picker) -> Option<str> needs { ui.desktop.Host,std.sys.Process } fails { ui.desktop.Error } {
+    let folder = picker != .File
+    let title = match picker { .Folder => "Import a folder", .File => "Import a photo", .Destination => "Choose export folder" }
+    let options = ui.desktop.OpenFileOptions { title: .Some(title.clone()),can_choose_files: !folder,can_choose_directories: folder }
+    // Blood 0.0.26 ships a stub on Linux. Use the system dialog helper
+    // without a shell, falling back to the editable path when unavailable.
+    let result = try ui.desktop.open_files(options)
+    if result is .Err(.Unsupported) && std.os.linux() {
+        let cmd = std.sys.command("zenity")
+        cmd.args = ["--file-selection","--title=$title"]
+        if folder { cmd.args.push("--directory") }
+        let out = std.sys.Process.run_status(cmd) ?? fail ui.desktop.Error.Unsupported
+        if out.status == (std.sys.Exit.Code { code: 1 }) { return .None }
+        if out.status != (std.sys.Exit.Code { code: 0 }) { fail ui.desktop.Error.Unsupported }
+        return .Some(out.stdout.strip_suffix("\n") ?? out.stdout.clone())
+    }
+    match move result {
+        .Ok(.Some(paths)) => if paths.is_empty() { .None } else { .Some(paths[0].clone()) },
+        .Ok(.None) => .None,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn State.pick_path(mut s: State) needs { ui.desktop.Host,std.sys.Process } {
+    let picker = std.mem.replace(mut s.picker,.None) ?? return
+    let path = choose_path(picker) ?? {
+        s.notice = "File chooser unavailable. Enter a path instead."
+        return
+    }
+    let selected = path ?? { if picker != .Destination { s.import_bar = false }; return }
+    if picker == .Destination { s.fields[5] = move selected; return }
+    s.fields[11] = selected.clone()
+    s.import_request = .Some((move selected,s.server != ""))
+    s.import_bar = false
+}
+
+priv struct ImportQueue {
+    files: Vec<str> = [],
+    total: u64 = 0,
+    done: u64 = 0,
+    scanning: bool = false,
+    running: bool = false,
+    cancelling: bool = false,
+    added: u64 = 0,
+    skipped: u64 = 0,
+    failed: u64 = 0,
+    issue: str = "",
+}
+
+priv fn scan_import(path: str, stop: std.tasks.CancelToken) -> ImportQueue
+    needs { std.sys.Fs,std.tasks.Tasks } fails { soret.catalog.Error } {
+    let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot read $path")
+    if stat.kind == .File { return ImportQueue { files: [path.clone()],total: 1 } }
+    if stat.kind != .Dir { fail bad("Choose a file or folder") }
+    let q = ImportQueue {}
+    let dirs = [path.clone()].to_vec()
+    while !stop.is_cancelled() {
+        let dir = dirs.pop() ?? break
+        let entries = std.sys.Fs.list(dir) ?? {
+            q.failed += 1
+            q.issue = "Cannot read $dir"
+            continue
+        }
+        for entry in entries {
+            if stop.is_cancelled() { break }
+            if entry.name.starts_with(".") { continue }
+            let file = soret.catalog.join_path(dir,entry.name)
+            if entry.kind == .Dir { dirs.push(move file) }
+            else if entry.kind == .File { q.files.push(move file) }
+            else { q.skipped += 1 }
+        }
+    }
+    q.total = q.files.len()
+    move q
+}
+
+pub fn State.importing(s: State) -> bool {
+    s.import_request is .Some || s.imports.scanning || s.imports.running || !s.imports.files.is_empty()
+}
+
+pub fn State.finish_import(mut s: State) {
+    let q = std.mem.replace(mut s.imports,ImportQueue {})
+    s.import_request = .None
+    let detail = if q.issue == "" { "" } else { " · ${q.issue}" }
+    let prefix = if q.cancelling { "Import cancelled · " } else { "" }
+    let message = "${prefix}Imported ${q.added}, skipped ${q.skipped}, failed ${q.failed}$detail"
+    if q.failed == 0 { s.toast = Toast { text: move message } } else { s.notice = move message }
+    s.sync = true
+    s.reload = true
+    if !s.navigating { s.keep_id = true; s.target = s.selected }
+}
+
+pub fn State.next_import(mut s: State) -> Option<Job> {
+    if std.mem.replace(mut s.import_request,.None) is .Some((path,upload)) {
+        if s.server != "" {
+            // Upload only the file the user chose. Folder paths belong to the server.
+            s.imports.running = true
+            s.imports.total = if upload { 1 } else { 0 }
+            return .Some(.Import(move path,upload))
+        }
+        s.imports.scanning = true
+        return .Some(.Scan(move path))
+    }
+    let file = s.imports.files.pop() ?? return .None
+    s.imports.running = true
+    .Some(.Import(move file,s.server != ""))
+}
+
+pub fn State.imported(mut s: State, report: soret.catalog.IngestReport) {
+    s.imports.running = false
+    s.imports.done += 1
+    s.imports.added += report.added
+    s.imports.skipped += report.skipped+report.ignored
+    s.imports.failed += report.failed
+    if !report.errors.is_empty() { s.imports.issue = report.errors[0].clone() }
+    if s.imports.cancelling || s.imports.files.is_empty() { s.finish_import() }
+    else if s.imports.added > 0 && (s.imports.added == report.added || s.imports.done%8 == 0) { s.sync = true }
+}

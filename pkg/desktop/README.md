@@ -13,7 +13,7 @@ Launch **Soret.app**, **soret-desktop.exe** or **soret-desktop** without argumen
 .\soret-desktop.exe --data "$env:USERPROFILE\Pictures\Soret Library" --import "D:\Photos"
 ```
 
-Use the [server guide](../server/README.md) to start a shared catalog. Keep the unauthenticated HTTP endpoint on a trusted network. Each connected desktop subscribes to events and reconciles the visible page and selected record from the sync log. A catalog epoch change invalidates the local view. The desktop saves unacknowledged server edits atomically in `outbox-<server URL hash>.json` under `--cache`. On quit it cancels downloads and attempts a final sync with a two-second timeout per request. On restart or reconnect it checks the catalog epoch before resending the original operation IDs. If the catalog changed, it preserves the old outbox with a `.stale-<timestamp>` suffix and displays a notice. Damaged files are moved aside with a `.corrupt` suffix. Keep the cache until edits have synced. An error saving the outbox means the latest edits might only be in memory.
+Use the [server guide](../server/README.md) to start a shared catalog. Keep the unauthenticated HTTP endpoint on a trusted network. Each connected desktop subscribes to events and reconciles the visible results and selected record from the sync log. A catalog epoch change invalidates the local view. The desktop saves unacknowledged server edits atomically in `outbox-<server URL hash>.json` under `--cache`. On quit it cancels downloads and attempts a final sync with a two-second timeout per request. On restart or reconnect it checks the catalog epoch before resending the original operation IDs. If the catalog changed, it preserves the old outbox with a `.stale-<timestamp>` suffix and displays a notice. Damaged files are moved aside with a `.corrupt` suffix. Keep the cache until edits have synced. An error saving the outbox means the latest edits might only be in memory.
 
 Use `--cache DIR` to move the download cache. The default depends on the operating system.
 
@@ -54,20 +54,26 @@ An explicit data directory holds the log, originals and derivatives. The desktop
 
 A positional file or directory gets a separate catalog under `catalogs` in the cache directory, keyed by its resolved path. Reopening scans for new files and preserves Trash. These catalogs contain original copies and the edit history, so the download limits do not apply to them. Use `--data` for a permanent library and back it up.
 
-**Import…** expands `~` and `~/` (also `~\` on Windows) for local paths, including **Upload File** in server mode. **Server Folder** sends the path as entered, so use a path the server can read. Folder imports include subdirectories. The status strip shows the result. Blood 0.0.26 does not expose file drops to the window.
+**Import…** opens a folder picker for a local catalog. Use the arrow beside it to choose a single file or enter a path. On macOS and Windows the picker uses the native dialog. Linux uses Zenity when available. Local imports include subdirectories. Photos appear in Grid as they import. An empty library shows import progress until the first photos arrive. The status strip then shows progress and **Cancel** stops after the current file. Already imported photos stay in the catalog.
+
+With a shared catalog, **Import…** chooses a single local file to upload. **Server Folder** submits one request for a path on the server. The server handles this request without per-file cancellation or progress.
+
+The path field expands `~` and `~/` (also `~\` on Windows) for local paths, including **Upload File** in server mode. **Server Folder** sends the path as entered, so use a path the server can read. Blood 0.0.26 does not expose file drops to the window.
 
 ## Controls
 
 | Action | Shortcut |
 | --- | --- |
 | Open Loupe or return to Grid | Enter, E, D or double click / G, Escape |
-| Move selection or pan at 1:1 | Arrow keys |
+| Move between photos, including at 1:1 | Left / Right |
+| Move one row in Grid | Up / Down |
 | Toggle Library / Inspector | Cmd or Ctrl + [ / Cmd or Ctrl + ] |
 | Hide both panes / restore the previous pair | Tab or Cmd or Ctrl + backslash |
 | Maximize to the usable screen / restore | On macOS, double-click the empty header between the view switcher and Search. On Windows and Linux, use the native title bar. |
-| Switch between fit and 1:1 | Z |
-| Pan in device pixels | Drag the 1:1 image |
+| Switch between Fit and 1:1 | Z or click the photo |
+| Pan at 1:1 | Drag, scroll or Shift + arrow keys |
 | Compare two photos / leave Compare | Shift + C |
+| Step the candidate in Compare | Left / Right |
 | Toggle Auto-Advance | A |
 | Toggle photo information | I |
 | Sample white balance / cancel | W / Escape |
@@ -85,46 +91,53 @@ A positional file or directory gets a separate catalog under `catalogs` in the c
 | Paint a subtracting brush stroke | Hold Option while painting |
 | Remove the selected spot in Spots | Delete or Backspace |
 | Leave Spots or Masks and stay in Loupe | Escape |
-| Undo / redo for the active photo | Cmd or Ctrl + Z / Cmd or Ctrl + Shift + Z, Ctrl + Y |
-| Copy / paste the recipe | Cmd or Ctrl + Shift + C / V |
+| Focus Search | Cmd or Ctrl + F |
+| Open Export / Info | Cmd or Ctrl + E / I |
+| Import | Cmd or Ctrl + Shift + I |
+| Undo / redo across the library | Cmd or Ctrl + Z / Cmd or Ctrl + Shift + Z, Ctrl + Y |
+| Copy / paste develop settings | Cmd or Ctrl + C / V, with or without Shift |
 | Range / toggle selection | Shift-click / Cmd-click or Ctrl-click |
-| Select the loaded grid page / clear extra selections | Cmd or Ctrl + A / Escape |
+| Select all matching photos in Grid or Loupe / clear extra selections | Cmd or Ctrl + A / Escape |
 | Trash or restore selected photos | Delete or Backspace |
 | Pick, reject or unflag | P, X, U |
 | Clear or set stars | 0–5 |
 | Red, yellow, green or blue | 6–9 |
 
-The header buttons toggle each pane independently. **Shortcuts** at the bottom of the Library expands a quick reference. In Info and Export fields, Tab advances to the next field and Shift+Tab moves back. Pane shortcuts yield to text fields. Crop, Spots, Masks and Export reopen a hidden Inspector. On macOS, header double-clicks use the available display area and have no effect in native full screen. Moving or resizing a maximized window makes its new frame the next restore position.
+Text fields handle their own copy, paste, select all and undo shortcuts. In Search, Escape clears the query and a second Escape leaves the field. In Title or Caption, Escape discards the draft. Outside a field, **Undo** and **Redo** follow the last action across photos and return to its first affected photo, even after Auto-Advance. Each batch takes one step. The history includes develop settings, flags, stars, labels, Trash and Restore, tags, albums, metadata, stacks and their covers, virtual copies, preset changes and smart album changes. Undo cancels a queued batch before stepping back through completed actions. Undoing a virtual copy moves it to Trash. Redo restores it. It lasts for the current session. Click **Undo** in the message at the bottom of the window to reverse the latest action.
 
-**Compare** opens the two marked photos or the current photo and its neighbor. Click either pane to target it with the keyboard. The coral border follows the focused photo when you swap sides. Use **Z** for Fit or 1:1. Drag either pane to move both or unlock pan to inspect different areas. Each pane has its own flags and stars. Auto-Advance moves after a flag or rating in single-photo culling.
+The desktop remembers the window dimensions, pane visibility, thumbnail size, sort order and inspector panel in `preferences.json` under `--cache`. The header buttons toggle each pane independently. **Shortcuts** at the bottom of the Library expands a quick reference. In Info and Export fields, Tab advances to the next field and Shift+Tab moves back. Pane shortcuts yield to text fields. Crop, Spots, Masks and Export reopen a hidden Inspector. On macOS, header double-clicks use the available display area and have no effect in native full screen. Moving or resizing a maximized window makes its new frame the next restore position.
 
-The grid filters Picks, four stars and up, edited photos and virtual copies. **Auto-Stack** groups unstacked exposures from the same camera model up to two seconds apart. Use **Stack Selected** to group manually. **Collapse Stacks** shows the covers. **Unstack** on a collapsed stack removes all members. Click the count to expand the stack and choose individual members to remove or **Make Cover**.
+Grid and the Filmstrip scroll across all results without changing the active photo. Drag the Grid scrollbar to jump through a large catalog. Use the slider above the Grid to choose a thumbnail size from 120 to 320 points. **Select All** follows the current query and stack filter. The status shows **Selecting…** while the desktop collects matching IDs.
 
-Enter a search and click **Save** beside it to name a smart album. Expand a year in **Dates** to filter by month, or click the year itself. **Info** edits the active title and caption, tags and albums. Title and caption changes save when you switch photos or quit. Time shifts apply to all marked grid photos. Hours and minutes have separate signs, so enter `-1` and `-30` to subtract 90 minutes. **Virtual Copy** creates an independent edit using the same original.
+**Compare** opens the two marked photos or the current photo and its neighbor. Left and Right or **Prev** and **Next** change the candidate, keeping the first photo fixed. Delete moves the focused photo to Trash. Click **Undo** in the confirmation to bring it back. Click either pane to target it with the keyboard. The coral border follows the focused photo when you swap sides. Use **Z** for Fit or 1:1. Drag either pane to move both or unlock pan to inspect different areas. Each pane has its own flags and stars. Auto-Advance moves after a flag or rating in single-photo culling.
 
-Search uses the catalog grammar, for example `lens:600mm iso:>=3200 stars:>=4 flag:pick`. Click a tag or album in the library to filter. Use **Info** to add a name to every selected photo. Click a chip to remove it from the active photo. Flags, ratings, color labels, paste, and Trash or Restore also apply to the grid selection. A paste that needs offline records waits for the connection to recover. Keep the window open until the paste completes.
+The Grid chips toggle Picks, four stars and up, edited photos, virtual copies and RAW files. Each chip adds a condition to your current search. Click it again to remove that condition. Use the header’s sort menu to choose date, rating, ISO or filename order. **Auto-Stack** groups unstacked exposures from the same camera model up to two seconds apart. Use **Stack Selected** to group manually. **Collapse Stacks** shows the covers. **Unstack** on a collapsed stack removes all members. Click the count to expand the stack and choose individual members to remove or **Make Cover**.
+
+Enter a search and click **Save** beside it to name a smart album. Expand a year in **Dates** to filter by month, or click the year itself. **Info** edits the active title and caption, tags and albums. Title and caption changes save when you leave the field, switch photos or quit. Time shifts apply to all selected photos. Hours and minutes have separate signs, so enter `-1` and `-30` to subtract 90 minutes. **Virtual Copy** creates an independent edit using the same original.
+
+Search uses the catalog grammar, for example `lens:600mm iso:>=3200 stars:>=4 flag:pick`. Click a tag or album in the library to filter. Use **Info** to add a name to every selected photo. Click the × on a tag or album to remove it from the active photo. Hover over a smart album or saved preset to reveal its delete button. You can undo the deletion from the message at the bottom of the window. In Grid and Loupe, the brighter border marks the active photo. Sliders edit this photo. Flags, ratings, color labels, paste, Trash, Restore and Export apply to the whole selection. A paste that needs offline records waits for the connection to recover. Keep the window open until the paste completes.
 
 ## Develop
 
-Click the white balance preset name to cycle through seven camera-relative settings. **Eyedropper** samples a neutral patch of the loaded preview or 1:1 tile. **Clip J** marks blown channels red and pure black blue without changing the recipe. **Mixer** switches between HSL and the eight B&W channels. Grade stays active for split toning. Basic includes Texture and Film Grain. **Optics** controls lens correction, chromatic aberration, purple and green defringing, distortion and perspective. Lens correction and CA switches affect 1:1 RAW and full export.
+Open the white balance menu to choose from seven camera-relative settings. Dismiss it without choosing to preserve custom values. **Eyedropper** samples a neutral patch of the loaded preview or 1:1 tile. Press **J** or click either histogram warning dot to mark pixels with a blown channel red and pure black pixels blue. These warnings leave the recipe unchanged. **Mixer** switches between HSL and the eight B&W channels. Grade stays active for split toning. Basic includes Texture and Film Grain. **Optics** controls lens correction, chromatic aberration, purple and green defringing, distortion and perspective. Lens correction and CA switches affect 1:1 RAW and full export.
 
 **Auto** in Tone meters the framed photo and sets exposure, contrast, highlights, shadows, whites, blacks and vibrance. It resets saturation to zero. **Auto WB** estimates temperature and tint from near-neutral areas. Each action can be undone separately.
 
-Choose **Edit** to switch between Basic, Curves, Mixer, Grade, Optics and Presets. Double-click a slider’s label, track or knob, or click its numeric value once, to reset it to its default. With a slider focused, use Left and Right to adjust it or Backspace to reset it.
+Choose **Edit** to switch between Basic, Curves, Mixer, Grade, Optics and Presets. Drag the numeric value horizontally to adjust it, or click to type an exact setting with a decimal point or comma. Enter or leaving the field applies it. Escape cancels. Hold Option (Alt on Windows and Linux) while dragging the slider for finer control. Left and Right adjust a focused slider by one step, or ten with Shift. Double-click the label, track or knob to reset the slider, or press Backspace when it has focus.
 
 In **Curves**, choose a channel, then click to add a point or drag an existing one. Double-click a point to remove it, or select it and press Delete, Backspace or **Delete point**. Use **Reset channel** to clear the curve. HSL edits one of eight bands at a time. In **Grade**, drag from the center of the wheel to increase saturation. The angle sets hue.
 
-In **Crop**, choose an aspect ratio and drag a side, a corner, or the inside of the box. Straighten and transforms preview the whole frame. The crop stays inside the rotated image to keep streaks off the edges. Apply commits one history entry. Cancel discards the draft. The split comparison uses the same geometry on both sides.
+In **Crop**, choose an aspect ratio and drag a side, a corner, or the inside of the box. Use **Swap orientation** for the reciprocal ratio. Straighten and transforms preview the whole frame. The crop stays inside the rotated image to keep streaks off the edges. Apply, switching photos, changing views or opening another tool saves a changed crop as one Undo step. Cancel or Escape discards the draft. The split comparison uses the same geometry on both sides.
 
-The six built-in looks and custom presets preserve the destination photo’s crop, LUT strength, spots and masks. Saving a custom preset excludes the crop, spots and masks. The desktop stores presets in `presets.json` under `--cache`. Copy Recipe and Paste Recipe transfer the entire recipe. Click **Paste…** beside **Paste** in the bottom dock to choose modules for one photo or a grid selection. Crop, Spots and Masks start unchecked so selective paste preserves those destination edits. Undo and redo are kept in memory for the session.
+The six built-in looks and custom presets preserve the destination photo’s crop, LUT strength, spots and masks. Saving a custom preset excludes the crop, spots and masks. The desktop stores presets in `presets.json` under `--cache`. **Copy** captures the full recipe. **Paste** preserves each destination’s crop, spots and masks. Choose **Paste…** in the bottom dock to include any of those modules explicitly or to transfer only certain settings.
 
 ### Spots and local masks
 
-Open **Spots** or **Masks** from the inspector or keyboard. When the Inspector is hidden, wide windows also show both buttons in the Loupe strip. From Grid, either tool opens the current photo in Fit. Press **Z** to switch between Fit and 1:1. Use the arrow keys to pan at 1:1 while a tool is active. **Escape** closes the tool. A second **Escape** returns to Grid.
+Open **Spots** or **Masks** from the inspector or keyboard. When the Inspector is hidden, wide windows also show both buttons in the Loupe strip. From Grid, either tool opens the current photo in Fit. Press **Z** to switch between Fit and 1:1. Zooming in centers on the selected spot or mask geometry. Use Shift + arrow keys to pan while a tool is active. **Escape** closes the tool. A second **Escape** returns to Grid.
 
 **Spots** removes a blemish with **Heal** or copies pixels with **Clone**. Click to place a target. A gold ring marks the target while the desktop chooses a source. At 1:1, the desktop uses the full preview if the RAW tile is too small for the search. Drag the white target or gold source, or use **Auto Source** to choose again. Size is the radius as a percentage of the shorter image edge. Size, feather, opacity and mode apply to the selected spot and carry over to the next one. A placement or drag takes one Undo. Each photo supports 128 spots.
 
-In **Masks**, choose a shape under **Add Mask**. Click a mask name to select it. Edit the **Name** field and press Enter or leave the field to save the rename as one Undo step. Switch a mask off with **Enabled**. Choose **+ Add**, **− Subtract** or **∩ Intersect** and then a shape under **Components** to combine areas. Each component can be inverted or removed. Mask inversion and opacity apply to the combined area. Press **O** to check the ruby coverage or hide it while judging adjustments.
+In **Masks**, open **+ New Mask** and choose a shape. If there are several masks, open the mask list beside the selected name to switch between them. Edit the selected name and press Enter or leave the field to save the rename as one Undo step. The eye toggles the mask. Expand **Components** to choose a shape from **+ Add**, **− Subtract** or **Intersect**. Each component can be inverted or removed. Mask inversion and opacity apply to the combined area. Press **O** to check the ruby coverage or hide it while judging adjustments.
 
 - Drag either end of a linear gradient to change its direction and falloff. Drag the middle to move it.
 - Drag the center of a radial gradient to move it, a white handle to resize it, or the outer gold handle to rotate it.
@@ -132,13 +145,13 @@ In **Masks**, choose a shape under **Add Mask**. Click a mask name to select it.
 - Set the low and high limits of **Luma Range**. A high value of 1.00 includes HDR highlights.
 - Adding **Color Range** activates **Pick Color**. Click the photo to sample once. To sample again, click **Pick Color** first. Sampling accounts for spots and earlier masks, before this mask’s adjustments.
 
-Scroll down for local Tone, Color and Detail sliders. **Reset Mask Sliders** leaves the shape and mask settings intact. A recipe holds up to 16 masks, 64 components per mask, 512 points per stroke and 4096 brush points in total. Mask names are limited to 80 UTF-8 bytes.
+Choose **Tone**, **Color** or **Detail** below Components to adjust the mask. Collapse Components to keep the selected group in view. **Reset Mask Sliders** leaves the shape and mask settings intact. A recipe holds up to 16 masks, 64 components per mask, 512 points per stroke and 4096 brush points in total. Mask names are limited to 80 UTF-8 bytes.
 
 ## Export
 
-Click **Export** for JPEG, PNG, WebP, AVIF, JXL or 16-bit TIFF. Defaults are full-size JPEG at quality 92 with source EXIF. Choose **Strip GPS** or **Strip All Metadata** for privacy. The Web, Archive and Print presets and your own saved presets set format, quality, maximum edge and privacy. Custom settings live in `export-presets.json` under `--cache`.
+Click **Export** for JPEG, PNG, WebP, AVIF, JXL or 16-bit TIFF. Defaults are full-size JPEG at quality 92 with source EXIF. Drag the Quality slider or click its value and type a number from 1 to 100. Choose **Strip GPS** or **Strip All Metadata** for privacy. The Web, Archive and Print presets and your own saved presets set format, quality, maximum edge and privacy. Custom settings live in `export-presets.json` under `--cache`.
 
-Choose the output folder in the panel or with `--export-dir DIR`. The default is `Pictures/Soret Exports` under your home folder. **Export** processes the marked grid photos in the background, numbering duplicate filenames. **Cancel Export** lets the current file finish and stops the remaining batch. Keep the window open until the status strip reports completion.
+Use **Choose…** in the Export panel, type a folder path or set it with `--export-dir DIR`. The default is `Pictures/Soret Exports` under your home folder. **Export** processes the selected photos in the background, numbering duplicate filenames. **Cancel Export** works for one or more photos. Encoding can take time to finish. Cancellation skips writes that have yet to start and preserves files already written. After export, use the completion message to reveal the last saved file in Finder or Explorer, or open its folder on Linux.
 
 **Edit In…** develops a full-resolution 16-bit TIFF under `edit-in` in the cache. The cache keeps up to eight TIFFs. Save a copy elsewhere to keep your edits permanently.
 
@@ -149,11 +162,13 @@ The same choices work with `--external-editor APP`. Supply only the application 
 
 ## Preview quality and timing
 
-Fit uses the HDR smart preview when available, with a JPEG fallback. The 1:1 viewport uses backing pixels, so its dimensions vary with display scale. The time in the 1:1 HUD covers worker rendering after sensor decoding and before GPU upload.
+Click a point in Fit to inspect it at 1:1. Click again without dragging to return to Fit. Left and Right preserve the same relative location across a burst, even if the image dimensions change.
+
+Fit uses the HDR smart preview when available, with a JPEG fallback. When sensor decoding succeeds, Grid uses the neutral sensor rendering and measures the selected RAW histogram at Fit resolution. Reimporting an older RAW refreshes its stored derivatives without resetting edits. The 1:1 viewport uses backing pixels, so its dimensions vary with display scale.
 
 In 1:1, Loupe and Compare render the visible viewport first. Slider edits reuse the linear tile and develop only the visible area. After 80 ms of idle time, a background task prepares up to 384 extra pixels per side for straight, unwarped crops, subject to a pixel budget. Small pans then copy the visible pixels from that cache. Vignette and grain use the exact viewport throughout a pan to keep their reference frame consistent. Before and Split request a neutral render only when needed.
 
-During a drag or keyboard pan, the histogram holds its last reading. A RAW pan outside the cached tile uses a smaller bilinear draft. Releasing the drag, entering another tool or pausing for 120 ms after an arrow key restores RCD quality and refreshes the visible histogram.
+During a drag, scroll or keyboard pan, the histogram holds its last measured bins while the clipping indicators follow the displayed slice. A RAW pan outside the cached tile uses a smaller bilinear draft. Releasing the drag, entering another tool or pausing for 120 ms after panning restores RCD quality and refreshes the visible histogram.
 
 **Dehaze is disabled in 1:1** because estimating airlight from a small tile would change the result while panning. Fit and full-resolution Export apply the saved Dehaze setting to the full frame. Straightening follows the full crop while panning. Vignetting and perspective corrections use the tile as their frame of reference. Use Fit or Export to judge whole-frame effects. Sony ARW and supported Bayer DNG use Heme sensor tiles. Other supported RAWs use a full-resolution linear Display P3 raster from the [optional LibRaw runtime](../../README.md#optional-camera-raw-support). DNG zoom can fall back to an embedded JPEG only for photos without a smart preview. A sensor import requires a working decoder at 1:1.
 
@@ -180,6 +195,6 @@ make desktop
 
 Headless rendering defaults to 1440 × 920 points at 2× scale. Use `--headless-size WIDTHxHEIGHT` to change the logical size. The headless `spots` and `masks` views add a temporary example if the photo has none. Use `linear` or `radial` for a specific gradient, or `spots1to1`, `masks1to1` and `radial1to1` to inspect a full-resolution tile. These examples leave the saved recipe unchanged.
 
-Additional headless views include `compare`, `compare1to1`, `bw`, `clipping` and `info`. The headless B&W preview leaves the saved recipe unchanged.
+Additional headless views include `compare`, `compare1to1`, `bw`, `clipping`, `info` (photo overlay), `metadata` (Info panel) and `export`. The headless B&W preview leaves the saved recipe unchanged.
 
 The loopback test uses the workspace server binary or builds a temporary one. The RAW test measures five 1600 × 1000 pans on each Sony fixture when present in the directory selected by `SORET_RAWS_DIR`. The 61 MP Retina benchmark uses `DSC07311.ARW` and `DSC01459.ARW` from the same directory. For an 1800 × 1632 viewport, it reports median times for five RCD settles after draft pans, seven exposure slider ticks and nine 64-pixel pans inside the warmed cache. It runs a neutral recipe and a recipe with Clarity 25 and Sharpen 40. The foreground timings exclude decoding, background cache preparation and GPU upload. Synthetic images check exact pixel values without those fixtures. Headless mode uses the same scene and image uploads as the visible window and checks texture availability and frame contrast before writing PNG.

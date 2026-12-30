@@ -434,15 +434,19 @@ test "Bayer DNG generates HSP1 smart preview and exports full-resolution sensor 
     }
 }
 
-test "corrupt and tiny Sony JPEG previews reuse the oriented linear sensor" {
-    provide { std.tasks.PoolTasks } {
+test "valid, corrupt and tiny Sony JPEG previews never override the oriented sensor" {
+    provide { WithoutLibRaw, std.tasks.PoolTasks } {
         // Valid SOF dimensions let Heme extract this truncated JPEG.
         let corrupt: Vec<u8> = b"\xff\xd8\xff\xc0\x00\x08\x08\x01\x90\x02\x00\x03"
-        for jpeg in [move corrupt, jpeg_bytes(pattern()?, 85)?] {
+        let large = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(400,320)?)?
+        for jpeg in [move corrupt, jpeg_bytes(pattern()?, 85)?, jpeg_bytes(large,90)?] {
             let bytes = raw_fixture(jpeg, false)
             assert heme.raw.extract_preview_jpeg(bytes) == .Some(jpeg.clone())
             let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {})?
-            let image = raw_image(bytes, .Rotate90, sensor(frame, true)?)
+            let meta = soret.catalog.PhotoMeta { id: std.enc.hex_32(std.hash.blake3(bytes)), filename: "test.arw", width: 0, height: 0 }
+            let smart: Vec<u8> = []
+            let image = source(bytes, mut meta, mut smart)?
+            assert !smart.is_empty() && image.tile.f32_data == sensor(frame,true)?.tile.f32_data
             assert image.meta.width == 24 && image.meta.height == 32 && image.meta.orientation == .Normal
         }
     }

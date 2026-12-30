@@ -19,7 +19,7 @@ priv fn local_overlay(mut v: ui.View<Msg>, s: State, size: ui.Size) {
             }
         }
     }
-    v.on_input { move ev =>
+    v.on_input_masked(ui.InputMask.all().without(.Wheel)) { move ev =>
         match ev.kind {
             .Down { button: .Left,.. } | .Move | .Up { .. } | .Cancel | .Leave => .Send(Msg.Local(.Pointer(move ev))),
             _ => .Pass,

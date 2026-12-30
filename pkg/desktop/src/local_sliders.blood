@@ -122,21 +122,23 @@ pub fn State.adjust_local(mut s: State, p: LocalParam, raw: f32) {
     s.edit(.SetRecipe(move r))
 }
 
-priv fn local_slider(mut v: ui.View<Msg>, p: LocalParam, label: str, value: f32, neutral: f32, t: Theme) {
-    slider_row(mut v,.Local(p),label,value,neutral,p.bounds(),p.step(),t)
+priv fn local_slider(mut v: ui.View<Msg>, s: State, p: LocalParam, label: str, value: f32, neutral: f32, t: Theme) {
+    slider_row(mut v,s,.Local(p),label,value,neutral,p.bounds(),p.step(),t)
 }
 
-priv fn local_sliders(mut v: ui.View<Msg>, a: soret.catalog.MaskAdjustments, t: Theme) {
+priv fn local_sliders(mut v: ui.View<Msg>, s: State, a: soret.catalog.MaskAdjustments, t: Theme) {
     let values = [a.exposure_ev,a.contrast,a.highlights,a.shadows,a.whites,a.blacks,a.temp,a.tint,
         a.saturation,a.hue_shift,a.clarity,a.texture,a.dehaze,a.sharpen,a.denoise_luma]
-    v.col("adjustments",ui.Box { gap: 2.0 }) { mut v =>
-        for i in 0..LOCAL_PARAMS.len() {
-            if i == 0 || i == 6 || i == 10 {
-                v.row_at("group",i,ui.Box { h: fixed(27.0), align: .Center }) { mut v =>
-                    v.text("heading",if i == 0 { "Tone" } else if i == 6 { "Color" } else { "Detail" },t.title)
-                }
+    v.col("adjustments",ui.Box { gap: SLIDER_GAP }) { mut v =>
+        let labels = ["Tone","Color","Detail"]
+        let starts = [0u64,6,10,LOCAL_PARAMS.len()]
+        v.row("groups",ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..3u64 {
+                select_button(mut v,labels[i],s.local.group == i,.Local(.Group(i)),t)
             }
-            local_slider(mut v,LOCAL_PARAMS[i],LOCAL_LABELS[i],values[i],0.0,t)
+        }
+        for i in starts[s.local.group]..starts[s.local.group+1] {
+            local_slider(mut v,s,LOCAL_PARAMS[i],LOCAL_LABELS[i],values[i],0.0,t)
         }
         select_button(mut v,"Reset Mask Sliders",false,.Local(.Reset),t)
     }

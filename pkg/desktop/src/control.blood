@@ -24,20 +24,20 @@ priv struct Inspection {
 }
 
 priv fn gesturing(s: State) -> bool {
-    s.dragging || s.pan_drag || s.slider_press is .Some || s.local.name_draft is .Some || s.local.handle != .None
+    s.dragging || s.number is .Some || s.fine is .Some || s.pan_drag || s.slider_press is .Some || s.local.name_draft is .Some || s.local.handle != .None
 }
 
 priv fn loaded(s: State) -> bool { s.id() != "" && s.record.meta.id == s.id() && !s.navigating }
 
 priv fn settled(s: State) -> bool {
-    if s.busy && !s.exports.in_flight || gesturing(s) || s.navigating || s.panning || s.reload || s.sync || s.open || !s.edits.is_empty()
+    if s.selection is .Some || s.busy && !s.exports.in_flight || gesturing(s) || s.navigating || s.panning || s.reload || s.sync || s.open || !s.edits.is_empty()
         || s.control_work is .Some || s.auto is .Some || s.paste_request is .Some || s.preparing_paste
         || s.clipping_retry || s.pair.pending || s.id() != s.record.meta.id { return false }
     if s.id() == "" { return true }
     if s.mode != .Grid && (s.render || s.shown != s.id() || s.developed.handle.is_none()) { return false }
     if s.pair.active && (s.pair.record.meta.id == "" || s.pair.texture.handle.is_none()) { return false }
     if !s.pair.active && (s.mode == .Grid || s.film) {
-        for item in s.items { if s.tile(tile_key(item)) is .None { return false } }
+        if !s.tiles_ready() || s.grid_pending() { return false }
     }
     true
 }
@@ -54,7 +54,7 @@ priv fn inspect(s: State) -> Inspection {
         clipping: s.clipping, bw: s.preview_bw || s.record.state.recipe.color.bw,
         flag: s.record.state.flag, rating: s.record.state.rating,
         zoom: ZoomRect { x: s.area.x,y: s.area.y,width: s.viewport.w,height: s.viewport.h },
-        undo_depth: s.past.count { item => item.id == id }, redo_depth: s.future.count { item => item.id == id },
+        undo_depth: s.past.len(), redo_depth: s.future.len(),
         busy: !settled(s), notice: s.notice.clone(), recipe_rev: s.record.state.recipe_rev, generation: s.generation }
 }
 
@@ -126,7 +126,7 @@ priv struct Waiting {
     req_id: u64, slot: u64, method: str, args: UiArgs, expected_photo: str, target_gen: u64,
     stage: Stage = .Queued, deadline: u64, retried: bool = false, changed: bool = true,
     start_serial: u64 = 0, track_serial: bool = false,
-    capacity: u64 = 0, op_id: str = "", epoch: str = "",
+    op_id: str = "", epoch: str = "",
     refreshing: bool = false, work: bool = false, result: Option<soret.catalog.RecipeCommit> = .None,
 }
 
@@ -183,6 +183,7 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
     if r.method == "ui_inspect" { return .Some(Answer { id,json: std.json.encode(inspect(s)) }) }
     let a = std.json.decode<UiArgs>(r.params.encode()) ?? fail bad("invalid Desktop arguments")
     let screenshot = r.method == "ui_screenshot"
+    let history = r.method == "ui_undo" || r.method == "ui_redo"
     if r.method == "ui_apply_recipe" && a.photo_id != "" && a.photo_id != s.id() {
         return .Some(rejected(id,"NOT_ACTIVE","Photo is not active"))
     }
@@ -190,9 +191,9 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
     if !screenshot {
         if gesturing(s) || s.navigating || s.paste_request is .Some || s.preparing_paste
             || parked.any({ p => p.method != "ui_screenshot" }) || s.control_work is .Some || s.control_running
-            || !loaded(s) && !(r.method == "ui_navigate" && s.items.is_empty() && s.cursor.epoch != "")
+            || !history && !loaded(s) && !(r.method == "ui_navigate" && s.items.is_empty() && s.cursor.epoch != "")
             || s.cropping
-            || s.pair.active && r.method != "ui_navigate" { return .Some(busy(id)) }
+            || !history && s.pair.active && r.method != "ui_navigate" { return .Some(busy(id)) }
         // A late result from a timed-out worker may have arrived since the
         // caller disconnected. It cannot acknowledge this request.
         s.control_done = .None
@@ -227,8 +228,7 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
                 fail bad("choose two different photos")
             }
             if a.query is .Some || a.collapse_stacks is .Some || a.photo_id != "" || a.compare_photo_id != "" {
-                p.capacity = s.capacity()
-                let q = s.query_page(0,p.capacity)
+                let q = s.query_page(0,PAGE_SIZE)
                 q.text = a.query.clone() ?? s.query.clone()
                 q.collapse_stacks = a.collapse_stacks ?? s.collapse
                 let target = if a.photo_id == "" && a.query is .None && a.collapse_stacks is .None { s.id() } else { a.photo_id.clone() }
@@ -247,6 +247,7 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
                 let serial = s.serial
                 let before_view = view_state(s)
                 let before_clip = s.clipboard.clone()
+                let depth = s.past.len()
                 for _i in 0..a.steps {
                     let msg = if r.method == "ui_trigger" { trigger(s,a.action)? } else { Msg.Undo(r.method == "ui_redo") }
                     if s.mode == .Grid && (msg is .Split | .Compare) { s.switch_mode(.Loupe) }
@@ -254,7 +255,7 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
                         return .Some(busy(id))
                     }
                 }
-                p.changed = s.serial != serial || view_state(s) != before_view || s.clipboard != before_clip
+                p.changed = depth != s.past.len() || s.serial != serial || view_state(s) != before_view || s.clipboard != before_clip
                 if r.method == "ui_trigger" && (a.action == "auto_tone" || a.action == "auto_wb" || a.action == "paste_recipe") {
                     p.start_serial = serial
                     p.track_serial = true

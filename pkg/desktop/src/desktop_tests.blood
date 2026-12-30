@@ -163,7 +163,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     let restored = Catalog.import_path(upload,true,stop.token())?
                     assert restored.added == 1 && restored.photo_ids[0] == item.id
                     let repeat = Work { generation: 0, epoch: at.epoch.clone(), job: .Import(upload.clone(),true) }
-                    assert perform(mut slot,repeat,stop.token())? is .Refreshed("Skipped 1 (already in library)")
+                    assert perform(mut slot,repeat,stop.token())? is .Imported(report) && report.skipped == 1 && report.added == 0
                     assert Catalog.import_path(incoming,false,stop.token())?.skipped == 1
                     assert Catalog.auto_stack("desktop")?.stacks_created == 0
                     closing.apply(.Library(.Virtual))
@@ -291,7 +291,7 @@ test "culling queues unique pinned operations and a refresh follows the selected
     s.key(.Char { ch: 122 })
     s.area = Region { source: heme.core.TileRect.from_size(50, 50), max_x: 50, max_y: 100 }
     s.key(.Right)
-    assert s.mode == .Pixels && s.viewport.x == 50 && s.id() == "b"
+    assert s.mode == .Pixels && s.viewport.x == -1 && s.id() == "c"
     s.key(.Char { ch: 92 })
     assert s.before
     s.key(.Escape)
@@ -356,7 +356,7 @@ test "GPU eviction retains only visible IDs and current recipe revisions" {
         let px = Pixels { w: 1, h: 1, rgba: [0u8,0,0,255], histogram: heme.develop.Histogram {} }
         assert !upload(mut win, mut texture, move px)
         assert texture.handle == old && texture.w == 4 && texture.h == 5
-        assert layout(8000.0, 9000.0, 2.0, true).rows == 8
+        assert layout(8000.0, 9000.0, 2.0, true).cols > 10
     }
 }
 
@@ -386,7 +386,7 @@ test "native scene routes keys into focused search and double click opens a tile
     assert scene.focused().is_none() && s.mode == .Grid
     s.browse(sample_page(["a", "b", "c"], 3))
     route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 80 } })
-    assert s.query == "x5" && s.edits.len() == 2 && s.edits[1].kind == .SetFlag(.Pick)
+    assert s.query == "x5" && s.edits.len() == 1 && s.edits[0].kind == .SetFlag(.Pick)
     for _i in 0..2u64 {
         route(mut scene, mut s, mut shell, .Down { x: 630.0, y: 190.0 })
         route(mut scene, mut s, mut shell, .Up { x: 630.0, y: 190.0 })
@@ -481,7 +481,7 @@ test "native slider pointer changes the recipe and 1:1 dragging pans in device p
     let shell = ui.FakeShell {}
     let s = sample_state()
     let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
-    let id = ui.Id.root()
+    let id = window_root()
     for name in ["root","body","rack","controls","Tone","Exposure EV","control","hit"] { id = id.child(name) }
     let rect = scene.rect_of(id) ?? ui.Rect.zero()
     assert rect.w > 100.0
@@ -492,7 +492,7 @@ test "native slider pointer changes the recipe and 1:1 dragging pans in device p
     assert s.mode == .Loupe && s.record.state.recipe.tone.exposure_ev > 2.0
     assert scene.focused().is_none() && !s.dragging
     route(mut scene, mut s, mut shell, .Key { key: .Right })
-    assert s.id() == "b"
+    assert s.id() == "b" && s.past.len() == 1
     route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 122 } })
     assert s.mode == .Pixels
     s.key(.Right)
@@ -539,12 +539,11 @@ test "stale page responses retain cross-page targets and culling waits for the n
     provide { ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
-        s.bounds.rows = 1
-        s.bounds.cols = 3
-        s.total = 9
+        s.offset = PAGE_SIZE-3
+        s.total = PAGE_SIZE+6
         s.select(2)
         s.navigate(1)
-        assert s.navigating && s.offset == 3 && !s.keep_id && s.target == 0
+        assert s.navigating && s.offset == PAGE_SIZE && !s.keep_id && s.target == 0
         assert s.take_work(10) is .Some(w) && w.job is .Browse
         let generation = s.generation
         s.switch_mode(.Loupe)
@@ -553,8 +552,8 @@ test "stale page responses retain cross-page targets and culling waits for the n
         s.settle(mut win, Result { generation, value: .Ok(.Page(Cursor {}, .Some(sample_page(["d","e","f"], 9)))) }, 12)
         assert s.reload && s.navigating && !s.keep_id && s.target == 0
         s.navigate(1)
-        assert s.offset == 3 && s.target == 1 && !s.keep_id
-        assert s.take_work(13) is .Some(w) && w.job is .Browse(q, _, true) && q.offset == 3
+        assert s.offset == PAGE_SIZE && s.target == 1 && !s.keep_id
+        assert s.take_work(13) is .Some(w) && w.job is .Browse(q, _, true) && q.offset == PAGE_SIZE
         s.key(.Char { ch: 112 })
         assert s.edits.is_empty()
         s.settle(mut win, Result { generation: s.generation, value: .Ok(.Page(Cursor {}, .Some(sample_page(["d","e","f"], 9)))) }, 14)

@@ -2,36 +2,82 @@ namespace soret.desktop
 
 priv enum LibraryAction {
     Collapse, Expand(str), Stack, Unstack, Cover, AutoStack, Year(str),
-    SaveBar, Save, Remove(str), Virtual, Metadata, Shift, ImportBar, Import(bool),
+    SaveBar, Save, Remove(str), Virtual, Metadata, Shift, ImportBar, Import(bool), Choose(Picker), CancelImport,
 }
 
 pub fn State.cull(mut s: State, move kind: soret.catalog.SyncOpKind) {
     if s.navigating || s.id() == "" { return }
     if s.pair.active {
         let id = if s.pair.focus_peer { s.pair.record.meta.id.clone() } else { s.id() }
-        if id != "" { s.enqueue(id,move kind) }
+        if id != "" { s.change_photos([move id],move kind) }
         return
     }
-    let advance = s.advance && !s.cropping && (s.mode != .Grid || s.marked.len() <= 1)
+    let advance = s.advance && !s.cropping && s.marked.len() <= 1
     s.batch(move kind)
     if advance {
-        if s.mode == .Grid { s.marked.clear(); s.anchor = "" }
+        if s.mode == .Grid { s.clear_marks(); s.anchor = "" }
         s.navigate(1)
     }
 }
 
 pub fn State.issue_copy(mut s: State) needs { std.sys.Random } {
-    if s.copy_source == "" { return }
-    let source = std.mem.replace(mut s.copy_source, "")
+    let (_,source) = std.mem.replace(mut s.copy_source,.None) ?? return
     let bytes = std.sys.Random.bytes(32) ?? { s.notice = "Cannot generate virtual copy ID"; return }
-    s.enqueue(std.text.to_hex(bytes), .CreateVirtualCopy { source_id: move source, copy_label: "Virtual Copy" })
-    s.notice = "Virtual copy created"
+    let id = std.text.to_hex(bytes)
+    s.enqueue(id,.CreateVirtualCopy { source_id: source.clone(), copy_label: "Virtual Copy" })
+    s.record_action(Action { title: "Virtual copy created",undo_focus: move source,
+        changes: [Change { id: move id,before: .SetDeleted(true),after: .SetDeleted(false) }] })
+}
+
+priv fn membership(id: str, old: Option<str>, cover: bool, next: Option<str>) -> Change {
+    Change { id: id.clone(),before: .SetStack(old.clone()),after: .SetStack(next.clone()),restore_cover: cover }
+}
+
+priv fn State.stack_change(s: State, id: str, next: Option<str>) -> Option<Change> {
+    for p in s.items {
+        if p.id == id { return .Some(membership(id,p.stack_id,p.stack_cover,next)) }
+    }
+    if id == s.record.meta.id { return .Some(membership(id,s.record.state.stack_id,s.record.state.stack_cover,next)) }
+    let p = s.offpage.lookup(id) ?? return .None
+    .Some(membership(id,p.stack,p.cover,next))
+}
+
+pub fn State.apply_stack(mut s: State, move title: str, move changes: Vec<Change>) {
+    if changes.is_empty() { s.toast = Toast { text: "No stacks changed" }; return }
+    for c in changes { s.enqueue(c.id,c.after.clone()) }
+    s.record_action(Action { title: move title,changes: move changes })
+}
+
+// Auto-stack only assigns unstacked photos and commits one contiguous
+// transaction. Read that range, including generated IDs and cover choices.
+priv fn stack_history(report: soret.catalog.StackResult, epoch: str, stop: std.tasks.CancelToken) -> Vec<Change>
+    needs { Catalog,std.tasks.Tasks } fails { soret.catalog.Error,Transient } {
+    let changes: Vec<Change> = []
+    let at = Cursor { seq: report.seq.saturating_sub(report.results.len()),epoch: epoch.clone() }
+    while at.seq < report.seq {
+        if stop.is_cancelled() { fail bad("Stack history cancelled") }
+        let delta = Catalog.delta(at)?
+        if delta.reset_required || delta.ops.is_empty() { fail bad("Stack history unavailable") }
+        at.epoch = move delta.epoch
+        for op in move delta.ops {
+            if at.seq == report.seq { break }
+            if op.seq != at.seq+1 || op.photo_id != report.results[changes.len()].photo_id { fail bad("Stack history changed") }
+            at.seq = op.seq
+            let before: soret.catalog.SyncOpKind = match op.kind {
+                .SetStack(_) => .SetStack(.None),
+                .SetStackCover(_) => .SetStackCover(false),
+                _ => fail bad("Unexpected stack operation"),
+            }
+            changes.push(Change { id: move op.photo_id,before: move before,after: move op.kind })
+        }
+    }
+    move changes
 }
 
 // Resolve each selected cover independently of filters and page boundaries.
-priv fn stack_members(ids: [str], stop: std.tasks.CancelToken) -> Vec<str>
+priv fn stack_members(ids: [str], stop: std.tasks.CancelToken) -> Vec<Change>
     needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
-    let members: Vec<str> = []
+    let members: Vec<Change> = []
     let seen = Set.new<str>()
     for id in ids {
         if stop.is_cancelled() { fail bad("Unstack cancelled") }
@@ -44,7 +90,7 @@ priv fn stack_members(ids: [str], stop: std.tasks.CancelToken) -> Vec<str>
             if stop.is_cancelled() { fail bad("Unstack cancelled") }
             let page = Catalog.page(Query { text: "stack:$stack deleted:all", offset, limit: 500 })?
             for item in page.items {
-                if item.stack_id is .Some(key) && key == stack { members.push(item.id.clone()) }
+                if item.stack_id is .Some(key) && key == stack { members.push(membership(item.id,item.stack_id,item.stack_cover,.None)) }
             }
             offset += page.items.len()
             if offset >= page.total { break }
@@ -62,6 +108,22 @@ priv fn signed_field(text: str) -> Option<i64> {
     .Some(n)
 }
 
+priv fn State.smart_change(mut s: State, name: str, query: str) {
+    let old = ""
+    for item in s.facets.smart_albums { if item.name == name { old = item.query.clone() } }
+    for op in s.edits {
+        if op.kind is .SaveSmartAlbum { name: key,query: q } && name == key { old = q.clone() }
+        if op.kind is .DeleteSmartAlbum(key) && name == key { old = "" }
+    }
+    if old == query { return }
+    let change = Change { id: soret.catalog.CATALOG_OP_ID,
+        before: if old == "" { .DeleteSmartAlbum(name.clone()) } else { .SaveSmartAlbum { name: name.clone(),query: move old } },
+        after: if query == "" { .DeleteSmartAlbum(name.clone()) } else { .SaveSmartAlbum { name: name.clone(),query: query.clone() } } }
+    s.enqueue(change.id,change.after.clone())
+    let verb = if query == "" { "Deleted" } else { "Saved" }
+    s.record_action(Action { title: "$verb smart album $name",changes: [move change] })
+}
+
 pub fn State.library_action(mut s: State, move action: LibraryAction) {
     if s.navigating && (action is .Stack | .Unstack | .Cover | .Virtual | .Metadata | .Shift) { return }
     if s.server != "" && s.cursor.epoch == "" && (action is .Save | .Remove) {
@@ -69,46 +131,57 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
         return
     }
     match move action {
-        .Collapse => {
-            s.collapse = !s.collapse
-            s.marked.clear()
-            s.anchor = ""
-            s.offset = 0
-            s.refresh(false, 0)
-        },
-        .Expand(id) => { s.collapse = false; s.apply(.Search("stack:$id")) },
+        .Collapse => s.search(s.query.clone(),!s.collapse),
+        .Expand(id) => s.search("stack:$id",false),
         .Year(y) => s.year = if s.year == y { "" } else { move y },
         .Stack => {
             if s.marked.len() < 2 { s.notice = "Select at least two photos to stack"; return }
             let stack = "${s.client}-${s.serial}"
             let cover = s.id()
-            for id in s.marked.clone() {
-                s.enqueue(id, .SetStack(.Some(stack.clone())))
-                s.enqueue(id, .SetStackCover(id == cover))
+            let changes: Vec<Change> = []
+            for id in s.marked {
+                let change = s.stack_change(id,.Some(stack.clone())) ?? return
+                let old = std.mem.replace(mut change.restore_cover,false)
+                changes.push(move change)
+                changes.push(Change { id: id.clone(),before: .SetStackCover(old),after: .SetStackCover(id == cover) })
             }
-            s.marked.clear()
+            s.apply_stack("Stacked ${s.marked.len()} photos",move changes)
+            s.clear_marks()
         },
         .Unstack => {
             if s.id() == "" { return }
             if s.collapse {
-                s.unstack = s.targets()
-                s.notice = "Loading stack members…"
-            } else { s.batch(.SetStack(.None)) }
-            s.marked.clear()
+                s.unstack = .Some((s.next_history_seq(),s.targets()))
+                s.toast = Toast { text: "Loading stack members…" }
+            } else {
+                let changes: Vec<Change> = []
+                for id in s.targets() {
+                    let change = s.stack_change(id,.None) ?? return
+                    if change.before != change.after { changes.push(move change) }
+                }
+                s.apply_stack("Unstacked ${changes.len()} photos",move changes)
+            }
+            s.clear_marks()
         },
-        .Cover => if s.record.state.stack_id is .Some { s.edit(.SetStackCover(true)) },
-        .AutoStack => { s.stacking = true; s.notice = "Looking for bursts…" },
+        .Cover => {
+            let id = s.id()
+            let prior = s.stack_change(id,.None) ?? return
+            if prior.before is .SetStack(.Some(_)) {
+                s.apply_stack("Set stack cover",[Change { id: move id,before: .SetStackCover(prior.restore_cover),after: .SetStackCover(true) }])
+            }
+        },
+        .AutoStack => if !s.stack_running { s.stacking_seq = s.next_history_seq(); s.toast = Toast { text: "Looking for bursts…" } },
         .SaveBar => { s.save_bar = !s.save_bar; s.import_bar = false },
         .ImportBar => { s.import_bar = !s.import_bar; s.save_bar = false },
         .Save => {
             let name = s.fields[10].trim()
             if name == "" || s.query.trim() == "" { s.notice = "Enter a search and a smart album name"; return }
-            s.enqueue(soret.catalog.CATALOG_OP_ID, .SaveSmartAlbum { name: move name, query: s.query.clone() })
+            s.smart_change(name,s.query)
             s.fields[10] = ""
             s.save_bar = false
         },
-        .Remove(name) => s.enqueue(soret.catalog.CATALOG_OP_ID, .DeleteSmartAlbum(move name)),
-        .Virtual => s.copy_source = s.id(),
+        .Remove(name) => s.smart_change(name,""),
+        .Virtual => if s.id() != "" { s.copy_source = .Some((s.next_history_seq(),s.id())) },
         .Metadata => s.flush_metadata(),
         .Shift => {
             if s.id() == "" || s.shift is .Some || s.shifting { return }
@@ -116,18 +189,33 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
             let m = signed_field(s.fields[9]) ?? { s.notice = "Enter signed whole minutes"; return }
             let seconds = h*3600 + m*60
             if seconds == 0 { s.notice = "Enter a nonzero time shift"; return }
-            s.shift = .Some((s.targets(), seconds))
+            let ids = s.targets()
+            s.toast = queued_toast("capture time shift",ids.len())
+            s.shift = .Some(ShiftRequest { seq: s.next_history_seq(),ids: move ids,seconds })
             s.fields[8] = ""
             s.fields[9] = ""
-            s.notice = "Checking capture dates…"
+        },
+        .Choose(picker) => {
+            if picker != .Destination {
+                if s.importing() { return }
+                s.import_bar = true
+                s.save_bar = false
+            }
+            s.picker = .Some(picker)
+        },
+        .CancelImport => {
+            if !s.importing() { return }
+            s.imports.cancelling = true
+            if !s.imports.scanning && !s.imports.running { s.finish_import() }
         },
         .Import(upload) => {
+            if s.imports.running || s.imports.scanning || !s.imports.files.is_empty() { return }
             let path = s.fields[11].trim()
             if upload || s.server == "" { path = expand_home(path,s.home) }
             if path == "" { s.notice = "Enter a path to import"; return }
             s.import_request = .Some((move path, upload))
             s.import_bar = false
-            s.notice = "Importing…"
+            s.notice = ""
         },
     }
 }
@@ -135,8 +223,15 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
 pub fn State.flush_metadata(mut s: State) {
     let id = s.record.meta.id.clone()
     if id == "" { return }
-    if s.record.state.title != s.fields[6] { s.enqueue(id,.SetTitle(s.fields[6].clone())) }
-    if s.record.state.caption != s.fields[7] { s.enqueue(id,.SetCaption(s.fields[7].clone())) }
+    let changes: Vec<Change> = []
+    if s.record.state.title != s.fields[6] {
+        changes.push(Change { id: id.clone(),before: .SetTitle(s.record.state.title.clone()),after: .SetTitle(s.fields[6].clone()) })
+    }
+    if s.record.state.caption != s.fields[7] {
+        changes.push(Change { id: id.clone(),before: .SetCaption(s.record.state.caption.clone()),after: .SetCaption(s.fields[7].clone()) })
+    }
+    for c in changes { s.enqueue(c.id,c.after.clone()) }
+    if !changes.is_empty() { s.record_action(Action { title: "Updated metadata for ${s.photo_name(id)}",changes: move changes }) }
 }
 
 pub fn State.cache_recipe(mut s: State, id: str, move recipe: soret.catalog.Recipe) {
@@ -160,21 +255,16 @@ pub fn State.receive_record(mut s: State, move record: soret.catalog.PhotoRecord
     if id != "" && id == s.id() && s.slider_press is .None {
         if id == s.record.meta.id {
             if record.state.recipe != s.record.state.recipe {
-                s.remember(id,s.record.state.recipe)
+                s.remember(id,s.record.state.recipe,record.state.recipe)
                 s.slider_edit = .None
             }
         } else if pop_for(mut s.last_seen,id) is .Some(previous) && previous.recipe != record.state.recipe {
-            s.remember(id,previous.recipe)
+            s.remember(id,previous.recipe,record.state.recipe)
             s.slider_edit = .None
         }
     }
     s.record = move record
     s.check_selection()
-}
-
-pub fn State.apply_shift(mut s: State, dates: [(str, str)], skipped: u64) {
-    for (id, date) in dates { s.enqueue(id, .SetCapturedAt(.Some(date.clone()))) }
-    s.notice = "Shifted ${dates.len()} capture dates, skipped $skipped"
 }
 
 pub fn State.query_page(s: State, offset: u64, limit: u64) -> Query {

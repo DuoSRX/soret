@@ -581,6 +581,12 @@ priv fn record_ingest(mut log: SyncLog, meta: PhotoMeta) -> bool
         // Keep the original import identity, date and edits. A repair can also
         // return to an earlier size, so its op ID must be unique per transition.
         let prior = log.records[i].meta.clone()
+        if meta.neutral_preview == .Some(true) && prior.neutral_preview != .Some(true) {
+            prior.neutral_preview = .Some(true)
+            prior.phash = meta.phash
+            prior.dhash = meta.dhash
+            prior.thumbhash_b64 = meta.thumbhash_b64.clone()
+        }
         prior.thumb_size = meta.thumb_size
         prior.preview_size = meta.preview_size
         prior.smart_preview_key = meta.smart_preview_key.clone()

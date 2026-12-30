@@ -26,15 +26,14 @@ priv fn smart_dates(mut v: ui.View<Msg>, s: State, t: Theme) {
             let item = s.facets.smart_albums[i]
             v.row_at("smart",i,ui.Box { gap: 4.0, align: .Center }) { mut v =>
                 filter(mut v,"apply",item.name,"",s.query == item.query,item.query,"",t)
-                v.button_box("delete","×",fixed(24.0),fixed(24.0),t.button,.Library(.Remove(item.name.clone())))
-                v.describe(0,"Delete ${item.name}")
+                hover_delete(mut v,item.name,.Library(.Remove(item.name.clone())))
             }
         }
     }
     rule(mut v,"date-line",t)
     v.col("dates",ui.Box { gap: 2.0 }) { mut v =>
         section(mut v,"title","DATES",t)
-        let names = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+
         let years = date_groups(s.facets.dates)
         if years.is_empty() { v.text("none","    No dated photos",t.note) }
         for group in years {
@@ -50,7 +49,7 @@ priv fn smart_dates(mut v: ui.View<Msg>, s: State, t: Theme) {
                     let n = std.num.parse_u64(pair.after) ?? continue
                     if n < 1 || n > 12 { continue }
                     let q = "date:${month.name}"
-                    filter(mut v,month.name,"       ${names[n-1]}","",s.query == q,q,"${month.count}",t)
+                    filter(mut v,month.name,"       ${MONTHS[n-1]}","",s.query == q,q,"${month.count}",t)
                 }
             }
         }
@@ -62,7 +61,10 @@ priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
         v.row("import",ui.Box { w: fixed(470.0),gap: 5.0, align: .Center }) { mut v =>
             field(mut v,s,11,if s.server == "" { "File or folder path" } else { "Server folder or local file path" },.Library(.Import(false)))
             v.button_box("go",if s.server == "" { "Import" } else { "Server Folder" },fixed(94.0),fixed(28.0),t.primary,.Library(.Import(false)))
-            if s.server != "" {
+            if s.server == "" {
+                v.button_box("file","File…",fixed(52.0),fixed(28.0),t.button,.Library(.Choose(.File)))
+                v.button_box("folder","Folder…",fixed(66.0),fixed(28.0),t.button,.Library(.Choose(.Folder)))
+            } else {
                 v.button_box("upload","Upload File",fixed(86.0),fixed(28.0),t.button,.Library(.Import(true)))
             }
         }
@@ -82,29 +84,117 @@ priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
             pad: ui.Insets.xy(3.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
         v.field("query", "Search photos", s.query,
             ui.FieldSpec { h: fixed(26.0), style }) { move text => Msg.Search(move text) }
+        field_focus(mut v)
         field_shortcuts(mut v)
         v.on_key(.Enter, ui.Mods {}, .Blur)
-        v.on_key(.Escape, ui.Mods {}, .Search(""))
+        v.on_key(.Escape, ui.Mods {}, if s.query == "" { Msg.Blur } else { Msg.Search("") })
     }
 }
 
-priv fn grid_filters(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.row("filters", ui.Box { h: fixed(27.0), align: .Center, gap: 5.0 }) { mut v =>
-        let labels = ["Picks","4★+","Edited","Virtual"]
-        let queries = ["flag:pick","stars:>=4","edited:true","virtual:true"]
-        for i in 0..4u64 {
-            let on = s.query == queries[i]
-            select_button(mut v,labels[i],on,.Search(if on { "" } else { queries[i].clone() }),t)
+priv const MONTHS: [str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+priv const QUICK: [str; 5] = ["flag:pick","stars:>=4","edited:true","virtual:true","raw:true"]
+priv const QUICK_LABELS: [str; 5] = ["Picks","4★+","Edited","Virtual","RAW"]
+
+// Preserve quoting and escapes when editing search terms. A filter name
+// inside a quoted album, caption or tag must never activate a chip.
+priv fn query_terms(query: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let word = ""
+    let quoted = false
+    let escape = false
+    for c: u32 in query.chars() {
+        if !quoted && (c == 32 || c == 9 || c == 10 || c == 13) {
+            if word != "" { terms.push(std.mem.replace(mut word,"")) }
+            continue
         }
-        v.button_box("collapse","Collapse Stacks",fixed(112.0),fixed(27.0),if s.collapse { t.on } else { t.button },.Library(.Collapse))
-        v.button_box("auto-stack","Auto-Stack",fixed(88.0),fixed(27.0),t.button,.Library(.AutoStack))
+        word.push_scalar(c)
+        if escape { escape = false }
+        else if quoted && c == 92 { escape = true }
+        else if c == 34 { quoted = !quoted }
     }
+    if word != "" { terms.push(move word) }
+    move terms
+}
+
+priv fn toggle_term(terms: [str], term: str) -> str {
+    let next: Vec<str> = []
+    let found = false
+    for part in terms {
+        if part.lower() == term { found = true }
+        else { next.push(part.clone()) }
+    }
+    if !found { next.push(term.clone()) }
+    std.text.join(next," ")
+}
+
+priv fn scope_title(s: State) -> str {
+    if s.query == "" { return "All Photos" }
+    for album in s.facets.smart_albums {
+        if album.query == s.query { return "Smart Album: ${album.name}" }
+    }
+    let labels: Vec<str> = []
+    for term in query_terms(s.query) {
+        let name = term.clone()
+        for i in 0..FILTERS.len() { if term == FILTERS[i] { name = FILTER_NAMES[i].clone() } }
+        for i in 0..QUICK.len() { if term == QUICK[i] { name = QUICK_LABELS[i].clone() } }
+        if (try term.split_once(":")) is .Ok(pair) {
+            let value = pair.after.strip_prefix("\"") ?? pair.after.clone()
+            let text = value.strip_suffix("\"") ?? value.clone()
+            match pair.before {
+                "tag" => name = "Tag: $text",
+                "album" => name = "Album: $text",
+                "lens" => name = "Lens: $text",
+                "camera" => name = "Camera: $text",
+                "date" => {
+                    name = text.clone()
+                    if (try text.split_once("-")) is .Ok(date) {
+                        let m = std.num.parse_u64(date.after) ?? 0
+                        if m >= 1 && m <= 12 {
+                            name = "${date.before} › ${MONTHS[m-1]}"
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        labels.push(move name)
+    }
+    std.text.join(labels," · ")
+}
+
+priv fn grid_filters(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let terms = query_terms(s.query)
+    let widths = [55.0f32,48.0,60.0,60.0,50.0]
+    v.row("filters",ui.Box { h: fixed(27.0),align: .Center,gap: 5.0 }) { mut v =>
+        for i in 0..QUICK.len() {
+            let on = false
+            for term in terms { if term.lower() == QUICK[i] { on = true } }
+            let bg = if !on { CONTROL } else if i == 0 { 0x193b31 } else { 0x364658 }
+            let style = v.style(ui.Style { radius: 13.0,bg: .Some(hex(bg)),hover_bg: .Some(hex(HOVER)),
+                color: .Some(hex(if i == 0 && on { GREEN } else if on { TEXT } else { MUTED })),
+                font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Center),pad: ui.Insets.xy(0.0,5.0) })
+            v.button_box(QUICK_LABELS[i],QUICK_LABELS[i],fixed(widths[i]),fixed(25.0),style,.Search(toggle_term(terms,QUICK[i])))
+            v.describe(if on { ui.SELECTED } else { 0 },QUICK_LABELS[i])
+        }
+        v.space()
+        v.button_box("collapse",if s.collapse { "Expand Stacks" } else { "Collapse Stacks" },fixed(110.0),fixed(26.0),if s.collapse { t.on } else { t.button },.Library(.Collapse))
+        v.button_box("auto-stack","Auto-Stack",fixed(86.0),fixed(26.0),t.button,.Library(.AutoStack))
+    }
+}
+
+priv fn capture_label(r: soret.catalog.PhotoRecord) -> str {
+    let date = soret.catalog.effective_capture(r) ?? return "No capture date"
+    let pair = date.replace("T"," ").split_once(" ") ?? return date.clone()
+    let time = pair.after.split(":")
+    if time.len() < 2 { return date.clone() }
+    let day = pair.before.replace(":","-")
+    "$day ${time[0]}:${time[1]}"
 }
 
 priv fn info_overlay(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
     let m = s.record.meta
     let title = s.record.state.title
-    let date = soret.catalog.effective_capture(s.record) ?? "Unknown capture date"
+    let date = capture_label(s.record)
     let style = v.style(ui.Style { bg: .Some(hex(0x0a0b0d,0.79)), radius: 7.0, clip_children: true })
     let size = fit(s.developed,l.w-36.0,l.h-36.0,if s.mode == .Pixels { l.scale } else { 0.0 })
     let x = std.f32.min((l.w-size.w)/2.0+12.0,l.w-470.0)
@@ -116,6 +206,69 @@ priv fn info_overlay(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
             v.text_box("camera","${m.make} ${m.model}     ${m.lens}",.Fill,fixed(16.0),t.body)
             v.text_box("exposure",exif(m,true),.Fill,fixed(16.0),t.number)
             v.text_box("date",date,.Fill,fixed(16.0),t.note)
+        }
+    }
+}
+
+priv fn thumbnail_slider(mut v: ui.View<Msg>, size: u64, t: Theme) {
+    let x = (size-120).to_f32()*0.5
+    v.row("size",ui.Box { w: .Hug,gap: 7.0,align: .Center }) { mut v =>
+        symbol(mut v,"small","square.grid.3x3",12.0,t.note)
+        v.stack("slider",ui.Box.fixed(112.0,26.0)) { mut v =>
+            v.col("base",at(6.0,11.5)) { mut v =>
+                v.rect("rail",ui.Box.fixed(100.0,3.0).with_style(fill(mut v,LINE,1.5)))
+            }
+            v.col("value",at(6.0,11.5)) { mut v =>
+                v.rect("amount",ui.Box.fixed(x,3.0).with_style(fill(mut v,BLUE,1.5)))
+            }
+            v.col("knob",at(x,7.0)) { mut v =>
+                v.rect("thumb",ui.Box.fixed(12.0,12.0).with_style(fill(mut v,TEXT,6.0)))
+            }
+        }
+        v.on_drag { ev =>
+            if ev.kind is .Cancel | .End { return .None }
+            .Some(Msg.ThumbSize(120+std.f32.round(unit((ev.x-ev.rect.x-6.0)/100.0)*200.0).to_u64()))
+        }
+        v.describe(0,"Thumbnail size · $size pt")
+        symbol(mut v,"large","square.grid.2x2",15.0,t.note)
+    }
+}
+
+priv fn grid_window(mut v: ui.View<Msg>, s: State, l: Layout, t: Theme) {
+    let pitch = l.pitch()
+    let rows = (s.total+l.cols-1)/l.cols
+    let height = l.grid_height()
+    let first = (s.scroll/pitch).to_u64()
+    let end = std.num.min(rows,std.f32.ceil((s.scroll+height)/pitch).to_u64())
+    let visible = ui.ListAt { first,end,anchor: first,top: first.to_f32()*pitch-s.scroll,count: rows,sticky: .None }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("window",ui.Box { h: .Fill }) { mut v =>
+        v.list("photos",ui.Box { h: .Fill,style: clip },visible) { mut v =>
+            for row in first..end {
+                v.row_at("row",row,ui.Box { h: fixed(pitch),gap: GRID_GAP }) { mut v =>
+                    for col in 0..l.cols {
+                        let pos = row*l.cols+col
+                        if pos >= s.total { break }
+                        if s.photo_at(pos) is .Some(item) {
+                            grid_tile(mut v,pos,item,s,t,l.tile_width(),pitch-GRID_GAP)
+                        } else {
+                            v.rect("loading$col",ui.Box.fixed(l.tile_width(),pitch-GRID_GAP).with_style(t.panel))
+                        }
+                    }
+                }
+            }
+        }
+        let length = std.f32.max(28.0,height*height/(height+s.grid_limit()))
+        let travel = height-length
+        let y = if travel > 0.0 { s.scroll/s.grid_limit()*travel } else { 0.0f32 }
+        v.col("scrollbar",ui.Box { w: fixed(12.0),h: .Fill,pad: ui.Insets { top: y,left: 5.0 } }) { mut v =>
+            if travel > 0.0 {
+                v.rect("grip",ui.Box.fixed(7.0,length).with_style(fill(mut v,MUTED,3.5)))
+            }
+        }
+        v.on_drag { ev =>
+            if ev.kind is .End | .Cancel { return .None }
+            .Some(Msg.Bar(ev.kind == .Start,ev.y-ev.rect.y,travel,length))
         }
     }
 }

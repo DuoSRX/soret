@@ -50,6 +50,9 @@ pub struct PhotoMeta {
     pub smart_preview_key: Option<str> = .None,
     @std.Json(omit_empty)
     pub smart_preview_size: Option<u64> = .None,
+    // Older RAW derivatives could contain the camera JPEG. Rebuild on reimport.
+    @std.Json(omit_empty)
+    pub neutral_preview: Option<bool> = .None,
     @std.Json(omit_empty)
     pub source_id: Option<str> = .None,
     @std.Json(omit_empty)

@@ -32,6 +32,7 @@ priv struct ExportQueue {
     in_flight: bool = false,
     cancelling: bool = false,
     last_error: str = "",
+    saved: str = "",
 }
 
 priv fn safe_components(value: str) -> bool {
@@ -145,7 +146,7 @@ priv fn launch_editor(app: str, path: str, mut editors: Vec<Editor>) needs { std
 
 pub fn State.queue_exports(mut s: State, editor: bool) {
     if s.navigating || s.record.meta.id == "" || !s.exports.ids.is_empty() { return }
-    let ids = if !editor && s.marked.len() > 1 { s.marked.clone() } else { [s.id()].to_vec() }
+    let ids = if editor { [s.id()].to_vec() } else { s.targets() }
     let opts = if editor {
         let probe = if std.os.windows() { "C:\\check.tiff" } else { "/check.tiff" }
         let _ = editor_command(s.fields[13],probe) ?? { s.notice = "Enter a valid application name"; return }
@@ -166,26 +167,35 @@ pub fn State.complete_export(mut s: State, path: str, error: str) {
     s.exports.in_flight = false
     s.exports.index += 1
     if error != "" { s.exports.failed += 1; s.exports.last_error = error.clone() }
-    if s.exports.cancelling { s.cancel_export(); return }
+    if error == "" { s.exports.saved = path.clone() }
+    if s.exports.cancelling && (s.exports.index < n || error != "") { s.cancel_export(); return }
     if s.exports.index < n { s.notice = "Exporting ${s.exports.index+1} / $n…"; return }
     if s.exports.failed > 0 {
         s.notice = "Exported ${n-s.exports.failed} / $n. ${s.exports.last_error}"
-    } else if n > 1 { s.notice = "Exported $n photos to ${s.exports.opts.dir}" }
-    else if s.exports.opts.editor != "" { s.notice = "Opened in ${s.exports.opts.editor}" }
-    else if s.exports.opts.edit_in { s.notice = "Opened with the default application" }
-    else { s.notice = "Saved $path" }
+    } else {
+        s.notice = ""
+        if s.exports.opts.edit_in {
+            s.toast = Toast { text: if s.exports.opts.editor == "" { "Opened with the default application" } else { "Opened in ${s.exports.opts.editor}" } }
+        }
+    }
+    if !s.exports.opts.edit_in && s.exports.saved != "" {
+        let count = n-s.exports.failed
+        let text = if n == 1 { "Exported 1 photo" } else { "Exported $count of $n photos" }
+        s.toast = Toast { text: move text,reveal: s.exports.saved.clone() }
+    }
     s.exports = ExportQueue {}
 }
 
 priv fn State.cancel_export(mut s: State) {
-    if s.exports.ids.len() <= 1 { return }
+    if s.exports.ids.is_empty() { return }
     // Keep the in-flight item associated with its result until it settles.
     if s.exports.in_flight {
         s.exports.cancelling = true
-        s.notice = "Cancelling after the current photo…"
+        s.notice = "Cancelling export…"
         return
     }
-    s.notice = "Export cancelled. Saved ${s.exports.index-s.exports.failed} / ${s.exports.ids.len()} photos"
+    s.notice = ""
+    s.toast = Toast { text: "Export cancelled. Saved ${s.exports.index-s.exports.failed} / ${s.exports.ids.len()} photos" }
     s.exports = ExportQueue {}
 }
 
@@ -207,15 +217,19 @@ pub fn State.deliver(mut s: State, action: Delivery) {
             let name = s.fields[12].trim()
             if name == "" || EXPORT_NAMES.to_vec().contains(name) { s.notice = "Choose a custom preset name"; return }
             let o = output(s.fields,s.format) ?? { s.notice = "Check export settings"; return }
-            s.export_presets.retain { p => p.name != name }
-            s.export_changes.insert(name.clone())
-            s.export_presets.push(ExportPreset { name: move name, format: o.format, quality: o.quality,
-                edge: o.edge, strip_gps: s.strip_gps, strip_metadata: s.strip_metadata })
+            let next = ExportPreset { name: name.clone(),format: o.format,quality: o.quality,
+                edge: o.edge,strip_gps: s.strip_gps,strip_metadata: s.strip_metadata }
             s.fields[12] = ""
+            let i = s.export_presets.len()
+            for j in 0..s.export_presets.len() { if s.export_presets[j].name == name { i = j; break } }
+            let old: Option<ExportPreset> = if i < s.export_presets.len() { .Some(s.export_presets[i].clone()) } else { .None }
+            if old is .Some(p) && p == next { return }
+            s.change_preset("Saved export preset $name",.Export(i,move old,.Some(move next)))
         },
         .Delete(i) => {
-            let p = s.export_presets.remove(i) ?? return
-            let _ = s.export_changes.insert(move p.name)
+            if i >= s.export_presets.len() { return }
+            let p = s.export_presets[i].clone()
+            s.change_preset("Deleted export preset ${p.name}",.Export(i,.Some(move p),.None))
         },
     }
 }
@@ -262,4 +276,26 @@ pub fn State.save_exports(mut s: State) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.write_atomic(path,std.json.encode(merged))?
     s.export_presets = move merged
     s.export_changes = Set.new<str>()
+}
+
+priv fn reveal_command(os: std.os.Os, path: str) -> Option<std.sys.Command> {
+    let flavor: std.path.PathFlavor = if os == .Windows { .Windows } else { .Posix }
+    if !std.path.is_abs_in(flavor,path) || !safe_components(path) { return .None }
+    let cmd = std.sys.command(match os { .MacOs => "/usr/bin/open", .Windows => "explorer.exe", _ => "xdg-open" })
+    cmd.args = match os {
+        .MacOs => ["-R",path.clone()],
+        .Windows => ["/select,",path.clone()],
+        _ => [std.path.parent_in(flavor,path) ?? return .None],
+    }
+    .Some(move cmd)
+}
+
+priv fn reveal_export(path: str) -> bool needs { std.sys.Fs,std.sys.Process } {
+    let full = std.sys.Fs.resolve(path) ?? return false
+    let cmd = reveal_command(std.os.target(),full) ?? return false
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin: .Null,stdout: .Null,stderr: .Null,own_group: false,reset_sigpipe: false,detached: true,
+    }) ?? return false
+    release_editor(move child)
+    true
 }

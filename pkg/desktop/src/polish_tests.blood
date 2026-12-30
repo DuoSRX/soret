@@ -1,0 +1,244 @@
+namespace soret.desktop
+
+priv fn choose_shape(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, name: str) {
+    let new_mask = panel_rect(scene,["root","body","rack","panel10","heading","new"])
+    clicks_at(mut scene,mut s,mut shell,new_mask,1)
+    assert s.popup is .Some(p) && p.menu == .NewMask
+    let item = panel_rect(scene,["popup","anchor","list",name.clone()])
+    assert item.x >= new_mask.x-1.0 && item.y > new_mask.y
+    clicks_at(mut scene,mut s,mut shell,item,1)
+    assert s.popup is .None
+}
+
+test "Masks keeps its meter and adjustments visible at minimum size and composes components from menus" {
+    let s = local_state()
+    s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
+    s.apply(.Local(.Masks))
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    choose_shape(mut scene,mut s,mut shell,"Linear")
+    let panel = window_root().child("root").child("body").child("rack").child("panel10")
+    let adjustments = panel.child("adjustments")
+    let plot = panel_rect(scene,["root","body","rack","meter","plot"])
+    let scroll = scene.rect_of(panel) ?? fail bad("Missing Masks")
+    assert plot.h == 56.0 && plot.y+plot.h <= scroll.y
+    assert scene.rect_of(panel.child("op")) is .None
+    for (group,last) in [("Tone","Blacks"),("Color","Hue Shift"),("Detail","Denoise Luma")] {
+        let btn = scene.rect_of(adjustments.child("groups").child(group)) ?? fail bad("Missing group")
+        clicks_at(mut scene,mut s,mut shell,btn,1)
+        let row = scene.rect_of(adjustments.child(last)) ?? fail bad("Missing slider")
+        assert row.h == 26.0 && row.y+row.h < scroll.y+scroll.h
+    }
+    let eye = scene.rect_of(panel.child("rename").child("enable")) ?? fail bad("Missing eye")
+    clicks_at(mut scene,mut s,mut shell,eye,1)
+    assert !s.record.state.recipe.masks[0].enabled
+    let header = scene.rect_of(panel.child("parts")) ?? fail bad("Missing components")
+    clicks_at(mut scene,mut s,mut shell,header,1)
+    for (name,op) in [("subtract",soret.catalog.MaskOp.Subtract),("intersect",.Intersect),("add",.Add)] {
+        let btn = scene.rect_of(panel.child("op").child(name)) ?? fail bad("Missing shape operation")
+        clicks_at(mut scene,mut s,mut shell,btn,1)
+        assert s.popup is .Some(p) && p.menu == .Append(op)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","Radial"]),1)
+        let mask = s.record.state.recipe.masks[0]
+        assert mask.components[mask.components.len()-1].op == op
+    }
+    assert s.record.state.recipe.masks[0].components.len() == 4
+    clicks_at(mut scene,mut s,mut shell,header,1)
+    assert !s.local.expanded
+    choose_shape(mut scene,mut s,mut shell,"Brush")
+    assert s.local.mask == 1 && !s.local.listing && s.local.armed == .Some(.Add)
+}
+
+test "WB and Sort menus dismiss safely and apply only an explicit choice" {
+    let s = local_state()
+    s.record.state.recipe.wb.temp = 7.25
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let wb = panel_rect(scene,["root","body","rack","controls","White Balance","wb","balance"])
+    clicks_at(mut scene,mut s,mut shell,wb,1)
+    assert s.popup is .Some(p) && p.menu == .Balance
+    for name in WB_NAMES {
+        let item = panel_rect(scene,["popup","anchor","list",name.clone()])
+        assert item.y > wb.y && item.y+item.h <= 720.0
+    }
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert s.popup is .None && s.mode == .Loupe && s.past.is_empty() && s.record.state.recipe.wb.temp == 7.25
+    clicks_at(mut scene,mut s,mut shell,wb,1)
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","Cloudy"]),1)
+    assert s.popup is .None && s.record.state.recipe.wb == balance(2) && s.past.len() == 1
+    let sort = panel_rect(scene,["root","header","sort"])
+    clicks_at(mut scene,mut s,mut shell,sort,1)
+    assert s.sort == 0 && s.popup is .Some
+    clicks_at(mut scene,mut s,mut shell,ui.Rect.new(240.0,280.0,10.0,10.0),1)
+    assert s.popup is .None && s.sort == 0 && s.mode == .Loupe
+    clicks_at(mut scene,mut s,mut shell,sort,1)
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","ISO ↓"]),1)
+    assert s.sort == 3 && s.popup is .None
+}
+
+test "shadow and highlight indicators count the same RGB triples as the J overlay and toggle it" {
+    provide { std.tasks.PoolTasks } {
+        let data = [0u8,2,0,255, 0,0,0,255, 3,255,0,255, 2,3,254,255]
+        let hist = visible_histogram(data)
+        let marked = clipping_pixels(data)
+        assert hist.clipped_shadows == 1 && hist.clipped_highlights == 1
+        assert marked[2] == 0 && marked[6] == 255 && marked[8] == 255 && marked[9] == 0 && marked[14] == 254
+        assert visible_histogram([0u8,1,0,2,0,0],3).clipped_shadows == 0
+    }
+    let s = local_state()
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    for label in ["Shadows","Highlights"] {
+        let dot = panel_rect(scene,["root","body","rack","controls","title",label.clone(),"dot"])
+        clicks_at(mut scene,mut s,mut shell,dot,1)
+        assert s.clipping == (label == "Shadows")
+    }
+}
+
+test "quick filters compose without editing quoted text and give the grid a specific title" {
+    let s = sample_state()
+    s.query = "tag:\"sunset raw:true\""
+    let composed = toggle_term(query_terms(s.query),"raw:true")
+    assert composed == "tag:\"sunset raw:true\" raw:true"
+    let both = toggle_term(query_terms(composed),"flag:pick")
+    assert toggle_term(query_terms(both),"raw:true") == "tag:\"sunset raw:true\" flag:pick"
+    assert scope_title(s) == "Tag: sunset raw:true"
+    s.query = "date:2025-05"
+    assert scope_title(s) == "2025 › May"
+    s.query = "flag:pick raw:true"
+    assert scope_title(s) == "Picks · RAW"
+    s.facets.smart_albums.push(soret.catalog.SmartAlbum { name: "Keepers",query: s.query.clone() })
+    assert scope_title(s) == "Smart Album: Keepers"
+    for stamp in ["2026-08-16T20:14:15","2026:08:16 20:14:15"] {
+        s.record.meta.captured_at = .Some(stamp.clone())
+        assert capture_label(s.record) == "2026-08-16 20:14"
+    }
+}
+
+test "membership labels are inert and only the trailing remove button changes the photo" {
+    for album in [false,true] {
+        let s = sample_state()
+        s.panel = 5
+        if album { s.record.state.albums.push("Sky") } else { s.record.state.tags.push("Sky") }
+        let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let root = window_root().child("root").child("body").child("rack").child("panel5")
+        let chip = root.child("membership").index(if album { 1 } else { 0 }).child("chip0")
+        let name = scene.rect_of(chip.child("name")) ?? fail bad("No name")
+        let remove = scene.rect_of(chip.child("remove")) ?? fail bad("No remove button")
+        assert name.x+name.w <= remove.x && remove.w >= 24.0
+        clicks_at(mut scene,mut s,mut shell,name,1)
+        assert s.past.is_empty()
+        clicks_at(mut scene,mut s,mut shell,remove,1)
+        assert s.past.len() == 1 && s.record.state.tags.is_empty() && s.record.state.albums.is_empty()
+    }
+}
+
+test "export quality uses slider and typed input, single jobs cancel and completion offers reveal" {
+    let s = local_state()
+    s.panel = 6
+    s.fields[5] = "out"
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let readout = panel_rect(scene,["root","body","rack","panel6","Quality","readout"])
+    clicks_at(mut scene,mut s,mut shell,readout,1)
+    route(mut scene,mut s,mut shell,.Commit { text: "73" })
+    route(mut scene,mut s,mut shell,.Key { key: .Enter })
+    assert s.fields[3] == "73" && s.past.is_empty()
+    let bar = panel_rect(scene,["root","body","rack","panel6","Quality","control","hit"])
+    pointer_drag(mut scene,mut s,mut shell,bar.x+70.0,bar.y+10.0,86.0,0.0)
+    assert s.fields[3] == "100" && s.past.is_empty()
+    s.apply(.Export)
+    s.apply(.Deliver(.Cancel))
+    assert s.exports.ids.is_empty() && s.toast.text.contains("cancelled")
+    s.apply(.Export)
+    s.exports.in_flight = true
+    s.apply(.Deliver(.Cancel))
+    assert s.exports.cancelling
+    s.complete_export("","Export cancelled")
+    assert s.exports.ids.is_empty() && s.toast.reveal == ""
+    s.apply(.Export)
+    s.complete_export("/out/test (2).jpg","")
+    assert s.toast.reveal == "/out/test (2).jpg"
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["feedback","toast","reveal"]),1)
+    assert s.reveal == "/out/test (2).jpg" && s.toast.text == ""
+    assert reveal_command(.MacOs,s.reveal) is .Some(cmd) && cmd.args == ["-R",s.reveal.clone()].to_vec()
+    assert reveal_command(.Windows,"C:\\out\\test.jpg") is .Some(cmd) && cmd.args[0] == "/select,"
+    assert reveal_command(.Linux,s.reveal) is .Some(cmd) && cmd.args[0] == "/out"
+}
+
+test "desktop views keep distinct unclipped controls at both review sizes" {
+    provide { std.sys.Host } {
+        for (width,height) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
+            let failures: Vec<str> = []
+            for view in ["grid","loupe","masks","compare","crop","grade","info","export","empty","presets","spots","curves","mixer","optics"] {
+                let s = if view == "empty" { State {} } else { local_state() }
+                s.resize(ui.WindowInfo { w: width,h: height,scale: 2.0 })
+                match view {
+                    "grid" => s.mode = .Grid,
+                    "masks" => { s.apply(.Local(.Masks)); s.apply(.Local(.Create(.Linear))) },
+                    "compare" => s.apply(.Pair(.Toggle)),
+                    "crop" => s.apply(.Crop),
+                    "grade" => s.panel = 3,
+                    "info" => { s.info = true; s.panel = 5 },
+                    "export" => s.panel = 6,
+                    "presets" => s.panel = 4,
+                    "spots" => s.panel = SPOTS,
+                    "curves" => s.panel = 1,
+                    "mixer" => s.panel = 2,
+                    "optics" => s.panel = 8,
+                    _ => {},
+                }
+                let scene = ui.Scene.open<Msg>(4096,width,height)
+                defer scene.close()
+                let shell = ui.FakeShell {}
+                let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+                for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
+                    if f.rule is .CanvasOverflow | .ClipSlice | .SiblingOverlap | .ContentOverflow | .DuplicateSiblingKey {
+                        failures.push("$view ${f.rule.slug()} ${f.rect.x} ${f.rect.y} ${f.measured}/${f.limit}")
+                    }
+                }
+                if s.panel == 5 || s.panel == 6 {
+                    assert panel_rect(scene,["root","body","rack","actions","clipboard"]).w == 0.0
+                }
+            }
+            if !failures.is_empty() { std.sys.Stdio.eprintln("$width $failures") }
+            assert failures.is_empty()
+        }
+    }
+}
+
+test "swapping crop orientation reciprocates the displayed ratio even after quarter turns" {
+    for turn in [false,true] {
+        let s = local_state()
+        s.apply(.Crop)
+        if turn { s.apply(.Geometry(.Cw)) }
+        s.apply(.Aspect(7))
+        s.apply(.SwapAspect)
+        let c = s.draft.box
+        let ratio = (c.right-c.left)/(c.bottom-c.top)/pixel_ratio(c,s.record.meta)
+        assert std.f32.abs(ratio-9.0/16.0) < 0.001
+        assert s.draft.swapped && s.draft.ratio > 0.0
+        s.apply(.SwapAspect)
+        let after = s.draft.box
+        let back = (after.right-after.left)/(after.bottom-after.top)/pixel_ratio(after,s.record.meta)
+        assert std.f32.abs(back-16.0/9.0) < 0.001
+        s.apply(.SwapAspect)
+        s.apply(.Aspect(5))
+        let changed = s.draft.box
+        let selected = (changed.right-changed.left)/(changed.bottom-changed.top)/pixel_ratio(changed,s.record.meta)
+        assert s.draft.swapped && std.f32.abs(selected-0.75) < 0.001
+    }
+}

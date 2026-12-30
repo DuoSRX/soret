@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
 
 priv struct Config {
     server: str = "",
@@ -73,7 +73,7 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 c.split = value == "split"
                 c.grade = value == "grade"
                 c.mode = match value {
-                    "grid" => .Grid, "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "clipping" | "bw" => .Loupe,
+                    "grid" => .Grid, "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" => .Loupe,
                     "spots" | "masks" | "linear" | "radial" => .Loupe,
                     "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
@@ -105,21 +105,11 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
     move c
 }
 
-priv fn load_font(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
-    let loaded = match std.os.target() {
-        .MacOs => win.font(ui.FACE_USER, "DIN Alternate", 0),
-        .Windows => win.font(ui.FACE_USER, "Bahnschrift", 0) || win.font(ui.FACE_USER, "Segoe UI", 0),
-        .Linux => win.font(ui.FACE_USER, "DejaVu Sans", 0) || win.font(ui.FACE_USER, "Liberation Sans", 0),
-        .Wasm => false,
-    }
-    s.numerals = if loaded { ui.FACE_USER } else { ui.FACE_SEMIBOLD }
-}
-
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000 }
 
 priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     base: str, controlled: bool, input: std.sync.Channel<ControlCall>, replies: [std.sync.Channel<Answer>])
-    needs { soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals } {
+    needs { soret.ingest.LibRaw, ui.WindowHost, ui.desktop.Host, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals } {
     // Leave room for a foreground request immediately after a fire-and-forget warm.
     let jobs = std.sync.Channel.new<Work>(2)
     let results = std.sync.Channel.new<Result>(1)
@@ -132,13 +122,14 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
     } else { .None }
     defer { if move watcher is .Some(w) { w.close() ?? () } }
     let ready = false
+    let cancel_export = std.sync.Atomic.new(false)
     scope {
-        let task = fork { worker(jobs, results, notices, stop.token()) }
+        let task = fork { worker(jobs, results, notices, stop.token(),cancel_export) }
         let listener = fork { listen(base, stop.token(), events) }
         let spec = ui.app.WindowSpec {
             kind: .Standard {
                 toolbar: if std.os.macos() { .Unified { sidebar_w: 0.0 } } else { .None },
-                initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H },
+                initial_size: ui.Size { w: s.window.w,h: s.window.h },
                 min: .Some(ui.Size { w: 1180.0, h: 720.0 }),
             }, capacity: 4096,
         }
@@ -147,20 +138,31 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
             if watcher is .Some(w) && (std.sys.Signals.try_recv(w) ?? .None) is .Some { runner.request_quit(); break }
             let changed = !ready
             let ms = now_ms()
-            if s.copy_source != "" { s.issue_copy(); changed = true }
+            if s.copy_source is .Some { s.issue_copy(); changed = true }
             while events.try_recv() is .Ok(connected) {
                 s.live = connected
                 if connected { s.sync = true; s.push_retry.after = 0 }
                 changed = true
             }
             let tick = std.sys.Clock.now()/1000000
+            if s.expire_toast(tick) { changed = true }
+            if s.exports.cancelling { cancel_export.store(true,.Release) }
+            if s.reveal != "" {
+                let path = std.mem.replace(mut s.reveal,"")
+                if !reveal_export(path) { s.notice = "Could not reveal $path" }
+                changed = true
+            }
+            if s.picker is .Some {
+                s.pick_path()
+                changed = true
+            }
             if controlled && take_calls(mut s,mut runner,mut parked,input,replies,tick) { changed = true }
             if runner.window(ui.app.MAIN) is .Some(info) {
                 if runner.find_slot(ui.app.MAIN) is .Some(ix) {
                     let leased = runner.take_slot(ix)
                     if move leased is .Some(lw) {
                         defer runner.restore_slot(ix, move lw)
-                        if !ready { load_font(mut s, mut lw.sh) }
+                        if s.panel == 3 && s.disk.is_none() { s.prepare_wheel(mut lw.sh); changed = true }
                         if s.zoom.capture || s.zoom.pending {
                             s.resize(s.zoom.apply_window(mut lw.sh, mut lw.session, info))
                             changed = true
@@ -173,6 +175,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                             s.notice = move message
                             changed = true
                         }
+                        if s.hover_tick(lw.session.scene,mut lw.sh,tick) { changed = true }
                         if s.refresh_clipping(mut lw.sh) { changed = true }
                         if changed || s.pair.release || !s.overlay.handle.is_none() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut lw.sh) }
                         if !parked.is_empty() && tick_calls(mut s,mut parked,lw.sh,tick,changed,replies) { changed = true }
@@ -185,18 +188,20 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                 changed = true
             }
             if s.take_work(ms) is .Some(work) {
+                if work.job is .Export { cancel_export.store(false,.Release) }
                 if !(work.job is .WarmPan) { changed = true }
                 let _ = jobs.try_send(move work)
             }
-            let pending = !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
+            let pending = ms < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
             runner.set_idle_wait_ms(if s.busy { 4 } else if s.panning { 12 } else if controlled { if parked.is_empty() { 40 } else { 16 } } else if pending { 25 }
-                else if base != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+                else if base != "" || s.toast.text != "" || s.hover.title != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
             if changed { runner.invalidate(ui.app.MAIN) }
         }
         if cancel_calls(s,mut parked,input,replies) {
             // Let waiting writers send their final frames before cancellation.
             let _ = stop.token().wait_timeout(30000000)
         }
+        cancel_export.store(true,.Release)
         stop.cancel()
         std.sync.Channel.close(jobs)
         std.tasks.Task.join_ok(move listener)
@@ -236,7 +241,7 @@ priv fn flush(mut s: State, ms: u64) -> str needs {
 }
 
 priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
-    soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
+    soret.ingest.LibRaw, ui.WindowHost, ui.desktop.Host, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
     std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
@@ -244,6 +249,12 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
     s.home = soret.automation.user_home()
     s.fields[5] = c.export_dir.clone()
     s.fields[13] = c.editor.clone()
+    if c.out == "" {
+        s.restore(c.cache)
+        if c.view != "" { s.panel = 0 }
+        if s.local_mode() { s.mode = .Loupe }
+    }
+    s.film = c.view == "film"
     s.info = c.view == "info"
     s.clipping = c.view == "clipping"
     s.compare_on_open = c.view == "compare" || c.view == "compare1to1"
@@ -253,16 +264,23 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
     }
     s.split = c.split
     if c.grade { s.panel = 3 }
+    if c.view == "export" { s.panel = 6 }
+    if c.view == "metadata" { s.panel = 5 }
     s.crop_on_open = c.crop
     if c.view == "spots" || c.view == "spots1to1" { s.panel = SPOTS }
     if c.view == "masks" || c.view == "masks1to1" || c.view == "linear" || c.view == "radial" || c.view == "radial1to1" {
         s.panel = MASKS
     }
+    if c.out != "" && c.cache != "" {
+        let prefs = State { cache: c.cache.clone() }
+        prefs.restore_preferences()
+        s.thumb = prefs.thumb
+    }
     if c.out != "" { return headless(mut s, c.out, stop.token(), c.view,c.size_pt)? }
-    s.restore(c.cache)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     interactive(mut s,c,url,stop,mut runner)?
+    s.finish_number(true)
     s.commit_slider()
     s.commit_name()
     s.flush_metadata()
@@ -271,16 +289,16 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
     let message = try {
         flush(mut s,now_ms())?
     } catch {
-        err => { s.checkpoint(now_ms())?; fail err },
+        err => { s.checkpoint(now_ms(),true)?; fail err },
     }
-    s.checkpoint(now_ms())?
+    s.checkpoint(now_ms(),true)?
     if message != "" { fail bad(move message) }
     if runner.open_error_count() != 0 { fail bad("Could not open a window") }
     0
 }
 
 priv fn launch(move c: Config) -> u8 needs {
-    soret.ingest.LibRaw, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    soret.ingest.LibRaw, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
     std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let stop = std.tasks.CancelSource.new()
@@ -374,7 +392,7 @@ priv fn report_error(interactive: bool, message: str, code: u8 = 1) -> u8 needs 
 }
 
 pub fn main() -> u8 {
-    provide { soret.libraw.Native, soret.libraw.Runtime, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
+    provide { soret.libraw.Native, soret.libraw.Runtime, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
         let args = std.os.args()
         let help = args.contains("--help") || args.contains("-h")
         let interactive = !args.contains("--headless-render") && !args.contains("--control")

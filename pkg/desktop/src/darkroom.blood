@@ -118,6 +118,7 @@ priv struct CropDraft {
     initial: soret.catalog.Crop = soret.catalog.Crop {},
     box: soret.catalog.Crop = soret.catalog.Crop {},
     start: soret.catalog.Crop = soret.catalog.Crop {},
+    swapped: bool = false,
     aspect: u64 = 0,
     ratio: f32 = 0.0,
     horizontal: i64 = 0,
@@ -130,8 +131,8 @@ priv fn lock_aspect(mut draft: CropDraft, i: u64, width: u32, height: u32) {
     let c = draft.box
     let source = if c.turns % 2 == 0 { width.to_f32()/height.to_f32() } else { height.to_f32()/width.to_f32() }
     let ratios = [0.0f32, source, 1.0, 1.5, 2.0/3.0, 4.0/3.0, 0.8, 16.0/9.0]
-    draft.ratio = ratios[i]/source
-    if i == 0 { return }
+    if i == 0 { draft.ratio = 0.0; return }
+    draft.ratio = (if draft.swapped { 1.0/ratios[i] } else { ratios[i] })/source
     let w = std.f32.min(1.0, draft.ratio)
     let h = std.f32.min(1.0, 1.0/draft.ratio)
     draft.box = soret.catalog.Crop {

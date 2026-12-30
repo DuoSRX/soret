@@ -37,16 +37,17 @@ test "stale zero revision paste reads real crops and preserves undo across selec
             assert Catalog.push([update],"")?.applied.len() == 1
             s.select(1)
             s.settle(mut win,run_job(mut slot,work,stop.token()),2)
-            assert s.edits.len() == 2 && s.past.len() == 3 && s.past[0].id == first
-            assert s.past[1].recipe == edited && s.edits[0].kind is .SetRecipe(fresh) && fresh.crop == edited.crop
-            assert s.past[2].id == other && s.past[2].recipe == old
+            assert s.edits.len() == 2 && s.past.len() == 2 && s.past[0].changes[0].id == first
+            assert s.past[1].changes[0].before == .SetRecipe(edited.clone()) && s.edits[0].kind is .SetRecipe(fresh) && fresh.crop == edited.crop
+            assert s.past[1].changes[1].id == other && s.past[1].changes[1].before == .SetRecipe(old.clone())
             let .SetRecipe(pasted) = s.edits[1].kind else { fail bad("No destination recipe") }
             assert pasted.crop == old.crop && pasted.wb == look(1).wb
             let r = Catalog.photo(other)?
             r.state.recipe = pasted.clone()
             s.receive_record(move r)
             s.undo(false)
-            assert s.record.state.recipe == old
+            assert s.id() == first && s.edits.len() == 4
+            assert s.edits[2].kind == .SetRecipe(edited.clone()) && s.edits[3].kind == .SetRecipe(old.clone())
         }
     }
 }
@@ -90,7 +91,7 @@ test "batch export yields to sync and thumbnails and cancels before starting mor
         assert s.exports.cancelling
         s.apply(.Export)
         s.settle(mut win,Result { generation: 0,value: .Ok(.Saved("b.jpg")) },8)
-        assert s.take_work(9) is .None && s.exports.ids.is_empty() && s.notice.contains("cancelled")
+        assert s.take_work(9) is .None && s.exports.ids.is_empty() && s.toast.text.contains("cancelled")
         s.apply(.Export)
         s.apply(.Deliver(.Cancel))
         assert s.take_work(10) is .None && s.exports.ids.is_empty()
@@ -117,6 +118,9 @@ test "long imports have a full header budget and cancelled workers leave remaini
             assert run_job(mut slot,work,stop.token()).value is .Err(.InvalidParameter { detail: "Export cancelled" })
             let live = std.tasks.CancelSource.new()
             defer live.close()
+            let cancelled = std.sync.Atomic.new(true)
+            assert run_job(mut slot,work,live.token(),cancelled).value is .Err(.InvalidParameter { detail: "Export cancelled" })
+            assert !std.sys.Fs.exists("out")? && !live.token().is_cancelled()
             let report = Catalog.import_path("in",false,live.token())?
             assert report.added == 1 && report.skipped == 1 && report.photo_ids.len() == 2
         }
@@ -231,7 +235,7 @@ test "capture shift is submitted once across repeated clicks and worker latency"
         assert s.take_work(1) is .Some(w) && w.job is .Shift(_,3600) && s.shifting
         s.apply(.Library(.Shift))
         assert s.shift is .None
-        s.settle(mut win,Result { generation: 0,value: .Ok(.Shifted([("a","2025-10-05T11:00:00")],0)) },2)
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Shifted([Change { id: "a",before: .SetCapturedAt(.None),after: .SetCapturedAt(.Some("2025-10-05T11:00:00")) }],0)) },2)
         assert s.edits.len() == 1 && !s.shifting && s.shift is .None && s.fields[8] == "2"
     }
 }
@@ -267,6 +271,7 @@ test "focused search and metadata fields intercept both undo and redo chords" {
 
 test "smart albums wait for the first remote epoch without losing the name or pending edits" {
     let s = State { server: "http://server",query: "stars:>=4",save_bar: true }
+    s.facets.smart_albums.push(soret.catalog.SmartAlbum { name: "Old",query: "stars:>=3" })
     s.fields[10] = "Keepers"
     s.apply(.Library(.Save))
     s.apply(.Library(.Remove("Old")))
@@ -288,7 +293,8 @@ test "compare blocks hidden curve deletion by key or command" {
     s.key(.Backspace)
     s.key(.Delete)
     s.apply(.DeletePoint)
-    assert s.record.state.recipe == look(2) && s.edits.is_empty() && s.point == .Some(1)
+    assert s.record.state.recipe == look(2) && s.edits.len() == 2 && s.point == .Some(1)
+    assert s.edits[0].kind == .SetDeleted(true) && s.edits[1].kind == .SetDeleted(false)
 }
 
 test "remote folder paths are sent literally while local files and folders expand home" {
@@ -349,8 +355,24 @@ test "collapsed unstack resolves hidden members even when a search shows just th
                     original_key: "originals/$i.jpg", preview_key: "previews/$i.jpg", thumb_key: "thumbs/$i.jpg" }
                 assert soret.catalog.Library.ingest(meta,b"source",b"preview",b"thumb",b"")?
             }
-            assert Catalog.auto_stack("test")?.photos_stacked == 3
             let s = State { client: "unstack",collapse: true,query: "1.jpg",reload: false,sync: false }
+            s.apply(.Library(.AutoStack))
+            let stack = s.take_work(1) ?? fail bad("Missing Auto-Stack")
+            s.settle(mut win,run_job(mut slot,stack,stop.token()),2)
+            assert s.past.len() == 1 && s.past[0].changes.len() == 6
+            let before = Catalog.page(Query { collapse_stacks: true })?
+            assert before.total == 1 && before.items[0].stack_cover
+            for redo in [false,true] {
+                s.undo(redo)
+                s.stamp_edits(now_ms()+100)
+                assert Catalog.push(s.edits,"")?.applied.len() == 6
+                s.edits.clear()
+                let grouped = Catalog.page(Query { collapse_stacks: true })?
+                if redo { assert grouped.total == 1 && grouped.items[0].id == before.items[0].id && grouped.items[0].stack_cover }
+                else { assert grouped.total == 3 }
+            }
+            s.reload = false
+            s.sync = false
             s.browse(Catalog.page(s.query_page(0,9))?)
             assert s.items.len() == 1 && s.items[0].stack_count == 3
             s.receive_record(Catalog.photo(s.id())?)
@@ -365,6 +387,12 @@ test "collapsed unstack resolves hidden members even when a search shows just th
             let page = Catalog.page(Query { collapse_stacks: true })?
             assert page.total == 3
             for item in page.items { assert item.stack_id is .None && !item.stack_cover }
+            s.edits.clear()
+            s.undo(false)
+            s.stamp_edits(now_ms()+300)
+            assert Catalog.push(s.edits,"")?.applied.len() == 4
+            let restored = Catalog.page(Query { collapse_stacks: true })?
+            assert restored.total == 1 && restored.items[0].id == before.items[0].id && restored.items[0].stack_cover
         }
     }
 }

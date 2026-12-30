@@ -7,7 +7,7 @@ priv const MASKS: u64 = 10
 priv enum ShapeKind { Linear, Radial, Brush, Luma, Color }
 
 priv enum LocalAction {
-    Spots, Masks, Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
+    Spots, Masks, MaskList, Group(u64), Components, Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
     Mode(soret.catalog.SpotMode), AutoSource, DeleteSpot, ClearSpots,
     Create(ShapeKind), Choose(u64), Enable(u64), Name(str), CommitName, Invert, Duplicate, DeleteMask,
     Operation(soret.catalog.MaskOp), Append(ShapeKind), Component(u64), Reverse(u64), Remove(u64),
@@ -34,6 +34,9 @@ priv struct LocalTools {
     hide_pins: bool = false,
     mask: u64 = 0,
     name_draft: Option<str> = .None,
+    expanded: bool = false,
+    listing: bool = false,
+    group: u64 = 0,
     component: u64 = 0,
     op: soret.catalog.MaskOp = .Add,
     // Empty paths are invalid in the catalog. Arm a tool until the first dab.
@@ -53,7 +56,9 @@ pub fn State.local_mode(s: State) -> bool { s.panel == SPOTS || s.panel == MASKS
 
 pub fn State.ruby_index(s: State) -> Option<u64> {
     if s.panel == MASKS && s.local.ruby && s.mode != .Grid && !s.pair.active
-        && s.local.mask < s.record.state.recipe.masks.len() { .Some(s.local.mask) } else { .None }
+        && s.local.mask < s.record.state.recipe.masks.len() && s.record.state.recipe.masks[s.local.mask].enabled {
+        .Some(s.local.mask)
+    } else { .None }
 }
 
 pub fn State.cancel_pointer(mut s: State) {
@@ -84,7 +89,7 @@ priv fn State.enter_local(mut s: State, panel: u64) {
     s.show_inspector()
     if s.panel == panel { if !hidden { s.leave_local() }; return }
     s.leave_local()
-    s.end_crop(false)
+    s.end_crop(true)
     s.crop_on_open = false
     s.eye = false
     s.sample = .None
@@ -160,6 +165,8 @@ priv fn State.select_component(mut s: State, index: u64) {
 }
 
 priv fn State.choose_mask(mut s: State, index: u64) {
+    s.local.expanded = false
+    s.local.listing = false
     s.local.mask = index
     s.local.overlay_for = .None
     s.local.op = .Add
@@ -253,6 +260,9 @@ pub fn State.local_action(mut s: State, move action: LocalAction) {
             s.adjust_local(p,value)
             return
         },
+        .Group(i) => { if i < 3 { s.local.group = i }; return },
+        .MaskList => { s.local.listing = !s.local.listing; return },
+        .Components => { s.local.expanded = !s.local.expanded; return },
         .Create(kind) => { s.create_shape(kind,true); return },
         .Append(kind) => { s.create_shape(kind,false); return },
         .Operation(op) => {

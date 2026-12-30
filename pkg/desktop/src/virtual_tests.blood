@@ -1,0 +1,188 @@
+namespace soret.desktop
+
+priv fn burst(start: u64, limit: u64, total: u64) -> soret.catalog.Page {
+    let page = sample_page([],total)
+    page.offset = start
+    page.limit = limit
+    for i in start..std.num.min(start+limit,total) { page.items.push(soret.catalog.summary(fixture("photo$i"))) }
+    move page
+}
+
+test "continuous scrolling, thumb size, scrollbar and filmstrip reach the last photo without moving the active record" {
+    provide { std.sys.MemFs() } {
+        let s = State { cache: "layout",reload: false,sync: false }
+        s.resize(ui.WindowInfo { w: WINDOW_W,h: WINDOW_H,scale: 2.0 })
+        s.browse(burst(0,PAGE_SIZE,1013))
+        s.receive_record(fixture("photo0"))
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let slider = panel_rect(scene,["root","body","center","grid","overview","size","slider"])
+        assert slider.w == 112.0
+        pointer_drag(mut scene,mut s,mut shell,slider.x+50.0,slider.y+8.0,-48.0,0.0)
+        assert s.thumb == 120 && s.bounds.cols >= 6
+        s.save_preferences()?
+        let restored = State { cache: "layout" }
+        restored.restore_preferences()
+        assert restored.thumb == 120 && restored.bounds == s.bounds
+        route(mut scene,mut s,mut shell,.Wheel { x: 400.0,y: 300.0,precise: true,dy: 17.5 })
+        assert s.scroll == 17.5 && s.id() == "photo0"
+        let bar = panel_rect(scene,["root","body","center","grid","window","scrollbar"])
+        pointer_drag(mut scene,mut s,mut shell,bar.x+6.0,bar.y+10.0,0.0,bar.h)
+        assert s.scroll == s.grid_limit() && s.window_span(0).end == 1013
+        let .Some(.Window(q,epoch)) = s.load_window(s.window_span(0)) else { fail bad("Missing window") }
+        assert q.offset == 896 && q.limit == PAGE_SIZE
+        s.install_window(epoch,burst(q.offset,q.limit,1013))
+        assert s.id() == "photo0" && s.pages.len() == 1
+        s.apply(.Choose(1012,true,false,false))
+        assert s.id() == "photo1012" && s.mode == .Loupe && s.offset == 896
+        s.apply(.Film)
+        scene.invalidate()
+        assert s.window_span(0).end == 1013
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let strip = panel_rect(scene,["root","body","center","film"])
+        route(mut scene,mut s,mut shell,.Wheel { x: strip.x+80.0,y: strip.y+20.0,precise: true,dy: 0.0,dx: -500000.0 })
+        assert s.film_scroll == 0.0 && s.id() == "photo1012"
+        s.apply(.Choose(2,false,false,false))
+        assert s.id() == "photo2" && s.offset == 0
+        s.apply(.Search("stars:>=4"))
+        s.browse(burst(0,4,4))
+        s.install_window(epoch,burst(896,128,1013))
+        assert s.pages.is_empty() && s.scroll == 0.0
+    }
+}
+
+test "select all reads bounded batches and queues immediate edits against every matching ID" {
+    let s = State { query: "flag:pick",collapse: true,reload: false,sync: false }
+    s.browse(burst(0,PAGE_SIZE,1013))
+    s.apply(.MarkAll)
+    s.apply(.Rate(5))
+    assert s.edits.is_empty() && s.batches.is_empty()
+    for offset in [0u64,500,1000] {
+        let .Some(.SelectIds(q,serial)) = s.selection_job() else { fail bad("Missing IDs") }
+        assert q.offset == offset && q.limit <= 500 && q.collapse_stacks && q.text == "flag:pick"
+        s.install_ids(serial,burst(q.offset,q.limit,1013))
+    }
+    assert s.marked.len() == 1013 && s.targets().len() == 1013
+    assert s.batches.is_empty() && s.edits.len() == 1013 && s.edits[1012].photo_id == "photo1012"
+    assert s.past.len() == 1 && s.past[0].changes.len() == 1013
+    s.install_window(s.window_epoch,burst(896,PAGE_SIZE,1013))
+    s.apply(.Choose(1000,false,true,false))
+    assert s.marked.len() == 1012 && s.id() == "photo0" && !s.marked.contains("photo1000")
+    s.apply(.Undo(false))
+    assert s.edits.len() == 2026 && s.edits[2025].kind == .SetRating(0)
+    s.apply(.MarkAll)
+    let serial = s.selection_serial
+    s.key(.Escape)
+    s.install_ids(serial,burst(0,500,1013))
+    assert s.selection is .None && s.marked.is_empty()
+}
+
+test "crop commits before all navigation paths and compare steps only the candidate, including at 1:1" {
+    for msg in [Msg.Mode(.Grid),.Mode(.Loupe),.Mode(.Pixels),.Pair(.Toggle),.Local(.Spots),.Local(.Masks),.Move(1)] {
+        let s = sample_state()
+        s.apply(.Crop)
+        s.apply(.Set(.Angle,6.0))
+        s.apply(msg.clone())
+        assert !s.cropping && s.past.len() == 1 && s.edits[0].photo_id == "a"
+        s.apply(.Undo(false))
+        assert s.future.len() == 1 && s.edits[s.edits.len()-1].kind == .SetRecipe(soret.catalog.Recipe {})
+    }
+    let s = sample_state()
+    s.select(1)
+    s.receive_record(fixture("b"))
+    s.enter_pair()
+    s.pair.record = fixture("c")
+    s.key(.Left)
+    assert s.pair.position == 0 && s.id() == "b" && s.pair.requested == "a"
+    s.pair.record = fixture("a")
+    s.key(.Delete)
+    assert s.toast.undo && s.edits[0].photo_id == "a" && s.pair.record.state.deleted
+    s.apply(.Undo(false))
+    assert !s.pair.record.state.deleted && s.pair.active
+    s.apply(.Undo(true))
+    assert s.pair.record.state.deleted && s.pair.active
+    s.switch_mode(.Pixels)
+    s.key(.Right)
+    assert s.pair.position == 2 && s.id() == "b" && s.pair.requested == "c"
+}
+
+test "Fit clicks, clean zoom out, wheel and drag retain normalized burst focus" {
+    let s = sample_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    s.mode = .Loupe
+    s.shown = "a"
+    let slot = ui.ExternalSlot.new(1) ?? fail bad("No image")
+    s.developed = Texture { handle: ui.ImageId.external(slot),w: 1200,h: 800 }
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let image = panel_rect(scene,["root","body","center","loupe","art","frame","image"])
+    pointer_drag(mut scene,mut s,mut shell,image.x+image.w*0.75,image.y+image.h*0.4,0.0,0.0)
+    assert s.mode == .Pixels && std.f32.abs(s.viewport.u-0.75) < 0.001
+    s.shown = "a"
+    scene.invalidate()
+    s.area = viewport_region(6000,4000,soret.catalog.Crop {},s.viewport)
+    assert s.area.x == 3700 && s.area.y == 1100
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    route(mut scene,mut s,mut shell,.Wheel { x: 550.0,y: 350.0,precise: true,dx: 12.0,dy: -5.0 })
+    assert s.viewport.x == 3724 && s.viewport.y == 1090
+    pointer_drag(mut scene,mut s,mut shell,550.0,350.0,30.0,20.0)
+    assert s.mode == .Pixels && s.viewport.x == 3640 && s.viewport.y == 1060
+    s.key(.Right)
+    let next = viewport_region(12000,8000,soret.catalog.Crop {},s.viewport)
+    assert s.id() == "b" && next.x == 8080 && next.y == 2620
+    s.shown = "b"
+    scene.invalidate()
+    s.area = move next
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    pointer_drag(mut scene,mut s,mut shell,550.0,350.0,0.0,0.0)
+    assert s.mode == .Loupe
+}
+
+test "spot and gradient zoom project the selected source point through the crop" {
+    let s = sample_state()
+    s.mode = .Loupe
+    s.record.state.recipe.crop.flip_h = true
+    s.record.state.recipe.spots.push(soret.catalog.Spot { x: 0.2,y: 0.7,..s.local.defaults })
+    s.panel = SPOTS
+    s.local.spot = .Some(0)
+    s.switch_mode(.Pixels)
+    assert std.f32.abs(s.viewport.u-0.8) < 0.001 && s.viewport.v == 0.7
+    s.switch_mode(.Loupe)
+    s.panel = MASKS
+    s.record.state.recipe.masks.push(soret.catalog.Mask { components: [
+        soret.catalog.MaskComponent { shape: .Linear { x0: 0.6,x1: 0.8,y0: 0.6,y1: 0.9 } }] })
+    s.switch_mode(.Pixels)
+    assert std.f32.abs(s.viewport.u-0.3) < 0.001 && s.viewport.v == 0.75
+}
+
+test "selected RAW grid meter exactly matches the Fit histogram and clipping counts" {
+    provide { std.sys.Host,std.tasks.PoolTasks,soret.ingest.WithoutLibRaw } {
+        let root = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? return
+        let path = soret.catalog.join_path(root,"DSC07311.ARW")
+        if !std.sys.Fs.exists(path)? { return }
+        std.test.with_temp_dir("soret-neutral", { dir =>
+            let log = soret.catalog.SyncLog.open(dir)?
+            provide { Local,soret.catalog.Quiet,soret.catalog.LocalBlobStore(dir.clone()),soret.catalog.Database(move log) } {
+                let report = soret.ingest.ingest_file(path)
+                assert report.added == 1
+                let r = Catalog.photo(report.photo_ids[0])?
+                assert r.meta.neutral_preview == .Some(true)
+                let stop = std.tasks.CancelSource.new()
+                defer stop.close()
+                let slot = Slot {}
+                defer slot.close()
+                let item = soret.catalog.summary(r)
+                let tile = thumbnail(item,"")?
+                assert std.num.max(tile.w,tile.h) == 400
+                let v = Viewport { w: 1800,h: 1632 }
+                let work = Work { generation: 1,epoch: "",job: .Meter("test",r.clone(),1800) }
+                let .Meter(_,grid) = perform(mut slot,work,stop.token())? else { fail bad("No meter") }
+                let loupe = slot.render(.Loupe,v,r.state.recipe)?
+                assert grid == loupe.developed.histogram && grid != heme.develop.Histogram {}
+            }
+        })?
+    }
+}

@@ -7,7 +7,9 @@ priv enum Mode { Grid, Loupe, Pixels }
 priv struct Viewport {
     w: u32 = 1600,
     h: u32 = 1000,
-    // Negative positions request centering on a newly opened photo.
+    // Negative origins request the normalized focus, or center by default.
+    u: f32 = -1.0,
+    v: f32 = -1.0,
     x: i64 = -1,
     y: i64 = -1,
 }
@@ -47,8 +49,8 @@ priv fn viewport_region(width: u32, height: u32, c: soret.catalog.Crop, v: Viewp
     let (top, ch) = extent(th, c.top, c.bottom)
     let w = std.num.min(cw, v.w.to_i64())
     let h = std.num.min(ch, v.h.to_i64())
-    let x = position(v.x, cw - w)
-    let y = position(v.y, ch - h)
+    let x = zoom_axis(v.x,v.u,cw,w)
+    let y = zoom_axis(v.y,v.v,ch,h)
     let u = left+x
     let t = top+y
     let rw = w
@@ -252,7 +254,7 @@ priv struct Pixels {
     histogram: heme.develop.Histogram,
 }
 
-priv fn pixels(img: heme.core.RasterImage, move histogram: heme.develop.Histogram) -> Pixels
+priv fn pixels(img: heme.core.RasterImage, measure: bool) -> Pixels
     needs { std.tasks.Tasks } {
     let w = img.meta.width
     let h = img.meta.height
@@ -266,6 +268,7 @@ priv fn pixels(img: heme.core.RasterImage, move histogram: heme.develop.Histogra
             row[4*i+2] = src[j+2]
         }
     }
+    let histogram = if measure { visible_histogram(rgba) } else { heme.develop.Histogram {} }
     Pixels { w, h, rgba: move rgba, histogram: move histogram }
 }
 
@@ -276,9 +279,8 @@ priv fn develop(img: heme.core.RasterImage, r: soret.catalog.Recipe, edge: u32) 
 
 priv fn develop_pixels(img: heme.core.RasterImage, r: heme.develop.Recipe, options: heme.develop.RenderOptions) -> Pixels
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let output = heme.develop.process_parallel(img, r, options)?
-    let hist = output.histogram ?? heme.develop.Histogram {}
-    pixels(output.image, move hist)
+    let output = heme.develop.process_parallel(img,r,heme.develop.RenderOptions { compute_histogram: false,..options.clone() })?
+    pixels(output.image,options.compute_histogram)
 }
 
 priv fn thumbnail(item: soret.catalog.PhotoSummary, epoch: str) -> Pixels
@@ -288,8 +290,7 @@ priv fn thumbnail(item: soret.catalog.PhotoSummary, epoch: str) -> Pixels
         ?? fail bad("Invalid thumbnail for ${item.filename}")
     let img = decoded.image
     if img.meta.format != .U8 || img.meta.layout != .Rgb { fail bad("Expected RGB thumbnail") }
-    let h = heme.develop.compute_histogram(img) ?? fail bad("Could not measure thumbnail")
-    pixels(img, move h)
+    pixels(img,true)
 }
 
 priv struct SourceTile { method: heme.raw.DemosaicMethod = .Rcd, optics: soret.catalog.Optics, rect: heme.core.TileRect, image: heme.core.RasterImage }

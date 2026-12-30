@@ -12,6 +12,10 @@ priv struct Pair {
     release: bool = false,
     reload: bool = false,
     requested: str = "",
+    position: u64 = 0,
+    serial: u64 = 0,
+    locate: bool = false,
+    outside: bool = false,
     record: soret.catalog.PhotoRecord = blank(),
     texture: Texture = Texture {},
     clean: Vec<u8> = [],
@@ -23,6 +27,8 @@ priv struct Pair {
 priv struct PeerRequest {
     id: str,
     adjacent: Query,
+    serial: u64,
+    locate: bool,
     record: Option<soret.catalog.PhotoRecord>,
     mode: Mode,
     viewport: Viewport,
@@ -46,7 +52,11 @@ pub fn State.enter_pair(mut s: State) {
     s.eye = false
     s.sample = .None
     s.pair.active = true
+    let pos = s.offset+s.selected
+    s.pair.position = if pos+1 < s.total { pos+1 } else { pos.saturating_sub(1) }
+    s.pair.serial += 1
     s.pair.requested = move other
+    s.locate_candidate()
     s.pair.swapped = false
     s.pair.focus_peer = false
     s.pair.viewport = Viewport { w: s.viewport.w, h: s.viewport.h }
@@ -67,12 +77,11 @@ pub fn State.leave_pair(mut s: State) {
 }
 
 pub fn State.peer_request(mut s: State) -> PeerRequest {
-    let pos = s.offset+s.selected
-    let adj = if pos+1 < s.total { pos+1 } else { pos.saturating_sub(1) }
+    let adj = s.pair.position
     let record: Option<soret.catalog.PhotoRecord> = if s.pair.reload || s.pair.record.meta.id == "" { .None } else { .Some(s.pair.record.clone()) }
     s.pair.pending = false
     s.pair.reload = false
-    PeerRequest { id: s.pair.requested.clone(), adjacent: s.query_page(adj,1), record: move record,
+    PeerRequest { serial: s.pair.serial,locate: s.pair.locate,id: s.pair.requested.clone(), adjacent: s.query_page(adj,1), record: move record,
         mode: s.mode, viewport: s.pair.viewport, interactive: s.panning }
 }
 
@@ -142,7 +151,7 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
     let zoom = s.mode == .Pixels
     let focused = s.pair.focus_peer == peer
     v.col(if peer { "peer" } else { "main" }, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
-        let art = v.style(ui.Style { bg: .Some(hex(CANVAS)),clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(CORAL,0.86)) })
+        let art = v.style(ui.Style { bg: .Some(hex(CANVAS)),clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(BLUE,0.86)) })
         v.row("art", ui.Box { h: .Fill, align: .Center, justify: .Center, style: art }) { mut v =>
             if r.meta.id != "" && !tex.handle.is_none() && (peer || s.shown == r.meta.id) {
                 let size = fit(tex,w-24.0,h-68.0,if zoom { s.bounds.scale } else { 0.0 })
@@ -156,14 +165,18 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
             }
         } else { v.on_click(.Pair(.Focus(peer))) }
         v.row("cull", ui.Box { h: fixed(44.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(12.0,0.0), style: t.panel }) { mut v =>
-            dot(mut v,"target",if focused { CORAL } else { LINE },8.0)
-            v.text_box("name",r.meta.filename,.Fill,fixed(18.0),t.title)
+            dot(mut v,"target",if focused { BLUE } else { LINE },8.0)
+            v.col("details",ui.Box { gap: 1.0 }) { mut v =>
+                v.text_box("name",if r.state.deleted { "Trash  ·  ${r.meta.filename}" } else { r.meta.filename.clone() },.Fill,fixed(17.0),t.title)
+                v.text_box("exposure",exif(r.meta,true,true),.Fill,fixed(15.0),t.note)
+            }
             v.on_click(.Pair(.Focus(peer)))
-            let labels = ["Pick","Clear","Reject"]
+            if r.meta.id == "" { return }
+            let labels = ["Pick","Unflag","Reject"]
             let flags = [soret.catalog.Flag.Pick,.None,.Reject]
             for i in 0..3u64 {
                 v.button_box(labels[i],labels[i],fixed(54.0),fixed(26.0),
-                    if r.state.flag == flags[i] { t.on } else { t.button },.Pair(.Flag(peer,flags[i])))
+                    flag_style(r.state.flag,flags[i],t),.Pair(.Flag(peer,flags[i])))
             }
             for i in 0..6u64 {
                 let color = if i > 0 && i <= r.state.rating.to_u64() { GOLD } else { MUTED }
@@ -189,10 +202,58 @@ priv fn compare_view(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, h: f32) {
             else { "$side active   ·   Click to focus   ·   Z for Fit / 1:1   ·   Drag to pan" }
         v.text_box("status",status,.Fill,fixed(18.0),t.body)
         cancel_button(mut v,s,t)
+        tool_button(mut v,"prev","‹ Prev",62.0,28.0,t.button,.Move(-1),s.candidate(-1) is .Some)
+        let counter = if s.pair.outside { "Pinned" } else { "${s.pair.position+1} / ${s.total}" }
+        v.text("candidate","Candidate  $counter",t.number)
+        tool_button(mut v,"next","Next ›",62.0,28.0,t.button,.Move(1),s.candidate(1) is .Some)
         v.button_box("swap","Swap",fixed(70.0),fixed(28.0),t.button,.Pair(.Swap))
         v.button_box("lock",if s.pair.locked { "Pan locked" } else { "Pan unlocked" },fixed(110.0),fixed(28.0),
             if s.pair.locked { t.on } else { t.button },.Pair(.Lock))
         v.button_box("clip","Clipping",fixed(80.0),fixed(28.0),if s.clipping { t.on } else { t.button },.Clipping)
         v.button_box("done","Done",fixed(74.0),fixed(28.0),t.primary,.Pair(.Toggle))
+    }
+}
+
+// Positions are absolute query indices. Skip the anchored photo in both
+// directions, including at page boundaries and during key repeat.
+pub fn State.candidate(s: State, delta: i64) -> Option<u64> {
+    // A filtered-out or trashed candidate occupies the gap before its
+    // successor. Stepping forward should not skip that successor.
+    let next = s.pair.position.to_i64()+delta
+    if s.pair.outside && delta > 0 { next -= 1 }
+    if s.pinned == "" && next == (s.offset+s.selected).to_i64() { next += delta }
+    if next < 0 || next >= s.total.to_i64() { return .None }
+    .Some(next.to_u64())
+}
+
+pub fn State.step_candidate(mut s: State, delta: i64) {
+    let pos = s.candidate(delta) ?? return
+    s.end_pan()
+    s.request_candidate(if s.photo_at(pos) is .Some(p) { p.id.clone() } else { "" },pos)
+}
+
+pub fn State.request_candidate(mut s: State, move id: str, pos: u64) {
+    s.pair.position = pos
+    s.pair.locate = false
+    s.pair.outside = false
+    s.pair.serial += 1
+    s.pair.focus_peer = true
+    s.pair.requested = move id
+    s.pair.record = blank()
+    s.pair.area = Region {}
+    s.pair.reload = true
+    s.pair.pending = true
+    s.pair.retry.clear(mut s.notice)
+}
+
+pub fn State.locate_candidate(mut s: State) {
+    s.pair.outside = false
+    s.pair.locate = s.pair.requested != ""
+    for i in 0..s.items.len() {
+        if s.items[i].id == s.pair.requested {
+            s.pair.position = s.offset+i
+            s.pair.locate = false
+            break
+        }
     }
 }

@@ -53,13 +53,13 @@ test "auto advance targets the original ID for flags and stars, preserves batch 
         assert s.id() == "c" && s.items[2].flag == .Reject
         s.navigate(-1)
         s.key(.Char { ch: 117 })
-        assert s.id() == "c" && s.edits[3].kind == .SetFlag(.None)
+        assert s.id() == "c" && s.edits.len() == 3
     }
     let b = sample_state()
     b.marked = ["a","b"]
     b.apply(.Advance)
     b.apply(.Rate(0))
-    assert b.id() == "a" && b.edits.len() == 2
+    assert b.id() == "a" && b.edits.is_empty() && b.past.is_empty()
 }
 
 test "grid filters, date counts, stack membership and smart albums queue the intended catalog operations" {
@@ -181,6 +181,7 @@ test "selective paste snapshots its mask for off-page destinations and preserves
     assert s.edits[s.edits.len()-1].kind is .SetRecipe(r) && r.crop.turns == 1 && r.detail.grain_amount == 12.0 && r.color.bw
     s.marked.clear()
     s.apply(.Paste)
+    src.crop.turns = 2
     assert s.record.state.recipe == src
 }
 
@@ -210,6 +211,8 @@ test "native compare, eyedropper, info, clipping and focused metadata fields rou
     route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 67 }, mods: ui.Mods { shift: true } })
     assert s.pair.active && s.mode == .Loupe
     s.pair.record = fixture("b")
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let star = panel_rect(scene,["root","pair","peer","cull","star4"])
     assert star.w > 0.0
     route(mut scene,mut s,mut shell,.Down { x: star.x+5.0, y: star.y+5.0 })
@@ -255,8 +258,8 @@ test "stack badge, expand and quick pills are real scene targets at the minimum 
     defer scene.close()
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-    let grid = ui.Id.root().child("root").child("body").child("center").child("grid")
-    let tile = grid.child("row").index(0).child("a").child("photo")
+    let grid = window_root().child("root").child("body").child("center").child("grid")
+    let tile = grid.child("window").child("photos").child("row").index(0).child("a").child("photo")
     let rect = scene.rect_of(tile.child("stack").child("count")) ?? fail bad("Missing badge")
     assert rect.h == 25.0
     route(mut scene,mut s,mut shell,.Down { x: rect.x+6.0,y: rect.y+6.0 })
@@ -265,7 +268,9 @@ test "stack badge, expand and quick pills are real scene targets at the minimum 
     let pill = scene.rect_of(grid.child("filters").child("Edited")) ?? fail bad("Missing edit filter")
     route(mut scene,mut s,mut shell,.Down { x: pill.x+10.0,y: pill.y+5.0 })
     route(mut scene,mut s,mut shell,.Up { x: pill.x+10.0,y: pill.y+5.0 })
-    assert s.query == "edited:true"
+    assert s.query == "stack:burst edited:true"
+    clicks_at(mut scene,mut s,mut shell,pill,1)
+    assert s.query == "stack:burst"
 }
 
 test "export presets merge, strip flags persist, external editor arguments stay separate and safe" {
@@ -323,7 +328,7 @@ test "editor names and TIFFs stay separate on all desktop hosts" {
         s.fields[13] = app.clone()
         s.queue_exports(true)
         s.complete_export(path,"")
-        assert s.notice == "Opened with the default application"
+        assert s.toast.text == "Opened with the default application"
     }
     assert export_name("Smith,John.ARW",5) == "Smith_John.tiff"
     assert windows_device("CONIN$") && windows_device("conout$.photo")
@@ -452,12 +457,16 @@ test "standalone import, virtual copy, metadata and batch TIFF export use the op
             s.apply(.Field(11,"~/test.jpg"))
             s.apply(.Library(.Import(false)))
             let work = s.take_work(1) ?? fail bad("No import")
-            assert work.job is .Import(path,false) && path == soret.catalog.join_path("photos", "test.jpg")
+            assert work.job is .Scan(path) && path == soret.catalog.join_path("photos", "test.jpg")
             s.settle(mut win,run_job(mut slot,work,stop.token()),2)
-            assert s.notice.contains("Imported 1") && s.sync
+            let work = s.take_work(2) ?? fail bad("No file import")
+            assert work.job is .Import(_,false)
+            s.settle(mut win,run_job(mut slot,work,stop.token()),2)
+            assert s.toast.text.contains("Imported 1") && s.sync
             assert Catalog.import_path("photos",false,stop.token())?.skipped == 1
             let page = Catalog.page(Query {})?
             let id = page.items[0].id.clone()
+            s.reload = false
             s.browse(move page)
             s.receive_record(Catalog.photo(id)?)
             s.apply(.Field(6,"First light"))
@@ -476,6 +485,15 @@ test "standalone import, virtual copy, metadata and batch TIFF export use the op
             let virtual = Catalog.photo(copy)?
             assert master.state.title == "First light" && master.state.caption == "A quiet winter morning"
             assert virtual.meta.source_id == .Some(id.clone()) && virtual.state.recipe == master.state.recipe
+            for redo in [false,true] {
+                s.undo(redo)
+                assert s.edits.len() == 1 && s.edits[0].photo_id == copy && s.edits[0].kind == .SetDeleted(!redo)
+                s.stamp_edits(now_ms())
+                assert Catalog.push(s.edits,"")?.applied.len() == 1
+                s.edits.clear()
+                assert Catalog.photo(copy)?.state.deleted == !redo && !Catalog.photo(id)?.state.deleted
+            }
+            s.reload = false
             s.browse(Catalog.page(Query {})?)
             s.receive_record(Catalog.photo(s.id())?)
             s.apply(.MarkAll)
@@ -507,7 +525,7 @@ test "standalone import, virtual copy, metadata and batch TIFF export use the op
                 s.settle(mut win,run_job(mut slot,export,stop.token()),now_ms())
                 if i == 0 { assert s.notice.contains("2 / 2") }
             }
-            assert s.notice.contains("Exported 2") && s.exports.ids.is_empty()
+            assert s.toast.text.contains("Exported 2") && s.exports.ids.is_empty()
             for file in [soret.catalog.join_path("out", "test.tiff"),soret.catalog.join_path("out", "test (2).tiff")] {
                 let img = heme.codecs.decode_image_parallel(std.sys.Fs.read(file)?,heme.codecs.DecodeOptions {})?
                 assert img.image.meta.format == .U16 && img.image.meta.width == 80 && img.metadata.exif.is_empty()

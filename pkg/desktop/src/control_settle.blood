@@ -69,20 +69,16 @@ priv fn finish_work(mut s: State, mut p: Waiting, move done: ControlDone) -> Opt
             }
             let before = view_state(s)
             if s.pair.active { s.leave_pair() }
-            s.query = p.args.query.clone() ?? s.query.clone()
-            s.collapse = p.args.collapse_stacks ?? s.collapse
+            s.set_query(p.args.query.clone() ?? s.query.clone(),p.args.collapse_stacks ?? s.collapse,s.sort)
             s.offset = offset
             s.keep_id = false
+            s.history_focus = ""
             s.target = index
-            s.marked.clear()
+            s.clear_marks()
             s.anchor = ""
-            s.reload = p.capacity != s.capacity()
+            s.selection = .None
+            s.reload = false
             s.browse(move page)
-            if s.reload && s.capacity() != 0 {
-                let pos = offset+index
-                s.offset = pos/s.capacity()*s.capacity()
-                s.refresh(true,pos-s.offset)
-            }
             navigate_view(mut s,p.args)
             p.changed = view_state(s) != before
             p.expected_photo = s.id()
@@ -102,7 +98,7 @@ priv fn capture_live(win: ui.Window, a: UiArgs) -> Option<Capture> needs { ui.Wi
 }
 
 priv fn outbox_pending(s: State) -> bool {
-    !s.edits.is_empty() || s.sending != 0 || s.auto is .Some || s.adjusting || s.preparing_paste || s.paste_request is .Some
+    s.preparing_batch || !s.batches.is_empty() || !s.edits.is_empty() || s.sending != 0 || s.auto is .Some || s.adjusting || s.preparing_paste || s.paste_request is .Some
 }
 
 priv fn outbox_call(p: Waiting) -> bool {

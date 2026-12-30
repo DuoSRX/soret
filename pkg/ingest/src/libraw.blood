@@ -87,6 +87,5 @@ priv fn fallback_source(bytes: [u8], move raw: RawRaster, mut meta: soret.catalo
     smart = encode_smart(raw.image)?
     meta.smart_preview_key = .Some(soret.catalog.blob_key("smart", meta.id, "hsp1")?)
     meta.smart_preview_size = .Some(smart.len())
-    if preview_jpeg(raw.jpeg, raw.info.orientation) is .Some(preview) { return move preview }
-    raw_image(bytes, raw.info.orientation, move raw.image)
+    move raw.image
 }

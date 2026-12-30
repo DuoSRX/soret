@@ -19,6 +19,7 @@ priv struct Output {
 
 priv struct Snapshot { id: str, recipe: soret.catalog.Recipe }
 priv struct PasteRequest {
+    seq: u64,
     mask: soret.catalog.RecipeMask,
     ids: Vec<str>,
     recipe: soret.catalog.Recipe,
@@ -104,11 +105,6 @@ priv fn bounded_push(mut entries: Vec<Snapshot>, move snap: Snapshot) {
     entries.push(move snap)
 }
 
-pub fn State.remember(mut s: State, id: str, previous: soret.catalog.Recipe) {
-    s.future.retain { item => item.id != id }
-    bounded_push(mut s.past, Snapshot { id: id.clone(), recipe: previous.clone() })
-}
-
 priv fn pop_for(mut entries: Vec<Snapshot>, id: str) -> Option<Snapshot> {
     let n = entries.len()
     while n > 0 {
@@ -118,22 +114,11 @@ priv fn pop_for(mut entries: Vec<Snapshot>, id: str) -> Option<Snapshot> {
     .None
 }
 
-pub fn State.undo(mut s: State, redo: bool) {
-    let id = s.id()
-    if s.dragging || s.cropping || id == "" || s.record.meta.id != id || s.navigating { return }
-    let prev = if redo { pop_for(mut s.future, id) } else { pop_for(mut s.past, id) }
-    let .Some(item) = prev else { s.notice = if redo { "Nothing to redo" } else { "Nothing to undo" }; return }
-    let current = Snapshot { id: id.clone(), recipe: s.record.state.recipe.clone() }
-    if item.recipe.crop != current.recipe.crop { s.center() } else { s.stale() }
-    if redo { bounded_push(mut s.past, move current) } else { bounded_push(mut s.future, move current) }
-    s.enqueue(id, .SetRecipe(move item.recipe))
-}
-
 pub fn State.mark(mut s: State, index: u64, range: bool) {
     let i = index
     if s.navigating || i >= s.items.len() { return }
     if range {
-        s.marked.clear()
+        s.clear_marks()
         let anchor = pin(s.items, s.anchor, s.selected)
         s.anchor = s.items[anchor].id.clone()
         for k in std.num.min(i,anchor)..std.num.max(i,anchor)+1 { s.marked.push(s.items[k].id.clone()) }
@@ -142,7 +127,12 @@ pub fn State.mark(mut s: State, index: u64, range: bool) {
         let id = s.items[i].id.clone()
         if s.marked.contains(id) {
             s.marked.retain { x => x != id }
-            if !s.marked.is_empty() { i = pin(s.items, s.marked[0], i) }
+            if !s.marked.is_empty() {
+                i = pin(s.items,s.marked[0],i)
+                if !s.marked.contains(s.items[i].id) {
+                    for j in 0..s.items.len() { if s.marked.contains(s.items[j].id) { i = j; break } }
+                }
+            }
         } else { s.marked.push(move id) }
         s.anchor = s.items[i].id.clone()
     }
@@ -150,17 +140,17 @@ pub fn State.mark(mut s: State, index: u64, range: bool) {
 }
 
 pub fn State.targets(s: State) -> Vec<str> {
-    if s.mode == .Grid && !s.marked.is_empty() { return s.marked.clone() }
+    if s.marked.len() > 1 && s.marked.contains(s.id()) { return s.marked.clone() }
     [s.id()]
 }
 
 pub fn State.batch(mut s: State, move kind: soret.catalog.SyncOpKind) {
     if s.navigating || s.id() == "" { return }
-    for id in s.targets() { s.enqueue(id, kind.clone()) }
-    if kind is .SetDeleted { s.marked.clear() }
+    s.change_photos(s.targets(),kind.clone())
+    if kind is .SetDeleted { s.clear_marks() }
 }
 
-pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.RecipeMask {}) {
+pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.RecipeMask.without_crop()) {
     if s.navigating || s.id() == "" || s.paste_request is .Some || s.preparing_paste { return }
     if !(mask.wb || mask.tone || mask.curves || mask.color || mask.bw || mask.hsl || mask.grade
         || mask.defringe || mask.denoise || mask.detail || mask.grain || mask.optics || mask.crop || mask.spots || mask.masks) {
@@ -170,12 +160,17 @@ pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.
     let .Some(recipe) = s.clipboard else { s.notice = "Copy a recipe first"; return }
     let ids = s.targets()
     if ids.len() == 1 && s.record.meta.id == ids[0] {
-        s.edit(.SetRecipe(s.record.state.recipe.apply_masked(recipe, mask)))
+        let next = s.record.state.recipe.apply_masked(recipe,mask)
+        if next == s.record.state.recipe { return }
+        s.record_action(Action { title: "Pasted settings to ${s.photo_name(ids[0])}",
+            changes: [recipe_change(ids[0],s.record.state.recipe,next)] })
+        s.enqueue(ids[0],.SetRecipe(move next))
         return
     }
     // Even the loaded target may have been superseded by an HTTP edit.
     // Fetch every base in the worker and overlay only pending local writes.
-    s.paste_request = .Some(PasteRequest { mask, ids: move ids, recipe: recipe.clone() })
+    s.toast = queued_toast("paste",ids.len())
+    s.paste_request = .Some(PasteRequest { seq: s.next_history_seq(),mask, ids: move ids, recipe: recipe.clone() })
 }
 
 pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapshot]) {
@@ -191,16 +186,21 @@ pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapsh
         }
         originals.push(Snapshot { id: id.clone(), recipe: move old })
     }
+    let changes: Vec<Change> = []
     for item in originals {
         if item.id == s.record.meta.id {
-            if s.record.state.recipe != item.recipe { s.remember(item.id,s.record.state.recipe) }
+            if s.record.state.recipe != item.recipe { s.remember(item.id,s.record.state.recipe,item.recipe) }
         } else if pop_for(mut s.last_seen,item.id) is .Some(seen) && seen.recipe != item.recipe {
-            s.remember(item.id,seen.recipe)
+            s.remember(item.id,seen.recipe,item.recipe)
         }
-        s.remember(item.id, item.recipe)
-        s.enqueue(item.id, .SetRecipe(item.recipe.apply_masked(request.recipe, request.mask)))
+        let next = item.recipe.apply_masked(request.recipe,request.mask)
+        if next == item.recipe { continue }
+        changes.push(recipe_change(item.id,item.recipe,next))
+        s.enqueue(item.id,.SetRecipe(move next))
     }
-    s.notice = "Pasted recipe to ${request.ids.len()} photos"
+    if changes.is_empty() { return }
+    let what = if changes.len() == 1 { s.photo_name(changes[0].id) } else { "${changes.len()} photos" }
+    s.record_action(Action { title: "Pasted settings to $what",changes: move changes })
 }
 
 priv fn overlay_op(mut state: soret.catalog.PhotoState, kind: soret.catalog.SyncOpKind) {
@@ -300,6 +300,7 @@ priv fn State.load_file(mut s: State, path: str, presets: bool) needs { std.sys.
 
 pub fn State.restore(mut s: State, cache: str) needs { std.sys.Fs } {
     s.cache = cache.clone()
+    s.restore_preferences()
     s.presets.clear()
     s.export_presets = restore_exports(soret.catalog.join_path(cache, "export-presets.json"),mut s.notice) ?? { s.notice = "Could not read or isolate export-presets.json"; [] }
     s.persisted = Set.new<str>()
@@ -323,7 +324,8 @@ pub fn State.verify_epoch(mut s: State, actual: str) {
     s.outbox_epoch = actual.clone()
 }
 
-pub fn State.checkpoint(mut s: State, ms: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn State.checkpoint(mut s: State, ms: u64, closing: bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (closing || s.preferences_due(ms)) && (try s.save_preferences()) is .Err { s.notice = "Cannot save preferences.json" }
     if (try s.save_presets()) is .Err { s.notice = "Cannot save presets.json" }
     if (try s.save_exports()) is .Err { s.notice = "Cannot save export-presets.json" }
     if s.outbox_dirty && s.server != "" {

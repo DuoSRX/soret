@@ -231,18 +231,17 @@ test "a newer expected revision refreshes the patch base instead of conflicting 
     }
 }
 
-test "resize during navigation preserves reload and a no-op selection reports unchanged" {
+test "resize during navigation preserves the page and a no-op selection reports unchanged" {
     let s = sample_state()
     s.bounds.cols = 3
-    s.bounds.rows = 1
     let p = Waiting { slot: 0,req_id: 1,method: "ui_navigate",args: UiArgs {},expected_photo: "a",
-        target_gen: 0,deadline: 100,capacity: s.capacity() }
+        target_gen: 0,deadline: 100 }
     assert finish_work(mut s,mut p,.Located(sample_page(["a","b","c"],3),0,0)) is .None
     assert !p.changed && !s.reload
     s.resize(ui.WindowInfo { w: 1600.0,h: 1000.0,scale: 2.0 })
-    assert s.capacity() != p.capacity && s.reload
+    assert s.bounds.cols != 3 && !s.reload
     assert finish_work(mut s,mut p,.Located(sample_page(["a","b","c"],3),0,1)) is .None
-    assert p.changed && s.reload && s.keep_id && s.id() == "b"
+    assert p.changed && !s.reload && s.id() == "b"
 }
 
 test "only an orphaned Unix socket can be reclaimed for explicit control" {

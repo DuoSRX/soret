@@ -121,7 +121,7 @@ priv layer Local: Catalog needs { soret.ingest.LibRaw, soret.catalog.Library, so
             .Smart => local_smart(r.meta)?,
             .Original => soret.catalog.BlobStore.get(r.meta.original_key) ?? fail bad("Cannot read ${item.filename}"),
             .Thumb => {
-                if r.state.recipe.is_default() {
+                if r.state.recipe.is_default() && (!item.has_smart_preview || r.meta.neutral_preview == .Some(true)) {
                     return soret.catalog.BlobStore.get(r.meta.thumb_key) ?? fail bad("Missing thumbnail")
                 }
                 soret.ingest.render_developed_preview(local_smart(r.meta)?, r.state.recipe, 400)
@@ -227,7 +227,7 @@ priv fn cache_key(base: str, item: soret.catalog.PhotoSummary, kind: Asset, epoc
     let key = match kind {
         .Original => id.clone(),
         .Smart => "$base/$epoch/$id/smart-v1/${item.has_smart_preview}",
-        .Thumb => "$base/$epoch/$id/thumb-v1/${item.recipe_rev}/${item.has_smart_preview}",
+        .Thumb => "$base/$epoch/$id/thumb-v2/${item.recipe_rev}/${item.has_smart_preview}",
     }
     std.enc.hex_32(std.hash.blake3(key))
 }
