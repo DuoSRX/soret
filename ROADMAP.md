@@ -4,17 +4,17 @@ Planned work for Soret across the catalog server, WebAssembly editor, native des
 
 ## Top Priorities
 
-1. **LibRaw Fallback (Broader Camera RAW Support)**
-   - **Opt-in LibRaw fallback:** add an optional LibRaw fallback at Soret's ingest, export, and 1:1 boundaries to immediately support Canon CR2/CR3, Fujifilm RAF (Bayer & X-Trans), Nikon NEF, Olympus/OM ORF, Panasonic RW2, Leica RWL, Pentax PEF, Hasselblad 3FR, Samsung SRW, and Apple ProRAW while keeping Sony ARW and Bayer DNG on pure-Blood `heme.raw`.
-   - **Track native `heme.raw` expansion:** promote formats from the fallback to pure-Blood `heme.raw` as native decoders (LinearRaw/ProRAW/JXL DNG + lens opcodes, CR2/CR3, NEF, RAF/X-Trans, ORF, RW2, PEF, SRW) land.
-
-2. **GPU-Accelerated Develop Pipeline + Per-Stage Caching**
+1. **GPU-Accelerated Develop Pipeline + Per-Stage Caching**
    - **Per-stage profile (`G0`) + CPU per-stage caching (`DevelopCache`) + fast 1:1 RAW pan drafts (`G1`):** wire bounded `heme.develop` stage caching into Desktop, stateful Web Wasm sessions, and Server decoded-proxy leases, plus Bilinear lens-warp pan drafts in `heme.raw`.
    - **GPU compute pipeline (`G2`–`G3`, Metal first, Vulkan/DX12/WebGPU next):** narrow Heme-owned compute service (`heme.develop.gpu` + `heme.gpu.metal`) with CPU oracle parity (`≤ 1 LSB`), IOSurface `.Surface` zero-copy display in `soret-desktop`, and VRAM-budgeted tiled 61 MP exports.
    - Full reviewed architecture and verification plan: [GPU-PIPELINE-PLAN.md](GPU-PIPELINE-PLAN.md).
 
+2. **Native `heme.raw` Expansion**
+   - Promote camera RAW formats from the runtime LibRaw fallback to pure-Blood `heme.raw` as native decoders (LinearRaw/ProRAW/JXL DNG + lens opcodes, CR2/CR3, NEF, RAF/X-Trans, ORF, RW2, PEF, SRW) land.
+
 ## Completed Milestones
 
+- **Runtime LibRaw Fallback (Broader Camera RAW Support):** zero-compile-time-dependency, MIT-safe runtime loader (`pkg/libraw`, `dlopen` / `LoadLibraryExW` with LibRaw 0.21–0.22 ABI guards) wired across ingest (`HSP1` smart previews + EXIF), full-resolution exports (with GPS/metadata stripping), Desktop 1:1 linear Display P3 editing, and `catalog_info` capabilities — supporting Canon CR2/CR3/CRW, Fujifilm RAF (Bayer & X-Trans), Nikon NEF/NRW, Olympus/OM ORF, Panasonic RW2, Leica RWL, Pentax PEF, Hasselblad 3FR/FFF, Samsung SRW, Sigma X3F, and non-Bayer/ProRAW DNG while keeping Sony ARW & Bayer DNG on pure-Blood `heme.raw` and `web/soret.wasm` at zero host imports (290/290 release tests verified 100% green across macOS, Linux, and Windows CI).
 - **Agent Automation, MCP Server & Scriptable CLI (`soret-mcp`, `soret-cli`, `soret-desktop --control`):** compare-and-set recipe commits (`expected_recipe_rev`, epoch guards, idempotent `op_id`) + Desktop foreign-edit Undo snapshotting, shared `pkg/automation` library, pure-Blood `soret-mcp` (28 tools + MCP resources, closed-loop `render_preview`/`render_contact_grid`, culling, stacking, virtual copies, `patch_recipe`, `auto_develop`, `edit_spots`, `edit_masks`, selective copy/paste, confined import/export), scriptable `soret-cli`, and opt-in live Desktop control (`0600` Unix socket + lockfile on Unix, authenticated loopback TCP + pinned-handle owner verification on Windows, embedded loopback HTTP server, async settlement, live GPU screenshots), verified 100% green across macOS, Linux, and Windows CI (274/274 release tests + live E2E suites). Architecture record: [AGENT-AUTOMATION-PLAN.md](AGENT-AUTOMATION-PLAN.md).
 - **Cross-Platform Desktop (Windows, Linux & macOS Packaging):** native macOS (`arm64`), Linux (`ubuntu-24.04` / Vulkan), and Windows (`x86_64` / D3D12 WARP + `/SUBSYSTEM:WINDOWS`) server & desktop builds verified green in CI (234/234 release tests + live headless GPU rendering on all 3 platforms), macOS `Soret.app` bundle (`make app`), Windows/Linux release packaging (`scripts/build.ps1`, `scripts/package-release.sh`), CI-gated release workflow, and 1,000-photo real-world stress test (`scripts/stress_test.py`).
 
