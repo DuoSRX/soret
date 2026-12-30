@@ -1,0 +1,74 @@
+namespace soret.libraw
+
+@repr(C)
+pub struct Metadata {
+    iso: f32 = 0.0, shutter: f32 = 0.0, aperture: f32 = 0.0, focal: f32 = 0.0,
+    jpeg_size: u32 = 0,
+    make: [u8; 64] = [0u8; 64], model: [u8; 64] = [0u8; 64],
+    lens: [u8; 128] = [0u8; 128], date: [u8; 20] = [0u8; 20],
+}
+
+pub shareable extern service Native {
+    fn version(mut buf: [u8]) -> u64 = "soret_libraw_version"
+    fn probe(bytes: [u8], limit: u64, mut width: u32, mut height: u32) -> i32 = "soret_libraw_probe"
+    fn decode(bytes: [u8], width: u32, height: u32, mut pixels: [f32], mut jpeg: [u8], mut info: Metadata) -> i32 = "soret_libraw_decode"
+}
+
+priv fn string_field(buf: [u8]) -> str {
+    for i in 0..buf.len() {
+        if buf[i] == 0 { return std.text.from_utf8_slice(buf[..i]) ?? "" }
+    }
+    ""
+}
+
+priv fn fraction(value: f32) -> Option<(u32, u32)> {
+    if !(value > 0.0 && value <= 100000.0) { return .None }
+    if value < 0.5 && value >= 0.000001 {
+        let den = std.f32.round(1.0f32 / value)
+        if std.f32.abs(value * den - 1.0f32) < 0.001 { return .Some((1u32, den.to_u32())) }
+    }
+    let scale = if value < 1.0 { 1000000u32 } else { 1000u32 }
+    .Some((std.f32.round(value * scale.to_f32()).to_u32(), scale))
+}
+
+priv fn metadata(m: Metadata) -> heme.raw.Metadata {
+    let date = string_field(m.date)
+    heme.raw.Metadata {
+        make: string_field(m.make), model: string_field(m.model), lens: string_field(m.lens),
+        iso: if m.iso >= 1.0 && m.iso <= 10000000.0 { .Some(std.f32.round(m.iso).to_u32()) } else { .None },
+        exposure_time: fraction(m.shutter), f_number: fraction(m.aperture), focal_length: fraction(m.focal),
+        date_time_original: if date == "" { .None } else { .Some(move date) },
+    }
+}
+
+pub layer Runtime: soret.ingest.LibRaw needs { Native } {
+    fn version() -> str {
+        let buf = Vec.filled<u8>(128, 0)
+        let n = Native.version(mut buf)
+        std.text.from_utf8_slice(buf.view_of()[..n]) ?? ""
+    }
+
+    fn probe(bytes: [u8], limit: u64) -> (u32, u32) fails { heme.core.HemeError } {
+        let w = 0u32
+        let h = 0u32
+        match Native.probe(bytes, std.num.min(limit, heme.core.MAX_BUFFER_SAMPLES / 3), mut w, mut h) {
+            0 => (w, h),
+            -1 => fail .UnsupportedFormat { detail: soret.ingest.LIBRAW_MISSING },
+            -3 => fail .LimitExceeded { detail: "RAW exceeds the pixel limit" },
+            _ => fail .MalformedInput { detail: "LibRaw could not open this RAW file" },
+        }
+    }
+
+    fn decode(bytes: [u8], width: u32, height: u32, thumbnail: bool) -> soret.ingest.RawRaster fails { heme.core.HemeError } {
+        let meta = heme.core.ImageMeta.new(width, height, .F32, .LinearDisplayP3, .Rgb)?
+        let image = heme.core.RasterImage.zeros(meta)?
+        let info = Metadata {}
+        let capacity = if thumbnail { std.num.min(bytes.len() + 4096, 16777216u64) } else { 0u64 }
+        let jpeg = Vec.filled<u8>(capacity, 0)
+        if Native.decode(bytes, width, height, mut image.tile.f32_data, mut jpeg, mut info) != 0 {
+            fail .MalformedInput { detail: "LibRaw could not develop this RAW file" }
+        }
+        jpeg.resize_u8(info.jpeg_size.to_u64(), 0)
+        soret.ingest.RawRaster { image: move image, info: metadata(info), jpeg: move jpeg }
+    }
+}

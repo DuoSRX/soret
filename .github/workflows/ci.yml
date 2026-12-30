@@ -28,7 +28,14 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: make build
-      - run: blood test --release
+      - name: Check standalone Wasm and disabled RAW fallback
+        run: |
+          node -e 'const m = new WebAssembly.Module(require("fs").readFileSync("web/soret.wasm")); require("assert").deepStrictEqual(WebAssembly.Module.imports(m), [])'
+          make test-libraw-shim
+          SORET_LIBRAW=0 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/libraw --release
+      - name: Install optional RAW runtime after the build
+        run: brew list libraw || brew install libraw
+      - run: SORET_REQUIRE_LIBRAW=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release
       - run: python3 pkg/mcp/tests/protocol_test.py
       - run: make app
       - name: Render through the signed bundle
@@ -49,7 +56,14 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: make build
-      - run: blood test --release
+      - name: Check standalone Wasm and disabled RAW fallback
+        run: |
+          node -e 'const m = new WebAssembly.Module(require("fs").readFileSync("web/soret.wasm")); require("assert").deepStrictEqual(WebAssembly.Module.imports(m), [])'
+          make test-libraw-shim
+          SORET_LIBRAW=0 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/libraw --release
+      - name: Install optional RAW runtime after the build
+        run: sudo apt-get install -y libraw23t64
+      - run: SORET_REQUIRE_LIBRAW=1 BLOOD_NO_VERDICT_CACHE=1 blood test --release
       - run: python3 pkg/mcp/tests/protocol_test.py
       - name: Verify the full Linux renderer and window libraries were linked
         run: |

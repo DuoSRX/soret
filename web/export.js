@@ -147,7 +147,7 @@ export function exportDialog(waitForEdits) {
     status.textContent = '';
     $('#export-title').textContent = ids ? 'Batch Export' : 'Export';
     $('#export-name').textContent = ids ? ids.length + ' photos · soret-export.zip' : meta.filename +
-      (meta.mime === 'image/x-adobe-dng' ? ' · Embedded DNG preview' : '');
+      (meta.mime === 'image/x-adobe-dng' && !meta.smart_preview_key ? ' · Embedded DNG preview' : '');
     dialog.showModal();
   };
 }

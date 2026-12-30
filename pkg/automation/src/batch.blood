@@ -291,7 +291,7 @@ priv fn paste(c: Config, epoch: str, a: std.json.Value) -> Output
 }
 
 test "byte-bounded batches acknowledge mixed outcomes and local records never disclose source paths" {
-    provide { Offline, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, Quiet } {
+    provide { soret.ingest.WithoutLibRaw, Offline, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, Quiet } {
         let log = soret.catalog.SyncLog.open("db")?
         let epoch = log.epoch.clone()
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), LocalBackend } {

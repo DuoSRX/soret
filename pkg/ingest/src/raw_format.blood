@@ -1,0 +1,131 @@
+namespace soret.ingest
+
+// Container recognition is shared by import, export and 1:1. A filename may
+// refine the camera format, but cannot turn an ordinary TIFF into a RAW.
+priv fn raw_magic(data: [u8]) -> Option<str> {
+    if data.starts_with(b"FUJIFILMCCD-RAW ") { return .Some("raf") }
+    if data.starts_with(b"II\x1a\x00\x00\x00HEAPCCDR") { return .Some("crw") }
+    if data.starts_with(b"IIRO\x08\x00") || data.starts_with(b"IIRS\x08\x00") || data.starts_with(b"MMOR") {
+        return .Some("orf")
+    }
+    if data.starts_with(b"IIU\x00") { return .Some("rw2") }
+    if data.starts_with(b"FOVb") { return .Some("x3f") }
+    if data.len() >= 16 && data[4..8] == b"ftyp" {
+        let end = std.num.min(data.load_u32_be(0).to_u64(), data.len())
+        let p = 8u64
+        while p + 4 <= end {
+            if p != 12 && data[p..p+4] == b"crx " { return .Some("cr3") }
+            p += 4
+        }
+    }
+    .None
+}
+
+priv fn raw_mime(ext: str) -> str {
+    match ext {
+        "cr2" => "image/x-canon-cr2", "cr3" => "image/x-canon-cr3", "crw" => "image/x-canon-crw",
+        "raf" => "image/x-fuji-raf", "nef" => "image/x-nikon-nef", "nrw" => "image/x-nikon-nrw",
+        "orf" => "image/x-olympus-orf", "rw2" => "image/x-panasonic-rw2", "rwl" => "image/x-leica-rwl",
+        "pef" => "image/x-pentax-pef", "3fr" => "image/x-hasselblad-3fr", "fff" => "image/x-hasselblad-fff",
+        "srw" => "image/x-samsung-srw", "x3f" => "image/x-sigma-x3f", "iiq" => "image/x-phaseone-iiq",
+        _ => "image/x-raw",
+    }
+}
+
+priv fn camera_format(make: str, name: str) -> Option<str> {
+    if make.starts_with("nikon") { return .Some(if name.ends_with(".nrw") { "nrw" } else { "nef" }) }
+    if make.starts_with("canon") { return .Some("cr2") }
+    if make.starts_with("pentax") || make.starts_with("ricoh") { return .Some("pef") }
+    if make.starts_with("leica") { return .Some("rwl") }
+    if make.starts_with("hasselblad") { return .Some(if name.ends_with(".fff") { "fff" } else { "3fr" }) }
+    if make.starts_with("samsung") { return .Some("srw") }
+    if make.starts_with("phase one") || make.starts_with("phaseone") { return .Some("iiq") }
+    if make.starts_with("olympus") || make.starts_with("om digital") { return .Some("orf") }
+    if make.starts_with("panasonic") { return .Some("rw2") }
+    .None
+}
+
+priv fn fallback_format(data: [u8], filename: str = "") -> Option<str> {
+    if raw_magic(data) is .Some(ext) {
+        // Leica compacts can share the Panasonic container signature.
+        if ext == "rw2" && filename.lower().ends_with(".rwl") { return .Some("rwl") }
+        return .Some(ext.clone())
+    }
+    let le = data.starts_with(b"II*\x00")
+    if data.len() < 8 || (!le && !data.starts_with(b"MM\x00*")) { return .None }
+    if data.len() >= 12 && data[8..12] == b"CR\x02\x00" { return .Some("cr2") }
+    // The Phase One byte order is independent of the outer TIFF. Require
+    // the high three bytes of its magic word ("Raw") in that byte order.
+    if data.len() >= 16 && ((data[8..12] == b"IIII" && data[13..16] == b"waR")
+        || data[8..15] == b"MMMMRaw") {
+        return .Some("iiq")
+    }
+    // Inspect directories, never strip payloads. Cap both fan-out and total
+    // visits, including cyclic chains and repeated SubIFD offsets.
+    let pending = [read_u32(data, 4, le).to_u64()].to_vec()
+    let sensor = false
+    let reduced = false
+    let samsung_compression = false
+    let primary_area = 0u64
+    let children: Vec<u64> = []
+    let larger = false
+    let make = ""
+    let index = 0u64
+    while index < pending.len() {
+        let pos = pending[index]
+        index += 1
+        if pos < 8 || pos + 2 > data.len() { continue }
+        let count = read_u16(data, pos, le).to_u64()
+        let end = pos + 2 + 12 * count
+        if count > 4096 || end > data.len() { continue }
+        let width = 0u64
+        let height = 0u64
+        for i in 0..count {
+            let p = pos + 2 + i * 12
+            let tag = read_u16(data, p, le)
+            let kind = read_u16(data, p+2, le)
+            let n = read_u32(data, p+4, le).to_u64()
+            let word = read_u32(data, p+8, le).to_u64()
+            let v = if kind == 3 { read_u16(data, p+8, le).to_u64() } else { word }
+            if tag == 271 && kind == 2 && n > 0 && n <= 256 && make == "" {
+                let at = if n <= 4 { p+8 } else { word }
+                if at + n <= data.len() { make = (std.text.from_utf8_slice(data[at..at+n]) ?? "").lower() }
+            }
+            if tag == 330 && (kind == 4 || kind == 13) && n > 0 {
+                let at = if n == 1 { p+8 } else { word }
+                if at + n*4 <= data.len() {
+                    for j in 0..std.num.min(n, 32u64 - pending.len()) {
+                        let child = read_u32(data, at + 4*j, le).to_u64()
+                        if child != 0 && !pending.contains(child) {
+                            pending.push(child)
+                            if index == 1 { children.push(child) }
+                        }
+                    }
+                }
+            }
+            if index == 1 && tag == 254 && (v & 1) != 0 { reduced = true }
+            if tag == 256 { width = v }
+            if tag == 257 { height = v }
+            // 32773 is standard TIFF PackBits; Samsung SRW uses 32770/32772 or 12/14-bit samples.
+            if tag == 259 && (v == 32770 || v == 32772) { samsung_compression = true }
+            if (tag == 262 && (v == 32803 || v == 34892)) || tag == 0x828e || tag == 0x828d
+                || (tag == 259 && (v == 34713 || v == 65535))
+                || (tag == 258 && n == 1 && (v == 12 || v == 14)) { sensor = true }
+        }
+        if index == 1 { primary_area = width * height }
+        else if children.contains(pos) && primary_area > 0 && width * height > primary_area { larger = true }
+        if pending.len() < 32 && end + 4 <= data.len() {
+            let next = read_u32(data, end, le).to_u64()
+            if next != 0 && !pending.contains(next) { pending.push(next) }
+        }
+    }
+    let name = filename.lower()
+    let camera = camera_format(make, name)
+    if samsung_compression && make.starts_with("samsung") { sensor = true }
+    if !sensor && !(camera is .Some && (larger || (reduced && !children.is_empty()))) { return .None }
+    if camera is .Some(ext) { return .Some(ext.clone()) }
+    if (try name.rsplit_once(".")) is .Ok(parts) && raw_mime(parts.after) != "image/x-raw" {
+        return .Some(parts.after.clone())
+    }
+    .Some("raw")
+}

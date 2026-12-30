@@ -31,7 +31,7 @@ test "identity JPEG, geometry and visible adjustments" {
 }
 
 test "standard ingest, EXIF, deduplication, nested folder and invalid file" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("data")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
             let doc = heme.codecs.ExifDocument.empty()
@@ -82,15 +82,15 @@ priv fn compare_thumbs(img: heme.core.RasterImage) needs { std.tasks.Tasks, std.
 }
 
 test "real Sony A7R IV RAW ingest, preview orientation, exposure and Auto on sunset and owl" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { check_raw_pair(0)? }
+    provide { WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks } { check_raw_pair(0)? }
 }
 
 test "real Sony A7R IV RAW ingest, preview orientation, exposure and Auto on night and Shiba" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { check_raw_pair(2)? }
+    provide { WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks } { check_raw_pair(2)? }
 }
 
 priv fn check_raw_pair(first: u64)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
+    needs { LibRaw, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Stdio }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     let temp = std.r#test.TempDir.new()?
     defer temp.close_quiet()
@@ -150,7 +150,7 @@ priv fn check_raw_pair(first: u64)
 }
 
 test "all standard codecs produce decodable JPEG previews without upscaling" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.SystemStdio } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.SystemStdio } {
         let log = soret.catalog.SyncLog.open("data")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
             let image = pattern()?
@@ -198,7 +198,7 @@ test "each live tone and color adjustment changes decoded pixels" {
 }
 
 test "reupload repairs truncated and missing blobs and restores future-dated deletion" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("data")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
             let bytes = jpeg_bytes(pattern()?, 88)?
@@ -247,7 +247,7 @@ test "reupload repairs truncated and missing blobs and restores future-dated del
 }
 
 test "failed catalog commit removes only newly published blobs" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("data")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("data"), soret.catalog.Database(move log) } {
             let bytes = jpeg_bytes(pattern()?, 88)?
@@ -288,7 +288,7 @@ priv layer HeaderOnly: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "folder preflight ignores huge movies, non-images and links without a full read" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("data")?
         std.sys.Fs.create_dir("src")?
         std.sys.Fs.write(soret.catalog.join_path("src", "huge.mov"), b"huge")?
@@ -344,7 +344,7 @@ priv fn raw_fixture(jpeg: [u8], dng: bool) -> Vec<u8> {
 }
 
 test "DNG uses embedded preview and TIFF orientation, and reports missing previews" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let bytes = raw_fixture(jpeg_bytes(pattern()?, 88)?, true)
@@ -357,6 +357,23 @@ test "DNG uses embedded preview and TIFF orientation, and reports missing previe
             assert m.phash != 0 && m.dhash != 0 && m.thumbhash_b64 != ""
             let jpg = heme.codecs.decode_jpeg(soret.catalog.BlobStore.get(m.preview_key)?, heme.codecs.DecodeOptions {})?
             assert jpg.image.meta.width == 64 && jpg.image.meta.height == 96
+            assert m.smart_preview_size == .Some(0)
+            let recipe = soret.catalog.Recipe {}
+            let (preview, _) = export_catalog_photo(bytes, m, recipe, ExportOptions {})?
+            assert heme.codecs.decode_jpeg(preview, heme.codecs.DecodeOptions {})?.image.meta.width == 64
+            // The same bytes imported with a successful sensor decode
+            // must fail clearly if that decoder is no longer installed.
+            m.smart_preview_key = .Some("smart.hsp1")
+            m.smart_preview_size = .Some(100)
+            try {
+                let _ = export_catalog_photo(bytes, m, recipe, ExportOptions {})?
+                assert false
+            } catch {
+                heme.core.HemeError.UnsupportedFormat { detail } => assert detail == LIBRAW_MISSING,
+                err => fail err,
+            }
+            let unavailable: Option<heme.core.RasterImage> = try decode_original_raster(bytes, false)
+            assert unavailable is .None
             let bad = ingest_bytes(raw_fixture(b"", true), "bad.dng")
             assert bad.failed == 1 && bad.errors[0].contains("DNG has no embedded JPEG preview")
         }
@@ -396,7 +413,7 @@ priv fn bayer_dng_fixture() -> Vec<u8> {
 }
 
 test "Bayer DNG generates HSP1 smart preview and exports full-resolution sensor data" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let bytes = bayer_dng_fixture()
@@ -493,7 +510,7 @@ test "spatial adjustments, HSL, grade and curves change pixels before compressio
 }
 
 test "all export containers use full sensor pixels, preserve EXIF and consume orientation once" {
-    provide { std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.tasks.PoolTasks } {
         let jpeg = jpeg_bytes(pattern()?, 85)?
         let raw = raw_fixture(jpeg, false)
         let recipe = soret.catalog.Recipe {}
@@ -528,7 +545,7 @@ test "grayscale, alpha and CMYK are converted to RGB for develop" {
 }
 
 test "smart preview storage repairs missing and damaged blobs and rolls back failed commits" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let raw = raw_fixture(jpeg_bytes(pattern()?, 90)?, false)
@@ -584,7 +601,7 @@ test "large export assembly preserves edge groups, dimensions, colors and EXIF" 
     }
 }
 
-priv fn export_rejection(bytes: [u8], format: str) -> str needs { std.tasks.Tasks }
+priv fn export_rejection(bytes: [u8], format: str) -> str needs { LibRaw, std.tasks.Tasks }
     fails { heme.core.HemeError, soret.catalog.Error } {
     try {
         let _ = export_full_resolution(bytes, soret.catalog.Recipe {}, format, 90, 0)?
@@ -596,19 +613,19 @@ priv fn export_rejection(bytes: [u8], format: str) -> str needs { std.tasks.Task
 }
 
 test "export rejects an oversized PNG IHDR before reading any image payload" {
-    provide { std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.tasks.PoolTasks } {
         let header: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
         header.push_u32_be(13000)
         header.push_u32_be(13000)
-        assert export_rejection(header, "png")?.contains("100 megapixels")
+        assert export_rejection(header, "png")?.contains("160 megapixels")
         std.bytes.store_u32_be_slice(mut header[..], 16, 10000)
-        std.bytes.store_u32_be_slice(mut header[..], 20, 10001)
-        assert export_rejection(header, "jpeg")?.contains("100 megapixels")
+        std.bytes.store_u32_be_slice(mut header[..], 20, 16001)
+        assert export_rejection(header, "jpeg")?.contains("160 megapixels")
     }
 }
 
 test "WebP export checks the turned crop before rendering and accepts a smaller output" {
-    provide { std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.tasks.PoolTasks } {
         let wide = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(16384, 8)?)?
         let png = heme.codecs.encode_png(wide, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
         assert export_rejection(png, "webp")?.contains("16383")
@@ -622,7 +639,7 @@ test "WebP export checks the turned crop before rendering and accepts a smaller 
 }
 
 test "a damaged Sony sensor imports its oriented embedded JPEG without a smart preview" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let raw = raw_fixture(jpeg_bytes(pattern()?, 90)?, false)
@@ -651,7 +668,7 @@ priv layer NoRebuild: soret.catalog.BlobStore needs { soret.catalog.BlobStore } 
 }
 
 test "a changed HSP1 and JPEG sizes are persisted so reimport after restart performs no writes" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let raw = raw_fixture(jpeg_bytes(pattern()?, 90)?, false)
         let id = std.enc.hex_32(std.hash.blake3(raw))
         let smart = soret.catalog.blob_key("smart", id, "hsp1")?
@@ -708,7 +725,7 @@ priv fn wide_profile() -> Vec<u8> {
 }
 
 test "custom ICC conversion happens before preview and thumbnail resampling" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let image = pattern()?
@@ -779,7 +796,7 @@ priv fn check_camera(doc: heme.codecs.ExifDocument) {
 }
 
 test "GPS removal drops GPS, Photoshop XMP and IPTC in all formats and TIFF keeps 16-bit RGB and camera EXIF" {
-    provide { std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.tasks.PoolTasks } {
         let recipe = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.25 } }
         for le in [true, false] {
             let src = location_jpeg(le)?
@@ -820,7 +837,7 @@ test "GPS removal drops GPS, Photoshop XMP and IPTC in all formats and TIFF keep
 }
 
 test "malformed EXIF is discarded without failing TIFF or GPS-stripped exports" {
-    provide { std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.tasks.PoolTasks } {
         let md = heme.codecs.ImageMetadata.empty()
         md.exif = heme.codecs.build_exif_orientation(.Normal)
         let _ = md.exif.pop()? // Truncated IFD next pointer.
@@ -1003,7 +1020,7 @@ test "off-crop mask handles map in both directions within finite handle bounds" 
 }
 
 test "import read and directory errors never expose the absolute host path" {
-    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let folder = soret.catalog.join_path("/private","album")

@@ -384,7 +384,7 @@ pub fn Slot.load_preview(mut s: Slot, item: soret.catalog.PhotoSummary, epoch: s
 }
 
 pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoch: str)
-    needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    needs { soret.ingest.LibRaw, Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
     s.select(item.id)
     if mode == .Loupe {
         s.release_pixels()
@@ -400,7 +400,12 @@ pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoc
             .Err(_) => if brand == .SonyArw { fail bad("Cannot decode Sony sensor. Use the fit preview.") },
         }
     }
-    let full = soret.ingest.decode_original_raster(bytes) ?? fail bad("Cannot decode original")
+    // The fallback delivers an already-oriented linear P3 raster. Keep it
+    // in the RGB tile path, including for Before, masks and pan caching.
+    let full = try { soret.ingest.decode_original_raster(bytes, !item.has_smart_preview)? } catch {
+        heme.core.HemeError.UnsupportedFormat { detail } => fail bad(move detail),
+        _ => fail bad("Cannot decode original"),
+    }
     s.set_source(rgb_source(move full))
 }
 

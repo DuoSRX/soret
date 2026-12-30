@@ -1,7 +1,7 @@
 namespace soret.desktop
 
 test "stale zero revision paste reads real crops and preserves undo across selection changes" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             for i in 0..2u64 {
@@ -100,7 +100,7 @@ test "batch export yields to sync and thumbnails and cancels before starting mor
 test "long imports have a full header budget and cancelled workers leave remaining files alone" {
     let timeout = timeout_for(.Import)
     assert timeout.headers_ms == 1800000 && timeout.total_ms == 0
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let stop = std.tasks.CancelSource.new()
@@ -335,7 +335,7 @@ test "compare click moves the keyboard target and Swap follows the focused photo
 }
 
 test "collapsed unstack resolves hidden members even when a search shows just the cover" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let stop = std.tasks.CancelSource.new()
@@ -523,7 +523,7 @@ priv layer PartialExport: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "desktop export removes a partial file without disturbing earlier exports" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let report = soret.ingest.ingest_bytes(example()?,"big.raw")

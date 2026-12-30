@@ -602,7 +602,7 @@ test "native double click removes a knot and Shift A queues Auto Tone" {
 }
 
 test "worker Auto Tone and WB are undoable, redoable and sent as recipes" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let stop = std.tasks.CancelSource.new()
@@ -641,7 +641,7 @@ test "worker Auto Tone and WB are undoable, redoable and sent as recipes" {
 }
 
 test "same-photo refresh preserves queued Auto, no-op edits skip undo, and 1:1 Auto keeps pixels" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let stop = std.tasks.CancelSource.new()

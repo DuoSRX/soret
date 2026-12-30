@@ -6,6 +6,7 @@ Package {
         windows: Link { c_sources: ["win/control_owner.c"], libs: ["advapi32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
     deps: [
+        Dep { name: "soret.libraw", source: .Path { path: "../libraw" }, allow_ffi: true, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.server_lib", source: .Path { path: "../server_lib" }, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
         Dep { name: "soret.automation", source: .Path { path: "../automation" }, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }

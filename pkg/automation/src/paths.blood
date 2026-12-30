@@ -110,7 +110,7 @@ priv fn checked_import_file(root: str, name: str) -> str needs { std.sys.Fs } fa
 }
 
 pub fn restricted_import(input: Import) -> soret.catalog.IngestReport
-    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.catalog.Library, soret.catalog.BlobStore, Progress }
+    needs { soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.catalog.Library, soret.catalog.BlobStore, Progress }
     fails { soret.catalog.Error } {
     let root = confined_dir(input.path, input.allowed_roots, true)?
     let plan = scan_import(input)?

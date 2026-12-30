@@ -152,7 +152,7 @@ priv fn run(c: soret.automation.Config, cmd: Command) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, soret.automation.Quiet } {
+    provide { soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, soret.automation.Quiet } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
         try {

@@ -152,7 +152,7 @@ priv layer RemoveRemaining(dir: str): Progress needs { std.sys.Fs } {
 }
 
 test "a changed local import tree retains IDs and counts for earlier files" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         std.sys.Fs.make_dir_all("private")?
         let dir = canonical_dir("private")?

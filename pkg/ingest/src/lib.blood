@@ -21,7 +21,7 @@ priv fn ratio(value: Option<(u32, u32)>) -> Option<f64> {
     .Some(pair.0.to_f64() / pair.1.to_f64())
 }
 
-priv fn set_exif(mut meta: soret.catalog.PhotoMeta, info: heme.raw.Metadata) {
+priv fn set_exif(mut meta: soret.catalog.PhotoMeta, info: heme.raw.Metadata, oriented: bool = false) {
     meta.make = info.make.clone()
     meta.model = info.model.clone()
     meta.lens = info.lens.clone()
@@ -34,7 +34,7 @@ priv fn set_exif(mut meta: soret.catalog.PhotoMeta, info: heme.raw.Metadata) {
         meta.exposure_den = .Some(exp.1)
     }
     meta.orientation = info.orientation.to_tag().to_u8()
-    if info.orientation.swaps_axes() {
+    if !oriented && info.orientation.swaps_axes() {
         let w = meta.width
         meta.width = meta.height
         meta.height = w
@@ -106,25 +106,33 @@ priv fn encode_smart(linear: heme.core.RasterImage) -> Vec<u8>
 }
 
 pub fn build_smart_preview_for_raw(raw_bytes: [u8]) -> Vec<u8>
-    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let frame = heme.raw.decode_frame_parallel(raw_bytes, heme.raw.DecodeOptions {})?
-    encode_smart(sensor(frame, true)?)?
+    needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError } {
+    if heme.raw.sniff_brand(raw_bytes) is .Some(brand) {
+        match try heme.raw.decode_frame_parallel(raw_bytes, heme.raw.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }) {
+            .Ok(frame) => return encode_smart(sensor(frame, true)?)?,
+            .Err(err) => if brand == .SonyArw || err is .LimitExceeded { fail err },
+        }
+    } else if fallback_format(raw_bytes) is .None {
+        fail .UnsupportedFormat { detail: "unrecognized RAW format" }
+    }
+    encode_smart(fallback_raster(raw_bytes, false)?.image)?
+}
+
+priv fn preview_jpeg(jpeg: [u8], orientation: heme.core.ExifOrientation)
+    -> Option<heme.core.RasterImage> needs { std.tasks.Tasks } {
+    if !jpeg.starts_with(b"\xff\xd8") { return .None }
+    let decoded = heme.codecs.decode_image_parallel(jpeg, heme.codecs.DecodeOptions {}) ?? return .None
+    if std.num.max(decoded.image.meta.width, decoded.image.meta.height) < 320
+        || (try convert_profile(mut decoded)) is .Err { return .None }
+    // The JPEG may lack APP1. Apply the capture orientation once.
+    decoded.image.meta.orientation = orientation
+    .Some(move decoded.image)
 }
 
 priv fn raw_image(bytes: [u8], orientation: heme.core.ExifOrientation, move linear: heme.core.RasterImage)
     -> heme.core.RasterImage needs { std.tasks.Tasks } {
-    if heme.raw.extract_preview_jpeg(bytes) is .Some(jpeg) {
-        // Sony's embedded JPEG can lack APP1. Both decoders return stored
-        // pixels, so replace the tag and apply the sensor orientation once.
-        if (try heme.codecs.decode_image_parallel(jpeg, heme.codecs.DecodeOptions {})) is .Ok(decoded) {
-            if std.num.max(decoded.image.meta.width, decoded.image.meta.height) >= 320
-                && (try convert_profile(mut decoded)) is .Ok {
-                let image = decoded.image
-                image.meta.orientation = orientation
-                return move image
-            }
-        }
-    }
+    if heme.raw.extract_preview_jpeg(bytes) is .Some(jpeg)
+        && preview_jpeg(jpeg, orientation) is .Some(image) { return move image }
     // Already auto-oriented. Reuse the linear frame if there is no usable JPEG.
     move linear
 }
@@ -140,7 +148,7 @@ priv fn preview_image(mut decoded: heme.codecs.DecodedImage, mut meta: soret.cat
 }
 
 priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8>) -> heme.core.RasterImage
-    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let brand = heme.raw.sniff_brand(bytes)
     meta.is_raw = brand is .Some
     if brand is .Some(raw_brand) {
@@ -148,10 +156,17 @@ priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8
         meta.mime = if dng { "image/x-adobe-dng" } else { "image/x-sony-arw" }
         meta.original_key = soret.catalog.blob_key("originals", meta.id, if dng { "dng" } else { "arw" })?
         let label = if dng { "DNG" } else { "ARW" }
-        let frame = match try heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {}) {
+        let frame = match try heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }) {
             .Ok(sensor_frame) => move sensor_frame,
             .Err(err) => {
-                let decoded = match try embedded_image(bytes, label, heme.codecs.DecodeOptions {}) {
+                if err is .LimitExceeded { fail err }
+                if dng {
+                    match try fallback_raster(bytes, true) {
+                        .Ok(raw) => return fallback_source(bytes, move raw, mut meta, mut smart)?,
+                        .Err(fallback_err) => if fallback_err is .LimitExceeded { fail fallback_err },
+                    }
+                }
+                let decoded = match try embedded_image(bytes, label, heme.codecs.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }) {
                     .Ok(preview) => move preview,
                     .Err(preview_err) => if dng { fail preview_err } else { fail err },
                 }
@@ -170,7 +185,14 @@ priv fn source(bytes: [u8], mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8
         meta.smart_preview_size = .Some(smart.len())
         return raw_image(bytes, frame.probe.info.orientation, move linear)
     }
-    let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
+    if fallback_format(bytes, meta.filename) is .Some(ext) {
+        meta.is_raw = true
+        meta.mime = raw_mime(ext)
+        meta.original_key = soret.catalog.blob_key("originals", meta.id, ext)?
+        if LibRaw.version() == "" { fail soret.catalog.Error.InvalidParameter { detail: LIBRAW_MISSING } }
+        return fallback_source(bytes, fallback_raster(bytes, true)?, mut meta, mut smart)?
+    }
+    let decoded = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS })?
     meta.mime = decoded.format.mime_type()
     meta.original_key = soret.catalog.blob_key("originals", meta.id, decoded.format.extension())?
     preview_image(mut decoded, mut meta)?
@@ -222,7 +244,7 @@ priv fn intact(key: str, expected: u64) -> bool
 // length can be repaired without decoding the JPEG XL payload.
 priv fn intact_smart(meta: soret.catalog.PhotoMeta) -> bool
     needs { soret.catalog.BlobStore } fails { std.sys.IoError, soret.catalog.Error } {
-    let key = meta.smart_preview_key ?? return (meta.mime != "image/x-sony-arw" && meta.mime != "image/x-adobe-dng") || meta.smart_preview_size == .Some(0)
+    let key = meta.smart_preview_key ?? return !meta.is_raw || meta.smart_preview_size == .Some(0)
     if !intact(key, meta.smart_preview_size ?? 0)? { return false }
     let bytes = soret.catalog.BlobStore.get(key)?
     let data = bytes.view_of()
@@ -231,7 +253,7 @@ priv fn intact_smart(meta: soret.catalog.PhotoMeta) -> bool
 }
 
 priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, restore_deleted: bool) -> bool
-    needs { std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore }
+    needs { LibRaw, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     if soret.catalog.Library.contains(id) {
         let old = soret.catalog.Library.photo(id)?
@@ -265,7 +287,7 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
 }
 
 priv fn add_bytes(mut report: soret.catalog.IngestReport, bytes: [u8], filename: str, path: Option<str>, restore_deleted: bool = true)
-    needs { std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    needs { LibRaw, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
     let id = std.enc.hex_32(std.hash.blake3(bytes))
     try {
         if store_photo(bytes, filename, path, id, restore_deleted)? { report.added += 1 } else { report.skipped += 1 }
@@ -282,13 +304,14 @@ priv fn add_bytes(mut report: soret.catalog.IngestReport, bytes: [u8], filename:
 }
 
 pub fn ingest_bytes(bytes: [u8], filename: str) -> soret.catalog.IngestReport
-    needs { std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    needs { LibRaw, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
     let report = soret.catalog.IngestReport {}
     add_bytes(mut report, bytes, filename, .None)
     move report
 }
 
 priv fn image_header(data: [u8]) -> bool {
+    if raw_magic(data) is .Some { return true }
     // A movie and an image can both start with ftyp. Only inspect the major
     // brand and the compatible brands inside that box, never the version.
     if data.len() >= 16 && data[4..8] == b"ftyp" {
@@ -327,7 +350,7 @@ priv fn read_candidate(path: str, options: Options) -> Option<std.bytes.Bytes>
 }
 
 priv fn add_file(mut report: soret.catalog.IngestReport, path: str, options: Options)
-    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
     let filename = if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(name) { name.to_owned() } else { "file" }
     try {
         if read_candidate(path, options)? is .Some(bytes) {
@@ -339,14 +362,14 @@ priv fn add_file(mut report: soret.catalog.IngestReport, path: str, options: Opt
 }
 
 pub fn ingest_file(path: str, options: Options = Options {}) -> soret.catalog.IngestReport
-    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
     let report = soret.catalog.IngestReport {}
     add_file(mut report, path, options)
     move report
 }
 
 pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}, stop: Option<std.tasks.CancelToken> = .None) -> soret.catalog.IngestReport
-    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
     let report = soret.catalog.IngestReport {}
     let dirs: Vec<str> = [dir.clone()]
     while !dirs.is_empty() {

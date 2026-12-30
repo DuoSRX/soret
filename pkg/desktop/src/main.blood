@@ -119,7 +119,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64
 
 priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     base: str, controlled: bool, input: std.sync.Channel<ControlCall>, replies: [std.sync.Channel<Answer>])
-    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals } {
+    needs { soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals } {
     // Leave room for a foreground request immediately after a fire-and-forget warm.
     let jobs = std.sync.Channel.new<Work>(2)
     let results = std.sync.Channel.new<Result>(1)
@@ -236,7 +236,7 @@ priv fn flush(mut s: State, ms: u64) -> str needs {
 }
 
 priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
-    ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
+    soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
     std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
@@ -280,7 +280,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
 }
 
 priv fn launch(move c: Config) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
+    soret.ingest.LibRaw, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
     std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let stop = std.tasks.CancelSource.new()
@@ -374,7 +374,7 @@ priv fn report_error(interactive: bool, message: str, code: u8 = 1) -> u8 needs 
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
+    provide { soret.libraw.Native, soret.libraw.Runtime, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
         let args = std.os.args()
         let help = args.contains("--help") || args.contains("-h")
         let interactive = !args.contains("--headless-render") && !args.contains("--control")

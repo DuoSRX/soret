@@ -1,7 +1,10 @@
 namespace soret.ingest
 
 pub const MAX_PREVIEW_PIXELS: u64 = 8388608
-pub const MAX_EXPORT_PIXELS: u64 = 100000000
+pub const MAX_EXPORT_PIXELS: u64 = 160000000
+// An uncompressed RGB16 TIFF needs six bytes per pixel plus metadata.
+pub const MAX_EXPORT_BYTES: u64 = 1073741824
+pub const EXPORT_LIMIT_MESSAGE: str = "export exceeds 160 megapixels"
 priv const WEBP_MAX_EDGE: u32 = 16383
 
 priv fn points(src: [soret.catalog.CurvePoint]) -> Vec<heme.develop.CurvePoint> {
@@ -301,16 +304,17 @@ pub fn check_webp_dimensions(width: u32, height: u32, c: soret.catalog.Crop, max
     }
 }
 
-priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max_edge: u32)
+priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max_edge: u32, preserve_exif: bool,
+    allow_embedded_dng: bool)
     -> (heme.core.RasterImage, heme.codecs.ImageMetadata)
-    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let brand = heme.raw.sniff_brand(bytes)
     if brand is .Some(raw_brand) {
-        let options = heme.raw.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }
+        let options = heme.raw.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS, preserve_exif }
         let sensor_probe: Option<heme.raw.Probe> = if webp {
             match try heme.raw.probe(bytes, options) {
                 .Ok(p) => .Some(move p),
-                .Err(err) => if raw_brand == .Dng { .None } else { fail err },
+                .Err(err) => if raw_brand != .Dng || err is .LimitExceeded { fail err } else { .None },
             }
         } else { .None }
         if sensor_probe is .Some(probe) {
@@ -325,14 +329,34 @@ priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max
                 metadata.exif = move frame.probe.info.raw_exif
                 return (move image, move metadata)
             },
-            .Err(err) => if raw_brand != .Dng { fail err },
+            .Err(err) => if raw_brand != .Dng || err is .LimitExceeded { fail err },
+        }
+    }
+    // Never let a TIFF codec select a reduced IFD0 in a camera RAW. Failed
+    // DNG sensors may use the embedded JPEG only for preview-only imports
+    // or standalone callers. A pixel limit always terminates the decode.
+    if brand == .Some(.Dng) || fallback_format(bytes) is .Some {
+        let preview = brand == .Some(.Dng) && allow_embedded_dng
+        match try LibRaw.probe(bytes, MAX_EXPORT_PIXELS) {
+            .Ok(size) => {
+                if webp { check_webp_dimensions(size.0, size.1, recipe.crop, max_edge)? }
+                match try LibRaw.decode(bytes, size.0, size.1, preserve_exif) {
+                    .Ok(raw) => {
+                        let metadata = heme.codecs.ImageMetadata.empty()
+                        if preserve_exif { metadata.exif = fallback_exif(bytes, mut raw)? }
+                        return (move raw.image, move metadata)
+                    },
+                    .Err(err) => if !preview || err is .LimitExceeded { fail err },
+                }
+            },
+            .Err(err) => if !preview || err is .LimitExceeded { fail err },
         }
     }
     // Reject an oversized IHDR even when the compressed payload is absent.
     // Other codecs enforce the same budget as they parse their headers.
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
         && bytes.load_u32_be(16).to_u64() * bytes.load_u32_be(20).to_u64() > MAX_EXPORT_PIXELS {
-        fail soret.catalog.Error.InvalidParameter { detail: "export exceeds 100 megapixels" }
+        fail soret.catalog.Error.InvalidParameter { detail: EXPORT_LIMIT_MESSAGE }
     }
     let options = heme.codecs.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }
     let decoded = if brand == .Some(.Dng) {
@@ -356,9 +380,9 @@ priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max
 }
 
 /// Full-size, oriented RGB with the same profile handling and DNG fallback as export.
-pub fn decode_original_raster(bytes: [u8]) -> heme.core.RasterImage
-    needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    let (image, _) = export_source(bytes, false, soret.catalog.Recipe {}, 0)?
+pub fn decode_original_raster(bytes: [u8], allow_embedded_dng: bool = true) -> heme.core.RasterImage
+    needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let (image, _) = export_source(bytes, false, soret.catalog.Recipe {}, 0, false, allow_embedded_dng)?
     move image
 }
 
@@ -371,12 +395,20 @@ pub struct ExportOptions {
 }
 
 pub fn export_full_resolution(original_bytes: [u8], recipe: soret.catalog.Recipe, format: str, quality: u8, max_edge: u32)
-    -> (Vec<u8>, str) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    -> (Vec<u8>, str) needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     export_with_options(original_bytes, recipe, ExportOptions { format: format.clone(), quality, max_edge })?
 }
 
-pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, options: ExportOptions)
-    -> (Vec<u8>, str) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+/// A catalog export may fall back only when import recorded a JPEG-only DNG.
+pub fn export_catalog_photo(original_bytes: [u8], meta: soret.catalog.PhotoMeta, recipe: soret.catalog.Recipe, options: ExportOptions)
+    -> (Vec<u8>, str) needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let preview_only = meta.smart_preview_key is .None && meta.smart_preview_size == .Some(0)
+    export_with_options(original_bytes, recipe, options, preview_only)?
+}
+
+pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, options: ExportOptions,
+    allow_embedded_dng: bool = true)
+    -> (Vec<u8>, str) needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     recipe.validate()?
     let format = options.format
     let quality = options.quality
@@ -387,7 +419,7 @@ pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, o
         _ => fail soret.catalog.Error.InvalidParameter { detail: "unsupported export format" },
     }
     if quality < 1 || quality > 100 { fail soret.catalog.Error.InvalidParameter { detail: "quality outside [1,100]" } }
-    let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe, max_edge)?
+    let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe, max_edge, !strip_metadata, allow_embedded_dng)?
     let image = develop(src, recipe, max_edge, codec == .Tiff)?
     if strip_metadata { metadata = heme.codecs.ImageMetadata.empty() }
     else { metadata.exif = export_exif(metadata.exif, options.strip_gps)? }

@@ -69,13 +69,13 @@ priv struct Result {
 }
 
 priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> str
-    needs { Catalog, std.tasks.Tasks, std.sys.Fs } fails { soret.catalog.Error, Transient } {
+    needs { soret.ingest.LibRaw, Catalog, std.tasks.Tasks, std.sys.Fs } fails { soret.catalog.Error, Transient } {
     if FORMATS[opts.format] == "webp" {
         soret.ingest.check_webp_dimensions(r.meta.width,r.meta.height,r.state.recipe.crop,opts.edge)?
     }
     let bytes = Catalog.asset(soret.catalog.summary(r), .Original, epoch)?
     let (data, _) = try {
-        soret.ingest.export_with_options(bytes,r.state.recipe,soret.ingest.ExportOptions {
+        soret.ingest.export_catalog_photo(bytes,r.meta,r.state.recipe,soret.ingest.ExportOptions {
             format: FORMATS[opts.format].clone(), quality: opts.quality, max_edge: opts.edge,
             strip_gps: opts.strip_gps, strip_metadata: opts.strip_metadata,
         })?
@@ -115,7 +115,7 @@ priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applie
 }
 
 priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
-    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
+    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
     match work.job {
         .Control(job) => .Control(perform_control(job,stop)),
         .WarmPan => .Released,
@@ -242,7 +242,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Done
 }
 
 priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken) -> Result
-    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let generation = work.generation
     try {
         Result { generation, value: .Ok(perform(mut slot, work, stop)?) }
@@ -277,7 +277,7 @@ priv fn receive_work(jobs: std.sync.Channel<Work>, mut editors: Vec<Editor>, not
 }
 
 priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, notices: std.sync.Channel<str>, stop: std.tasks.CancelToken)
-    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
+    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let slot = Slot {}
     defer slot.close()
     let peer = Slot {}
@@ -321,7 +321,7 @@ priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, 
 }
 
 priv fn dispatch(mut slot: Slot, mut peer: Slot, work: Work, stop: std.tasks.CancelToken) -> Result
-    needs { Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     if work.job is .ReleasePixels { peer.release_pixels() }
     if work.job is .Peer | .ReleasePeer { return run_job(mut peer,work,stop) }
     let result = run_job(mut slot,work,stop)

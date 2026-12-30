@@ -93,7 +93,7 @@ test "local projection round-trips cropped Fit, flipped and expanded RAW tiles i
 }
 
 test "local spot placement runs on cached linear pixels, selects, drags, re-picks and deletes in separate undo steps" {
-    provide { std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let win = ui.Window.headless(.Dark)
@@ -390,7 +390,7 @@ test "local color re-pick meters the active mask input on both Fit and panned ti
 }
 
 test "local worker renders ruby on the GPU and releases it on toggle, tool exit, navigation and Grid" {
-    provide { std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let stop = std.tasks.CancelSource.new()
@@ -664,7 +664,7 @@ test "local queued and in-flight spots show pending rings, reject duplicate clic
 }
 
 test "local RAW Auto Source loads and retains the full preview for oversized and edge targets without dropping the sensor" {
-    provide { std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             assert soret.ingest.ingest_bytes(example()?,"test.jpg").added == 1

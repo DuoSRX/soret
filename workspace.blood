@@ -3,6 +3,7 @@ Workspace {
     members: [
         "pkg/catalog"
         "pkg/ingest"
+        "pkg/libraw"
         "pkg/automation"
         "pkg/mcp"
         "pkg/cli"

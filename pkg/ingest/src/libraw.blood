@@ -1,0 +1,92 @@
+namespace soret.ingest
+
+// Only native entry points install the runtime loader. The Wasm editor uses
+// the same recipe and proxy helpers without depending on any foreign symbols.
+pub struct RawRaster {
+    pub image: heme.core.RasterImage,
+    pub info: heme.raw.Metadata,
+    pub jpeg: Vec<u8> = [],
+}
+
+pub shareable service LibRaw {
+    fn version() -> str
+    fn probe(bytes: [u8], limit: u64) -> (u32, u32) fails { heme.core.HemeError }
+    fn decode(bytes: [u8], width: u32, height: u32, thumbnail: bool) -> RawRaster fails { heme.core.HemeError }
+}
+
+pub const LIBRAW_MISSING: str = "This RAW requires LibRaw 0.21 or 0.22. On macOS run brew install libraw, on Ubuntu Linux run apt install libraw23t64, or on Windows place raw.dll beside the executable. You can also set SORET_LIBRAW_PATH to the absolute shared library path. Restart Soret."
+
+pub layer WithoutLibRaw: LibRaw {
+    fn version() -> str { "" }
+    fn probe(_bytes: [u8], _limit: u64) -> (u32, u32) fails { heme.core.HemeError } {
+        fail .UnsupportedFormat { detail: LIBRAW_MISSING }
+    }
+    fn decode(_bytes: [u8], _width: u32, _height: u32, _thumbnail: bool) -> RawRaster fails { heme.core.HemeError } {
+        fail .UnsupportedFormat { detail: LIBRAW_MISSING }
+    }
+}
+
+// Some containers (notably RAF) carry the camera EXIF in the preview JPEG.
+// Only walk its marker headers, even when exporting a full-size original.
+priv fn preview_exif(jpeg: [u8]) -> Option<heme.codecs.ExifDocument> {
+    if !jpeg.starts_with(b"\xff\xd8") { return .None }
+    let p = 2u64
+    while p + 4 <= jpeg.len() && jpeg[p] == 255 {
+        if jpeg[p+1] == 0xda || jpeg[p+1] == 0xd9 { break }
+        let size = jpeg.load_u16_be(p+2).to_u64()
+        let end = p + 2 + size
+        if size < 2 || end > jpeg.len() { break }
+        if jpeg[p+1] == 0xe1 && jpeg[p+4..end].starts_with(b"Exif\x00\x00") {
+            return .Some(heme.codecs.parse_exif(jpeg[p+4..end]) ?? return .None)
+        }
+        p = end
+    }
+    .None
+}
+
+priv fn fallback_metadata(bytes: [u8], mut raw: RawRaster) -> heme.codecs.ExifDocument {
+    let doc = heme.codecs.parse_exif(bytes) ?? heme.codecs.ExifDocument.empty()
+    if preview_exif(raw.jpeg) is .Some(preview) {
+        for tag in preview.tags {
+            if doc.get_tag(tag.ifd, tag.tag) is .None { doc.set_tag(tag.ifd, tag.tag, tag.value) }
+        }
+    }
+    merge_exif(mut raw.info, doc)
+    // Preserve the capture orientation in the catalog. LibRaw's processed
+    // pixels already have the rotation applied, including width/height.
+    doc.tags.retain { tag => descriptive(tag) }
+    move doc
+}
+
+priv fn fallback_exif(bytes: [u8], mut raw: RawRaster) -> Vec<u8> fails { heme.core.HemeError } {
+    let doc = fallback_metadata(bytes, mut raw)
+    let info = raw.info
+    if info.make != "" { doc.set_make(info.make) }
+    if info.model != "" { doc.set_model(info.model) }
+    if info.lens != "" { doc.set_ascii(.ExifIFD, 0xa434, info.lens) }
+    if info.date_time_original is .Some(date) { doc.set_date_time_original(date) }
+    if info.iso is .Some(iso) && iso <= 65535 { doc.set_iso(iso.to_u16()) }
+    if info.exposure_time is .Some(t) { doc.set_exposure_time(t.0, t.1) }
+    if info.f_number is .Some(f) { doc.set_f_number(f.0, f.1) }
+    if info.focal_length is .Some(mm) { doc.set_focal_length(mm.0, mm.1) }
+    heme.codecs.serialize_exif(doc, false)?
+}
+
+priv fn fallback_raster(bytes: [u8], thumbnail: bool) -> RawRaster
+    needs { LibRaw } fails { heme.core.HemeError } {
+    let (w, h) = LibRaw.probe(bytes, MAX_EXPORT_PIXELS)?
+    LibRaw.decode(bytes, w, h, thumbnail)?
+}
+
+priv fn fallback_source(bytes: [u8], move raw: RawRaster, mut meta: soret.catalog.PhotoMeta, mut smart: Vec<u8>)
+    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let _ = fallback_metadata(bytes, mut raw)
+    set_exif(mut meta, raw.info, true)
+    meta.width = raw.image.meta.width
+    meta.height = raw.image.meta.height
+    smart = encode_smart(raw.image)?
+    meta.smart_preview_key = .Some(soret.catalog.blob_key("smart", meta.id, "hsp1")?)
+    meta.smart_preview_size = .Some(smart.len())
+    if preview_jpeg(raw.jpeg, raw.info.orientation) is .Some(preview) { return move preview }
+    raw_image(bytes, raw.info.orientation, move raw.image)
+}

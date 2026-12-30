@@ -24,7 +24,7 @@ pub fn exchange(move request: http.ClientRequest, stop: std.tasks.CancelToken, t
     }
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct Health { photos: u64, seq: u64, capabilities: Capabilities = Capabilities {} }
 
 @derive(Copy, Eq)
@@ -56,7 +56,7 @@ priv const EXPORT_WAIT_NS: u64 = 300000000000
 
 priv fn send(url: str, stop: std.tasks.CancelToken, kind: Wire = .Read, body: str = "") -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, RuntimeFailure } {
-    let limit = if kind == .Export { 671088640u64 } else { 67108864u64 }
+    let limit = if kind == .Export { soret.ingest.MAX_EXPORT_BYTES } else { 67108864u64 }
     let timeout = http.ClientTimeout { connect_ms: 2000, headers_ms: 1800000, total_ms: 0, idle_ms: 60000 }
     // Reads and writes carrying a frozen op_id can replay the exact same body.
     let replay = kind != .Import && kind != .Stack

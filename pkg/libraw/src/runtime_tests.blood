@@ -1,0 +1,255 @@
+namespace soret.libraw
+
+// A small, uncompressed LinearRaw DNG, with no embedded JPEG. Exercise the
+// actual shared library in CI without shipping test photos or camera SDKs.
+priv fn linear_dng(peak: u16 = 0, mono: bool = false, daylight: bool = false, masked: bool = false) -> Vec<u8> fails { heme.core.HemeError } {
+    let doc = heme.codecs.ExifDocument.empty()
+    doc.set_make("Soret")
+    doc.set_model("Linear test camera")
+    doc.set_orientation(.Rotate90)
+    doc.set_iso(400)
+    doc.set_exposure_time(1, 125)
+    doc.set_f_number(28, 10)
+    doc.set_focal_length(50, 1)
+    doc.set_ascii(.ExifIFD, 0xa434, "Test 50mm")
+    doc.set_date_time_original("2024:06:15 12:15:30")
+    doc.set_gps(45.5, -73.6)?
+    doc.set_tag(.Ifd0, 254, .Long([0u32]))
+    doc.set_tag(.Ifd0, 256, .Long([128u32]))
+    doc.set_tag(.Ifd0, 257, .Long([96u32]))
+    let channels = if mono { 1u16 } else { 3u16 }
+    doc.set_tag(.Ifd0, 258, .Short(Vec.filled<u16>(channels.to_u64(), 16)))
+    doc.set_tag(.Ifd0, 259, .Short([1u16]))
+    doc.set_tag(.Ifd0, 262, .Short([34892u16]))
+    doc.set_tag(.Ifd0, 273, .Long([0u32]))
+    doc.set_tag(.Ifd0, 277, .Short([channels]))
+    doc.set_tag(.Ifd0, 278, .Long([96u32]))
+    doc.set_tag(.Ifd0, 279, .Long([24576u32 * channels.to_u32()]))
+    doc.set_tag(.Ifd0, 284, .Short([1u16]))
+    doc.set_tag(.Ifd0, 0xc612, .Byte([1u8, 4, 0, 0]))
+    doc.set_tag(.Ifd0, 0xc613, .Byte([1u8, 3, 0, 0]))
+    doc.set_ascii(.Ifd0, 0xc614, "Soret Linear test camera")
+    doc.set_tag(.Ifd0, 0xc61d, .Long([65535u32]))
+    if masked { doc.set_tag(.Ifd0, 0xc68d, .Long([8u32,8,88,120])) }
+    if !mono {
+        // Halve the camera response to X and Z to force a non-unit
+        // daylight multiplier when AsShotNeutral is absent.
+        let den = if daylight { 2i32 } else { 1i32 }
+        doc.set_tag(.Ifd0, 0xc621, .SRational([(1i32,den),(0,1),(0,1),(0,1),(1,1),(0,1),(0,1),(0,1),(1,den)]))
+        if !daylight { doc.set_tag(.Ifd0, 0xc628, .Rational([(1u32,1u32),(1,1),(1,1)])) }
+        doc.set_tag(.Ifd0, 0xc65a, .Short([21u16]))
+    }
+    let offset = heme.codecs.serialize_exif(doc, false)?.len()
+    doc.set_tag(.Ifd0, 273, .Long([offset.to_u32()]))
+    let data = heme.codecs.serialize_exif(doc, false)?
+    for i in 0..12288u64 {
+        let value = if peak == 0 { (3000 + 300*(i%128)).to_u16() }
+            else if i == 127 { peak } else { 16384u16 }
+        if daylight {
+            // A 25% D65 neutral seen through the above camera matrix.
+            data.push_u16_le(7786)
+            data.push_u16_le(16384)
+            data.push_u16_le(8920)
+        } else {
+            for _ in 0..channels.to_u64() { data.push_u16_le(value) }
+        }
+    }
+    move data
+}
+
+test "LibRaw runtime discovery honors opt-out and required CI runtime" {
+    provide { Native, Runtime, std.sys.Host } {
+        let version = soret.ingest.LibRaw.version()
+        let enabled = (std.sys.Env.var_non_empty("SORET_LIBRAW") ?? "").lower()
+        if enabled == "0" || enabled == "false" || enabled == "off" {
+            assert version == ""
+            assert (try soret.ingest.LibRaw.probe(linear_dng()?, 50000)) is .Err(.UnsupportedFormat { .. })
+        } else if std.sys.Env.var_non_empty("SORET_REQUIRE_LIBRAW") is .Some {
+            assert version != ""
+        }
+        assert version == soret.ingest.LibRaw.version()
+    }
+}
+
+test "LinearRaw DNG uses full oriented P3, HSP1 and privacy-aware exports" {
+    provide { Native, Runtime, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let src = linear_dng()?
+        assert heme.raw.sniff_brand(src) == .Some(.Dng)
+        assert (try heme.raw.decode_frame_parallel(src, heme.raw.DecodeOptions {})) is .Err
+        if soret.ingest.LibRaw.version() != "" {
+            assert (try soret.ingest.LibRaw.probe(src, 12287)) is .Err(.LimitExceeded { .. })
+            let log = soret.catalog.SyncLog.open("db")?
+            provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+                let report = soret.ingest.ingest_bytes(src, "linear.dng")
+                assert report.added == 1
+                let m = soret.catalog.Library.photo(report.photo_ids[0])?.meta
+                assert m.is_raw && m.width == 96 && m.height == 128 && m.orientation == 6
+                assert m.make == "Soret" && m.model == "Linear test camera" && m.lens == "Test 50mm"
+                assert m.iso == .Some(400) && m.exposure_den == .Some(125) && m.f_number == .Some(2.8)
+                assert m.focal_length_mm == .Some(50.0) && m.captured_at == .Some("2024:06:15 12:15:30")
+                let smart = soret.catalog.BlobStore.get(m.smart_preview_key ?? "")?
+                assert smart.view_of().starts_with(b"HSP1") && smart == soret.ingest.build_smart_preview_for_raw(src)?
+                let proxy = heme.develop.decode_smart_preview_with_limit(smart, soret.ingest.MAX_PREVIEW_PIXELS)?
+                assert proxy.meta.width == 96 && proxy.meta.height == 128 && proxy.meta.color_space == .LinearDisplayP3
+                assert soret.ingest.ingest_bytes(src, "again.dng").skipped == 1
+                let preview = heme.codecs.decode_jpeg(soret.catalog.BlobStore.get(m.preview_key)?, heme.codecs.DecodeOptions {})?
+                assert preview.image.meta.width == 96 && preview.image.meta.height == 128
+            }
+            let full = soret.ingest.decode_original_raster(src)?
+            assert full.meta.width == 96 && full.meta.height == 128 && full.meta.orientation == .Normal
+            assert full.meta.color_space == .LinearDisplayP3 && full.meta.format == .F32
+            assert full.tile.f32_data[0] < full.tile.f32_data[120 * full.tile.stride_elems]
+            let recipe = soret.catalog.Recipe {}
+            let (kept, _) = soret.ingest.export_full_resolution(src, recipe, "jpeg", 92, 0)?
+            let jpeg = heme.codecs.decode_jpeg(kept, heme.codecs.DecodeOptions {})?
+            assert heme.codecs.parse_exif(jpeg.metadata.exif)?.gps_latitude() is .Some
+            for format in ["jpeg", "png", "webp", "avif", "jxl", "tiff"] {
+                let options = soret.ingest.ExportOptions { format: format.clone(), strip_gps: true }
+                let (safe, _) = soret.ingest.export_with_options(src, recipe, options)?
+                let result = heme.codecs.decode_image_parallel(safe, heme.codecs.DecodeOptions {})?
+                assert result.image.meta.width == 96 && result.image.meta.height == 128
+                if format == "tiff" { assert result.image.meta.format == .U16 }
+                let doc = if format == "tiff" { heme.codecs.parse_exif(safe)? } else { heme.codecs.parse_exif(result.metadata.exif)? }
+                assert doc.orientation() == .Normal && doc.model() == .Some("Linear test camera")
+                assert doc.gps_latitude() is .None && doc.gps_longitude() is .None
+                options.strip_metadata = true
+                let (stripped, _) = soret.ingest.export_with_options(src, recipe, options)?
+                let clean = heme.codecs.decode_image_parallel(stripped, heme.codecs.DecodeOptions {})?
+                assert clean.metadata.exif.is_empty()
+                if format == "tiff" { assert heme.codecs.parse_exif(stripped)?.camera_make() is .None }
+            }
+        }
+    }
+}
+
+test "LinearRaw white is neutral and a quarter grey stays fixed across frame maxima" {
+    provide { Native, Runtime, std.sys.Host } {
+        let patch = [0.0f32; 3]
+        for peak in [45875u16, 49807, 57671, 65535] {
+            let src = linear_dng(peak)?
+            assert heme.raw.sniff_brand(src) == .Some(.Dng)
+            if soret.ingest.LibRaw.version() == "" { continue }
+            let raw = soret.ingest.LibRaw.decode(src, 96, 128, false)?
+            let pixels = raw.image.tile.f32_data
+            for c in 0..3u64 {
+                if peak == 45875 { patch[c] = pixels[c] }
+                let high = pixels[pixels.len()-3+c]
+                std.sys.Stdio.eprintln("peak $peak channel $c grey ${pixels[c]} maximum $high")
+                assert pixels[c] == patch[c] && std.f32.abs(pixels[c] - 0.25f32) < 0.0005
+                if peak == 65535 { assert std.f32.abs(high - 1.0f32) < 0.0005 }
+            }
+        }
+    }
+}
+
+test "LinearRaw daylight balance restores exposure without AsShotNeutral" {
+    provide { Native, Runtime, std.sys.Host } {
+        let src = linear_dng(0, false, true)?
+        assert heme.codecs.parse_exif(src)?.get_tag(.Ifd0, 0xc628) is .None
+        if soret.ingest.LibRaw.version() != "" {
+            let raw = soret.ingest.LibRaw.decode(src, 96, 128, false)?
+            for c in 0..3u64 {
+                std.sys.Stdio.eprintln("daylight channel $c ${raw.image.tile.f32_data[c]}")
+                assert std.f32.abs(raw.image.tile.f32_data[c] - 0.25f32) < 0.001
+            }
+        }
+    }
+}
+
+test "monochrome LinearRaw DNG develops as equal RGB channels and preserves luminance" {
+    provide { Native, Runtime, std.tasks.PoolTasks } {
+        let src = linear_dng(65535, true)?
+        assert heme.raw.sniff_brand(src) == .Some(.Dng)
+        if soret.ingest.LibRaw.version() != "" {
+            let full = soret.ingest.decode_original_raster(src, false)?
+            let pixels = full.tile.f32_data
+            assert full.meta.width == 96 && full.meta.height == 128
+            assert std.f32.abs(pixels[0] - 0.25f32) < 0.0001 && pixels[pixels.len()-1] == 1.0
+            for i in 0..12288u64 {
+                assert pixels[3*i] == pixels[3*i+1] && pixels[3*i] == pixels[3*i+2]
+            }
+        }
+    }
+}
+
+test "pixel budget covers masked sensor borders before unpack" {
+    provide { Native, Runtime } {
+        let src = linear_dng(0, false, false, true)?
+        assert heme.raw.sniff_brand(src) == .Some(.Dng)
+        if soret.ingest.LibRaw.version() != "" {
+            let (w, h) = soret.ingest.LibRaw.probe(src, 12288)?
+            assert w * h < 12288
+            assert (try soret.ingest.LibRaw.probe(src, 12287)) is .Err(.LimitExceeded { .. })
+        }
+    }
+}
+
+// Optional original camera files. Keep a successful decode as a control so
+// a missing codec or an unrecognized header cannot make the rejection pass.
+@timeout(ms: 180000)
+test "truncated CR3, ORF and RW2 sensor data cannot be added to the catalog" {
+    provide { Native, Runtime, std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["sample.CR3", "sample.ORF", "sample.RW2"] {
+            let dir = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? continue
+            let path = soret.catalog.join_path(dir, name)
+            if !std.sys.Fs.exists(path)? || soret.ingest.LibRaw.version() == "" { continue }
+            let bytes = std.sys.Fs.read(path)?
+            let temp = std.r#test.TempDir.new()?
+            defer temp.close_quiet()
+            let log = soret.catalog.SyncLog.open(temp.path())?
+            provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(temp.path()), soret.catalog.Database(move log) } {
+                for pct in [75u64, 95] {
+                    let report = soret.ingest.ingest_bytes(bytes.view_of()[..bytes.len()*pct/100], name)
+                    std.sys.Stdio.eprintln("$name $pct%: ${std.json.encode(report)}")
+                    assert report.failed == 1 && report.added == 0 && report.photo_ids.is_empty()
+                }
+                assert soret.catalog.Library.stats().1 == 0
+                assert soret.ingest.ingest_bytes(bytes, name).added == 1
+            }
+        }
+    }
+}
+
+test "a LinearRaw import with a usable embedded JPEG needs its sensor decoder for catalog export" {
+    provide { Native, Runtime, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let src = linear_dng()?
+        let small = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 24)?)?
+        let jpeg = heme.codecs.encode_jpeg(small, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+        // Append IFD1 with JPEGInterchangeFormat and JPEGInterchangeFormatLength.
+        let next = 10 + 12 * src.view_of().load_u16_le(8).to_u64()
+        let offset = src.len().to_u32()
+        std.bytes.store_u32_le_slice(mut src[..], next, offset)
+        src.push_u16_le(2)
+        src.push_bytes(b"\x01\x02\x04\x00\x01\x00\x00\x00")
+        src.push_u32_le(offset + 30)
+        src.push_bytes(b"\x02\x02\x04\x00\x01\x00\x00\x00")
+        src.push_u32_le(jpeg.len().to_u32())
+        src.push_u32_le(0)
+        src.push_bytes(jpeg)
+        assert heme.raw.extract_preview_jpeg(src) == .Some(move jpeg)
+        if soret.ingest.LibRaw.version() != "" {
+            let log = soret.catalog.SyncLog.open("db")?
+            provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+                let report = soret.ingest.ingest_bytes(src, "linear.dng")
+                assert report.added == 1
+                let m = soret.catalog.Library.photo(report.photo_ids[0])?.meta
+                assert m.smart_preview_key is .Some && m.width == 96 && m.height == 128
+                provide { soret.ingest.WithoutLibRaw } {
+                    let recipe = soret.catalog.Recipe {}
+                    let opts = soret.ingest.ExportOptions {}
+                    let (preview, _) = soret.ingest.export_with_options(src, recipe, opts)?
+                    assert heme.codecs.decode_jpeg(preview, heme.codecs.DecodeOptions {})?.image.meta.width == 24
+                    try {
+                        let _ = soret.ingest.export_catalog_photo(src, m, recipe, opts)?
+                        assert false
+                    } catch {
+                        heme.core.HemeError.UnsupportedFormat { detail } => assert detail == soret.ingest.LIBRAW_MISSING,
+                        err => fail err,
+                    }
+                    let full: Option<heme.core.RasterImage> = try soret.ingest.decode_original_raster(src, false)
+                    assert full is .None
+                }
+            }
+        }
+    }
+}

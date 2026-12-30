@@ -67,7 +67,7 @@ priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: st
 }
 
 priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str, size_pt: ui.Size) -> u8
-    needs { ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    needs { soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error, Transient } {
     let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
     let win = ui.Window.open(size_pt.w, size_pt.h, "Soret", .Dark, mode)

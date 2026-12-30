@@ -155,7 +155,7 @@ In 1:1, Loupe and Compare render the visible viewport first. Slider edits reuse 
 
 During a drag or keyboard pan, the histogram holds its last reading. A RAW pan outside the cached tile uses a smaller bilinear draft. Releasing the drag, entering another tool or pausing for 120 ms after an arrow key restores RCD quality and refreshes the visible histogram.
 
-**Dehaze is disabled in 1:1** because estimating airlight from a small tile would change the result while panning. Fit and full-resolution Export apply the saved Dehaze setting to the full frame. Straightening follows the full crop while panning. Vignetting and perspective corrections use the tile as their frame of reference. Use Fit or Export to judge whole-frame effects. DNG zoom uses its embedded JPEG.
+**Dehaze is disabled in 1:1** because estimating airlight from a small tile would change the result while panning. Fit and full-resolution Export apply the saved Dehaze setting to the full frame. Straightening follows the full crop while panning. Vignetting and perspective corrections use the tile as their frame of reference. Use Fit or Export to judge whole-frame effects. Sony ARW and supported Bayer DNG use Heme sensor tiles. Other supported RAWs use a full-resolution linear Display P3 raster from the [optional LibRaw runtime](../../README.md#optional-camera-raw-support). DNG zoom can fall back to an embedded JPEG only for photos without a smart preview. A sensor import requires a working decoder at 1:1.
 
 ## Verification
 

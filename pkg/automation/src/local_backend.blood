@@ -11,14 +11,16 @@ pub fn lock_catalog(data: str, init: bool) -> std.sys.Fs.Lock needs { std.sys.Fs
 }
 
 pub layer LocalBackend: Backend needs {
-    soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Progress,
+    soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Progress,
 } {
     fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } {
         let delta = soret.catalog.Library.since(0,1,.None)
         let (total, seq) = soret.catalog.Library.stats()
         let facets = soret.catalog.Library.facets("")?
+        let version = soret.ingest.LibRaw.version()
         Info { epoch: move delta.epoch, seq, total, mode: "local", smart_albums: facets.smart_albums.clone(),
-            facets: move facets, capabilities: Capabilities { cas_recipe: true, render_endpoint: true, import_restricted: true } }
+            facets: move facets, capabilities: Capabilities { libraw_available: version != "",
+                libraw_version: move version, cas_recipe: true, render_endpoint: true, import_restricted: true } }
     }
 
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, RuntimeFailure } {
@@ -61,10 +63,16 @@ pub layer LocalBackend: Backend needs {
     fn export_one(r: soret.catalog.PhotoRecord, input: Export) -> Vec<u8> fails { soret.catalog.Error, RuntimeFailure } {
         if r.state.deleted { fail bad("cannot export deleted photo") }
         let bytes = soret.catalog.BlobStore.get(r.meta.original_key) ?? fail runtime("cannot read original")
-        let (data, _) = soret.ingest.export_with_options(bytes, r.state.recipe, soret.ingest.ExportOptions {
-            format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
-            strip_gps: input.strip_gps, strip_metadata: input.strip_metadata,
-        }) ?? fail runtime("cannot encode export")
+        let (data, _) = try {
+            soret.ingest.export_catalog_photo(bytes, r.meta, r.state.recipe, soret.ingest.ExportOptions {
+                format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
+                strip_gps: input.strip_gps, strip_metadata: input.strip_metadata,
+            })?
+        } catch {
+            heme.core.HemeError.UnsupportedFormat { detail } => fail runtime(move detail),
+            heme.core.HemeError.LimitExceeded { detail } => fail runtime(move detail),
+            _ => fail runtime("cannot encode export"),
+        }
         move data
     }
 

@@ -1,0 +1,221 @@
+namespace soret.ingest
+
+test "RAW magic includes CR3 major and compatible brands but excludes the minor version and following boxes" {
+    let fixtures: Vec<(Vec<u8>, str)> = [
+        (b"\x00\x00\x00\x10ftypcrx \x00\x00\x00\x00", "cr3"),
+        (b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00crx ", "cr3"),
+        (b"II\x1a\x00\x00\x00HEAPCCDR", "crw"), (b"FUJIFILMCCD-RAW ", "raf"),
+        (b"IIRO\x08\x00", "orf"), (b"IIRS\x08\x00", "orf"), (b"IIU\x00", "rw2"),
+        (b"MMOR\x00\x00\x00\x08", "orf"),
+        (b"II*\x00\x10\x00\x00\x00IIIICwaR", "iiq"), (b"MM\x00*\x00\x00\x00\x10MMMMRawC", "iiq"),
+        (b"FOVb", "x3f"), (b"II*\x00\x10\x00\x00\x00CR\x02\x00", "cr2"),
+    ]
+    for pair in fixtures {
+        assert image_header(pair.0) && fallback_format(pair.0) == .Some(pair.1.clone())
+        assert raw_mime(pair.1).ends_with(pair.1)
+    }
+    assert fallback_format(b"IIU\x00", "leica.RWL") == .Some("rwl")
+    assert !image_header(b"\x00\x00\x00\x10ftypisomcrx crx ")
+    assert fallback_format(b"II*\x00\xff\xff\xff\xff", "fake.nef") is .None
+}
+
+priv fn camera_tiff(make: str, little: bool, reduced: bool = true, child_edge: u32 = 32) -> Vec<u8> fails { heme.core.HemeError } {
+    let doc = heme.codecs.ExifDocument { little_endian: little }
+    doc.set_make(make)
+    if reduced { doc.set_tag(.Ifd0, 254, .Long([1u32])) }
+    doc.set_tag(.Ifd0, 256, .Long([160u32]))
+    doc.set_tag(.Ifd0, 257, .Long([120u32]))
+    doc.set_tag(.Ifd0, 258, .Short([8u16, 8, 8]))
+    doc.set_tag(.Ifd0, 259, .Short([1u16]))
+    doc.set_tag(.Ifd0, 262, .Short([2u16]))
+    doc.set_tag(.Ifd0, 273, .Long([0u32]))
+    doc.set_tag(.Ifd0, 277, .Short([3u16]))
+    doc.set_tag(.Ifd0, 278, .Long([120u32]))
+    doc.set_tag(.Ifd0, 279, .Long([57600u32]))
+    doc.set_tag(.Ifd0, 284, .Short([1u16]))
+    doc.set_tag(.Ifd0, 330, .Long([0u32]))
+    let offset = heme.codecs.serialize_exif(doc, false)?.len()
+    doc.set_tag(.Ifd0, 273, .Long([offset.to_u32()]))
+    doc.set_tag(.Ifd0, 330, .Long([(offset + 57600).to_u32()]))
+    let bytes = heme.codecs.serialize_exif(doc, false)?
+    bytes.resize_u8(offset + 57600, 128)
+    // The child is a complete grayscale IFD with inline scalar tags.
+    let child = heme.codecs.ExifDocument { little_endian: little }
+    child.set_tag(.Ifd0, 254, .Long([if reduced { 0u32 } else { 1u32 }]))
+    child.set_tag(.Ifd0, 256, .Long([child_edge]))
+    child.set_tag(.Ifd0, 257, .Long([child_edge]))
+    child.set_tag(.Ifd0, 258, .Short([8u16]))
+    child.set_tag(.Ifd0, 259, .Short([1u16]))
+    child.set_tag(.Ifd0, 262, .Short([1u16]))
+    child.set_tag(.Ifd0, 273, .Long([0u32]))
+    child.set_tag(.Ifd0, 277, .Short([1u16]))
+    child.set_tag(.Ifd0, 278, .Long([child_edge]))
+    child.set_tag(.Ifd0, 279, .Long([child_edge * child_edge]))
+    let start = bytes.len() + heme.codecs.serialize_exif(child, false)?.len() - 8
+    child.set_tag(.Ifd0, 273, .Long([start.to_u32()]))
+    let directory = heme.codecs.serialize_exif(child, false)?
+    bytes.push_bytes(directory.view_of()[8..])
+    bytes.resize_u8(start + child_edge.to_u64() * child_edge.to_u64(), 64)
+    move bytes
+}
+
+test "TIFF RAW markers take priority over thumbnail IFDs independent of filename and byte order" {
+    for le in [true, false] {
+        for pair in [("NIKON CORPORATION", "nef"), ("Canon", "cr2"), ("PENTAX", "pef"), ("LEICA CAMERA AG", "rwl"),
+            ("Hasselblad", "3fr"), ("SAMSUNG", "srw"), ("Phase One", "iiq")] {
+            let bytes = camera_tiff(pair.0, le)?
+            assert fallback_format(bytes, "upload.tiff") == .Some(pair.1.clone())
+        }
+        assert fallback_format(camera_tiff("Nikon", le, false, 256)?) == .Some("nef")
+        assert fallback_format(camera_tiff("Nikon", le)?, "DSC.NRW") == .Some("nrw")
+        assert fallback_format(camera_tiff("Hasselblad", le)?, "image.FFF") == .Some("fff")
+    }
+    // A camera with no recognized Make and a separate CFA directory.
+    let bytes: Vec<u8> = b"II*\x00\x08\x00\x00\x00"
+    bytes.push_u16_le(1)
+    tiff_field(mut bytes, 330, 4, 1, 26)
+    bytes.push_u32_le(0)
+    bytes.push_u16_le(1)
+    tiff_field(mut bytes, 262, 3, 1, 32803)
+    bytes.push_u32_le(0)
+    assert fallback_format(bytes) == .Some("raw")
+    assert fallback_format(bytes, "camera.PEF") == .Some("pef")
+}
+
+test "without LibRaw a camera TIFF cannot silently become its IFD0 image" {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            let bytes = camera_tiff("Nikon", false)?
+            let thumbnail = heme.codecs.decode_image_parallel(bytes, heme.codecs.DecodeOptions {})?
+            assert thumbnail.image.meta.width == 160 && thumbnail.image.meta.height == 120
+            std.sys.Fs.write("DSC.NEF", bytes)?
+            let report = ingest_file("DSC.NEF")
+            assert report.failed == 1 && report.added == 0 && report.errors[0].contains("SORET_LIBRAW_PATH")
+            assert report.errors[0].contains("brew install libraw") && report.errors[0].contains("apt install libraw23t64")
+            assert report.errors[0].contains("raw.dll")
+            let full: Option<heme.core.RasterImage> = try decode_original_raster(bytes)
+            assert full is .None
+            assert (try build_smart_preview_for_raw(bytes)) is .Err
+            // An RGB TIFF can retain its camera's Make on reimport, even
+            // when the uploader supplies the wrong extension.
+            let original = location_jpeg(true)?
+            let (rgb16, _) = export_full_resolution(original, soret.catalog.Recipe {}, "tiff", 95, 0)?
+            let rgb8 = heme.codecs.encode_tiff(pattern()?, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            for tiff in [move rgb8, move rgb16] {
+                let result = ingest_bytes(tiff, "wrong.NEF")
+                assert result.added == 1
+                let m = soret.catalog.Library.photo(result.photo_ids[0])?.meta
+                assert !m.is_raw && m.mime == "image/tiff" && m.smart_preview_key is .None
+                assert decode_original_raster(tiff)?.meta.width == 96
+            }
+        }
+    }
+}
+
+priv layer OversizedRaw: LibRaw {
+    fn version() -> str { "test" }
+    fn probe(_bytes: [u8], _limit: u64) -> (u32, u32) fails { heme.core.HemeError } { (20000u32, 1000u32) }
+    fn decode(_bytes: [u8], _width: u32, _height: u32, _thumbnail: bool) -> RawRaster fails { heme.core.HemeError } {
+        fail .MalformedInput { detail: "unexpected unpack" }
+    }
+}
+
+test "LibRaw WebP preflight rejects an oversized crop before unpacking" {
+    provide { OversizedRaw, std.tasks.PoolTasks } {
+        assert export_rejection(b"FUJIFILMCCD-RAW ", "webp")?.contains("16383")
+    }
+}
+
+// Store the first strip at byte 8, before IFD0. A constant 16-bit raster
+// then starts with the same four bytes as a Phase One byte-order marker.
+priv fn flat_tiff(value: u8, compression: u16 = 1, make: str = "Canon") -> Vec<u8> {
+    let data: Vec<u8> = b"II*\x00"
+    let size = if compression == 1 { 1024u32 } else { 32u32 }
+    data.push_u32_le(8 + size)
+    if compression == 1 { data.resize_u8(1032, value) }
+    else {
+        for _ in 0..16u64 { data.push(193); data.push(value) } // 64 equal bytes per row
+    }
+    data.push_u16_le(10)
+    tiff_field(mut data, 256, 4, 1, 32)
+    tiff_field(mut data, 257, 4, 1, 16)
+    tiff_field(mut data, 258, 3, 1, 16)
+    tiff_field(mut data, 259, 3, 1, compression.to_u32())
+    tiff_field(mut data, 262, 3, 1, 1)
+    tiff_field(mut data, 271, 2, make.len().to_u32()+1, 8 + size + 126)
+    tiff_field(mut data, 273, 4, 1, 8)
+    tiff_field(mut data, 277, 3, 1, 1)
+    tiff_field(mut data, 278, 4, 1, 16)
+    tiff_field(mut data, 279, 4, 1, size)
+    data.push_u32_le(0)
+    data.push_bytes(std.bytes.of_str(make))
+    data.push(0)
+    move data
+}
+
+test "PackBits, flat 16-bit strips and RGB camera TIFFs with thumbnail SubIFDs stay TIFF through export and 1:1" {
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            for compression in [32770u16,32772] {
+                assert fallback_format(flat_tiff(77, compression, "SAMSUNG")) == .Some("srw")
+                assert fallback_format(flat_tiff(77, compression)) is .None
+            }
+            for tiff in [flat_tiff(128,32773), flat_tiff(128,32773,"SAMSUNG"), flat_tiff(0x49), flat_tiff(0x4d),
+                camera_tiff("NIKON CORPORATION", true, false)?, camera_tiff("Canon", false, false)?] {
+                assert fallback_format(tiff, "wrong.NEF") is .None
+                let result = ingest_bytes(tiff, "photo.tiff")
+                assert result.added == 1 && result.failed == 0
+                let m = soret.catalog.Library.photo(result.photo_ids[0])?.meta
+                assert !m.is_raw && m.mime == "image/tiff" && m.smart_preview_key is .None
+                let full = decode_original_raster(tiff)?
+                assert full.meta.width == m.width && full.meta.height == m.height
+                assert (m.width == 160 && m.height == 120) || (m.width == 32 && m.height == 16)
+                let (png, _) = export_catalog_photo(tiff, m, soret.catalog.Recipe {}, ExportOptions { format: "png" })?
+                let exported = heme.codecs.decode_image_parallel(png, heme.codecs.DecodeOptions {})?
+                assert exported.image.meta.width == m.width && exported.image.meta.height == m.height
+            }
+        }
+    }
+}
+
+priv layer LimitedRaw(at_probe: bool): LibRaw {
+    fn version() -> str { "test" }
+    fn probe(_bytes: [u8], limit: u64) -> (u32, u32) fails { heme.core.HemeError } {
+        if limit != MAX_EXPORT_PIXELS { fail .MalformedInput { detail: "wrong sensor budget" } }
+        if at_probe { fail .LimitExceeded { detail: "sensor too large" } }
+        (128u32, 96u32)
+    }
+    fn decode(_bytes: [u8], _width: u32, _height: u32, _thumbnail: bool) -> RawRaster fails { heme.core.HemeError } {
+        fail .LimitExceeded { detail: "sensor too large" }
+    }
+}
+
+test "DNG sensor limits never fall through to an embedded JPEG on import, 1:1 or export" {
+    for at_probe in [true, false] {
+        provide { LimitedRaw(at_probe), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+            let bytes = raw_fixture(jpeg_bytes(pattern()?, 88)?, true)
+            let log = soret.catalog.SyncLog.open("db")?
+            provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+                let report = ingest_bytes(bytes, "large.dng")
+                assert report.failed == 1 && report.added == 0 && report.errors[0].contains("sensor too large")
+            }
+            assert (try build_smart_preview_for_raw(bytes)) is .Err(.LimitExceeded { .. })
+            try {
+                let _ = decode_original_raster(bytes)?
+                assert false
+            } catch {
+                heme.core.HemeError.LimitExceeded { detail } => assert detail == "sensor too large",
+                err => fail err,
+            }
+            try {
+                let _ = export_with_options(bytes, soret.catalog.Recipe {}, ExportOptions { max_edge: 48 })?
+                assert false
+            } catch {
+                heme.core.HemeError.LimitExceeded { detail } => assert detail == "sensor too large",
+                err => fail err,
+            }
+        }
+    }
+}

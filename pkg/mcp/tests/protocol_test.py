@@ -144,6 +144,9 @@ def server(data, root):
             try:
                 _, health = api(port, "/health")
                 assert health["capabilities"]["cas_recipe"] and health["import_restricted"]
+                caps = health["capabilities"]
+                assert isinstance(caps["libraw_version"], str)
+                assert caps["libraw_available"] is bool(caps["libraw_version"])
                 assert "import_roots" not in health and str(root) not in json.dumps(health)
                 break
             except OSError:
@@ -924,6 +927,10 @@ def run(work):
         with Session(*args,"--allow-import",root,"--allow-export",root) as s:
             info = s.call("catalog_info")
             assert info["capabilities"]["cas_recipe"] and info["capabilities"]["import_enabled"]
+            health = api(port, "/health")[1]["capabilities"]
+            cli_caps = cli(args, "info")["capabilities"]
+            for key in ("libraw_version", "libraw_available"):
+                assert info["capabilities"][key] == cli_caps[key] == health[key]
             s.call("import_folder", path=str(work), invalid=True)
             api(port, "/api/import/folder", {"path":str(root/"..")}, (400,))
             try:

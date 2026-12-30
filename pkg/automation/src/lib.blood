@@ -119,8 +119,10 @@ pub fn options(args: [str], mut rest: Vec<str>) -> Config
     move c
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 pub struct Capabilities {
+    pub libraw_available: bool = false,
+    pub libraw_version: str = "",
     pub cas_recipe: bool = false,
     pub render_endpoint: bool = false,
     pub import_restricted: bool = false,

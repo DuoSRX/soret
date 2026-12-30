@@ -7,7 +7,7 @@ priv fn example() -> Vec<u8> fails { heme.core.HemeError } {
 }
 
 test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+    provide { soret.ingest.WithoutLibRaw, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
         std.test.with_temp_dir("soret-loopback", { root =>
             let bytes = example()?
             let log = soret.catalog.SyncLog.open(root)?
@@ -409,7 +409,7 @@ test "disk cache eviction respects both bounds and leaves other files alone" {
 }
 
 test "local catalog, raster zoom, export and repeat folder opening preserve edits and trash" {
-    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("photos")?
         std.sys.Fs.write_atomic(soret.catalog.join_path("photos", "source.jpg"), example()?)?
         let log = soret.catalog.SyncLog.open("db")?
@@ -722,7 +722,7 @@ test "1:1 reuses the linear tile and neutral comparison, omits dehaze and frees 
 // One real HTTP failure per job. This also exercises transport classification
 // and JSON notices without relying on external servers or wall-clock sleeps.
 priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work, permanent: bool = false) -> Result
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Catalog } fails { std.sys.IoError } {
+    needs { soret.ingest.LibRaw, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Catalog } fails { std.sys.IoError } {
     scope {
         let task = fork {
             let slot = Slot {}
@@ -744,7 +744,7 @@ priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work
 }
 
 test "HTTP 503 re-arms browse, sync, open and render and never poisons a thumbnail" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -830,7 +830,7 @@ test "quit cancels stalled HTTP headers and original body reads and bounds the f
 }
 
 test "closing the worker interrupts the active thumbnail and skips remaining items" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { soret.ingest.WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -1022,4 +1022,45 @@ test "disabled local edits keep the cached viewport and spatial masks clamp at t
     assert area.crop.left == 0.0 && area.crop.top == 0.0
     assert extent(area.source.w, area.crop.left, area.crop.right) == (0i64, 800i64)
     assert extent(area.source.h, area.crop.top, area.crop.bottom) == (0i64, 600i64)
+}
+
+@timeout(ms: 180000)
+test "optional LibRaw camera sample uses linear RGB for 1:1, pan, masks, spots and Split" {
+    provide { soret.libraw.Native, soret.libraw.Runtime, std.sys.Host, std.tasks.PoolTasks } {
+        let sample = std.sys.Env.var_non_empty("SORET_LIBRAW_SAMPLE")
+        assert sample is .None || soret.ingest.LibRaw.version() != ""
+        if sample is .Some(path) {
+            std.test.with_temp_dir("soret-libraw", { root =>
+                let log = soret.catalog.SyncLog.open(root)?
+                provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(root.clone()), soret.catalog.Database(move log), Local } {
+                    let report = soret.ingest.ingest_file(path)
+                    assert report.added == 1
+                    let item = Catalog.page(Query {})?.items[0]
+                    assert item.is_raw && item.has_smart_preview
+                    let slot = Slot {}
+                    defer slot.close()
+                    slot.load(item, .Pixels, "")?
+                    let .Some(source) = slot.source else { fail bad("Expected 1:1 source") }
+                    assert source.with { src =>
+                        src is .Rgb(image) && image.meta.color_space == .LinearDisplayP3 && image.meta.format == .F32
+                            && image.meta.width == item.width && image.meta.height == item.height && image.meta.orientation == .Normal
+                    }
+                    let r = soret.catalog.Recipe {}
+                    r.tone.exposure_ev = 0.5
+                    r.spots.push(soret.catalog.Spot { mode: .Clone, x: 0.5, y: 0.5, src_x: 0.48, src_y: 0.48, radius: 0.005 })
+                    let shape = soret.catalog.MaskShape.Linear { x0: 0.2, y0: 0.2, x1: 0.8, y1: 0.8 }
+                    r.masks.push(soret.catalog.Mask { components: [soret.catalog.MaskComponent { shape: move shape }] })
+                    let v = Viewport { x: item.width.to_i64() / 2 - 128, y: item.height.to_i64() / 2 - 96, w: 256, h: 192 }
+                    for _ in 0..2u64 {
+                        let pic = slot.render(.Pixels, v, r, RenderFlags { split: true }, .Some(0))?
+                        assert pic.engine == "1:1 RGB" && pic.original is .Some && pic.overlay is .Some
+                        let count = 0u64
+                        for n in pic.developed.histogram.luma { count += n }
+                        assert count == 256 * 192
+                        v.x += 24
+                    }
+                }
+            })?
+        }
+    }
 }

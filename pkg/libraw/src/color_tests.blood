@@ -1,0 +1,48 @@
+namespace soret.libraw
+
+// Exercise the foreign path directly for comparison only. Production dispatch
+// always sends ARW to Heme. Compare the same crop, with optics off on both.
+@timeout(ms: 180000)
+test "linear Display P3 matches Heme on Sony fixtures" {
+    provide { Native, Runtime, std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["DSC01459.ARW", "DSC07311.ARW"] {
+            let dir = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? continue
+            let path = soret.catalog.join_path(dir, name)
+            if !std.sys.Fs.exists(path)? || soret.ingest.LibRaw.version() == "" { continue }
+            let bytes = std.sys.Fs.read(path)?
+            let (w, h) = soret.ingest.LibRaw.probe(bytes, soret.ingest.MAX_EXPORT_PIXELS)?
+            let raw = soret.ingest.LibRaw.decode(bytes, w, h, false)?
+            let frame = heme.raw.decode_frame_parallel(bytes, heme.raw.DecodeOptions {})?
+            let expected = heme.raw.render_parallel(frame, heme.raw.RenderOptions {
+                output_space: .LinearDisplayP3, output_format: .F32, auto_orient: true,
+            })?
+            let crop = frame.probe.crop_rect
+            std.sys.Stdio.eprintln("$name $w x $h, Heme crop ${crop.x},${crop.y} ${crop.w} x ${crop.h}")
+            assert w >= expected.meta.width && h >= expected.meta.height
+            let dx = (w - expected.meta.width).to_u64() / 2
+            let dy = (h - expected.meta.height).to_u64() / 2
+            let a = [0.0f64; 3]
+            let b = [0.0f64; 3]
+            let error = [0.0f64; 3]
+            let n = 0.0f64
+            for y in 0..expected.meta.height.to_u64() / 16 {
+                for x in 0..expected.meta.width.to_u64() / 16 {
+                    let i = (16*y+dy)*raw.image.tile.stride_elems + 3*(16*x+dx)
+                    let j = 16*y*expected.tile.stride_elems + 48*x
+                    for k in 0..3u64 {
+                        let left = raw.image.tile.f32_data[i+k].to_f64()
+                        let right = expected.tile.f32_data[j+k].to_f64()
+                        a[k] += left
+                        b[k] += right
+                        error[k] += std.f64.abs(left-right)
+                    }
+                    n += 1.0
+                }
+            }
+            for k in 0..3u64 {
+                assert error[k] / n < 0.005 && std.f64.abs(a[k] - b[k]) / n < 0.002
+                std.sys.Stdio.eprintln("channel $k LibRaw ${a[k]/n} Heme ${b[k]/n} mean absolute error ${error[k]/n}")
+            }
+        }
+    }
+}
