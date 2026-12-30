@@ -48,7 +48,7 @@ pub struct SyncLog {
     pub epoch: str,
     poisoned: bool = false,
     ops: Vec<SyncOp> = [],
-    seen: Set<str>,
+    seen: Map<str, u64>,
     slots: Map<str, u64>,
     // Winners point into ops, including tombstones and the latest audit stamp.
     winners: Map<str, u64>,
@@ -339,7 +339,7 @@ priv fn apply_logged(mut log: SyncLog, move op: SyncOp) -> bool {
         .DeleteSmartAlbum(name) => if winner { let _ = log.albums.remove(name) },
         _ => changed = apply_photo(mut log, op, winner),
     }
-    log.seen.insert(op.op_id.clone())
+    log.seen.insert(op.op_id.clone(), log.seq())
     log.ops.push(move op)
     if changed is .Some(i) { refresh_row(mut log, i) }
     winner
@@ -367,7 +367,7 @@ pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fa
     std.sys.Fs.make_dir_all(dir)?
     let path = join_path(dir, "sync.ndjson")
     let log = SyncLog {
-        path: path.clone(), epoch: epoch_for(dir, path)?, seen: Set.new<str>(), slots: Map.new<str, u64>(),
+        path: path.clone(), epoch: epoch_for(dir, path)?, seen: Map.new<str, u64>(), slots: Map.new<str, u64>(),
         winners: Map.new<str, u64>(), index: SearchIndex.new(), albums: Map.new<str, str>(),
     }
     let data = std.sys.Fs.read(path)?
@@ -605,4 +605,60 @@ priv fn record_ingest(mut log: SyncLog, meta: PhotoMeta) -> bool
     }
     let _ = log.append([move op])?
     true
+}
+
+@derive(std.Json)
+pub struct RecipeCommit {
+    pub status: str,
+    pub seq: u64,
+    pub current_recipe_rev: u64,
+    pub updated_at_ms: u64,
+    @std.Json(omit_empty)
+    pub error: Option<str> = .None,
+}
+
+// The database mutex covers the precondition, durable append and returned
+// revision. A retry acknowledges the original op even if a later edit won.
+pub fn SyncLog.apply_recipe_if_rev(mut log: SyncLog, photo_id: str, epoch: str, expected_recipe_rev: u64,
+    recipe: Recipe, op_id: str, client_id: str) -> RecipeCommit
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if epoch == "" || !valid_id(photo_id) || op_id.trim() == "" || client_id.trim() == "" {
+        fail .InvalidParameter { detail: "expected epoch, photo, operation and client IDs" }
+    }
+    if epoch != log.epoch {
+        return RecipeCommit { status: "catalog_changed", error: .Some("CATALOG_CHANGED"), seq: log.seq(),
+            current_recipe_rev: 0, updated_at_ms: 0 }
+    }
+    let prior = log.seen.lookup(op_id)
+    if prior is .Some(index) {
+        let previous = log.ops[index]
+        let matches = match previous.kind {
+            .SetRecipe(saved) => saved == recipe,
+            .ResetRecipe => recipe.is_default(),
+            _ => false,
+        }
+        if previous.photo_id != photo_id || !matches {
+            fail .InvalidParameter { detail: "op_id already used for a different operation" }
+        }
+    }
+    let i = log.slots.lookup(photo_id) ?? fail .MissingPhoto
+    let result = RecipeCommit { status: "duplicate", seq: log.seq(),
+        current_recipe_rev: log.records[i].state.recipe_rev, updated_at_ms: log.records[i].state.updated_at_ms }
+    if prior is .Some { return move result }
+    if result.current_recipe_rev != expected_recipe_rev {
+        result.status = "conflict"
+        result.error = .Some("CONFLICT")
+        return move result
+    }
+    recipe.validate()?
+    let key = "$photo_id/recipe"
+    let ms = if log.winners.contains(key) { next_stamp(log, key)? } else { now_ms() }
+    let op = SyncOp { photo_id: photo_id.clone(), client_id: client_id.clone(), op_id: op_id.clone(),
+        timestamp_ms: ms, kind: .SetRecipe(recipe.clone()) }
+    // Client ID restrictions still apply. Only this server chooses the clock
+    // ceiling, which can be one tick beyond MAX_SKEW_MS.
+    let batch = commit(mut log, [move op], true, ms)?
+    if batch.results[0].error is .Some(detail) { fail .InvalidParameter { detail: detail.clone() } }
+    RecipeCommit { status: batch.results[0].status.clone(), seq: log.seq(),
+        current_recipe_rev: log.records[i].state.recipe_rev, updated_at_ms: log.records[i].state.updated_at_ms }
 }

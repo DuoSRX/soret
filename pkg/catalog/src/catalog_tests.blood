@@ -871,3 +871,60 @@ test "local edit budgets are inclusive and brush points are counted across all m
     let oversized = Recipe { masks: [Mask { components: [stroke(513)] }] }
     assert (try oversized.validate()).is_err()
 }
+
+test "conditional recipe commit wins at the skew ceiling and acknowledges stale retries" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let meta = example(1).meta
+        let id = meta.id.clone()
+        let epoch = log.epoch.clone()
+        let _ = log.append([operation("a",1,.UpsertPhoto(meta.clone()))])?
+        let future = now_ms()+MAX_SKEW_MS
+        let _ = log.append([operation("b",future,.ResetRecipe)])?
+        let recipe = Recipe {}
+        recipe.wb.temp = 12.0
+        let applied = log.apply_recipe_if_rev(id,epoch,0,recipe,"agent-1","mcp")?
+        assert applied.status == "applied" && applied.current_recipe_rev == 1 && applied.updated_at_ms > future
+        assert log.apply_recipe_if_rev(id,epoch,0,recipe,"agent-1","mcp")?.status == "duplicate"
+        let stale = log.apply_recipe_if_rev(id,epoch,0,Recipe {},"agent-2","mcp")?
+        assert stale.status == "conflict" && stale.current_recipe_rev == 1 && stale.updated_at_ms == applied.updated_at_ms
+        assert log.apply_recipe_if_rev(id,"replacement",1,Recipe {},"agent-2","mcp")?.status == "catalog_changed"
+        assert log.seq() == 3 && log.photo(id)?.state.recipe == recipe
+        assert log.apply_recipe_if_rev(id,epoch,1,Recipe {},"undo","user")?.current_recipe_rev == 2
+        assert log.apply_recipe_if_rev(id,epoch,2,recipe,"agent-3","mcp")?.current_recipe_rev == 3
+        assert SyncLog.open("db")?.photo(id)?.state.recipe == recipe
+    }
+}
+
+test "CAS retries compare the original photo, kind and full recipe even after replay" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let a = example(1).meta
+        let b = example(2).meta
+        let second = operation("b",1,.UpsertPhoto(b.clone()))
+        second.photo_id = b.id.clone()
+        let _ = log.append([operation("a",1,.UpsertPhoto(a.clone())),move second,
+            operation("stars",2,.SetRating(4)),operation("reset",3,.ResetRecipe)])?
+        let recipe = Recipe {}
+        recipe.detail.clarity = 15.0
+        let epoch = log.epoch.clone()
+        assert log.apply_recipe_if_rev(a.id,epoch,0,recipe,"edit","agent")?.status == "applied"
+        let again = SyncLog.open("db")?
+        assert again.apply_recipe_if_rev(a.id,epoch,0,recipe,"edit","agent")?.status == "duplicate"
+        assert again.apply_recipe_if_rev(a.id,epoch,0,Recipe {},"reset","agent")?.status == "duplicate"
+        for key in ["stars","reset","a","edit","other-photo"] {
+            let id = if key == "other-photo" { b.id } else { a.id }
+            let value = if key == "edit" { Recipe {} } else { recipe }
+            let op = if key == "other-photo" { "edit" } else { key.clone() }
+            let rejected = try {
+                let _ = again.apply_recipe_if_rev(id,epoch,1,value,op,"agent")?
+                false
+            } catch {
+                Error.InvalidParameter { detail } => detail.contains("op_id"),
+                err => fail err,
+            }
+            assert rejected
+        }
+        assert again.seq() == log.seq()
+    }
+}

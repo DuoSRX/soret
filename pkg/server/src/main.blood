@@ -1,6 +1,6 @@
 namespace soret.server
 
-priv const USAGE: str = "soret-server [--data DIR] [--web DIR] [--host 127.0.0.1] [--port 8090] [--import DIR] [--help]"
+priv const USAGE: str = "soret-server [--data DIR] [--web DIR] [--host 127.0.0.1] [--port 8090] [--import DIR] [--allow-import ROOT]... [--help]"
 
 priv struct Config {
     data: str = "soret-data",
@@ -8,6 +8,7 @@ priv struct Config {
     host: u32 = http.LOOPBACK,
     port: u16 = 8090,
     folder: str = "",
+    roots: Vec<str> = [],
 }
 
 priv fn address(host: str) -> u32 fails { soret.catalog.Error } {
@@ -39,6 +40,7 @@ priv fn options(args: [str]) -> Config fails { soret.catalog.Error } {
                 if port == 0 || port > 65535 { fail bad("port outside [1,65535]") }
                 config.port = port.to_u16()
             },
+            "--allow-import" => config.roots.push(value.clone()),
             "--import" => config.folder = value.clone(),
             _ => fail bad("unknown option $key"),
         }
@@ -76,6 +78,7 @@ priv fn serve(move config: Config) needs {
         config.web = std.sys.Fs.resolve(config.web)?
         if std.sys.Fs.stat(config.web)?.kind != .Dir { fail bad("expected a directory for --web") }
     }
+    for i in 0..config.roots.len() { config.roots[i] = soret.automation.canonical_dir(config.roots[i])? }
     let key = std.crypto.SipKey.random() ?? fail bad("could not initialize event hub")
     let pool = http.WorkerPool.new(worker_config()) ?? fail bad("HTTP worker limit exceeded")
     defer pool.release()
@@ -83,7 +86,7 @@ priv fn serve(move config: Config) needs {
         http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), http.Ticker.None,
         http.PipeLane.None, http.WorkerLane.FromPool(pool),
         Broadcast, soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
-        CachedPreviews, Handlers(move config.web), Workers, Routes(config.host, config.port),
+        CachedPreviews, Handlers(move config.web, move config.roots), Workers, Routes(config.host, config.port),
     } {
         if config.folder != "" {
             let report = soret.ingest.ingest_folder(config.folder, true)

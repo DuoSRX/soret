@@ -1,10 +1,14 @@
 namespace soret.catalog
 
-@derive(Copy, std.Json)
+@derive(std.Json)
+pub struct StackOutcome { pub photo_id: str, pub field: str, pub status: str }
+
+@derive(std.Json)
 pub struct StackResult {
     pub stacks_created: u64 = 0,
     pub photos_stacked: u64 = 0,
     pub seq: u64,
+    pub results: Vec<StackOutcome> = [],
 }
 
 @derive(Copy)
@@ -100,5 +104,10 @@ priv fn stack_unassigned(mut log: SyncLog, threshold_secs: u64, client: str) -> 
         }
     }
     let result = commit(mut log, ops, false, std.u64.MAX)?
-    StackResult { stacks_created: groups.len(), photos_stacked: ops.len() / 2, seq: result.seq }
+    let results: Vec<StackOutcome> = []
+    for i in 0..ops.len() {
+        results.push(StackOutcome { photo_id: ops[i].photo_id.clone(),
+            field: if ops[i].kind is .SetStack { "stack_id" } else { "stack_cover" }, status: result.results[i].status.clone() })
+    }
+    StackResult { stacks_created: groups.len(), photos_stacked: ops.len() / 2, seq: result.seq, results: move results }
 }

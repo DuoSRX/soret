@@ -1,0 +1,151 @@
+namespace soret.automation
+
+priv fn bad(move detail: str) -> soret.catalog.Error {
+    .InvalidParameter { detail: move detail }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ConditionalRecipe {
+    pub epoch: str,
+    pub expected_recipe_rev: u64,
+    pub recipe: soret.catalog.Recipe,
+    pub op_id: str,
+    pub client_id: str,
+}
+
+pub shareable service Progress default Quiet {
+    fn advance(done: u64, total: u64)
+    fn cancelled() -> bool
+}
+
+pub layer Quiet: Progress {
+    fn advance(_done: u64, _total: u64) {}
+    fn cancelled() -> bool { false }
+}
+
+pub struct Config {
+    pub server: str = "",
+    pub data: str = "",
+    pub init: bool = false,
+    pub client: str = "soret",
+    pub imports: Vec<str> = [],
+    pub exports: Vec<str> = [],
+}
+
+pub fn options(args: [str], mut rest: Vec<str>) -> Config
+    needs { std.sys.Fs } fails { soret.catalog.Error } {
+    let c = Config {}
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        match key {
+            "--init" => c.init = true,
+            "--server" | "--data" | "--allow-export" | "--allow-import" | "--client-id" => {
+                if i >= args.len() || args[i].trim() == "" { fail bad("missing value for $key") }
+                let v = args[i]
+                match key {
+                    "--server" => c.server = v.strip_suffix("/") ?? v.clone(),
+                    "--data" => c.data = v.clone(),
+                    "--client-id" => c.client = v.trim(),
+                    "--allow-export" => c.exports.push(canonical_dir(v)?),
+                    _ => c.imports.push(v.clone()),
+                }
+                i += 1
+            },
+            _ => rest.push(key.clone()),
+        }
+    }
+    if (c.server == "") == (c.data == "") { fail bad("choose exactly one of --server URL or --data DIR") }
+    if c.server != "" {
+        if c.init { fail bad("--init requires --data DIR") }
+        let host = c.server.strip_prefix("http://") ?? fail bad("expected http://host:port")
+        if host == "" || host.contains("/") || host.contains("@") || host.contains("?") || host.contains("#") {
+            fail bad("expected http://host:port")
+        }
+    } else {
+        for j in 0..c.imports.len() { c.imports[j] = canonical_dir(c.imports[j])? }
+    }
+    move c
+}
+
+@derive(Copy, std.Json)
+pub struct Capabilities {
+    pub cas_recipe: bool = false,
+    pub render_endpoint: bool = false,
+    pub import_restricted: bool = false,
+    pub import_scan: bool = false,
+    pub import_enabled: bool = false,
+    pub export_enabled: bool = false,
+    pub desktop_control: bool = false,
+}
+
+@derive(std.Json)
+pub struct Info {
+    pub epoch: str, pub seq: u64, pub total: u64, pub mode: str,
+    pub facets: soret.catalog.Facets, pub smart_albums: Vec<soret.catalog.SmartAlbum>,
+    pub capabilities: Capabilities,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Query {
+    pub query: str = "", pub sort: str = "date_desc", pub offset: u64 = 0, pub limit: u64 = 50,
+    pub collapse_stacks: bool = false,
+}
+
+@derive(std.Json)
+pub struct Import {
+    pub path: str, pub recursive: bool = false, pub restore_deleted: bool = false,
+    pub allowed_roots: Vec<str> = [],
+    pub scan_only: bool = false,
+    @std.Json(omit_empty)
+    pub selected_file: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Export {
+    pub format: str, pub quality: u8 = 92, pub max_edge: u32 = 0, pub strip_gps: bool = false,
+    pub strip_metadata: bool = false,
+}
+
+// Only invalid tool arguments travel back through the JSON-RPC error channel.
+// Keep backend failures typed so untrusted server strings never select a code.
+@derive(std.Json)
+pub struct RuntimeFailure { pub message: str, pub code: str = "RUNTIME_ERROR" }
+
+priv fn runtime(move message: str) -> RuntimeFailure { RuntimeFailure { message: move message } }
+
+priv fn unknown(move message: str) -> RuntimeFailure {
+    RuntimeFailure { message: move message, code: "OUTCOME_UNKNOWN" }
+}
+
+pub fn initial_info() -> Info needs { Backend } fails { soret.catalog.Error } {
+    try { Backend.info()? } catch {
+        RuntimeFailure { message, .. } => fail bad(move message),
+        err => fail err,
+    }
+}
+
+pub shareable service Backend {
+    fn info() -> Info fails { soret.catalog.Error, RuntimeFailure }
+    fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, RuntimeFailure }
+    fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure }
+    fn push(epoch: str, ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, RuntimeFailure }
+    fn commit(id: str, input: ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, RuntimeFailure }
+    fn render(r: soret.catalog.PhotoRecord, input: RenderInput) -> Preview fails { soret.catalog.Error, RuntimeFailure }
+    fn proxy(r: soret.catalog.PhotoRecord) -> heme.core.RasterImage fails { soret.catalog.Error, RuntimeFailure }
+    fn export_one(r: soret.catalog.PhotoRecord, input: Export) -> Vec<u8> fails { soret.catalog.Error, RuntimeFailure }
+    fn import_folder(input: Import) -> soret.catalog.IngestReport fails { soret.catalog.Error, RuntimeFailure }
+    fn auto_stack(threshold: u64, client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, RuntimeFailure }
+}
+
+pub fn error_message(err: soret.catalog.Error) -> str {
+    match err {
+        .InvalidParameter { detail } => detail.clone(),
+        .MissingPhoto => "unknown photo",
+        .CorruptLog { line } => "corrupt catalog at line $line",
+    }
+}

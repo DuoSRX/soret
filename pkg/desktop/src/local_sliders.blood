@@ -141,3 +141,36 @@ priv fn local_sliders(mut v: ui.View<Msg>, a: soret.catalog.MaskAdjustments, t: 
         select_button(mut v,"Reset Mask Sliders",false,.Local(.Reset),t)
     }
 }
+
+test "automation sliders match Desktop bounds steps and defaults" {
+    let specs = soret.automation.controls()
+    let paths = ["wb.temp","wb.tint","tone.exposure_ev","tone.contrast","tone.highlights","tone.shadows","tone.whites","tone.blacks",
+        "color.vibrance","color.saturation","detail.clarity","detail.dehaze","detail.sharpen_amount","detail.sharpen_radius",
+        "detail.sharpen_masking","denoise.luma","denoise.luma_detail","denoise.chroma","detail.vignette"]
+    for i in 0..PARAMS.len() {
+        let p = PARAMS[i]
+        let (lo,hi) = p.bounds()
+        let found = false
+        for spec in specs {
+            if spec.path != paths[i] { continue }
+            found = true
+            assert spec.min.to_f32() == lo && spec.max.to_f32() == hi && spec.step.to_f32() == p.step()
+            assert spec.default.as_f64() == .Some(p.value(soret.catalog.Recipe {}).to_f64())
+        }
+        assert found
+    }
+    let local = ["exposure_ev","contrast","highlights","shadows","whites","blacks","temp","tint","saturation",
+        "hue_shift","clarity","texture","dehaze","sharpen","denoise_luma"]
+    for i in 0..LOCAL_PARAMS.len() {
+        let p = LOCAL_PARAMS[i]
+        let (lo,hi) = p.bounds()
+        let found = false
+        for spec in specs {
+            if spec.path != "masks.adjustments.${local[i]}" { continue }
+            found = true
+            assert spec.min.to_f32() == lo && spec.max.to_f32() == hi && spec.step.to_f32() == p.step()
+            assert spec.default.as_f64() == .Some(0.0)
+        }
+        assert found
+    }
+}

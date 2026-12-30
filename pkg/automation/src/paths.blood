@@ -1,0 +1,206 @@
+namespace soret.automation
+
+priv fn portable(path: str) -> str {
+    if std.path.host_flavor() == .Windows { return std.text.replace(path, "\\", "/") }
+    path.clone()
+}
+
+pub fn canonical_dir(path: str) -> str needs { std.sys.Fs } fails { soret.catalog.Error } {
+    if path == "" || path.contains("\x00") || portable(path).split("/").contains("..") { fail bad("invalid directory") }
+    let dir = std.sys.Fs.resolve(path) ?? fail bad("cannot resolve directory")
+    if (std.sys.Fs.stat(dir) ?? fail bad("cannot read directory")).kind != .Dir { fail bad("expected a directory") }
+    move dir
+}
+
+priv fn inside(path: str, roots: [str], allow_equal: bool) -> bool {
+    let full = portable(path)
+    for root in roots {
+        let base = portable(root)
+        if full == base {
+            if allow_equal { return true }
+            continue
+        }
+        if full.starts_with(if base.ends_with("/") { base.clone() } else { "$base/" }) { return true }
+    }
+    false
+}
+
+pub fn confined_dir(path: str, roots: [str], allow_equal: bool) -> str
+    needs { std.sys.Fs } fails { soret.catalog.Error } {
+    if roots.is_empty() { fail bad("no permitted directories configured") }
+    let dir = canonical_dir(path)?
+    if !inside(dir, roots, allow_equal) { fail bad("outside allowed roots") }
+    move dir
+}
+
+@derive(std.Json)
+pub struct ImportPlan { pub files: Vec<str>, pub ignored: u64 }
+
+// Preflight the whole walk before importing any file. Send only relative
+// names to an explicitly permitted client, never the canonical host path.
+pub fn scan_import(input: Import) -> ImportPlan needs { std.sys.Fs, Progress } fails { soret.catalog.Error } {
+    let root = confined_dir(input.path, input.allowed_roots, true)?
+    if input.selected_file is .Some(name) {
+        return ImportPlan { files: [name.clone()], ignored: 0 }
+    }
+    let dirs = [root.clone()].to_vec()
+    let files: Vec<str> = []
+    let count = 0u64
+    let ignored = 0u64
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? break
+        if Progress.cancelled() { fail bad("cancelled") }
+        if canonical_dir(dir)? != dir { fail bad("directory changed while scanning") }
+        for entry in std.sys.Fs.list(dir) ?? fail bad("cannot list import directory") {
+            count += 1
+            if count > 100000 { fail bad("import scan exceeds 100000 entries") }
+            if entry.name.starts_with(".") { continue }
+            let child = soret.catalog.join_path(dir, entry.name)
+            let st = std.sys.Fs.lstat(child) ?? fail bad("cannot inspect import entry")
+            if st.kind == .Symlink { fail bad("symlinks are not allowed in import folders") }
+            let real = std.sys.Fs.resolve(child) ?? fail bad("cannot resolve import entry")
+            if !inside(real, [root.clone()], false) { fail bad("import entry outside folder") }
+            if st.kind == .Dir {
+                if input.recursive { dirs.push(move real) }
+            } else if st.kind == .File {
+                files.push(std.path.relative_in(std.path.host_flavor(),root,real))
+            }
+            else { ignored += 1 }
+        }
+    }
+    ImportPlan { files: move files, ignored }
+}
+
+priv fn accumulate(mut report: soret.catalog.IngestReport, move one: soret.catalog.IngestReport) {
+    report.added += one.added
+    report.skipped += one.skipped
+    report.failed += one.failed
+    report.ignored += one.ignored
+    report.storage_errors += one.storage_errors
+    for error in move one.errors { report.errors.push(move error) }
+    for id in move one.photo_ids { report.photo_ids.push(move id) }
+}
+
+priv fn import_failure(mut report: soret.catalog.IngestReport, name: str, message: str) {
+    let leaf = std.path.file_name(name) ?? "file"
+    report.failed += 1
+    report.errors.push("$leaf: $message")
+}
+
+priv fn checked_import_file(root: str, name: str) -> str needs { std.sys.Fs } fails { soret.catalog.Error } {
+    if name == "" || name.contains("\x00") || std.path.is_abs_in(std.path.host_flavor(),name) {
+        fail bad("invalid relative import path")
+    }
+    let file = root.clone()
+    for part in portable(name).split("/") {
+        if part == "" || part.starts_with(".") || (std.path.host_flavor() == .Windows && part.contains(":")) {
+            fail bad("invalid relative import component")
+        }
+        file = soret.catalog.join_path(file,part)
+        if (std.sys.Fs.lstat(file) ?? fail bad("cannot inspect import entry")).kind == .Symlink {
+            fail bad("symlink in import path")
+        }
+    }
+    // ingest_file additionally opens the final component with no-follow.
+    if (std.sys.Fs.resolve(file) ?? "") != file || !inside(file,[root.clone()],false) { fail bad("file changed while importing") }
+    move file
+}
+
+pub fn restricted_import(input: Import) -> soret.catalog.IngestReport
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.catalog.Library, soret.catalog.BlobStore, Progress }
+    fails { soret.catalog.Error } {
+    let root = confined_dir(input.path, input.allowed_roots, true)?
+    let plan = scan_import(input)?
+    let report = soret.catalog.IngestReport { ignored: plan.ignored }
+    for i in 0..plan.files.len() {
+        if Progress.cancelled() { break }
+        let name = plan.files[i]
+        let file = try { checked_import_file(root,name)? } catch {
+            err => {
+                // A direct selected_file request must still reject invalid paths.
+                if input.selected_file is .Some { fail err }
+                import_failure(mut report,name,error_message(err))
+                Progress.advance(i+1, plan.files.len())
+                continue
+            },
+        }
+        accumulate(mut report,soret.ingest.ingest_file(file, soret.ingest.Options { restore_deleted: input.restore_deleted, require_canonical: true }))
+        Progress.advance(i+1, plan.files.len())
+    }
+    move report
+}
+
+pub fn safe_stem(filename: str) -> str {
+    let stem = if (try filename.rsplit_once(".")) is .Ok(pair) { pair.before.clone() } else { filename.clone() }
+    let safe = ""
+    for c: u32 in stem.chars() {
+        if safe.len() >= 220 { break }
+        if c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        if c < 32 || c == 127 || c == 47 || c == 92 || c == 58 || c == 42 || c == 63 || c == 34
+            || c == 60 || c == 62 || c == 124 || (c == 46 && (safe == "" || safe.ends_with("."))) { safe.push("_") }
+        else { safe.push_scalar(c) }
+    }
+    safe = safe.trim()
+    if safe == "" { return "photo" }
+    let first = safe.splitn(".", 2)[0].trim().lower()
+    if first == "con" || first == "prn" || first == "aux" || first == "nul" || first == "conin$" || first == "conout$" { return "_$safe" }
+    for suffix in ["1","2","3","4","5","6","7","8","9","¹","²","³"] {
+        if first == "com$suffix" || first == "lpt$suffix" { return "_$safe" }
+    }
+    move safe
+}
+
+pub fn write_exclusive(dir: str, filename: str, format: str, data: [u8]) -> str
+    needs { std.sys.Fs } fails { soret.catalog.Error, std.sys.IoError } {
+    let ext = match format {
+        "jpeg" => "jpg", "png" | "webp" | "avif" | "jxl" | "tiff" => format.clone(),
+        _ => fail bad("invalid export format"),
+    }
+    write_named_export(dir,"${safe_stem(filename)}.$ext",data)?
+}
+
+priv fn cleanup_export(path: str, identity: Option<std.sys.FileId>) needs { std.sys.Fs } {
+    if identity is .Some && (try std.sys.Fs.lstat(path)) is .Ok(entry) && entry.file_id() == identity {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+// Both Desktop and automation supply a sanitized leaf. Reserve it
+// exclusively, including against concurrent exports from another window.
+pub fn write_named_export(dir: str, filename: str, data: [u8]) -> str
+    needs { std.sys.Fs } fails { soret.catalog.Error, std.sys.IoError } {
+    if canonical_dir(dir)? != dir { fail bad("export directory changed") }
+    if filename.contains("/") || filename.contains("\\") { fail bad("invalid export filename") }
+    let parts = filename.rsplit_once(".") ?? fail bad("invalid export filename")
+    for n in 1..10001u64 {
+        let name = if n == 1 { "${parts.before}.${parts.after}" } else { "${parts.before} ($n).${parts.after}" }
+        let path = soret.catalog.join_path(dir,name)
+        let fd = try { std.sys.Fs.open(path,.CreateNew)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            err => fail err,
+        }
+        let identity = try { std.sys.Fs.stat_fd(fd)?.file_id() } catch {
+            err => { std.sys.Fs.close_quiet(move fd); fail err },
+        }
+        // Close before cleanup for Windows file sharing. Compare with the
+        // opened descriptor again before removing a possibly replaced entry.
+        try {
+            if std.sys.Fs.resolve(path)? != path || std.sys.Fs.lstat(path)?.file_id() != identity {
+                fail std.sys.io(.Denied,path)
+            }
+            std.sys.Fs.write_all(fd,data)?
+            std.sys.Fs.sync(fd,.Stable)?
+        } catch {
+            err => {
+                std.sys.Fs.close_quiet(move fd)
+                cleanup_export(path,identity)
+                fail err
+            },
+        }
+        try { std.sys.Fs.close(move fd)? } catch {
+            err => { cleanup_export(path,identity); fail err },
+        }
+        return move path
+    }
+    fail bad("too many files with this name")
+}

@@ -1,0 +1,152 @@
+namespace soret.cli
+
+priv const USAGE: str = "soret-cli (--server URL | --data DIR [--init]) [--client-id ID] [--json] [--allow-export ROOT]...\n  info | query [Q] [--limit N --offset N --sort SORT] | get ID | controls [SECTION]\n  render ID -o OUT.jpg [--max-edge N --quality N] [--set path=JSON]...\n  contact --ids ID,ID... -o OUT.jpg [--cols N --tile-px N]\n  develop ID --set path=JSON... [--dry-run] | auto ID --mode wb|tone|both [--apply]\n  copy ID [--label TEXT] | export --ids ID,ID... --out DIR [--format jpeg|png|webp|avif|jxl|tiff]"
+
+priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
+
+priv struct Command {
+    name: str, args: std.json.Value, file: str = "", compact: bool = false,
+}
+
+// Group sibling assignments before constructing a single atomic patch.
+priv fn patch(entries: [(str,str)]) -> str fails { soret.catalog.Error } {
+    let fields: Vec<str> = []
+    let seen = Set.new<str>()
+    for (path,_) in entries {
+        let key = path.splitn(".",2)[0].clone()
+        if key == "" { fail bad("empty control path") }
+        if !seen.insert(key.clone()) { continue }
+        let nested: Vec<(str,str)> = []
+        let val = ""
+        for (name,value) in entries {
+            if name == key {
+                if val != "" { fail bad("repeated setting $key") }
+                val = value.clone()
+            } else if (try name.strip_prefix("$key.")) is .Ok(rest) { nested.push((move rest,value.clone())) }
+        }
+        if !nested.is_empty() {
+            if val != "" { fail bad("ambiguous setting $key") }
+            val = patch(nested)?
+        }
+        fields.push("${std.json.encode(key)}:$val")
+    }
+    "{${std.text.join(fields,",")}}"
+}
+
+priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
+    let positional: Vec<str> = []
+    let fields: Vec<str> = []
+    let sets: Vec<(str,str)> = []
+    let ids: Vec<str> = []
+    let compact = false
+    let format = false
+    let file = ""
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        i += 1
+        if key == "--json" { compact = true; continue }
+        if !key.starts_with("-") { positional.push(key.clone()); continue }
+        let flag = std.text.replace(key.strip_prefix("--") ?? key.clone(),"-","_")
+        if key == "--dry-run" || key == "--apply" || key == "--strip-gps" || key == "--strip-metadata" || key == "--collapse-stacks" {
+            fields.push("\"$flag\":true")
+            continue
+        }
+        if i >= args.len() { fail bad("missing value for $key") }
+        let value = args[i]
+        i += 1
+        match key {
+            "-o" => file = value.clone(),
+            "--ids" => {
+                for id in value.split(",") { ids.push(id.trim()) }
+                while i < args.len() && !args[i].starts_with("-") {
+                    for id in args[i].split(",") { ids.push(id.trim()) }
+                    i += 1
+                }
+            },
+            "--set" => {
+                loop {
+                    let part = args[i-1].splitn("=",2)
+                    if part.len() != 2 { fail bad("expected --set path=JSON") }
+                    let v = std.json.Value.parse(part[1]) ?? fail bad("invalid JSON value for ${part[0]}")
+                    sets.push((part[0].clone(),v.encode()))
+                    if i >= args.len() || args[i].starts_with("-") || !args[i].contains("=") { break }
+                    i += 1
+                }
+            },
+            "--out" => fields.push("\"out_dir\":${std.json.encode(value)}"),
+            "--label" => fields.push("\"copy_label\":${std.json.encode(value)}"),
+            "--mode" | "--sort" | "--format" => {
+                if key == "--format" { format = true }
+                fields.push("\"$flag\":${std.json.encode(value)}")
+            },
+            "--max-edge" | "--quality" | "--offset" | "--limit" | "--tile-px" | "--cols" | "--expected-recipe-rev" => {
+                let n = std.num.parse_u64(value) ?? fail bad("invalid integer for $key")
+                fields.push("\"$flag\":$n")
+            },
+            _ => fail bad("unknown option $key"),
+        }
+    }
+    if positional.is_empty() || positional.len() > 2 { fail bad(USAGE.clone()) }
+    let name = match positional[0] {
+        "info" => "catalog_info", "query" => "query_photos", "get" => "get_photo", "controls" => "list_controls",
+        "render" => "render_preview", "contact" => "render_contact_grid", "develop" => "patch_recipe",
+        "auto" => "auto_develop", "copy" => "create_virtual_copy", "export" => "export_photos",
+        _ => fail bad(USAGE.clone()),
+    }
+    if (name == "render_preview" || name == "render_contact_grid") != (file != "") { fail bad("-o is required only for render and contact") }
+    if positional.len() == 2 {
+        let key = match name {
+            "query_photos" => "query", "list_controls" => "section", "create_virtual_copy" => "source_photo_id",
+            _ => "photo_id",
+        }
+        fields.push("\"$key\":${std.json.encode(positional[1])}")
+    }
+    if !sets.is_empty() {
+        let key = if name == "render_preview" { "recipe_patch" } else { "patch" }
+        fields.push("\"$key\":${patch(sets)?}")
+    }
+    if !ids.is_empty() { fields.push("\"photo_ids\":${std.json.encode(ids)}") }
+    if name == "export_photos" && !format { fields.push("\"format\":\"jpeg\"") }
+    let args_json = "{${std.text.join(fields,",")}}"
+    Command { name: move name, args: std.json.Value.parse(args_json) ?? fail bad("invalid arguments"), file: move file, compact }
+}
+
+priv fn run(c: soret.automation.Config, cmd: Command) -> u8 needs {
+    soret.automation.Backend, soret.automation.Progress, std.sys.Clock, std.sys.Random,
+    std.sys.Stdio, std.sys.Fs, std.tasks.Tasks,
+} fails { soret.catalog.Error } {
+    let info = soret.automation.initial_info()?
+    let result = soret.automation.call(c,info.epoch,cmd.name,cmd.args)?
+    if cmd.file != "" && !result.error {
+        let data = std.enc.base64_decode_vec(result.image,.Standard) ?? fail bad("invalid preview")
+        std.sys.Fs.write_atomic(cmd.file,data) ?? fail bad("cannot write ${cmd.file}")
+    }
+    let text = if cmd.compact { result.json.clone() } else { std.json.format_pretty(result.json) ?? result.json.clone() }
+    std.sys.Stdio.write_out("$text\n") ?? fail bad("cannot write stdout")
+    if result.error || result.json.contains("\"status\":\"rejected\"") { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, soret.automation.Quiet } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+        try {
+            let rest: Vec<str> = []
+            let c = soret.automation.options(args,mut rest)?
+            let cmd = parse(rest)?
+            if c.server != "" {
+                let stop = std.tasks.CancelSource.new()
+                defer stop.close()
+                provide { soret.automation.HttpBackend(c.server.clone(),stop) } { return run(c,cmd)? }
+            }
+            let lock = soret.automation.lock_catalog(c.data,c.init)?
+            defer std.sys.Fs.Lock.release(move lock)
+            let log = soret.catalog.SyncLog.open(c.data) ?? fail bad("cannot open catalog")
+            provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log),
+                soret.automation.LocalBackend } { run(c,cmd)? }
+        } catch {
+            err => { std.sys.Stdio.eprintln("soret-cli: ${soret.automation.error_message(err)}"); 2u8 },
+        }
+    }
+}

@@ -139,11 +139,35 @@ pub fn State.flush_metadata(mut s: State) {
     if s.record.state.caption != s.fields[7] { s.enqueue(id,.SetCaption(s.fields[7].clone())) }
 }
 
+pub fn State.cache_recipe(mut s: State, id: str, move recipe: soret.catalog.Recipe) {
+    let _ = pop_for(mut s.last_seen,id)
+    bounded_push(mut s.last_seen,Snapshot { id: id.clone(), recipe: move recipe })
+}
+
+pub fn State.unload_record(mut s: State) {
+    let old = std.mem.replace(mut s.record,blank())
+    if old.meta.id != "" { s.cache_recipe(old.meta.id,move old.state.recipe) }
+}
+
 pub fn State.receive_record(mut s: State, move record: soret.catalog.PhotoRecord) {
-    if s.record.meta.id != record.meta.id { s.flush_metadata() }
+    if s.record.meta.id != record.meta.id { s.flush_metadata(); s.unload_record() }
     // A live sync should not discard a draft in either metadata field.
     if s.record.meta.id != record.meta.id || s.fields[6] == s.record.state.title { s.fields[6] = record.state.title.clone() }
     if s.record.meta.id != record.meta.id || s.fields[7] == s.record.state.caption { s.fields[7] = record.state.caption.clone() }
+    // Pending edits are overlaid before delivery, including active drag samples.
+    // Compare against the last displayed recipe even on the first read after a switch.
+    let id = record.meta.id
+    if id != "" && id == s.id() && s.slider_press is .None {
+        if id == s.record.meta.id {
+            if record.state.recipe != s.record.state.recipe {
+                s.remember(id,s.record.state.recipe)
+                s.slider_edit = .None
+            }
+        } else if pop_for(mut s.last_seen,id) is .Some(previous) && previous.recipe != record.state.recipe {
+            s.remember(id,previous.recipe)
+            s.slider_edit = .None
+        }
+    }
     s.record = move record
     s.check_selection()
 }

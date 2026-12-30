@@ -41,6 +41,11 @@ def check_png(path):
 
 
 def smoke(root, work, packaged):
+    for tool in ("soret-mcp", "soret-cli"):
+        help_text = subprocess.check_output([root / (tool + SUFFIX), "--help"], cwd=root,
+                                            stderr=subprocess.STDOUT, timeout=15)
+        check(tool.encode() in help_text and b"--server" in help_text and b"--data" in help_text,
+              f"Missing {tool} usage")
     desktop = root / ("soret-desktop" + SUFFIX)
     if sys.platform == "darwin":
         app = (root if packaged else root / "dist") / "Soret.app"

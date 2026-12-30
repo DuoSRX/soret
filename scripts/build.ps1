@@ -13,6 +13,8 @@ try {
     $previousCPU = $env:BLOOD_CPU
     if (!$previousCPU) { $env:BLOOD_CPU = 'x86-64' }
     Invoke-SoretBuild soret.server.main --opt 3 --lto thin -o ./soret-server.exe
+    Invoke-SoretBuild soret.mcp.main --opt 3 --lto thin -o ./soret-mcp.exe
+    Invoke-SoretBuild soret.cli.main --opt 3 --lto thin -o ./soret-cli.exe
     # Omit --lto thin on Windows desktop: ThinLTO prunes Blood's built-in f16 helpers
     # (__extendhfsf2 / __truncsfhf2) before x86-64 codegen lowers ui's half-float ops.
     Invoke-SoretBuild soret.desktop.main --opt 3 -o ./soret-desktop.exe
@@ -27,7 +29,7 @@ try {
         $stage = Join-Path $work "soret-$Version-windows-x86_64"
         try {
             New-Item -ItemType Directory -Force dist, "$stage/assets" | Out-Null
-            Copy-Item soret-desktop.exe, soret-server.exe, README.md $stage
+            Copy-Item soret-desktop.exe, soret-server.exe, soret-mcp.exe, soret-cli.exe, README.md $stage
             Copy-Item assets/icon.svg "$stage/assets/"
             Copy-Item web "$stage/web" -Recurse
             Remove-Item "$stage/web/tests" -Recurse -Force

@@ -15,12 +15,23 @@ PORT ?= 8090
 DATA ?= ./soret-data
 SERVER_URL ?= http://$(HOST):$(PORT)
 
-.PHONY: all build server wasm desktop app stress check lint test test-release test-web test-all run-server run-desktop clean help
+.PHONY: all build mcp cli test-mcp server wasm desktop app stress check lint test test-release test-web test-all run-server run-desktop clean help
 
 all: build
 
-## Build server, Wasm editor, and native desktop app
-build: server wasm desktop
+## Build all native binaries and the Wasm editor
+build: server wasm desktop mcp cli
+
+mcp:
+	BLOOD_CPU=$(CPU) $(BLOOD) build soret.mcp.main $(NATIVE_TARGET) --opt 3 --lto thin -o ./soret-mcp
+
+cli:
+	BLOOD_CPU=$(CPU) $(BLOOD) build soret.cli.main $(NATIVE_TARGET) --opt 3 --lto thin -o ./soret-cli
+
+test-mcp: server mcp cli
+	$(BLOOD) test pkg/automation
+	$(BLOOD) test pkg/mcp
+	python3 pkg/mcp/tests/protocol_test.py
 
 ## Build ./soret-server
 server:
@@ -66,7 +77,7 @@ test-web: server wasm
 	python3 pkg/server/tests/http_burst.py
 
 ## Run full verification suite (check, lint, test, build, web tests)
-test-all: check test build test-web
+test-all: check test build test-web test-mcp
 
 ## Build and start ./soret-server (override HOST, PORT, DATA)
 run-server: server wasm
@@ -82,15 +93,17 @@ run-desktop: desktop
 
 ## Remove built binaries and Wasm artifact
 clean:
-	rm -f ./soret-server ./soret-desktop ./web/soret.wasm
+	rm -f ./soret-mcp ./soret-cli ./soret-server ./soret-desktop ./web/soret.wasm
 
 ## Show available targets
 help:
 	@echo "Soret build targets:"
-	@echo "  make               Build server, web/soret.wasm, and desktop"
+	@echo "  make               Build all binaries and web/soret.wasm"
 	@echo "  make server        Build ./soret-server"
 	@echo "  make wasm          Build ./web/soret.wasm"
 	@echo "  make desktop       Build ./soret-desktop"
+	@echo "  make mcp cli       Build ./soret-mcp and ./soret-cli"
+	@echo "  make test-mcp      Run automation unit and protocol tests"
 	@echo "  make app           Build and sign dist/Soret.app on macOS"
 	@echo "  make stress        Stress test COUNT=$(COUNT) (set SORET_RAWS_DIR for Sony RAWs)"
 	@echo "  make run-server    Build and run server on $(SERVER_URL) (DATA=$(DATA))"

@@ -3,6 +3,9 @@ Workspace {
     members: [
         "pkg/catalog"
         "pkg/ingest"
+        "pkg/automation"
+        "pkg/mcp"
+        "pkg/cli"
         "pkg/server"
         "pkg/wasm"
         "pkg/desktop"

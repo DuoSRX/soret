@@ -1,0 +1,181 @@
+namespace soret.automation
+
+test "patch mask defaults are all false and omitted modules skip geometry and local edits" {
+    let src = soret.catalog.Recipe {}
+    src.wb.temp = 40.0
+    src.optics.remove_ca = false
+    src.detail.sharpen_amount = 61.0
+    src.detail.clarity = 6.0
+    src.detail.vignette = -12.0
+    src.detail.grain_amount = 31.0
+    let dst = soret.catalog.Recipe {}
+    dst.crop.left = 0.1
+    dst.masks.push(soret.catalog.Mask { name: "Sky" })
+    dst.spots.push(soret.catalog.Spot { x: 0.3, y: 0.4, src_x: 0.2, src_y: 0.2, radius: 0.01 })
+    let mask = std.json.decode<PatchMask>("{\"wb\":true}")?
+    let wb = masked(dst,src,.Some(mask))?
+    assert wb.wb == src.wb && wb.optics == dst.optics && wb.detail == dst.detail
+    assert wb.spots == dst.spots && wb.masks == dst.masks && wb.crop == dst.crop
+    let normal = masked(dst,src,.None)?
+    assert normal.optics == src.optics && normal.spots == dst.spots && normal.masks == dst.masks && normal.crop == dst.crop
+    assert (try masked(dst,src,.Some(PatchMask {}))) is .Err
+    let detail = masked(dst,src,.Some(PatchMask { detail: true }))?
+    assert detail.detail.clarity == 6.0 && detail.detail.sharpen_amount == 61.0 && detail.detail.vignette == -12.0 && detail.detail.grain_amount == 0.0
+    let sharp = masked(dst,src,.Some(PatchMask { sharpen: true }))?
+    assert sharp.detail.sharpen_amount == 61.0 && sharp.detail.vignette == 0.0 && sharp.detail.clarity == 0.0
+    let vignette = masked(dst,src,.Some(PatchMask { vignette: true }))?
+    assert vignette.detail.vignette == -12.0 && vignette.detail.sharpen_amount == 0.0 && vignette.detail.clarity == 0.0
+}
+
+test "strict recursive patches preserve curves and local controls and reject null unknown and nonfinite values" {
+    let initial = soret.catalog.Recipe {}
+    initial.crop.angle_deg = 2.0
+    initial.color.lut_strength = 0.75
+    initial.masks.push(soret.catalog.Mask { name: "Subject" })
+    let a = patch_recipe(initial,std.json.Value.parse("{\"curves\":{\"red\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":1}]},\"optics\":{\"remove_ca\":false}}")?)?
+    let b = patch_recipe(a,std.json.Value.parse("{\"color\":{\"hsl\":{\"orange\":{\"hue\":3}}}}")?)?
+    assert b.crop == initial.crop && b.masks == initial.masks && b.curves == a.curves && b.color.lut_strength == 0.75
+    assert !b.optics.remove_ca && b.optics.lens_correction && b.color.hsl.orange.hue == 3.0
+    assert masked(b,soret.catalog.Recipe {},.Some(PatchMask { optics: true }))?.optics.remove_ca
+    for text in ["{\"wb\":{\"tint\":null}}","{\"color\":{\"hsl\":{\"red\":{\"x\":1}}}}","{\"masks\":[]}",
+        "{\"crop\":{\"turns\":4}}","{\"tone\":{\"contrast\":1e999}}","{\"tone\":{\"contrast\":NaN}}"] {
+        if (try std.json.Value.parse(text)) is .Ok(v) { assert (try patch_recipe(initial,v)) is .Err }
+    }
+}
+
+test "mask and spot ops validate each intermediate state and replace variants" {
+    let base = soret.catalog.Recipe {}
+    let add = std.json.Value.parse("{\"action\":\"add\",\"x\":0,\"y\":1,\"src_x\":0.2,\"src_y\":0.3,\"radius\":0.01}")?
+    let invalid = std.json.Value.parse("{\"action\":\"update\",\"index\":0,\"radius\":0}")?
+    assert (try apply_spot_ops(base,[add.clone(),invalid.clone()],.None)) is .Err && base.spots.is_empty()
+    let mask = std.json.Value.parse("{\"action\":\"add\",\"components\":[{\"shape\":{\"Linear\":{\"x0\":0,\"x1\":1,\"y0\":0,\"y1\":1}}}]}")?
+    let update = std.json.Value.parse("{\"action\":\"update_component\",\"index\":0,\"component_index\":0,\"shape\":{\"LumaRange\":{\"low\":0.3}}}")?
+    let next = apply_mask_ops(base,[mask.clone(),update.clone()])?
+    assert next.masks[0].components[0].shape is .LumaRange { .. }
+    let broken = std.json.Value.parse("{\"action\":\"update_component\",\"index\":0,\"component_index\":0,\"shape\":{\"Radial\":{\"cx\":0.2}}}")?
+    assert (try apply_mask_ops(next,[move broken])) is .Err
+    let points = Vec.filled<soret.catalog.BrushPoint>(512,soret.catalog.BrushPoint { x: 0.4,y: 0.3 })
+    let part = soret.catalog.MaskComponent { shape: .Brush { points: move points,radius: 0.05 } }
+    next.masks[0].components = Vec.filled<soret.catalog.MaskComponent>(8,part.clone())
+    next.validate()?
+    let brush = std.json.Value.parse("{\"action\":\"add_component\",\"index\":0,\"shape\":{\"Brush\":{\"points\":[{\"x\":0,\"y\":0}],\"radius\":0.1}}}")?
+    assert (try apply_mask_ops(next,[move brush])) is .Err
+}
+
+test "global control fields and defaults roundtrip through Recipe" {
+    let r = encoded(soret.catalog.Recipe {})?
+    let paths = Set.new<str>()
+    for spec in controls() {
+        assert paths.insert(spec.path.clone())
+        if spec.section == "spots" || spec.section == "masks" { continue }
+        let v = r.clone()
+        for key in spec.path.split(".") { v = field(v,key)? }
+        if spec.kind == "number" || spec.kind == "integer" {
+            assert v.as_f64() == spec.default.as_f64()
+            let n = v.as_f64() ?? fail bad("expected numeric control")
+            assert n >= spec.min && n <= spec.max && spec.step > 0.0
+        } else { assert v.encode() == spec.default.encode() }
+    }
+}
+
+test "descriptor-exclusive output sanitizes paths and cannot replace existing files" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("out")?
+        let dir = canonical_dir("out")?
+        let a = write_exclusive(dir,"CON.raw","jpeg",b"one")?
+        let b = write_exclusive(dir,"CON.raw","jpeg",b"two")?
+        assert a.ends_with("_CON.jpg") && b.ends_with("_CON (2).jpg")
+        assert std.sys.Fs.read(a)? == b"one" && std.sys.Fs.read(b)? == b"two"
+        assert !safe_stem("../a\\\\x:y.jpg").contains("/") && !safe_stem("x:bad.jpg").contains(":")
+        assert (try confined_dir("out",[],false)) is .Err
+    }
+}
+
+priv fn numeric_patch(path: str, n: f64) -> str {
+    let parts = path.splitn(".",2)
+    let value = if parts.len() > 1 { numeric_patch(parts[1],n) }
+        else if path == "turns" && n >= 0.0 { std.json.encode(n.to_u64()) }
+        else { std.json.encode(n) }
+    "{\"${parts[0]}\":$value}"
+}
+
+test "each global slider advertises the exact accepted interval" {
+    let r = soret.catalog.Recipe {}
+    for spec in controls() {
+        if spec.section == "spots" || spec.section == "masks" || (spec.kind != "number" && spec.kind != "integer") { continue }
+        for bound in [spec.min,spec.max] {
+            // Opposite edges must remain distinct even at the UI limits.
+            let empty = (spec.path == "crop.left" || spec.path == "crop.top") && bound == 1.0
+                || (spec.path == "crop.right" || spec.path == "crop.bottom") && bound == 0.0
+            let patch = std.json.Value.parse(numeric_patch(spec.path,bound))?
+            assert (try patch_recipe(r,patch)).is_ok() != empty
+        }
+        for outside in [spec.min-spec.step,spec.max+spec.step] {
+            let patch = std.json.Value.parse(numeric_patch(spec.path,outside))?
+            assert (try patch_recipe(r,patch)) is .Err
+        }
+    }
+}
+
+priv layer BrokenExport(sync_only: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, data: [u8]) fails { std.sys.IoError } {
+        if sync_only { std.sys.Fs.write_all(fd,data)?; return }
+        std.sys.Fs.write_all(fd,b"partial")?
+        fail std.sys.io(.Invalid,"write")
+    }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid,"sync")
+    }
+    ..
+}
+
+test "a partial write or failed stable flush frees the exclusive export name" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("out")?
+        let dir = canonical_dir("out")?
+        for sync_only in [true,false] {
+            provide { BrokenExport(sync_only) } {
+                let saved: Option<str> = try write_exclusive(dir,"big.raw","png",b"complete")
+                assert saved is .None
+            }
+            assert std.sys.Fs.list(dir)?.is_empty()
+        }
+        assert write_exclusive(dir,"big.raw","png",b"complete")? == soret.catalog.join_path(dir,"big.png")
+    }
+}
+
+priv layer RemoveRemaining(dir: str): Progress needs { std.sys.Fs } {
+    fn advance(done: u64, _total: u64) {
+        if done == 1 { std.sys.Fs.remove_tree(dir) ?? () }
+    }
+    fn cancelled() -> bool { false }
+}
+
+test "a changed local import tree retains IDs and counts for earlier files" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all("private")?
+        let dir = canonical_dir("private")?
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32,24)?)?
+        let bytes = heme.codecs.encode_jpeg(image,heme.codecs.ImageMetadata.empty(),heme.codecs.EncodeOptions {})?
+        for file in ["a.jpg","b.jpg"] { std.sys.Fs.write_atomic(soret.catalog.join_path(dir,file),bytes)? }
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), RemoveRemaining(dir.clone()) } {
+            let report = restricted_import(Import { path: dir.clone(), allowed_roots: [dir.clone()] })?
+            assert report.added == 1 && report.photo_ids.len() == 1 && soret.catalog.Library.contains(report.photo_ids[0])
+            assert report.failed == 1 && report.errors.len() == 1 && !report.errors[0].contains("private")
+        }
+    }
+}
+
+test "duplicate IDs preserve their first positions and index edits require a revision" {
+    let a = std.enc.hex_32(std.hash.blake3("a"))
+    let b = std.enc.hex_32(std.hash.blake3("b"))
+    let args = std.json.Value.parse("{\"photo_ids\":[\"$b\",\"$a\",\"$b\",\"$a\"]}")?
+    let ids = ids_for(args)?
+    assert ids.len() == 2 && ids[0] == b && ids[1] == a
+    for name in ["edit_masks","edit_spots"] {
+        let ops = "[{\"action\":\"clear\"},{\"action\":\"remove\",\"index\":0}]"
+        assert (try validate_args(name,std.json.Value.parse("{\"photo_id\":\"$a\",\"ops\":$ops}")?)) is .Err
+        validate_args(name,std.json.Value.parse("{\"photo_id\":\"$a\",\"ops\":$ops,\"expected_recipe_rev\":0}")?)?
+    }
+}

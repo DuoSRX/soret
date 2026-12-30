@@ -1,0 +1,31 @@
+namespace soret.mcp
+
+test "first-party session advertises closed schemas and transports a full-size base64 image" {
+    let config = mcp.Session.Config.new("soret","test")
+    config.max_message_bytes = FRAME_LIMIT
+    let session = mcp.Session.new(move config,catalog()?)?
+    assert session.max_message_bytes() > 4194304
+    let _ = session.feed(b"{")
+    let bad = session.take_outbound()
+    assert (std.text.from_utf8_slice(bad[0].bytes.view_of()) ?? "").contains("-32700")
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"},\"capabilities\":{}}}")
+    let _ = session.take_outbound()
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    let list = session.take_outbound()
+    let root = std.json.Value.parse_bytes(list[0].bytes.view_of())?
+    let tools = root.get("result")?.get("tools")?
+    assert tools.len() == 21
+    for i in 0..tools.len() {
+        let tool = tools.at(i)?
+        let hints = tool.get("annotations")?
+        assert hints.get("readOnlyHint")?.is_bool() && hints.get("idempotentHint")?.is_bool()
+        assert hints.get("destructiveHint")?.is_bool()
+        assert tool.get("inputSchema")?.get("additionalProperties")?.as_bool() == .Some(false)
+    }
+    let evt = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog_info\",\"arguments\":{}}}")
+    let .Some(.CallTool { call }) = evt else { fail std.NotFound {} }
+    reply(mut session,call.id,.Ok(soret.automation.Output { json: "{}", image: std.text.repeat("A",4194304) }))
+    let frames = session.take_outbound()
+    assert frames.len() == 1 && frames[0].bytes.len() > 4194304
+}

@@ -133,11 +133,8 @@ priv fn component(value: str) -> str {
 
 priv struct Reply { data: Vec<u8>, tag: str, status: u16 }
 
-// HttpStream derives Host (including the port) from the URL. A JSON request
-// body supplies Content-Type. This client never follows redirects.
 priv fn request(url: str, body: str = "") -> http.ClientRequest fails { soret.catalog.Error } {
-    let req = if body == "" { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
-    req.with_header("X-Soret-Client", "1") ?? fail bad("Invalid client header")
+    soret.automation.request(url,body)?
 }
 
 @derive(Copy, Eq)
@@ -152,14 +149,6 @@ priv fn timeout_for(kind: Transfer) -> http.ClientTimeout {
     }
 }
 
-priv fn http_detail(status: u16, data: [u8]) -> str {
-    let root = std.json.Cursor.new(data)
-    for field in ["detail", "message", "error"] {
-        if (root.opt_str(field) ?? .None) is .Some(text) && text != "" { return move text }
-    }
-    "HTTP $status"
-}
-
 priv fn fetch(url: str, stop: std.tasks.CancelToken, kind: Transfer = .Normal, body: str = "", limit: u64 = 16777216) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
     send(request(url, body)?, stop, kind, limit)?
@@ -167,23 +156,17 @@ priv fn fetch(url: str, stop: std.tasks.CancelToken, kind: Transfer = .Normal, b
 
 priv fn send(move request: http.ClientRequest, stop: std.tasks.CancelToken, kind: Transfer, limit: u64) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
-    let req = request.with_max_response_bytes(limit).with_timeout(timeout_for(kind))
-    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(limit) }
-    provide { http.TlsNone, http.DnsLookup } {
-        let stream = http.HttpStream.open_with_cancel(req, config, stop)
-            ?? fail Transient { detail: "Cannot connect to the catalog server" }
-        defer stream.close()
-        let status = stream.status()
-        let data = stream.read_all_bytes_with_cancel(stop) ?? fail Transient { detail: "Incomplete server response" }
-        // An all-rejected operation batch is a terminal acknowledgement, even on 400.
-        let permanent = status >= 400 && status < 500 && status != 408 && status != 429 && status != 409
-        if !stream.is_ok() && !(permanent && (kind == .Push || kind == .Flush)) && !(kind == .Lookup && status == 404) {
-            let detail = http_detail(status, data)
-            if status >= 500 || status == 408 || status == 429 || status == 409 { fail Transient { detail: move detail } }
-            fail bad(move detail)
-        }
-        Reply { data: move data, tag: stream.header("ETag") ?? "", status }
+    let reply = soret.automation.exchange(move request, stop, timeout_for(kind), limit)
+        ?? fail Transient { detail: "Cannot connect to the catalog server or incomplete response" }
+    let status = reply.status
+    // An all-rejected operation batch is a terminal acknowledgement, even on 400.
+    let permanent = status >= 400 && status < 500 && status != 408 && status != 429 && status != 409
+    if (status < 200 || status >= 300) && !(permanent && (kind == .Push || kind == .Flush)) && !(kind == .Lookup && status == 404) {
+        let detail = soret.automation.http_detail(status, reply.data)
+        if status >= 500 || status == 408 || status == 429 || status == 409 { fail Transient { detail: move detail } }
+        fail bad(move detail)
     }
+    Reply { data: move reply.data, tag: move reply.tag, status }
 }
 
 priv fn json<T: std.Json>(url: str, stop: std.tasks.CancelToken) -> T
@@ -198,7 +181,7 @@ priv fn post_ops(base: str, ops: [soret.catalog.SyncOp], stop: std.tasks.CancelT
     let reply = fetch("$base/api/ops", stop, kind, body)?
     if (try std.json.decode_bytes<soret.catalog.Applied>(reply.data)) is .Ok(batch) { return move batch }
     if reply.status >= 400 {
-        let detail = http_detail(reply.status,reply.data)
+        let detail = soret.automation.http_detail(reply.status,reply.data)
         let results: Vec<soret.catalog.OpResult> = []
         for op in ops {
             results.push(soret.catalog.OpResult { op_id: op.op_id.clone(), status: "rejected", error: .Some(detail.clone()) })

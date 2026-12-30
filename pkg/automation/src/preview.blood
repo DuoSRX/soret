@@ -1,0 +1,114 @@
+namespace soret.automation
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RenderInput {
+    pub recipe: Option<soret.catalog.Recipe> = .None,
+    pub max_edge: u32 = 1024,
+    pub quality: u8 = 85,
+    pub include_histogram: bool = false,
+    pub mask_overlay_index: Option<u64> = .None,
+    pub clipping_overlay: bool = false,
+}
+
+@derive(std.Json)
+pub struct Preview {
+    pub width: u32,
+    pub height: u32,
+    pub source_kind: str,
+    pub render_ms: u64,
+    pub clipped_shadows_pct: f64,
+    pub clipped_highlights_pct: f64,
+    pub luma_bins_16: Vec<u64>,
+    @std.Json(omit_empty)
+    pub histogram_256: Option<Vec<u64>> = .None,
+    @std.Json(omit_empty)
+    pub image_base64: str = "",
+}
+
+priv fn source(meta: soret.catalog.PhotoMeta) -> (heme.core.RasterImage, bool)
+    needs { soret.catalog.BlobStore } fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
+    if meta.smart_preview_key is .Some(key) {
+        let stored: Option<Vec<u8>> = try soret.catalog.BlobStore.get(key)
+        if stored is .Some(bytes)
+            && (try heme.develop.decode_smart_preview_with_limit(bytes, soret.ingest.MAX_PREVIEW_PIXELS)) is .Ok(image) {
+            return (move image, true)
+        }
+    }
+    let bytes = soret.catalog.BlobStore.get(meta.preview_key)?
+    let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })?
+    (move decoded.image, false)
+}
+
+priv fn jpeg(image: heme.core.RasterImage, quality: u8) -> str
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let bytes = heme.codecs.encode_jpeg_parallel(image, heme.codecs.ImageMetadata.empty(),
+        heme.codecs.EncodeOptions { quality, strip_metadata: true })?
+    std.enc.base64_str(bytes, .Standard)
+}
+
+// Count luma in the displayed sRGB raster. Any clipped channel triggers
+// its warning. Always measure before painting the overlays or encoding.
+priv fn measure(mut rgb: Vec<u8>, rgba: [u8], clipping: bool) -> (Vec<u64>, Vec<u64>, u64, u64) {
+    let bins = Vec.filled<u64>(16, 0)
+    let hist = Vec.filled<u64>(256, 0)
+    let low = 0u64
+    let high = 0u64
+    for i in 0..rgb.len()/3 {
+        let j = i*3
+        let r = rgb[j].to_u64()
+        let g = rgb[j+1].to_u64()
+        let b = rgb[j+2].to_u64()
+        let y = (54*r + 183*g + 19*b + 128)/256
+        bins[y/16] += 1
+        hist[y] += 1
+        let shadow = r == 0 || g == 0 || b == 0
+        let highlight = r == 255 || g == 255 || b == 255
+        if shadow { low += 1 }
+        if highlight { high += 1 }
+        if !rgba.is_empty() {
+            let a = rgba[4*i+3].to_u64()
+            for c in 0..3u64 {
+                rgb[j+c] = ((rgb[j+c].to_u64()*(255-a) + rgba[4*i+c].to_u64()*a + 127)/255).to_u8()
+            }
+        }
+        if clipping && (shadow || highlight) {
+            rgb[j] = if highlight { 255 } else { 0 }
+            rgb[j+1] = 0
+            rgb[j+2] = if shadow { 255 } else { 0 }
+        }
+    }
+    (move bins, move hist, low, high)
+}
+
+pub fn render_preview_diagnostics(record: soret.catalog.PhotoRecord, input: RenderInput) -> Preview
+    needs { soret.catalog.BlobStore, std.tasks.Tasks, std.sys.Clock }
+    fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
+    let start = std.sys.Clock.now()
+    if input.max_edge == 0 || input.max_edge > 2048 || input.quality == 0 || input.quality > 100 {
+        fail bad("expected max_edge 1..2048 and quality 1..100")
+    }
+    let recipe = input.recipe ?? record.state.recipe.clone()
+    recipe.validate()?
+    if input.mask_overlay_index is .Some(index) && index >= recipe.masks.len() { fail bad("mask index out of range") }
+    let (src, hdr) = source(record.meta)?
+    let developed = heme.develop.process_parallel(src, soret.ingest.edits(recipe), heme.develop.RenderOptions {
+        max_edge: input.max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: false,
+    })?
+    let width = developed.image.meta.width
+    let height = developed.image.meta.height
+    let pixels = width.to_u64()*height.to_u64()
+    if pixels == 0 || developed.image.tile.u8_data.len() != pixels*3 { fail bad("expected RGB preview") }
+    let overlay: Vec<u8> = []
+    if input.mask_overlay_index is .Some(index) {
+        let (w, h, rgba) = soret.ingest.render_mask_overlay_rgba_parallel(src, recipe, index, input.max_edge)?
+        if w != width || h != height || rgba.len() != pixels*4 { fail bad("mask dimensions differ") }
+        overlay = move rgba
+    }
+    let (bins, hist, lo, hi) = measure(mut developed.image.tile.u8_data, overlay, input.clipping_overlay)
+    let data = jpeg(developed.image, input.quality)?
+    Preview { width, height, source_kind: if hdr { "hsp1" } else { "jpeg" },
+        render_ms: (std.sys.Clock.now()-start)/1000000, clipped_shadows_pct: 100.0*lo.to_f64()/pixels.to_f64(),
+        clipped_highlights_pct: 100.0*hi.to_f64()/pixels.to_f64(), luma_bins_16: move bins,
+        histogram_256: if input.include_histogram { .Some(move hist) } else { .None }, image_base64: move data }
+}

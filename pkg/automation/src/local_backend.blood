@@ -1,0 +1,78 @@
+namespace soret.automation
+
+pub fn lock_catalog(data: str, init: bool) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { soret.catalog.Error } {
+    let path = soret.catalog.join_path(data,"sync.ndjson")
+    if init { std.sys.Fs.make_dir_all(data) ?? fail bad("cannot create catalog directory") }
+    else if !((try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File) {
+        fail bad("expected an existing catalog with sync.ndjson in --data DIR (use --init to create one)")
+    }
+    let lock = std.sys.Fs.try_lock_path(path) ?? fail bad("cannot lock catalog")
+    lock ?? fail bad("Catalog is locked by another process; connect via --server instead")
+}
+
+pub layer LocalBackend: Backend needs {
+    soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Progress,
+} {
+    fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } {
+        let delta = soret.catalog.Library.since(0,1,.None)
+        let (total, seq) = soret.catalog.Library.stats()
+        let facets = soret.catalog.Library.facets("")?
+        Info { epoch: move delta.epoch, seq, total, mode: "local", smart_albums: facets.smart_albums.clone(),
+            facets: move facets, capabilities: Capabilities { cas_recipe: true, render_endpoint: true, import_restricted: true } }
+    }
+
+    fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, RuntimeFailure } {
+        soret.catalog.Library.search(q.query, q.sort, q.offset, q.limit, q.collapse_stacks)?
+    }
+
+    fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure } {
+        let r = soret.catalog.Library.photo(id)?
+        r.meta.source_path = .None
+        move r
+    }
+
+    fn push(epoch: str, ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, RuntimeFailure } {
+        if epoch == "" || soret.catalog.Library.since(0,1,.None).epoch != epoch { fail runtime("CATALOG_CHANGED") }
+        soret.catalog.Library.apply(ops) ?? fail runtime("cannot commit catalog operations")
+    }
+
+    fn commit(id: str, input: ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, RuntimeFailure } {
+        try {
+            soret.catalog.Library.apply_recipe_if_rev(id, input.epoch, input.expected_recipe_rev,
+                input.recipe, input.op_id, input.client_id)?
+        } catch {
+            std.sys.IoError { .. } => fail runtime("cannot commit recipe"),
+            err => fail err,
+        }
+    }
+
+    fn render(r: soret.catalog.PhotoRecord, input: RenderInput) -> Preview fails { soret.catalog.Error, RuntimeFailure } {
+        try { render_preview_diagnostics(r, input)? } catch {
+            soret.catalog.Error.InvalidParameter { detail } => fail bad(move detail),
+            _ => fail runtime("cannot render preview"),
+        }
+    }
+
+    fn proxy(r: soret.catalog.PhotoRecord) -> heme.core.RasterImage fails { soret.catalog.Error, RuntimeFailure } {
+        let (src, hdr) = source(r.meta) ?? fail runtime("cannot decode preview")
+        soret.ingest.linear_proxy(src, hdr) ?? fail runtime("cannot prepare proxy")
+    }
+
+    fn export_one(r: soret.catalog.PhotoRecord, input: Export) -> Vec<u8> fails { soret.catalog.Error, RuntimeFailure } {
+        if r.state.deleted { fail bad("cannot export deleted photo") }
+        let bytes = soret.catalog.BlobStore.get(r.meta.original_key) ?? fail runtime("cannot read original")
+        let (data, _) = soret.ingest.export_with_options(bytes, r.state.recipe, soret.ingest.ExportOptions {
+            format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
+            strip_gps: input.strip_gps, strip_metadata: input.strip_metadata,
+        }) ?? fail runtime("cannot encode export")
+        move data
+    }
+
+    fn import_folder(input: Import) -> soret.catalog.IngestReport fails { soret.catalog.Error, RuntimeFailure } {
+        restricted_import(input)?
+    }
+
+    fn auto_stack(threshold: u64, client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, RuntimeFailure } {
+        soret.catalog.Library.auto_stack(threshold,client) ?? fail runtime("cannot stack photos")
+    }
+}

@@ -1,0 +1,50 @@
+namespace soret.automation
+
+@derive(std.Json)
+pub struct Tile {
+    pub index: u64, pub photo_id: str, pub filename: str, pub stars: u8, pub flag: soret.catalog.Flag,
+    pub label: soret.catalog.ColorLabel, pub iso: Option<u32>, pub focal_mm: Option<f64>,
+}
+
+pub fn render_contact_grid(ids: [str], cols: u64 = 4, tile_px: u64 = 320) -> (Vec<Tile>, str)
+    needs { Backend, Progress, std.tasks.Tasks } fails { soret.catalog.Error, RuntimeFailure } {
+    if ids.is_empty() || ids.len() > 16 || cols == 0 || cols > 16 || tile_px < 64 || tile_px > 512 {
+        fail bad("expected 1..16 photos and columns, tile_px 64..512")
+    }
+    let columns = std.num.min(cols,ids.len())
+    let w = columns*tile_px
+    let h = ((ids.len()+columns-1)/columns)*tile_px
+    let meta = heme.core.ImageMeta.rgb_u8(w.to_u32(),h.to_u32()) ?? fail bad("invalid grid size")
+    let grid = heme.core.RasterImage.zeros(meta) ?? fail runtime("cannot allocate grid")
+    let rows: Vec<Tile> = []
+    for i in 0..ids.len() {
+        if Progress.cancelled() { fail runtime("cancelled") }
+        let r = Backend.photo(ids[i])?
+        let thumb = Backend.render(r,RenderInput { max_edge: (tile_px-12).to_u32(), quality: 96, recipe: .Some(r.state.recipe.clone()) })?
+        let bytes = std.enc.base64_decode_vec(thumb.image_base64,.Standard) ?? fail runtime("invalid thumbnail")
+        let decoded = heme.codecs.decode_jpeg(bytes,heme.codecs.DecodeOptions { max_pixels: tile_px*tile_px }) ?? fail runtime("invalid tile")
+        let tw = decoded.image.meta.width.to_u64()
+        let th = decoded.image.meta.height.to_u64()
+        if tw > tile_px || th > tile_px || decoded.image.tile.u8_data.len() != tw*th*3 { fail runtime("invalid tile dimensions") }
+        let ox = (tile_px-tw)/2
+        let oy = (tile_px-th)/2
+        let border: [u8;3] = match r.state.flag {
+            .Pick => [54,193,133], .Reject => [235,77,83], .None => [77,81,89],
+        }
+        for y in 0..tile_px {
+            for x in 0..tile_px {
+                let dst = ((i/columns*tile_px+y)*w+i%columns*tile_px+x)*3
+                let edge = x < 3 || y < 3 || x+3 >= tile_px || y+3 >= tile_px
+                for c in 0..3u64 {
+                    grid.tile.u8_data[dst+c] = if x >= ox && y >= oy && x < ox+tw && y < oy+th {
+                        decoded.image.tile.u8_data[((y-oy)*tw+x-ox)*3+c]
+                    } else if edge { border[c] } else { 24u8 }
+                }
+            }
+        }
+        rows.push(Tile { index: i, photo_id: ids[i].clone(), filename: r.meta.filename.clone(), stars: r.state.rating,
+            flag: r.state.flag, label: r.state.color_label, iso: r.meta.iso, focal_mm: r.meta.focal_length_mm })
+        Progress.advance(i+1,ids.len())
+    }
+    (move rows,jpeg(grid,92) ?? fail runtime("cannot encode grid"))
+}

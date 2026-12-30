@@ -631,9 +631,9 @@ test "operation acknowledgement distinguishes conflicts, rejections and malforme
     assert acknowledgement(s.edits, reply)? == "invalid rating"
     reply.results[0].status = "unknown"
     assert (try acknowledgement(s.edits, reply)) is .Err
-    assert http_detail(400, b"{\"detail\":\"bad value\"}") == "bad value"
-    assert http_detail(422, b"{\"message\":\"render failed\"}") == "render failed"
-    assert http_detail(503, b"") == "HTTP 503"
+    assert soret.automation.http_detail(400, b"{\"detail\":\"bad value\"}") == "bad value"
+    assert soret.automation.http_detail(422, b"{\"message\":\"render failed\"}") == "render failed"
+    assert soret.automation.http_detail(503, b"") == "HTTP 503"
 }
 
 test "512 exact RAW slices across all EXIF orientations, quarter turns, flips, crops and pans" {

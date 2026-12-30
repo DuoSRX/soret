@@ -435,3 +435,103 @@ test "minimum window reserves a single line for live sync and exposes new shortc
     let button = panel_rect(scene,["root","header","views","compare"])
     assert button.w == 72.0 && button.h == 28.0
 }
+
+test "foreign edits are one undo step and invalidate only this photo's redo" {
+    let s = sample_state()
+    let original = s.record.state.recipe.clone()
+    s.edit(.SetRecipe(look(1)))
+    s.edit(.SetRecipe(look(2)))
+    s.undo(false)
+    assert s.future.len() == 1
+    let remote = s.record.clone()
+    remote.state.recipe = look(3)
+    remote.state.updated_by = "mcp"
+    s.receive_record(remote.clone())
+    s.receive_record(move remote)
+    assert s.future.is_empty() && s.past.len() == 2
+    s.undo(false)
+    assert s.record.state.recipe == look(1)
+    s.undo(false)
+    assert s.record.state.recipe == original
+}
+
+test "foreign recipes during a pan or before the first drag sample remain undoable" {
+    for pan in [true,false] {
+        let s = sample_state()
+        s.pan_drag = pan
+        s.dragging = !pan
+        let remote = fixture("a")
+        remote.state.recipe = look(2)
+        s.receive_record(remote.clone())
+        s.receive_record(move remote)
+        assert s.past.len() == 1
+        s.pan_drag = false
+        s.dragging = false
+        s.undo(false)
+        assert s.record.state.recipe.is_default()
+    }
+}
+
+test "switches preserve one foreign edit on return, ignore local overlays and clear history on epoch reset" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        let s = sample_state()
+        s.cursor.epoch = "one"
+        s.dragging = true
+        s.edit(.SetRecipe(look(1)))
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Record(fixture("a"))) },1)
+        assert s.record.state.recipe == look(1) && s.past.len() == 1
+        s.dragging = false
+        s.edits.clear()
+        let saved = s.record.clone()
+        s.select(1)
+        s.receive_record(fixture("b"))
+        s.select(0)
+        s.receive_record(saved.clone())
+        assert s.past.len() == 1
+        s.select(1)
+        s.receive_record(fixture("b"))
+        s.select(0)
+        let remote = saved.clone()
+        remote.state.recipe = look(3)
+        s.receive_record(remote.clone())
+        s.receive_record(move remote)
+        assert s.past.len() == 2
+        s.undo(false)
+        assert s.record.state.recipe == saved.state.recipe
+        s.undo(false)
+        assert s.record.state.recipe.is_default()
+        s.select(1)
+        assert !s.last_seen.is_empty()
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Page(Cursor { epoch: "two" },.None)) },2)
+        assert s.last_seen.is_empty() && s.past.is_empty() && s.future.is_empty()
+    }
+}
+
+priv layer PartialExport: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd,b"truncated")?
+        fail std.sys.io(.Invalid,"simulated write error")
+    }
+    ..
+}
+
+test "desktop export removes a partial file without disturbing earlier exports" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
+            let report = soret.ingest.ingest_bytes(example()?,"big.raw")
+            let photo = Catalog.photo(report.photo_ids[0])?
+            let opts = Output { dir: "out", format: 1 }
+            std.sys.Fs.make_dir_all("out")?
+            let existing = soret.catalog.join_path("out","big.png")
+            std.sys.Fs.write_atomic(existing,b"previous")?
+            provide { PartialExport } {
+                let result: Option<str> = try export_image(photo,"",opts)
+                assert result is .None
+            }
+            assert std.sys.Fs.read(existing)? == b"previous" && std.sys.Fs.list("out")?.len() == 1
+            assert export_image(photo,"",opts)? == soret.catalog.join_path("out","big (2).png")
+        }
+    }
+}

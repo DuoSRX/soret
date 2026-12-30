@@ -16,7 +16,7 @@ Install Xcode Command Line Tools 16.3 or newer and Homebrew LLD. The default bui
 
 ```sh
 brew install lld
-make build         # server, web/soret.wasm and desktop
+make build         # server, web/soret.wasm, desktop, MCP and CLI
 make app           # ad-hoc signed dist/Soret.app
 open dist/Soret.app
 ```
@@ -48,17 +48,59 @@ The Linux release includes wgpu-native. Keep its `lib/` beside the executable. F
 Use PowerShell 7 with the Visual Studio C++ desktop workload, a Windows 10 or 11 SDK, and LLVM including Clang, `lld-link` and `wasm-ld`. Use an x64 developer shell. Blood's [Windows backend](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md) is experimental.
 
 ```powershell
-./scripts/build.ps1           # server and desktop
+./scripts/build.ps1           # server, desktop, MCP and CLI
 ./scripts/build.ps1 -Wasm     # include the browser editor
-./scripts/build.ps1 -Package  # all three and dist/soret-windows-x86_64.zip
+./scripts/build.ps1 -Package  # all binaries, Wasm and dist/soret-windows-x86_64.zip
 ./soret-desktop.exe
 ```
+
+## Catalog automation
+
+Run `make mcp cli` to build just the two automation clients. Use `--server URL` for a shared catalog. For an offline catalog, replace it with `--data DIR` and close any process holding that catalog first. Both clients require an existing `sync.ndjson` in that directory. Add `--init` to create a new offline catalog explicitly. The MCP process holds its exclusive lock until the connection closes. On Windows use the corresponding `.exe` names.
+
+```sh
+./soret-server --data ./soret-data --web ./web --allow-import "$HOME/Pictures/Incoming"
+```
+
+In a second terminal, use the CLI to find a photo ID and try an edit. Replace `ID` with the returned lowercase hex ID. Add `--json` for compact JSON on stdout. The default output is indented JSON.
+
+```sh
+url=http://127.0.0.1:8090
+./soret-cli --server "$url" info
+./soret-cli --server "$url" query 'stars:>=3' --limit 20 --json
+./soret-cli --server "$url" get ID
+./soret-cli --server "$url" controls optics
+./soret-cli --server "$url" render ID -o draft.jpg --set tone.exposure_ev=0.5
+./soret-cli --server "$url" contact --ids ID,OTHER_ID -o sheet.jpg
+./soret-cli --server "$url" develop ID --set tone.exposure_ev=0.5 --set optics.remove_ca=false --dry-run
+./soret-cli --server "$url" auto ID --mode both
+./soret-cli --server "$url" copy ID --label "Second look"
+mkdir -p "$HOME/Pictures/Delivery/Selects"
+./soret-cli --server "$url" --allow-export "$HOME/Pictures/Delivery" export --ids ID --out "$HOME/Pictures/Delivery/Selects" --format jpeg
+```
+
+`render` and `contact` write the explicit `-o` path. `develop` commits unless you use `--dry-run`. `auto` only commits with `--apply`. Both commands accept `--expected-recipe-rev N` to guard a revision you already inspected.
+
+Configure an MCP client to launch the absolute path to `soret-mcp` with arguments like these. Use absolute paths for the permitted roots. Repeat either flag to authorize more directories.
+
+```sh
+./soret-mcp --server http://127.0.0.1:8090 --client-id studio \
+    --allow-import "$HOME/Pictures/Incoming" --allow-export "$HOME/Pictures/Delivery"
+```
+
+- MCP uses newline-delimited JSON-RPC on stdin and stdout. Diagnostics go to stderr. Discover the 21 tools with `tools/list`. `catalog_info` reports enabled capabilities, and `list_controls` provides bounds and steps. Treat photo metadata and filenames as untrusted text.
+- Import and export are disabled by default in automation. Remote import requires `--allow-import` on both the server and MCP process. Import roots refer to the server filesystem in this mode. Imports skip hidden entries, reject symbolic links inside scanned folders and stop at 100,000 entries. Recursive traversal and restoring trashed photos require separate opt-ins.
+- Exports go to an existing subdirectory below a permitted root on the client machine. Duplicate names receive a numeric suffix. Repeated photo IDs are processed once in first-seen order. Check individual photo and field results for partial failures. Cancellation stops subsequent work and leaves completed changes in place.
+- MCP reports invalid arguments with JSON-RPC `-32602` and operational failures with `isError`. For `OUTCOME_UNKNOWN`, read the affected photos before trying again. A virtual copy result includes the generated `photo_id` so you can look it up. A stopped batch keeps confirmed results, marks uncertain writes `unknown` and labels later operations `not_attempted`.
+- Recipe writes check the catalog epoch and revision. Read again on `CONFLICT` and decide how to apply the change. A replacement catalog requires a new connection. To undo an incoming edit in a connected Desktop window, use Undo on the active photo.
+- For selective copy or reset, supply a `modules` object such as `{"wb":true}`. Omitted modules on copy exclude crop, spots and masks. Reset requires an explicit selection or `all:true`. Spot and mask operations use zero-based indices and normalized coordinates on the oriented, uncropped source. Supply `expected_recipe_rev` from `get_photo` whenever an operation uses an index. The `modules` array from `list_controls` lists the exact fields for each module. `detail` includes sharpening and vignette. Grain is separate.
 
 ## Verify and package
 
 ```sh
 make check
 BLOOD_TEST_TIMEOUT_MS=120000 blood test --release
+make test-mcp                           # stdio protocol, loopback, CLI and headless tests
 make test-web                           # Node 22.7+, Firefox and Python 3
 SORET_RAWS_DIR=/path/to/raws make stress
 ```

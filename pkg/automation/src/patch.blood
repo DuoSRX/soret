@@ -1,0 +1,195 @@
+namespace soret.automation
+
+// RecipeMask is all-true by default. Never decode untrusted JSON into it.
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PatchMask {
+    pub wb: bool = false, pub tone: bool = false, pub curves: bool = false,
+    pub hsl: bool = false, pub grade: bool = false, pub color: bool = false,
+    pub bw: bool = false, pub defringe: bool = false, pub optics: bool = false,
+    pub denoise: bool = false, pub detail: bool = false, pub sharpen: bool = false,
+    pub vignette: bool = false, pub grain: bool = false, pub crop: bool = false,
+    pub spots: bool = false, pub masks: bool = false,
+}
+
+pub fn masked(dst: soret.catalog.Recipe, src: soret.catalog.Recipe, modules: Option<PatchMask>)
+    -> soret.catalog.Recipe fails { soret.catalog.Error } {
+    let m = modules ?? return dst.apply_masked(src, soret.catalog.RecipeMask.without_crop())
+    if (m == PatchMask {}) { fail bad("select at least one module") }
+    let out = dst.apply_masked(src, soret.catalog.RecipeMask {
+        wb: m.wb, tone: m.tone, curves: m.curves, hsl: m.hsl, grade: m.grade, color: m.color, bw: m.bw,
+        defringe: m.defringe, optics: m.optics, denoise: m.denoise, detail: m.detail, grain: m.grain,
+        crop: m.crop, spots: m.spots, masks: m.masks,
+    })
+    if m.sharpen {
+        out.detail.sharpen_amount = src.detail.sharpen_amount
+        out.detail.sharpen_masking = src.detail.sharpen_masking
+        out.detail.sharpen_radius = src.detail.sharpen_radius
+    }
+    if m.vignette { out.detail.vignette = src.detail.vignette }
+    move out
+}
+
+priv fn decode<T: std.Json>(value: std.json.Value) -> T fails { soret.catalog.Error } {
+    std.json.decode<T>(value.encode()) ?? fail bad("invalid fields or value types")
+}
+
+priv fn encoded<T: std.Json>(value: T) -> std.json.Value fails { soret.catalog.Error } {
+    std.json.Value.parse(std.json.encode(value)) ?? fail bad("invalid JSON value")
+}
+
+priv fn object() -> std.json.ObjectBuilder {
+    std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn check_values(v: std.json.Value) fails { soret.catalog.Error } {
+    match v {
+        .Null => fail bad("unexpected null"),
+        .Number { .. } => if !std.f64.is_finite(v.as_f64() ?? fail bad("invalid number")) { fail bad("non-finite number") },
+        .List { items } => for item in items.view_of() { check_values(item)? },
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) { fail bad("duplicate field ${keys[i]}") }
+                check_values(values[i])?
+            }
+        },
+        _ => {},
+    }
+}
+
+// Object fields merge recursively. Arrays (including curves) and a tagged
+// shape changing variant are replaced wholesale and decoded as complete values.
+priv fn merge(base: std.json.Value, patch: std.json.Value) -> std.json.Value fails { soret.catalog.Error } {
+    let .Object { keys, values } = base else { return patch.clone() }
+    let .Object { keys: fields, .. } = patch else { fail bad("expected object") }
+    for key in fields.view_of() {
+        if base.get_view(key) is .None { fail bad("unknown field $key") }
+    }
+    let result = object()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if patch.get_view(key) is .Some(change) {
+            if key == "shape" && change is .Object { keys: variants, .. } && variants.len() == 1
+                && values[i].get_view(variants[0]) is .None {
+                result.push(key, change)
+            } else { result.push(key, merge(values[i], change)?) }
+        } else { result.push(key, values[i]) }
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+pub fn patch_recipe(current: soret.catalog.Recipe, patch: std.json.Value)
+    -> soret.catalog.Recipe fails { soret.catalog.Error } {
+    check_values(patch)?
+    let .Object { keys, .. } = patch else { fail bad("expected recipe patch") }
+    if keys.len() == 0 { fail bad("empty recipe patch") }
+    for key in keys.view_of() {
+        if key == "version" || key == "spots" || key == "masks" { fail bad("cannot patch $key directly") }
+    }
+    let result = decode<soret.catalog.Recipe>(merge(encoded(current)?, patch)?)?
+    result.validate()?
+    move result
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value fails { soret.catalog.Error } {
+    v.get(key) ?? fail bad("missing $key")
+}
+
+priv fn index_of(op: std.json.Value, key: str, count: u64) -> u64 fails { soret.catalog.Error } {
+    let n = field(op, key)?.as_u64() ?? fail bad("invalid $key")
+    if n >= count { fail bad("$key out of range") }
+    n
+}
+
+priv fn excluding(v: std.json.Value, omit: [str]) -> std.json.Value fails { soret.catalog.Error } {
+    let .Object { keys, values } = v else { fail bad("expected an object") }
+    let result = object()
+    for i in 0..keys.len() {
+        if !omit.any({ k => k == keys[i] }) { result.push(keys[i], values[i]) }
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+pub fn apply_spot_ops(current: soret.catalog.Recipe, ops: [std.json.Value], proxy: Option<heme.core.RasterImage>)
+    -> soret.catalog.Recipe fails { soret.catalog.Error } {
+    if ops.is_empty() { fail bad("empty spot operations") }
+    let next = current.clone()
+    for op in ops {
+        check_values(op)?
+        let action = field(op, "action")?.as_str() ?? fail bad("invalid spot action")
+        let changes = excluding(op, ["action","index","auto_source"])?
+        let auto = if op.get_view("auto_source") is .Some(v) { v.as_bool() ?? fail bad("invalid auto_source") } else { false }
+        if (action == "remove" || action == "clear") && (changes.len() != 0 || auto) { fail bad("unexpected spot fields") }
+        if (action == "clear" || action == "add") && op.get_view("index") is .Some { fail bad("unexpected index") }
+        match action {
+            "clear" => next.spots.clear(),
+            "remove" => {
+                let i = index_of(op, "index", next.spots.len())?
+                let _ = next.spots.remove(i) ?? fail bad("invalid spot")
+            },
+            "add" | "update" => {
+                let i = if action == "add" { next.spots.len() } else { index_of(op, "index", next.spots.len())? }
+                let spot = if action == "add" {
+                    for key in ["x","y","radius","src_x","src_y"] {
+                        if auto && key.starts_with("src_") { continue }
+                        let _ = field(op,key)?
+                    }
+                    soret.catalog.Spot { x: 0.0, y: 0.0, src_x: 0.0, src_y: 0.0, radius: 0.025 }
+                } else { next.spots[i] }
+                spot = decode<soret.catalog.Spot>(merge(encoded(spot)?, changes)?)?
+                if i == next.spots.len() { next.spots.push(spot) } else { next.spots[i] = spot }
+                next.validate()?
+                if auto {
+                    if op.get_view("src_x") is .Some || op.get_view("src_y") is .Some { fail bad("choose explicit source or auto_source") }
+                    let .Some(image) = proxy else { fail bad("missing smart preview") }
+                    let (x,y) = soret.ingest.suggest_spot_source(image, next, spot.x, spot.y, spot.radius)
+                        ?? fail bad("cannot find spot source")
+                    next.spots[i].src_x = x
+                    next.spots[i].src_y = y
+                }
+            },
+            _ => fail bad("invalid spot action"),
+        }
+        next.validate()?
+    }
+    move next
+}
+
+pub fn apply_mask_ops(current: soret.catalog.Recipe, ops: [std.json.Value])
+    -> soret.catalog.Recipe fails { soret.catalog.Error } {
+    if ops.is_empty() { fail bad("empty mask operations") }
+    let next = current.clone()
+    for op in ops {
+        check_values(op)?
+        let action = field(op, "action")?.as_str() ?? fail bad("invalid mask action")
+        let changes = excluding(op, ["action","index","component_index"])?
+        let component = action.ends_with("_component")
+        if (action == "clear" || action == "add") && op.get_view("index") is .Some { fail bad("unexpected index") }
+        if (!component || action == "add_component") && op.get_view("component_index") is .Some { fail bad("unexpected component_index") }
+        if (action.starts_with("remove") || action == "clear") && changes.len() != 0 { fail bad("unexpected mask fields") }
+        let i = if action == "add" || action == "clear" { 0u64 } else { index_of(op, "index", next.masks.len())? }
+        match action {
+            "clear" => next.masks.clear(),
+            "add" => next.masks.push(decode<soret.catalog.Mask>(changes)?),
+            "remove" => { let _ = next.masks.remove(i) ?? fail bad("invalid mask") },
+            "update" => {
+                let value = merge(encoded(next.masks[i])?, changes)?
+                next.masks[i] = decode<soret.catalog.Mask>(value)?
+            },
+            "add_component" => next.masks[i].components.push(decode<soret.catalog.MaskComponent>(changes)?),
+            "update_component" | "remove_component" => {
+                let j = index_of(op, "component_index", next.masks[i].components.len())?
+                if action == "remove_component" {
+                    let _ = next.masks[i].components.remove(j) ?? fail bad("invalid component")
+                } else {
+                    let value = merge(encoded(next.masks[i].components[j])?, changes)?
+                    next.masks[i].components[j] = decode<soret.catalog.MaskComponent>(value)?
+                }
+            },
+            _ => fail bad("invalid mask action"),
+        }
+        next.validate()?
+    }
+    move next
+}

@@ -1,0 +1,125 @@
+namespace soret.automation
+
+@derive(std.Json)
+pub struct ControlSpec {
+    pub path: str, pub section: str, pub kind: str = "number",
+    pub min: f64 = 0.0, pub max: f64 = 1.0, pub step: f64 = 1.0,
+    pub default: std.json.Value, pub enum_values: Vec<str> = [], pub notes: str = "",
+}
+
+priv fn slider(mut specs: Vec<ControlSpec>, path: str, lo: f64 = -100.0, hi: f64 = 100.0,
+    step: f64 = 1.0, initial: f64 = 0.0, notes: str = "") {
+    specs.push(ControlSpec { path: path.clone(), section: path.splitn(".",2)[0].clone(),
+        kind: if path == "crop.turns" { "integer" } else { "number" },
+        min: lo, max: hi, step, default: std.json.Value.from_f64(initial), notes: notes.clone() })
+}
+
+priv fn toggle(mut specs: Vec<ControlSpec>, path: str, value: bool) {
+    specs.push(ControlSpec { path: path.clone(), section: path.splitn(".",2)[0].clone(),
+        kind: "boolean", default: .Bool { value } })
+}
+
+priv fn choices(mut specs: Vec<ControlSpec>, path: str, values: [str]) {
+    specs.push(ControlSpec { path: path.clone(), section: path.splitn(".",2)[0].clone(),
+        kind: "enum", default: .Str { value: values[0].clone() }, enum_values: values.to_vec() })
+}
+
+pub fn controls(section: str = "all") -> Vec<ControlSpec> {
+    let s: Vec<ControlSpec> = []
+    for path in ["wb.temp","wb.tint","tone.contrast","tone.highlights","tone.shadows","tone.whites","tone.blacks",
+        "color.vibrance","color.saturation","color.grade.balance","detail.clarity","detail.texture","detail.dehaze",
+        "detail.vignette","crop.distortion","crop.vertical","crop.horizontal"] { slider(mut s,path) }
+    slider(mut s,"tone.exposure_ev",-5.0,5.0,0.05)
+    for channel in ["master","red","green","blue"] {
+        s.push(ControlSpec { path: "curves.$channel", section: "curves", kind: "points", step: 0.001,
+            default: .List { items: std.buf.new<std.json.Value>() }, notes: "Replace with [] or at least two unit points in strictly increasing x order." })
+    }
+    for band in ["red","orange","yellow","green","aqua","blue","purple","magenta"] {
+        slider(mut s,"color.bw_mix.$band")
+        for key in ["hue","saturation","luminance"] { slider(mut s,"color.hsl.$band.$key") }
+    }
+    for wheel in ["shadows","midtones","highlights"] {
+        slider(mut s,"color.grade.$wheel.hue_deg",0.0,360.0)
+        slider(mut s,"color.grade.$wheel.saturation",0.0,100.0)
+        slider(mut s,"color.grade.$wheel.luminance")
+    }
+    for path in ["color.grade.blending","denoise.luma_detail","detail.grain_roughness"] { slider(mut s,path,0.0,100.0,1.0,50.0) }
+    for path in ["color.defringe_purple","color.defringe_green","denoise.chroma","denoise.luma","detail.sharpen_masking","detail.grain_amount"] {
+        slider(mut s,path,0.0,100.0)
+    }
+    slider(mut s,"color.lut_strength",0.0,1.0,0.01,1.0)
+    slider(mut s,"detail.grain_size",0.0,100.0,1.0,25.0)
+    slider(mut s,"detail.sharpen_amount",0.0,150.0)
+    slider(mut s,"detail.sharpen_radius",0.5,3.0,0.1,1.0)
+    for key in ["left","top","right","bottom"] {
+        slider(mut s,"crop.$key",0.0,1.0,0.001,if key == "right" || key == "bottom" { 1.0 } else { 0.0 },"Non-empty crop rectangle")
+    }
+    slider(mut s,"crop.angle_deg",-45.0,45.0,0.1)
+    slider(mut s,"crop.turns",0.0,3.0)
+    for path in ["color.bw","crop.flip_h","crop.flip_v","masks.invert","masks.components.invert"] { toggle(mut s,path,false) }
+    for path in ["optics.lens_correction","optics.remove_ca","masks.enabled"] { toggle(mut s,path,true) }
+    let uv = "Normalized oriented, uncropped source coordinates"
+    for key in ["x","y","src_x","src_y"] { slider(mut s,"spots.$key",0.0,1.0,0.001,0.0,uv) }
+    choices(mut s,"spots.mode",["Heal","Clone"])
+    slider(mut s,"spots.radius",0.001,0.25,0.001,0.025,"Fraction of shorter edge")
+    slider(mut s,"spots.feather",0.0,100.0,1.0,50.0)
+    slider(mut s,"spots.opacity",0.0,100.0,1.0,100.0)
+    s.push(ControlSpec { path: "masks.name", section: "masks", kind: "string", max: 80.0,
+        default: .Str { value: "" }, notes: "At most 80 UTF-8 bytes" })
+    slider(mut s,"masks.opacity",0.0,100.0,1.0,100.0)
+    for key in ["contrast","highlights","shadows","whites","blacks","temp","tint","saturation","clarity","texture","dehaze"] {
+        slider(mut s,"masks.adjustments.$key")
+    }
+    slider(mut s,"masks.adjustments.exposure_ev",-4.0,4.0,0.05)
+    slider(mut s,"masks.adjustments.hue_shift",-180.0,180.0)
+    for key in ["sharpen","denoise_luma"] { slider(mut s,"masks.adjustments.$key",0.0,100.0) }
+    choices(mut s,"masks.components.op",["Add","Subtract","Intersect"])
+    let p = "masks.components.shape"
+    choices(mut s,p,["Linear","Radial","Brush","LumaRange","ColorRange"])
+    for key in ["Linear.x0","Linear.y0","Linear.x1","Linear.y1","Radial.cx","Radial.cy","Brush.points.x","Brush.points.y"] {
+        slider(mut s,"$p.$key",0.0,1.0,0.001,0.0,uv)
+    }
+    for key in ["rx","ry"] { slider(mut s,"$p.Radial.$key",0.002,2.0,0.001,0.25,"Fraction of shorter edge") }
+    slider(mut s,"$p.Radial.angle_deg",-180.0,180.0)
+    slider(mut s,"$p.Brush.radius",0.001,0.25,0.001,0.04,"Fraction of shorter edge")
+    slider(mut s,"$p.Brush.flow",0.0,100.0,1.0,100.0)
+    slider(mut s,"$p.LumaRange.low",0.0,1.0,0.01)
+    slider(mut s,"$p.LumaRange.high",0.0,1.0,0.01,1.0)
+    slider(mut s,"$p.ColorRange.hue_deg",0.0,360.0)
+    slider(mut s,"$p.ColorRange.chroma",0.0,0.5,0.001,0.1)
+    slider(mut s,"$p.ColorRange.range",0.0,100.0,1.0,35.0)
+    for shape in ["Radial","Brush","LumaRange","ColorRange"] {
+        let amount = if shape == "LumaRange" { 15.0 } else if shape == "ColorRange" { 25.0 } else { 50.0 }
+        slider(mut s,"$p.$shape.feather",0.0,100.0,1.0,amount)
+    }
+    if section != "all" { s.retain { spec => spec.section == section } }
+    move s
+}
+
+@derive(std.Json)
+pub struct ModuleSpec { pub name: str, pub fields: Vec<str> }
+
+// A path to an object or array includes its entire subtree.
+pub fn modules() -> Vec<ModuleSpec> {
+    [
+        ModuleSpec { name: "wb", fields: ["wb.temp","wb.tint"] },
+        ModuleSpec { name: "tone", fields: ["tone.exposure_ev","tone.contrast","tone.highlights","tone.shadows","tone.whites","tone.blacks"] },
+        ModuleSpec { name: "curves", fields: ["curves.master","curves.red","curves.green","curves.blue"] },
+        ModuleSpec { name: "hsl", fields: ["color.hsl"] },
+        ModuleSpec { name: "grade", fields: ["color.grade"] },
+        ModuleSpec { name: "color", fields: ["color.vibrance","color.saturation","color.lut_strength"] },
+        ModuleSpec { name: "bw", fields: ["color.bw","color.bw_mix"] },
+        ModuleSpec { name: "defringe", fields: ["color.defringe_purple","color.defringe_green"] },
+        ModuleSpec { name: "optics", fields: ["optics.lens_correction","optics.remove_ca"] },
+        ModuleSpec { name: "denoise", fields: ["denoise.chroma","denoise.luma","denoise.luma_detail"] },
+        ModuleSpec { name: "detail", fields: ["detail.clarity","detail.dehaze","detail.texture","detail.sharpen_amount",
+            "detail.sharpen_radius","detail.sharpen_masking","detail.vignette"] },
+        ModuleSpec { name: "sharpen", fields: ["detail.sharpen_amount","detail.sharpen_radius","detail.sharpen_masking"] },
+        ModuleSpec { name: "vignette", fields: ["detail.vignette"] },
+        ModuleSpec { name: "grain", fields: ["detail.grain_amount","detail.grain_size","detail.grain_roughness"] },
+        ModuleSpec { name: "crop", fields: ["crop.left","crop.top","crop.right","crop.bottom","crop.angle_deg","crop.turns",
+            "crop.flip_h","crop.flip_v","crop.vertical","crop.horizontal","crop.distortion"] },
+        ModuleSpec { name: "spots", fields: ["spots"] },
+        ModuleSpec { name: "masks", fields: ["masks"] },
+    ].to_vec()
+}

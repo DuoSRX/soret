@@ -15,14 +15,24 @@ Use `--import DIR` for a recursive import before serving. Use `--web DIR` to ser
 
 ## Request headers
 
-The API has no authentication. Keep it on loopback or behind access controls. Folder imports read files on the server.
+The API has no authentication. Keep it on loopback or behind access controls. Folder imports read files on the server. A wildcard bind (`--host 0.0.0.0`) still checks Host. For LAN or Tailscale, use a protected proxy with an explicit list of permitted hosts and forward a matching Host to Soret.
+
+Use repeatable `--allow-import ROOT` to confine the folder endpoint to existing canonical directories. Without this flag the existing unrestricted Web and Desktop folder import behavior remains available. `POST /api/import/folder` accepts `path`, `recursive` (default false) and `restore_deleted` (default true for compatibility). Automation explicitly defaults to false. With restrictions enabled, the MCP adapter requests a bounded scan and imports the returned relative names individually. Each request must satisfy the server roots and the additional client restrictions.
 
 - Every request needs a `Host` matching the configured IPv4 address and port. For the default binding, use `127.0.0.1:8090`, `localhost:8090` or `[::1]:8090`. Port 80 may be omitted when configured. A wildcard bind does not authorize arbitrary Host values.
 - For `POST`, `PUT`, `PATCH` and `DELETE`, an optional `Origin` must be `http://` or `https://` followed by the same Host value. The server rejects `Origin: null` and `Sec-Fetch-Site: cross-site`. Non-browser clients can omit both headers.
-- Send `Content-Type: application/json` to `POST /api/ops`, `POST /api/import/folder`, `POST /api/photos/{id}/auto`, `POST /api/photos/{id}/develop` and `POST /api/photos/{id}/export`. A charset parameter is allowed.
+- Send `Content-Type: application/json` to `POST /api/ops`, `POST /api/import/folder`, `POST /api/photos/{id}/auto`, `POST /api/photos/{id}/develop`, `POST /api/photos/{id}/recipe`, `POST /api/photos/{id}/render` and `POST /api/photos/{id}/export`. A charset parameter is allowed.
 - Send `X-Soret-Client: 1` to `POST /api/upload`. The body is the original binary file, without multipart framing. The content type is optional.
 
 The request gate responds with HTTP 403 if these checks fail. The maximum body size is 256 MiB for uploads and 8 MiB for JSON. A request can take up to 30 minutes, with at most two minutes between incoming chunks once reading starts. The worker pool admits up to 64 requests in flight. On HTTP 503, honor `Retry-After: 1`.
+
+## Conditional edits and diagnostic renders
+
+`GET /health` includes `capabilities.cas_recipe`, `capabilities.render_endpoint` and the boolean `import_restricted`. Configured paths remain private. Read the epoch from `GET /api/sync?since=0&limit=1` and the recipe revision from the photo record.
+
+`POST /api/photos/{id}/recipe` takes `epoch`, `expected_recipe_rev`, `recipe`, `op_id` and `client_id`. Generate a fresh random operation ID for each logical change. Reuse it only to retry the same serialized request. Success returns HTTP 200 with `applied` or `duplicate`. A stale revision returns HTTP 412 with `current_recipe_rev` and `updated_at_ms`. A different catalog epoch returns HTTP 409. Never replay a stale mask or spot index on a new revision automatically.
+
+`POST /api/photos/{id}/render` accepts a full optional `recipe`, `max_edge` (default 1024, up to 2048), `quality` (default 85), `include_histogram`, `mask_overlay_index` and `clipping_overlay`. The result includes a base64 JPEG, dimensions, source kind, render time and 16 luma bins. The optional 256-bin luma histogram and any-channel clipping percentages use the developed sRGB pixels before overlays and JPEG compression.
 
 ## Open a grid
 

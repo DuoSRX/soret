@@ -124,6 +124,8 @@ pub struct State {
     slider_deadline: u64 = 0,
     past: Vec<Snapshot> = [],
     future: Vec<Snapshot> = [],
+    // The active photo lives in record. Keep one snapshot per recently closed photo.
+    last_seen: Vec<Snapshot> = [],
     clipboard: Option<soret.catalog.Recipe> = .None,
     paste_request: Option<(PasteRequest, Vec<str>)> = .None,
     presets: Vec<Preset> = [],
@@ -286,7 +288,7 @@ pub fn State.select(mut s: State, i: u64) {
     s.point = .None
     s.open_retry.clear(mut s.notice)
     s.render_retry.clear(mut s.notice)
-    s.record = blank()
+    s.unload_record()
     s.before = false
     s.shown = ""
     if s.mode != .Grid { s.engine = "" }
@@ -318,7 +320,7 @@ pub fn State.browse(mut s: State, move page: soret.catalog.Page) {
     if s.items.is_empty() {
         s.flush_metadata()
         s.reset_local()
-        s.record = blank()
+        s.unload_record()
         s.selected = 0
         s.shown = ""
         s.engine = ""
@@ -431,6 +433,11 @@ priv fn State.overlay_summary(mut s: State, id: str, kind: soret.catalog.SyncOpK
 pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind, previewed: bool = false) {
     if s.edits.is_empty() { s.outbox_epoch = s.cursor.epoch.clone() }
     let loaded = s.record.meta.id == id
+    // A local multi-photo paste can change an inactive photo before it is reopened.
+    if !loaded && (kind is .SetRecipe | .ResetRecipe) {
+        let recipe = if kind is .SetRecipe(next) { next.clone() } else { soret.catalog.Recipe {} }
+        s.cache_recipe(id,move recipe)
+    }
     s.overlay_summary(id,kind)
     if s.pair.active && s.pair.record.meta.id == id { overlay_op(mut s.pair.record.state, kind) }
     if loaded {
@@ -515,7 +522,7 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
     s.render_retry.clear(mut s.notice)
     if mode == .Grid && s.pinned != "" {
         s.pinned = ""
-        if s.items.is_empty() { s.flush_metadata(); s.record = blank() }
+        if s.items.is_empty() { s.flush_metadata(); s.unload_record() }
         else { s.select(s.selected) }
     }
     s.shown = ""

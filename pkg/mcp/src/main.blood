@@ -1,0 +1,229 @@
+namespace soret.mcp
+
+priv const USAGE: str = "soret-mcp (--server URL | --data DIR [--init]) [--client-id ID] [--allow-import ROOT]... [--allow-export ROOT]..."
+priv const FRAME_LIMIT: u64 = 16777216
+
+priv struct Job { call: mcp.Tool.Call, cancel: std.tasks.CancelSource }
+priv struct Pending { id: mcp.CallId, cancel: std.tasks.CancelSource }
+priv enum Signal {
+    Input(Vec<u8>), Oversized, Eof,
+    Progress(mcp.CallId,u64,u64),
+    Done(mcp.CallId,std.Result<soret.automation.Output,soret.catalog.Error>),
+}
+
+priv layer Reporting(id: mcp.CallId, cancel: std.tasks.CancelSource, bus: std.sync.Channel<Signal>): soret.automation.Progress {
+    fn advance(done: u64, total: u64) {
+        if !cancel.is_cancelled() { let _ = bus.send(.Progress(id,done,total)) }
+    }
+    fn cancelled() -> bool { cancel.is_cancelled() }
+}
+
+priv shareable service Execute {
+    fn run(job: Job, bus: std.sync.Channel<Signal>) -> soret.automation.Output fails { soret.catalog.Error }
+}
+
+priv fn invoke(c: soret.automation.Config, epoch: str, call: mcp.Tool.Call) -> soret.automation.Output
+    needs { soret.automation.Backend, soret.automation.Progress, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { soret.catalog.Error } {
+    let args = std.json.Value.parse(call.arguments_raw) ?? fail soret.catalog.Error.InvalidParameter { detail: "invalid tool arguments" }
+    soret.automation.call(c,epoch,call.name,args)?
+}
+
+priv layer Local(c: soret.automation.Config, epoch: str): Execute needs {
+    soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks,
+} {
+    fn run(job: Job, bus: std.sync.Channel<Signal>) -> soret.automation.Output fails { soret.catalog.Error } {
+        provide { Reporting(job.call.id,job.cancel,bus), soret.automation.LocalBackend } {
+            invoke(c,epoch,job.call)?
+        }
+    }
+}
+
+priv layer Remote(c: soret.automation.Config, epoch: str): Execute needs {
+    std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
+} {
+    fn run(job: Job, bus: std.sync.Channel<Signal>) -> soret.automation.Output fails { soret.catalog.Error } {
+        provide { Reporting(job.call.id,job.cancel,bus), soret.automation.HttpBackend(c.server.clone(),job.cancel) } {
+            invoke(c,epoch,job.call)?
+        }
+    }
+}
+
+// Runner.next combines a blocking read with a flush. Split those halves:
+// the reader owns only the first-party line framer. The session owner can
+// flush worker replies through Runner even while stdin has no new bytes.
+priv fn reader(bus: std.sync.Channel<Signal>) needs { std.sys.Stdio } {
+    defer { let _ = bus.send(.Eof) }
+    let framer = mcp.LineFramer.new(FRAME_LIMIT) ?? return
+    let line = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let n = std.sys.Stdio.read_in_max(mut chunk,65536) ?? return
+        if n == 0 { break }
+        let offset = 0u64
+        while offset < n {
+            match framer.feed(chunk.view_of()[offset..n],mut line) {
+                .NeedMore => break,
+                .TooLong { consumed } => {
+                    offset += consumed
+                    if bus.send(.Oversized) is .Err { return }
+                },
+                .Line { consumed } => {
+                    offset += consumed
+                    let bytes = std.mem.replace(mut line,std.bytes.Bytes.new())
+                    if bus.send(.Input(bytes.into_vec())) is .Err { return }
+                },
+            }
+        }
+    }
+    match framer.finish_into(mut line) {
+        .Line => { let _ = bus.send(.Input(line.into_vec())) },
+        .TooLong => { let _ = bus.send(.Oversized) },
+        .Empty => {},
+    }
+}
+
+priv fn discard_job(move job: Job) { job.cancel.close() }
+
+priv fn worker(jobs: std.sync.Channel<Job>, bus: std.sync.Channel<Signal>) needs { Execute } {
+    loop {
+        let job = jobs.recv() ?? return
+        defer job.cancel.close()
+        let result: std.Result<soret.automation.Output,soret.catalog.Error> = if job.cancel.is_cancelled() {
+            .Ok(soret.automation.Output { error: true, json: "{\"message\":\"cancelled\"}" })
+        } else { try Execute.run(job,bus) }
+        if bus.send(.Done(job.call.id,move result)) is .Err { return }
+    }
+}
+
+priv fn reply(mut session: mcp.Session, id: mcp.CallId, move result: std.Result<soret.automation.Output,soret.catalog.Error>) {
+    let out = match move result {
+        .Ok(value) => move value,
+        .Err(.InvalidParameter { detail }) => {
+            let _ = session.reply_error(id,jsonrpc.RpcError.invalid_params(move detail))
+            return
+        },
+        .Err(err) => soret.automation.Output { error: true, json: std.json.encode(soret.automation.RuntimeFailure {
+            message: soret.automation.error_message(err),
+        }) },
+    }
+    let structured = mcp.JsonObject.parse(out.json) ?? {
+        let _ = session.reply_error(id,jsonrpc.RpcError.internal_error("invalid tool result"))
+        return
+    }
+    let content: Vec<mcp.Content> = [.Text { text: move out.json }]
+    if out.image != "" { content.push(.Image { mime_type: "image/jpeg", data_base64: move out.image }) }
+    let _ = session.reply_tool(id,mcp.Tool.Result { content: move content, structured: .Some(move structured),
+        status: if out.error { .Error } else { .Ok } })
+}
+
+priv fn finish(mut active: Vec<Pending>, id: mcp.CallId) {
+    for i in 0..active.len() {
+        if active[i].id == id {
+            let item = active.remove(i) ?? return
+            item.cancel.close()
+            return
+        }
+    }
+}
+
+priv fn drive(mut session: mcp.Session, jobs: std.sync.Channel<Job>, bus: std.sync.Channel<Signal>) -> bool
+    needs { std.sys.Stdio } {
+    let runner = mcp.stdio.Runner.new()
+    let active: Vec<Pending> = []
+    defer { for item in move active { item.cancel.cancel(); item.cancel.close() } }
+    let eof = false
+    while !eof || !active.is_empty() {
+        let event = bus.recv() ?? break
+        match event {
+            .Input(bytes) => if session.feed(bytes) is .Some(input) {
+                match move input {
+                    .CallTool { call } => {
+                        let cancel = std.tasks.CancelSource.new()
+                        active.push(Pending { id: call.id, cancel: cancel.share() })
+                        let sent = jobs.try_send(Job { call: call.clone(), cancel: move cancel })
+                        match move sent {
+                            .Ok(_) => {},
+                            .Err(err) => {
+                                match move err {
+                                    .Closed { item } => discard_job(move item),
+                                    .Full { item } => discard_job(move item),
+                                }
+                                finish(mut active,call.id)
+                                let _ = session.reply_error(call.id,jsonrpc.RpcError.internal_error("worker queue is full"))
+                            },
+                        }
+                    },
+                    .Cancelled { call: .Some(id), .. } => {
+                        for item in active { if item.id == id { item.cancel.cancel() } }
+                    },
+                    _ => {},
+                }
+            },
+            .Oversized => session.reject_oversized(),
+            .Eof => eof = true,
+            .Progress(id,n,total) => {
+                let _ = session.notify_progress(id,mcp.Progress { progress: n.to_f64(), total: .Some(total.to_f64()) })
+            },
+            .Done(id,result) => {
+                finish(mut active,id)
+                reply(mut session,id,move result)
+            },
+        }
+        if !(runner.flush(mut session) ?? false) { return false }
+    }
+    true
+}
+
+priv fn serve() needs { Execute, std.sys.Stdio, std.tasks.Tasks, std.sys.Process } fails { soret.catalog.Error } {
+    let config = mcp.Session.Config.new("soret",soret.catalog.version())
+    config.max_message_bytes = FRAME_LIMIT
+    config.max_in_flight = 32
+    let tools = catalog() ?? fail soret.catalog.Error.InvalidParameter { detail: "invalid MCP tool catalog" }
+    let session = mcp.Session.new(move config,move tools) ?? fail soret.catalog.Error.InvalidParameter { detail: "invalid MCP session" }
+    let jobs = std.sync.Channel.new<Job>(32)
+    let bus = std.sync.Channel.new<Signal>(64)
+    defer std.sync.Channel.close_drain(move jobs, { move item => item.cancel.close() })
+    defer std.sync.Channel.release(move bus)
+    scope {
+        let input = fork { reader(bus) }
+        let task = fork { worker(jobs,bus) }
+        let output_open = drive(mut session,jobs,bus)
+        jobs.close()
+        bus.close()
+        std.tasks.Task.join_ok(move task)
+        // A broken stdout can leave the peer holding stdin open indefinitely.
+        // All catalog work has stopped. Exit releases the OS lock and the
+        // blocked read, which has no cross-platform cancellation primitive.
+        if !output_open { std.sys.Process.exit(0) }
+        std.tasks.Task.join_ok(move input)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+        try {
+            let rest: Vec<str> = []
+            let c = soret.automation.options(args,mut rest)?
+            if !rest.is_empty() { fail soret.catalog.Error.InvalidParameter { detail: "unexpected argument ${rest[0]}" } }
+            if c.server != "" {
+                let stop = std.tasks.CancelSource.new()
+                defer stop.close()
+                let info = provide { soret.automation.Quiet, soret.automation.HttpBackend(c.server.clone(),stop) } { soret.automation.initial_info()? }
+                provide { Remote(c,info.epoch) } { serve()? }
+            } else {
+                let lock = soret.automation.lock_catalog(c.data,c.init)?
+                defer std.sys.Fs.Lock.release(move lock)
+                let log = soret.catalog.SyncLog.open(c.data) ?? fail soret.catalog.Error.InvalidParameter { detail: "cannot open catalog" }
+                let epoch = log.epoch.clone()
+                provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log),
+                    Local(c,epoch) } { serve()? }
+            }
+            0u8
+        } catch {
+            err => { std.sys.Stdio.eprintln("soret-mcp: ${soret.automation.error_message(err)}"); 2u8 },
+        }
+    }
+}

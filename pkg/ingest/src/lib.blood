@@ -5,6 +5,9 @@ pub struct Options {
     pub max_bytes: u64 = 268435456,
     // Opening a watched folder again must preserve the user's trash.
     pub restore_deleted: bool = true,
+    // Restricted imports pass an already resolved path. Verify that the
+    // opened file is still the named file before reading any bytes.
+    pub require_canonical: bool = false,
 }
 
 priv fn rejected(mut report: soret.catalog.IngestReport, name: str, why: str) {
@@ -258,7 +261,7 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
     let small = jpeg_bytes(thumb, 82)?
     meta.thumb_size = small.len()
     meta.preview_size = encoded.len()
-    soret.catalog.Library.ingest(meta, bytes, encoded, small, smart)?
+    soret.catalog.Library.ingest(meta, bytes, encoded, small, smart, restore_deleted)?
 }
 
 priv fn add_bytes(mut report: soret.catalog.IngestReport, bytes: [u8], filename: str, path: Option<str>, restore_deleted: bool = true)
@@ -314,6 +317,9 @@ priv fn read_candidate(path: str, options: Options) -> Option<std.bytes.Bytes>
     defer std.sys.Fs.close_quiet(move fd)
     let actual = std.sys.Fs.stat_fd(fd)?
     if actual.kind != .File || actual.len > options.max_bytes { return .None }
+    if options.require_canonical && (std.sys.Fs.resolve(path)? != path || std.sys.Fs.lstat(path)?.file_id() != actual.file_id()) {
+        fail std.sys.io(.Denied,path)
+    }
     let header = std.sys.Fs.read_exact_at(fd, 0, std.num.min(actual.len, 4096u64))?
     if !image_header(header) { return .None }
     .Some(std.sys.Fs.read_regular_bounded_fd(fd, options.max_bytes)?)
@@ -321,13 +327,13 @@ priv fn read_candidate(path: str, options: Options) -> Option<std.bytes.Bytes>
 
 priv fn add_file(mut report: soret.catalog.IngestReport, path: str, options: Options)
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
-    let filename = if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(name) { name.to_owned() } else { path.clone() }
+    let filename = if std.path.file_name_view_in(std.path.host_flavor(), path) is .Some(name) { name.to_owned() } else { "file" }
     try {
         if read_candidate(path, options)? is .Some(bytes) {
             add_bytes(mut report, bytes.view_of(), filename, .Some(path.clone()), options.restore_deleted)
         } else { report.ignored += 1 }
     } catch {
-        std.sys.IoError { kind, .. } => rejected(mut report, path, std.text.show(kind)),
+        std.sys.IoError { kind, .. } => rejected(mut report, filename, std.text.show(kind)),
     }
 }
 
@@ -353,7 +359,7 @@ pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}) -
                 else if entry.kind != .Dir { report.ignored += 1 }
             }
         } catch {
-            std.sys.IoError { kind, .. } => rejected(mut report, path, std.text.show(kind)),
+            std.sys.IoError { kind, .. } => rejected(mut report, "folder", std.text.show(kind)),
         }
     }
     move report

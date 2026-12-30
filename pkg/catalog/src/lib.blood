@@ -180,6 +180,8 @@ pub struct IngestReport {
     pub skipped: u64 = 0,
     pub failed: u64 = 0,
     pub storage_errors: u64 = 0,
+    @std.Json(omit_empty)
+    pub code: Option<str> = .None,
     pub errors: Vec<str> = [],
     pub photo_ids: Vec<str> = [],
 }

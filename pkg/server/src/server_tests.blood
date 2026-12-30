@@ -19,7 +19,7 @@ test "HTTP catalog, photos, render, cache validators, sidecars, sync, edits, imp
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let health = get("/health")
             assert health.status == 200 && health.body_text()?.contains("\"photos\":0")
@@ -128,7 +128,7 @@ test "HTTP static files, escaped traversal and symlinks" {
         }
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore(temp.path()),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(move root), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers(move root, []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             assert get("/").body == b"hello"
             assert get("/app.css").content_type() == .Some("text/css; charset=utf-8")
@@ -188,7 +188,7 @@ test "request gate rejects foreign hosts, cross-site writes and simple forms bef
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             for host in ["localhost:8090", "LOCALHOST:8090", "127.0.0.1:8090", "[::1]:8090"] {
                 assert http.call_exchange(http.TestReq.get("/health").host(host)).status == 200
@@ -244,7 +244,7 @@ test "HTTP batch outcomes, skew, strict recipe contract and sync reset detection
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let id = soret.ingest.ingest_bytes(sample()?, "one.jpg").photo_ids[0]
             let path = "/api/photos/$id"
@@ -290,7 +290,7 @@ test "HTTP full facets and public photo, sidecar, upload and sync omit local pat
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let bytes = sample()?
             std.sys.Fs.create_dir("private")?
@@ -322,7 +322,7 @@ test "developed 400px thumbnail uses revision and renderer cache keys" {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(640, 480)?)?
             for i in 0..image.tile.u8_data.len() { image.tile.u8_data[i] = (i % 155).to_u8() }
@@ -404,7 +404,7 @@ test "poisoned log returns HTTP 500 and never appends past a failed rollback" {
         let prior = std.sys.Fs.stat(soret.catalog.join_path("db", "sync.ndjson"))?.len
         provide {
             FailedRollback, http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let body = std.json.encode(Batch { ops: [edit_op(id, "one", 10, .SetRating(5))] })
             assert post("/api/ops", body).status == 500
@@ -441,7 +441,7 @@ priv fn check_readers(id: str, move log: soret.catalog.SyncLog,
     provide {
         PausedFlush(started, resume), http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), Broadcast,
         soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), CachedPreviews,
-        Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
     } {
         scope {
             let writer = fork {
@@ -479,7 +479,7 @@ test "content-versioned HSP1 is the source for temporary and saved renders and e
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let original = sample()?
             let id = std.enc.hex_32(std.hash.blake3(original))
@@ -529,7 +529,7 @@ test "missing and damaged HSP1 bypass warm render caches and repair invalidates 
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let jpeg = sample()?
             let id = std.enc.hex_32(std.hash.blake3(jpeg))
@@ -605,7 +605,7 @@ priv fn check_concurrent_export(id: str, move log: soret.catalog.SyncLog,
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     provide {
         PausedOriginal(started, resume), http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-        soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+        soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
     } {
         soret.catalog.BlobStore.put("original/one.jpg", sample()?)?
         let url = "/api/photos/$id/export"
@@ -652,7 +652,7 @@ test "HTTP export rejects excessive dimensions before opening the original and c
         let _ = log.append([edit_op(huge, "huge", 3, .UpsertPhoto(meta.clone()))])?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let url = "/api/photos/$id/export"
             // With no original on disk, reaching BlobStore.get would return 404.
@@ -682,7 +682,7 @@ test "batch preflight names missing and deleted IDs and rejects oversized RGB16 
             edit_op(deleted, "trash", 4, .SetDeleted(true))])?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             // No blob exists for the first ID. Reading it would give a generic 404.
             let batch = "/api/export/batch"
@@ -715,7 +715,7 @@ test "copy shares originals with master, stack covers and smart albums work over
         let _ = log.append([edit_op(id, "seed", 1, .UpsertPhoto(move meta))])?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let image = sample()?
             soret.catalog.BlobStore.put("original/one.jpg", image)?
@@ -767,7 +767,7 @@ test "HTTP WB patch, TIFF and ZIP honor input checks and same-origin policy" {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let id = soret.ingest.ingest_bytes(sample()?, "été.jpg").photo_ids[0]
             let base = "/api/photos/$id"
@@ -817,7 +817,7 @@ test "local edit POSTs share the request gate and return native picks, mapping a
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
-            soret.catalog.Database(move log), CachedPreviews, Handlers(""), Workers, Routes(http.LOOPBACK, 8090),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK, 8090),
         } {
             let id = soret.ingest.ingest_bytes(sample()?, "sample.jpg").photo_ids[0]
             let base = "/api/photos/$id"
@@ -874,6 +874,43 @@ test "local edit POSTs share the request gate and return native picks, mapping a
             assert post("$base/color-pick", std.json.encode(PickInput { recipe: r.clone(), x: 0.6, y: 0.4 })).status == 400
             assert post("$base/mask-overlay", std.json.encode(OverlayInput { recipe: r.clone(), mask_index: 0 })).status == 400
             assert post("$base/spot-source", std.json.encode(SpotInput { recipe: r.clone(), x: 0.6, y: 0.4, radius: 0.08 })).status == 400
+        }
+    }
+}
+
+test "conditional recipe route distinguishes epoch replacement and conflicts, render measures before overlays" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let epoch = log.epoch.clone()
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log),
+            CachedPreviews, Handlers("", []), Workers, Routes(http.LOOPBACK,8090),
+        } {
+            let bytes = sample()?
+            let id = soret.ingest.ingest_bytes(bytes,"sample.jpg").photo_ids[0].clone()
+            let path = "/api/photos/$id"
+            let input = soret.automation.ConditionalRecipe { epoch: epoch.clone(), expected_recipe_rev: 0,
+                recipe: soret.catalog.Recipe {}, client_id: "mcp", op_id: "agent-1" }
+            input.recipe.optics.remove_ca = false
+            input.recipe.tone.exposure_ev = 3.0
+            assert post("$path/recipe",std.json.encode(input)).json<soret.catalog.RecipeCommit>()?.status == "applied"
+            assert post("$path/recipe",std.json.encode(input)).json<soret.catalog.RecipeCommit>()?.status == "duplicate"
+            input.op_id = "agent-2"
+            let stale = post("$path/recipe",std.json.encode(input))
+            assert stale.status == 412 && stale.json<soret.catalog.RecipeCommit>()?.current_recipe_rev == 1
+            input.expected_recipe_rev = 1
+            input.epoch = "old"
+            assert post("$path/recipe",std.json.encode(input)).status == 409
+            input.epoch = move epoch
+            input.recipe.tone.exposure_ev = 5.1
+            assert post("$path/recipe",std.json.encode(input)).status == 400
+            assert post("$path/render","{\"quality\":0}").status == 400
+            assert post("$path/render","{\"max_edge\":2049}").status == 400
+            let a = post("$path/render","{\"include_histogram\":true}").json<soret.automation.Preview>()?
+            let b = post("$path/render","{\"clipping_overlay\":true,\"quality\":30}").json<soret.automation.Preview>()?
+            assert a.source_kind == "jpeg" && a.luma_bins_16.len() == 16 && a.luma_bins_16 == b.luma_bins_16
+            assert a.histogram_256 is .Some(hist) && hist.len() == 256 && b.histogram_256 is .None
+            assert a.clipped_highlights_pct == b.clipped_highlights_pct && a.image_base64 != b.image_base64
         }
     }
 }

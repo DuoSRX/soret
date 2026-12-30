@@ -26,6 +26,8 @@ priv const SPOT_SOURCE: u32 = 23
 priv const MASK_OVERLAY: u32 = 24
 priv const COLOR_PICK: u32 = 25
 priv const MAP_COORDS: u32 = 26
+priv const RECIPE: u32 = 27
+priv const RENDER: u32 = 28
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -98,6 +100,8 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/preview", PREVIEW, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/smart-preview", SMART_PREVIEW, read)?
+        b.add_with_plan(.Post, "/api/photos/{id}/recipe", RECIPE, json)?
+        b.add_with_plan(.Post, "/api/photos/{id}/render", RENDER, json)?
         b.add_with_plan(.Post, "/api/photos/{id}/auto", AUTO, json)?
         b.add_with_plan(.Post, "/api/photos/{id}/export", EXPORT, json)?
         b.add_with_plan(.Get, "/api/photos/{id}/original", ORIGINAL, read)?
@@ -123,7 +127,12 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
 }
 
 @derive(std.Json)
-priv struct FolderInput { path: str, recursive: bool = false }
+priv struct FolderInput {
+    path: str, recursive: bool = false, restore_deleted: bool = true,
+    // An automation client can further narrow the server's allowed roots.
+    allowed_roots: Option<Vec<str>> = .None,
+    scan_only: bool = false, selected_file: Option<str> = .None,
+}
 
 @derive(std.Json)
 priv struct Batch { ops: Vec<soret.catalog.SyncOp> }
@@ -320,6 +329,7 @@ priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
     }
     if route == SMART_PREVIEW { return smart_response(req, record.meta, params.lookup("v"))? }
     if route == EXPORT {
+        if record.state.deleted { return missing_export_photo(id) }
         let input = std.json.decode_bytes<ExportInput>(req.body_bytes())?
         check_export(record, input)?
         let (data, mime) = export_photo(record, input)?
@@ -401,7 +411,7 @@ priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
     }
 }
 
-priv fn dispatch(req: http.Request, web: str) -> http.Response
+priv fn dispatch(req: http.Request, web: str, roots: [str]) -> http.Response
     needs { soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
     let route = req.route_id()
@@ -413,7 +423,23 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
     }
     if route == HEALTH {
         let (count, seq) = soret.catalog.Library.stats()
-        return http.Response.text(200, "{\"status\":\"ok\",\"engine\":\"soret\",\"version\":\"${soret.catalog.version()}\",\"photos\":$count,\"seq\":$seq}").with_content_type("application/json")
+        let restricted = !roots.is_empty()
+        let caps = "{\"import_scan\":$restricted,\"cas_recipe\":true,\"render_endpoint\":true,\"import_restricted\":$restricted}"
+        let health = "{\"status\":\"ok\",\"engine\":\"soret\",\"version\":\"${soret.catalog.version()}\",\"photos\":$count,\"seq\":$seq,\"import_restricted\":$restricted,\"capabilities\":$caps}"
+        return http.Response.text(200, health).with_content_type("application/json")
+    }
+    if route == RECIPE || route == RENDER {
+        let id = req.param(0) ?? fail bad("missing photo id")
+        if route == RECIPE {
+            let input = std.json.decode_bytes<soret.automation.ConditionalRecipe>(req.body_bytes())?
+            let result = soret.catalog.Library.apply_recipe_if_rev(id, input.epoch, input.expected_recipe_rev,
+                input.recipe, input.op_id, input.client_id)?
+            let status: u16 = match result.status { "catalog_changed" => 409, "conflict" => 412, _ => 200 }
+            return http.Response.json(status, result)
+        }
+        let input = std.json.decode_bytes<soret.automation.RenderInput>(req.body_bytes())?
+        let preview = soret.automation.render_preview_diagnostics(soret.catalog.Library.photo(id)?, input)?
+        return http.Response.json(200, preview).with_header("Cache-Control", "no-store")
     }
     let params = query(req)?
     if route == FACETS { return http.Response.json(200, soret.catalog.Library.facets(params.lookup("q") ?? "")?) }
@@ -495,7 +521,23 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
     }
     if route == FOLDER {
         let input = std.json.decode_bytes<FolderInput>(req.body_bytes())?
-        let report = soret.ingest.ingest_folder(input.path, input.recursive)
+        if roots.is_empty() && (input.scan_only || input.selected_file is .Some) { fail bad("import roots required") }
+        let report = if roots.is_empty() && input.allowed_roots is .None {
+            soret.ingest.ingest_folder(input.path, input.recursive, soret.ingest.Options { restore_deleted: input.restore_deleted })
+        } else {
+            let dir = soret.automation.confined_dir(input.path, roots, true)?
+            if input.allowed_roots is .Some(extra) {
+                let narrowed: Vec<str> = []
+                for path in extra { narrowed.push(soret.automation.canonical_dir(path)?) }
+                let _ = soret.automation.confined_dir(dir, narrowed, true)?
+            }
+            provide { soret.automation.Quiet } {
+                let request = soret.automation.Import { path: move dir, allowed_roots: roots.to_vec(),
+                    recursive: input.recursive, restore_deleted: input.restore_deleted, selected_file: move input.selected_file }
+                if input.scan_only { return http.Response.json(200,soret.automation.scan_import(request)?) }
+                soret.automation.restricted_import(request)?
+            }
+        }
         return http.Response.json(if report.storage_errors > 0 { 500 } else { 200 }, report)
     }
     if route == UPLOAD {
@@ -511,7 +553,7 @@ priv fn dispatch(req: http.Request, web: str) -> http.Response
     http.Response.status_json(404)
 }
 
-priv layer Handlers(move web: str): Api needs {
+priv layer Handlers(move web: str, move roots: Vec<str>): Api needs {
     soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
 } {
     let exporting: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -524,7 +566,7 @@ priv layer Handlers(move web: str): Api needs {
         }
         defer { if export { exporting.store(false, .Release) } }
         try {
-            dispatch(req, web)?
+            dispatch(req, web, roots)?
         } catch {
             soret.catalog.Error.MissingPhoto => http.Response.status_json(404),
             soret.catalog.Error.InvalidParameter { detail } => http.Response.error_json(400, "invalid_parameter", detail),

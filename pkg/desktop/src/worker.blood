@@ -86,26 +86,11 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output) -> 
     }
     std.sys.Fs.make_dir_all(opts.dir) ?? fail bad("Cannot create ${opts.dir}")
     let name = export_name(r.meta.filename, opts.format)
-    let parts = name.rsplit_once(".") ?? fail bad("Invalid filename")
-    let path = soret.catalog.join_path(opts.dir, name)
-    let n = 1u64
-    loop {
-        // Reserve exclusively, including against another exporting window.
-        match try std.sys.Fs.open(path,.CreateNew) {
-            .Ok(fd) => {
-                std.sys.Fs.close_quiet(move fd)
-                if (try std.sys.Fs.write_atomic(path,data)) is .Err {
-                    std.sys.Fs.remove(path) ?? ()
-                    fail bad("Cannot save $path")
-                }
-                if opts.edit_in { trim(opts.dir,2147483648,7,path) ?? () }
-                return move path
-            },
-            .Err(err) => if err.kind != .Exists { fail bad("Cannot create $path") },
-        }
-        n += 1
-        path = soret.catalog.join_path(opts.dir, "${parts.before} ($n).${parts.after}")
-    }
+    let dir = std.sys.Fs.resolve(opts.dir) ?? fail bad("Cannot resolve ${opts.dir}")
+    let saved = soret.automation.write_named_export(dir,name,data) ?? fail bad("Cannot save $name")
+    let path = soret.catalog.join_path(opts.dir,std.path.file_name(saved) ?? fail bad("Invalid export path"))
+    if opts.edit_in { trim(opts.dir,2147483648,7,path) ?? () }
+    move path
 }
 
 priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applied) -> str fails { soret.catalog.Error } {
@@ -632,6 +617,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                     s.record = blank()
                     s.past.clear()
                     s.future.clear()
+                    s.last_seen.clear()
                     s.marked.clear()
                     s.cropping = false
                 }

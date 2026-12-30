@@ -1,0 +1,217 @@
+namespace soret.automation
+
+// HttpStream derives Host (including the port) from the URL. A JSON request
+// body supplies Content-Type. This client never follows redirects.
+pub fn request(url: str, body: str = "") -> http.ClientRequest fails { soret.catalog.Error } {
+    let req = if body == "" { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+    req.with_header("X-Soret-Client", "1") ?? fail bad("Invalid client header")
+}
+
+pub struct Response { pub data: Vec<u8>, pub tag: str, pub status: u16, pub retry_after: u64 }
+
+pub fn exchange(move request: http.ClientRequest, stop: std.tasks.CancelToken, timeout: http.ClientTimeout, limit: u64) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error } {
+    let req = request.with_max_response_bytes(limit).with_timeout(timeout)
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(limit) }
+    provide { http.TlsNone, http.DnsLookup } {
+        let stream = http.HttpStream.open_with_cancel(req, config, stop)
+            ?? fail bad("Cannot connect to the catalog server")
+        defer stream.close()
+        let status = stream.status()
+        let data = stream.read_all_bytes_with_cancel(stop) ?? fail bad("Incomplete server response")
+        let seconds = std.num.parse_u64(stream.header("Retry-After") ?? "1") ?? 1u64
+        Response { data: move data, tag: stream.header("ETag") ?? "", status, retry_after: seconds }
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct Health { photos: u64, seq: u64, capabilities: Capabilities = Capabilities {} }
+
+@derive(Copy, Eq)
+priv enum Wire { Read, Ops, Recipe, Import, Stack, Export }
+
+priv fn url_part(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    move out
+}
+
+pub fn http_detail(status: u16, data: [u8]) -> str {
+    let root = std.json.Cursor.new(data)
+    for key in ["detail","message","error"] {
+        if (root.opt_str(key) ?? .None) is .Some(text) && text != "" { return move text }
+    }
+    "HTTP $status"
+}
+
+priv fn write_request(kind: Wire) -> bool {
+    kind == .Ops || kind == .Recipe || kind == .Import || kind == .Stack
+}
+
+priv fn response_failure(kind: Wire, move detail: str) -> RuntimeFailure {
+    if write_request(kind) { unknown(move detail) } else { runtime(move detail) }
+}
+
+priv const EXPORT_WAIT_NS: u64 = 300000000000
+
+priv fn send(url: str, stop: std.tasks.CancelToken, kind: Wire = .Read, body: str = "") -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, RuntimeFailure } {
+    let limit = if kind == .Export { 671088640u64 } else { 67108864u64 }
+    let timeout = http.ClientTimeout { connect_ms: 2000, headers_ms: 1800000, total_ms: 0, idle_ms: 60000 }
+    // Reads and writes carrying a frozen op_id can replay the exact same body.
+    let replay = kind != .Import && kind != .Stack
+    let lost_reply = false
+    let retries = 0u64
+    let start = std.sys.Clock.now()
+    loop {
+        if stop.is_cancelled() { fail runtime("cancelled") }
+        let req = request(url,body)?
+        let response = try { exchange(move req,stop,timeout,limit)? } catch {
+            err => {
+                if !lost_reply && replay { lost_reply = true; continue }
+                fail response_failure(kind,error_message(err))
+            },
+        }
+        let status = response.status
+        if status == 200 { return move response.data }
+        let root = std.json.Cursor.new(response.data)
+        // These endpoints also use error statuses for complete typed results.
+        if kind == .Ops && status == 400 && (try root.field("results")) is .Ok
+            || kind == .Recipe && status == 412 && (try root.field("current_recipe_rev")) is .Ok
+            || kind == .Import && status == 500 && (try root.field("failed")) is .Ok {
+            return move response.data
+        }
+        if status == 503 && replay {
+            let elapsed = std.sys.Clock.now()-start
+            let delay = std.num.min(response.retry_after,60u64)*1000000000
+            if kind == .Export && elapsed < EXPORT_WAIT_NS {
+                let wait = std.num.min(EXPORT_WAIT_NS-elapsed,std.num.max(delay,100000000u64))
+                if stop.wait_timeout(wait) { fail runtime("cancelled") }
+                if std.sys.Clock.now()-start < EXPORT_WAIT_NS { continue }
+            } else if kind != .Export && retries < 3 {
+                retries += 1
+                if stop.wait_timeout(delay) { fail runtime("cancelled") }
+                continue
+            }
+        }
+        let detail = http_detail(status,response.data)
+        if lost_reply && write_request(kind) { fail unknown(move detail) }
+        if status == 400 { fail bad(move detail) }
+        if status == 409 { fail RuntimeFailure { message: move detail, code: "CATALOG_CHANGED" } }
+        if status == 412 { fail RuntimeFailure { message: move detail, code: "CONFLICT" } }
+        if status >= 500 && (kind == .Ops || kind == .Recipe) { fail unknown(move detail) }
+        fail runtime(move detail)
+    }
+}
+
+priv fn read<T: std.Json>(url: str, stop: std.tasks.CancelToken, kind: Wire = .Read, body: str = "") -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, RuntimeFailure } {
+    let data = send(url,stop,kind,body)?
+    std.json.decode_bytes<T>(data) ?? fail response_failure(kind,"invalid server response")
+}
+
+priv fn ops_body(epoch: str, ops: [soret.catalog.SyncOp]) -> str {
+    "{\"epoch\":${std.json.encode(epoch)},\"ops\":${std.json.encode(ops.to_vec())}}"
+}
+
+pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, Progress } {
+    fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } {
+        let health = read<Health>("$base/health",stop.token())?
+        let delta = read<soret.catalog.Delta>("$base/api/sync?since=0&limit=1",stop.token())?
+        if delta.epoch == "" { fail runtime("server did not supply a catalog epoch") }
+        let facets = read<soret.catalog.Facets>("$base/api/facets",stop.token())?
+        Info { epoch: move delta.epoch, seq: delta.seq, total: health.photos, mode: "server",
+            smart_albums: facets.smart_albums.clone(), facets: move facets, capabilities: move health.capabilities }
+    }
+
+    fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, RuntimeFailure } {
+        let path = "$base/api/photos?q=${url_part(q.query)}&sort=${url_part(q.sort)}&limit=${q.limit}&offset=${q.offset}&collapse_stacks=${q.collapse_stacks}"
+        read<soret.catalog.Page>(path,stop.token())?
+    }
+
+    fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure } {
+        if !soret.catalog.valid_id(id) { fail bad("invalid photo ID") }
+        let r = read<soret.catalog.PhotoRecord>("$base/api/photos/$id",stop.token())?
+        if r.meta.id != id { fail runtime("photo identity mismatch") }
+        r.meta.source_path = .None
+        move r
+    }
+
+    fn push(epoch: str, ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, RuntimeFailure } {
+        if epoch == "" { fail bad("missing catalog epoch") }
+        let body = ops_body(epoch,ops)
+        if body.len() > BATCH_BYTES { fail bad("batch exceeds 2 MiB") }
+        read<soret.catalog.Applied>("$base/api/ops",stop.token(),.Ops,body)?
+    }
+
+    fn commit(id: str, input: ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, RuntimeFailure } {
+        if !soret.catalog.valid_id(id) || input.epoch == "" { fail bad("invalid conditional write") }
+        if !read<Health>("$base/health",stop.token())?.capabilities.cas_recipe { fail runtime("server lacks cas_recipe support") }
+        read<soret.catalog.RecipeCommit>("$base/api/photos/$id/recipe",stop.token(),.Recipe,std.json.encode(input))?
+    }
+
+    fn render(r: soret.catalog.PhotoRecord, input: RenderInput) -> Preview fails { soret.catalog.Error, RuntimeFailure } {
+        read<Preview>("$base/api/photos/${r.meta.id}/render",stop.token(),.Read,std.json.encode(input))?
+    }
+
+    fn proxy(r: soret.catalog.PhotoRecord) -> heme.core.RasterImage fails { soret.catalog.Error, RuntimeFailure } {
+        let bytes = send("$base/api/photos/${r.meta.id}/smart-preview",stop.token())?
+        let hdr = bytes.view_of().starts_with(b"HSP1")
+        let src = if hdr {
+            heme.develop.decode_smart_preview_with_limit(bytes, soret.ingest.MAX_PREVIEW_PIXELS) ?? fail runtime("invalid HSP1")
+        } else {
+            let decoded = heme.codecs.decode_jpeg(bytes, heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })
+                ?? fail runtime("invalid JPEG")
+            move decoded.image
+        }
+        soret.ingest.linear_proxy(src,hdr) ?? fail runtime("cannot prepare proxy")
+    }
+
+    fn export_one(r: soret.catalog.PhotoRecord, input: Export) -> Vec<u8> fails { soret.catalog.Error, RuntimeFailure } {
+        if r.state.deleted { fail bad("cannot export deleted photo") }
+        send("$base/api/photos/${r.meta.id}/export",stop.token(),.Export,std.json.encode(input))?
+    }
+
+    fn import_folder(input: Import) -> soret.catalog.IngestReport fails { soret.catalog.Error, RuntimeFailure } {
+        let caps = read<Health>("$base/health",stop.token())?.capabilities
+        if input.allowed_roots.is_empty() || !caps.import_restricted || !caps.import_scan {
+            fail runtime("configure --allow-import on both client and server")
+        }
+        // Bound server work to one file per POST so cancellation stops
+        // subsequent imports, even if the current decoder cannot be interrupted.
+        let request = input.clone()
+        request.scan_only = true
+        let url = "$base/api/import/folder"
+        let plan = read<ImportPlan>(url,stop.token(),.Read,std.json.encode(request))?
+        let report = soret.catalog.IngestReport { ignored: plan.ignored }
+        request.scan_only = false
+        for i in 0..plan.files.len() {
+            if Progress.cancelled() { break }
+            request.selected_file = .Some(plan.files[i].clone())
+            try {
+                let one = read<soret.catalog.IngestReport>(url,stop.token(),.Import,std.json.encode(request))?
+                accumulate(mut report,move one)
+            } catch {
+                RuntimeFailure { message, code } => {
+                    report.code = .Some(move code)
+                    import_failure(mut report,plan.files[i],message)
+                    break
+                },
+                err => {
+                    import_failure(mut report,plan.files[i],error_message(err))
+                    break
+                },
+            }
+            Progress.advance(i+1,plan.files.len())
+        }
+        move report
+    }
+
+    fn auto_stack(threshold: u64, client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, RuntimeFailure } {
+        let body = "{\"client_id\":${std.json.encode(client)},\"threshold_secs\":$threshold}"
+        read<soret.catalog.StackResult>("$base/api/stacks/auto",stop.token(),.Stack,body)?
+    }
+}
+
+priv const BATCH_BYTES: u64 = 2097152

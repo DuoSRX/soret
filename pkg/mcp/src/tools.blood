@@ -1,0 +1,146 @@
+namespace soret.mcp
+
+priv const TEXT: str = "{\"type\":\"string\"}"
+priv const BOOL: str = "{\"type\":\"boolean\"}"
+priv const FALSE_BOOL: str = "{\"type\":\"boolean\",\"default\":false}"
+priv const INDEX: str = "{\"type\":\"integer\",\"minimum\":0}"
+priv const ID: str = "{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{64}$\"}"
+priv const POINT: str = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"required\":[\"x\",\"y\"],\"additionalProperties\":false}"
+
+priv fn obj(props: str, required: [str] = []) -> str {
+    "{\"type\":\"object\",\"properties\":{$props},\"required\":${std.json.encode(required.to_vec())},\"additionalProperties\":false}"
+}
+
+priv fn array(item: str, lo: u64, hi: u64) -> str {
+    "{\"type\":\"array\",\"items\":$item,\"minItems\":$lo,\"maxItems\":$hi}"
+}
+
+priv fn choice(values: [str]) -> str { "{\"type\":\"string\",\"enum\":${std.json.encode(values.to_vec())}}" }
+
+priv fn spec_schema(s: soret.automation.ControlSpec) -> str {
+    match s.kind {
+        "enum" => choice(s.enum_values),
+        "string" => "{\"type\":\"string\",\"maxLength\":80}",
+        "boolean" => BOOL.clone(),
+        "points" => "{\"type\":\"array\",\"items\":$POINT,\"anyOf\":[{\"maxItems\":0},{\"minItems\":2}]}",
+        _ => "{\"type\":\"${s.kind}\",\"minimum\":${std.json.encode(s.min)},\"maximum\":${std.json.encode(s.max)}}",
+    }
+}
+
+// Share the control table with list_controls. The keys of a variant are
+// mutually exclusive. Components and brush strokes are bounded arrays.
+priv fn properties(specs: [soret.automation.ControlSpec], prefix: str) -> str {
+    let props: Vec<str> = []
+    let seen = Set.new<str>()
+    for spec in specs {
+        if prefix == "" && (spec.section == "spots" || spec.section == "masks") { continue }
+        let suffix = spec.path.strip_prefix(prefix) ?? continue
+        let parts = suffix.splitn(".",2)
+        let key = parts[0]
+        if !seen.insert(key.clone()) { continue }
+        let nested = "$prefix$key."
+        let schema = if key == "shape" {
+            let variants = properties(specs,nested)
+            "{\"type\":\"object\",\"properties\":{$variants},\"minProperties\":1,\"maxProperties\":1,\"additionalProperties\":false}"
+        } else if key == "points" { array(POINT,1,512) }
+        else if key == "components" { array(obj(properties(specs,nested),["shape"]),0,64) }
+        else if parts.len() == 1 { spec_schema(spec) }
+        else {
+            let sub = properties(specs,nested)
+            match key {
+                "Linear" => obj(sub,["x0","y0","x1","y1"]),
+                "Radial" => obj(sub,["cx","cy","rx","ry"]),
+                "Brush" => obj(sub,["points","radius"]),
+                _ => obj(sub),
+            }
+        }
+        props.push("\"$key\":$schema")
+    }
+    std.text.join(props,",")
+}
+
+priv fn local_schema(specs: [soret.automation.ControlSpec], spots: bool) -> str {
+    let fields = if spots {
+        let actions = choice(["add","update","remove","clear"])
+        "\"action\":$actions,\"index\":$INDEX,\"auto_source\":$FALSE_BOOL,${properties(specs,"spots.")}"
+    } else {
+        let actions = choice(["add","update","remove","clear","add_component","update_component","remove_component"])
+        let mask = properties(specs,"masks.")
+        let ops = choice(["Add","Subtract","Intersect"])
+        let shapes = properties(specs,"masks.components.shape.")
+        let shape = "{\"type\":\"object\",\"properties\":{$shapes},\"minProperties\":1,\"maxProperties\":1,\"additionalProperties\":false}"
+        "\"action\":$actions,\"index\":$INDEX,\"component_index\":$INDEX,$mask,\"op\":$ops,\"shape\":$shape"
+    }
+    "{\"type\":\"array\",\"items\":${obj(fields,["action"])},\"minItems\":1}"
+}
+
+priv fn schema_field(name: str, key: str, specs: [soret.automation.ControlSpec]) -> str {
+    match key {
+        "photo_id" | "source_photo_id" | "cover_id" => ID.clone(),
+        "photo_ids" | "target_photo_ids" => array(ID,1,if name == "render_contact_grid" { 16 } else { 200 }),
+        "section" => choice(["all","wb","tone","curves","color","optics","denoise","detail","crop","spots","masks"]),
+        "sort" => choice(["date_desc","date_asc","name_asc","rating_desc","iso_desc","ingested_desc"]),
+        "limit" => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50}",
+        "offset" | "mask_index" | "mask_overlay_index" | "expected_recipe_rev" => INDEX.clone(),
+        "threshold_secs" => "{\"type\":\"integer\",\"minimum\":0,\"default\":2}",
+        "max_edge" => if name == "export_photos" { "{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295,\"default\":0}" }
+            else { "{\"type\":\"integer\",\"minimum\":1,\"maximum\":2048,\"default\":1024}" },
+        "quality" => {
+            let q = if name == "export_photos" { 92u64 } else { 85u64 }
+            "{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":$q}"
+        },
+        "tile_px" => "{\"type\":\"integer\",\"minimum\":64,\"maximum\":512,\"default\":320}",
+        "cols" => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":16,\"default\":4}",
+        "flag" => choice(["None","Pick","Reject"]),
+        "color_label" => choice(["None","Red","Yellow","Green","Blue","Purple"]),
+        "rating" => "{\"type\":\"integer\",\"minimum\":0,\"maximum\":5}",
+        "captured_at" => "{\"type\":[\"string\",\"null\"]}",
+        "add_tags" | "remove_tags" | "add_albums" | "remove_albums" => array(TEXT,0,200),
+        "mode" => choice(["tone","wb","both"]),
+        "kind" => choice(["wb","color_range","spot_source","map_coords"]),
+        "x" | "y" => "{\"type\":\"number\",\"minimum\":0,\"maximum\":1}",
+        "radius" => "{\"type\":\"number\",\"minimum\":0.001,\"maximum\":0.25,\"default\":0.025}",
+        "action" => if name == "manage_stacks" { choice(["auto_stack","stack","unstack","set_cover"]) } else { choice(["save","delete"]) },
+        "format" => choice(["jpeg","png","webp","avif","jxl","tiff"]),
+        "apply" | "all" | "recursive" | "restore_deleted" | "include_histogram" | "clipping_overlay" | "strip_gps"
+            | "strip_metadata" | "dry_run" | "collapse_stacks" | "unstack_all" => FALSE_BOOL.clone(),
+        "to_source" => "{\"type\":\"boolean\",\"default\":true}",
+        "patch" | "recipe_patch" => obj(properties(specs,"")),
+        "recipe" => {
+            let spots = array(obj(properties(specs,"spots."),["x","y","src_x","src_y","radius"]),0,128)
+            let masks = array(obj(properties(specs,"masks.")),0,16)
+            obj("${properties(specs,"")},\"version\":{\"const\":1},\"spots\":$spots,\"masks\":$masks")
+        },
+        "ops" => local_schema(specs,name == "edit_spots"),
+        "modules" => {
+            let fields: Vec<str> = []
+            for module in soret.automation.modules() {
+                let description = std.json.encode(std.text.join(module.fields,", "))
+                fields.push("\"${module.name}\":{\"type\":\"boolean\",\"default\":false,\"description\":$description}")
+            }
+            obj(std.text.join(fields,","))
+        },
+        _ => TEXT.clone(),
+    }
+}
+
+priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let definitions: Vec<mcp.Tool> = []
+    let specs = soret.automation.controls()
+    for tool in soret.automation.tools() {
+        let fields: Vec<str> = []
+        let required: Vec<str> = []
+        for f in tool.fields.split(" ") {
+            if f == "" { continue }
+            let key = f.strip_prefix("!") ?? f.clone()
+            if f.starts_with("!") { required.push(key.clone()) }
+            fields.push("\"$key\":${schema_field(tool.name,key,specs)}")
+        }
+        let schema = mcp.Schema.parse(obj(std.text.join(fields,","),required))?
+        definitions.push(mcp.Tool.new(tool.name.clone(),tool.description.clone(),move schema).with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(tool.read_only), idempotent_hint: .Some(tool.idempotent),
+            destructive_hint: .Some(tool.destructive), open_world_hint: .Some(false),
+        }))
+    }
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move definitions })?
+}

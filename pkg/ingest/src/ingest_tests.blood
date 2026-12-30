@@ -1001,3 +1001,16 @@ test "off-crop mask handles map in both directions within finite handle bounds" 
     }
     assert (try map_coords(crop, 0, 32, 0.5, 0.5, true)).is_err()
 }
+
+test "import read and directory errors never expose the absolute host path" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            let folder = soret.catalog.join_path("/private","album")
+            let file = ingest_file(soret.catalog.join_path(folder,"gone.jpg"))
+            assert file.failed == 1 && file.errors[0].starts_with("gone.jpg:") && !file.errors[0].contains("private")
+            let dir = ingest_folder(folder,true)
+            assert dir.failed == 1 && !dir.errors[0].contains("private")
+        }
+    }
+}

@@ -1,0 +1,327 @@
+namespace soret.automation
+
+@derive(std.Json)
+priv struct Outcome {
+    photo_id: str, field: str, status: str,
+    @std.Json(omit_empty)
+    error: Option<str> = .None,
+    @std.Json(omit_empty)
+    current_recipe_rev: Option<u64> = .None,
+    @std.Json(omit_empty)
+    updated_at_ms: Option<u64> = .None,
+}
+
+priv struct Batch {
+    client: str, epoch: str, ops: Vec<soret.catalog.SyncOp> = [], fields: Vec<str> = [],
+    bytes: u64 = 0, results: Vec<Outcome> = [], failure: Option<RuntimeFailure> = .None,
+}
+
+priv fn Batch.stop(mut batch: Batch, move failure: RuntimeFailure, status: str) {
+    for i in 0..batch.ops.len() {
+        batch.results.push(Outcome { photo_id: batch.ops[i].photo_id.clone(), field: batch.fields[i].clone(),
+            status: status.clone(), error: .Some(failure.message.clone()) })
+    }
+    batch.failure = .Some(move failure)
+    batch.ops.clear()
+    batch.fields.clear()
+    batch.bytes = 0
+}
+
+priv fn Batch.flush(mut batch: Batch) needs { Backend, Progress } {
+    if batch.ops.is_empty() { return }
+    if Progress.cancelled() { batch.stop(runtime("cancelled"),"not_attempted"); return }
+    let reply = try { Backend.push(batch.epoch,batch.ops)? } catch {
+        RuntimeFailure { message, code } => {
+            let status = if code == "OUTCOME_UNKNOWN" { "unknown" } else { "rejected" }
+            batch.stop(RuntimeFailure { message: move message, code: move code },status)
+            return
+        },
+        err => {
+            let detail = error_message(err)
+            let code = if err is .InvalidParameter && batch.results.is_empty() { "INVALID_PARAMS" } else { "RUNTIME_ERROR" }
+            batch.stop(RuntimeFailure { message: move detail, code },"rejected")
+            return
+        },
+    }
+    // Validate the complete acknowledgement before recording any of this chunk.
+    if reply.results.len() != batch.ops.len() {
+        batch.stop(unknown("incomplete operation acknowledgement"),"unknown")
+        return
+    }
+    for i in 0..batch.ops.len() {
+        let ack = reply.results[i]
+        let valid = match ack.status { "applied" | "duplicate" | "superseded" | "rejected" => true, _ => false }
+        if batch.ops[i].op_id != ack.op_id || !valid {
+            batch.stop(unknown("invalid operation acknowledgement"),"unknown")
+            return
+        }
+    }
+    for i in 0..batch.ops.len() {
+        let ack = reply.results[i]
+        batch.results.push(Outcome { photo_id: batch.ops[i].photo_id.clone(), field: batch.fields[i].clone(),
+            status: ack.status.clone(), error: ack.error.clone() })
+    }
+    batch.ops.clear()
+    batch.fields.clear()
+    batch.bytes = 0
+}
+
+priv fn Batch.skip(mut batch: Batch, id: str, key: str) {
+    batch.results.push(Outcome { photo_id: id.clone(), field: key.clone(), status: "not_attempted" })
+}
+
+priv fn Batch.add(mut batch: Batch, id: str, key: str, move kind: soret.catalog.SyncOpKind, stamp: u64)
+    needs { Backend, Progress, std.sys.Random } fails { soret.catalog.Error } {
+    if batch.failure is .Some { batch.skip(id,key); return }
+    let op_id = try { fresh_id(batch.client)? } catch {
+        err => {
+            batch.stop(move err,"not_attempted")
+            batch.skip(id,key)
+            return
+        },
+    }
+    let op = soret.catalog.SyncOp { photo_id: id.clone(), kind: move kind, timestamp_ms: stamp,
+        client_id: batch.client.clone(), op_id: move op_id }
+    let size = std.json.encode(op).len()
+    if batch.ops.len() >= 200 || batch.bytes + size + 1 > BATCH_BYTES { batch.flush() }
+    if batch.failure is .Some { batch.skip(id,key); return }
+    if batch.ops.is_empty() { batch.bytes = ops_body(batch.epoch,[]).len() } else { batch.bytes += 1 }
+    if batch.bytes + size > BATCH_BYTES {
+        if batch.results.is_empty() { fail bad("operation exceeds 2 MiB") }
+        batch.stop(runtime("operation exceeds 2 MiB"),"not_attempted")
+        batch.skip(id,key)
+        return
+    }
+    batch.bytes += size
+    batch.fields.push(key.clone())
+    batch.ops.push(move op)
+}
+
+priv fn statuses(results: Vec<Outcome>, failure: Option<RuntimeFailure>) -> Output fails { soret.catalog.Error } {
+    let extra = ""
+    let rejected = !results.is_empty() && results.all { item => item.status == "rejected" }
+    if failure is .Some(err) {
+        if err.code == "INVALID_PARAMS" { fail bad(err.message.clone()) }
+        extra = ",\"code\":${std.json.encode(err.code)},\"message\":${std.json.encode(err.message)}"
+    }
+    Output { json: "{\"results\":${std.json.encode(results)}$extra}", error: rejected || failure is .Some }
+}
+
+priv fn cull(mut batch: Batch, name: str, a: std.json.Value, stamp: u64)
+    needs { Backend, Progress, std.sys.Random } fails { soret.catalog.Error } {
+    let ids = ids_for(a)?
+    let changes: Vec<(str,soret.catalog.SyncOpKind)> = []
+    if name == "batch_cull" {
+        if optional<u8>(a,"rating")? is .Some(n) {
+            if n > 5 { fail bad("rating outside 0..5") }
+            changes.push(("rating",.SetRating(n)))
+        }
+        if optional<soret.catalog.Flag>(a,"flag")? is .Some(flag) { changes.push(("flag",.SetFlag(flag))) }
+        if optional<soret.catalog.ColorLabel>(a,"color_label")? is .Some(label) { changes.push(("color_label",.SetColorLabel(label))) }
+        if optional<str>(a,"title")? is .Some(text) { changes.push(("title",.SetTitle(move text))) }
+        if optional<str>(a,"caption")? is .Some(text) { changes.push(("caption",.SetCaption(move text))) }
+        if a.get_view("captured_at") is .Some(date) { changes.push(("captured_at",.SetCapturedAt(decode<Option<str>>(date)?))) }
+        for key in ["add_tags","remove_tags","add_albums","remove_albums"] {
+            let names = optional<Vec<str>>(a,key)? ?? continue
+            if names.len() > 200 { fail bad("too many memberships") }
+            for text in names {
+                let kind: soret.catalog.SyncOpKind = match key {
+                    "add_tags" => .AddTag(text.clone()), "remove_tags" => .RemoveTag(text.clone()),
+                    "add_albums" => .AddToAlbum(text.clone()), _ => .RemoveFromAlbum(text.clone()),
+                }
+                changes.push(("$key/$text",move kind))
+            }
+        }
+    } else { changes.push(("deleted",.SetDeleted(name == "trash_photos"))) }
+    if changes.is_empty() { fail bad("no culling fields supplied") }
+    for id in ids {
+        for (key,kind) in changes { batch.add(id,key,kind.clone(),stamp)? }
+    }
+}
+
+priv fn validate_stack_args(a: std.json.Value) fails { soret.catalog.Error } {
+    let action = arg<str>(a,"action")?
+    let allowed: Vec<str> = match action {
+        "auto_stack" => ["threshold_secs"],
+        "stack" => ["photo_ids","cover_id","stack_id"],
+        "set_cover" => ["stack_id","cover_id"],
+        "unstack" => if optional<bool>(a,"unstack_all")? ?? false { ["unstack_all","stack_id"] }
+            else { ["unstack_all","photo_ids"] },
+        _ => fail bad("unknown stack action"),
+    }
+    for key in ["photo_ids","cover_id","stack_id","threshold_secs","unstack_all"] {
+        if a.get_view(key) is .Some && !allowed.contains(key) { fail bad("$key is not applicable to $action") }
+    }
+    if a.get_view("stack_id") is .Some { validate_stack_id(arg<str>(a,"stack_id")?)? }
+}
+
+priv fn validate_stack_id(stack: str) fails { soret.catalog.Error } {
+    if stack == "" || stack.len() > 64 { fail bad("expected a stack_id") }
+    for ch: u32 in stack.chars() {
+        if !(ch >= 48 && ch <= 57 || ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch == 45 || ch == 95) {
+            fail bad("invalid stack_id")
+        }
+    }
+}
+
+priv fn stack_members(stack: str) -> Vec<str> needs { Backend } fails { soret.catalog.Error, RuntimeFailure } {
+    validate_stack_id(stack)?
+    let ids: Vec<str> = []
+    loop {
+        let page = Backend.page(Query { query: "stack:$stack deleted:all", offset: ids.len(), limit: 200 })?
+        for item in page.items { ids.push(item.id.clone()) }
+        if ids.len() >= page.total { break }
+        if page.items.is_empty() { fail runtime("incomplete stack membership page") }
+    }
+    move ids
+}
+
+priv fn stack(mut batch: Batch, a: std.json.Value, now: u64)
+    needs { Backend, Progress, std.sys.Random } fails { soret.catalog.Error, RuntimeFailure } {
+    let action = arg<str>(a,"action")?
+    let stack = optional<str>(a,"stack_id")? ?? ""
+    let stamp = now
+    if action == "set_cover" {
+        let cover = arg<str>(a,"cover_id")?
+        let members = stack_members(stack)?
+        if !members.contains(cover) { fail bad("cover is not a member of this stack") }
+        for id in members {
+            let r = Backend.photo(id)?
+            if r.state.stack_id != .Some(stack.clone()) { fail runtime("stack membership changed") }
+            if r.state.updated_at_ms == std.u64.MAX { fail runtime("invalid stack timestamp") }
+            stamp = std.num.max(stamp,r.state.updated_at_ms+1)
+        }
+        batch.add(cover,"stack_cover",.SetStackCover(true),stamp)?
+        return
+    }
+    if action == "unstack" {
+        let ids = if optional<bool>(a,"unstack_all")? ?? false { stack_members(stack)? } else { ids_for(a)? }
+        for id in ids { batch.add(id,"stack_id",.SetStack(.None),stamp)? }
+        return
+    }
+    if action != "stack" { fail bad("unknown stack action") }
+    let ids = ids_for(a)?
+    let cover = optional<str>(a,"cover_id")? ?? ids[0].clone()
+    if !ids.contains(cover) { fail bad("cover must be in photo_ids") }
+    let group = if stack == "" { std.enc.hex_str(std.sys.Random.bytes(16) ?? fail runtime("cannot generate stack ID")) } else { stack.clone() }
+    validate_stack_id(group)?
+    for id in ids {
+        batch.add(id,"stack_id",.SetStack(.Some(group.clone())),stamp)?
+        batch.add(id,"stack_cover",.SetStackCover(id == cover),stamp)?
+    }
+}
+
+priv fn organize(c: Config, epoch: str, name: str, a: std.json.Value) -> Output
+    needs { Backend, Progress, std.sys.Random, std.sys.Clock } fails { soret.catalog.Error, RuntimeFailure } {
+    let stamp = std.sys.Clock.wall().ns.to_u64()/1000000
+    let batch = Batch { client: c.client.clone(), epoch: epoch.clone() }
+    match name {
+        "batch_cull" | "trash_photos" | "restore_photos" => cull(mut batch,name,a,stamp)?,
+        "manage_stacks" => {
+            if arg<str>(a,"action")? == "auto_stack" {
+                return output(Backend.auto_stack(optional<u64>(a,"threshold_secs")? ?? 2,c.client)?)
+            }
+            stack(mut batch,a,stamp)?
+        },
+        "create_virtual_copy" => {
+            let id = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail runtime("cannot generate photo ID"))
+            let source = arg<str>(a,"source_photo_id")?
+            let label = optional<str>(a,"copy_label")? ?? "Virtual Copy"
+            batch.add(id,"copy",.CreateVirtualCopy { source_id: source.clone(), copy_label: label.clone() },stamp)?
+            batch.flush()
+            if batch.failure is .Some(err) {
+                if err.code == "INVALID_PARAMS" { fail bad(err.message.clone()) }
+                return Output { error: true, json: "{\"photo_id\":\"$id\",\"code\":${std.json.encode(err.code)},\"message\":${std.json.encode(err.message)}}" }
+            }
+            if batch.results[0].error is .Some(detail) { fail runtime(detail.clone()) }
+            if batch.results[0].status != "applied" && batch.results[0].status != "duplicate" { fail runtime("copy was not created") }
+            return Output { json: "{\"photo_id\":\"$id\",\"source_photo_id\":${std.json.encode(source)},\"copy_label\":${std.json.encode(label)}}" }
+        },
+        "manage_smart_albums" => {
+            let title = arg<str>(a,"name")?.trim()
+            let kind: soret.catalog.SyncOpKind = match arg<str>(a,"action")? {
+                "save" => .SaveSmartAlbum { name: title.clone(), query: arg<str>(a,"query")? },
+                "delete" => .DeleteSmartAlbum(title.clone()),
+                _ => fail bad("expected save or delete"),
+            }
+            batch.add(soret.catalog.CATALOG_OP_ID,title,move kind,stamp)?
+        },
+        _ => fail bad("unknown tool"),
+    }
+    batch.flush()
+    statuses(batch.results,batch.failure)?
+}
+
+priv fn paste(c: Config, epoch: str, a: std.json.Value) -> Output
+    needs { Backend, Progress, std.sys.Random } fails { soret.catalog.Error, RuntimeFailure } {
+    let modules = optional<PatchMask>(a,"modules")?
+    if (modules == .Some(PatchMask {})) { fail bad("select at least one module") }
+    let ids = ids_for(a,"target_photo_ids")?
+    let src = Backend.photo(arg<str>(a,"source_photo_id")?)?
+    let results: Vec<Outcome> = []
+    let failure: Option<RuntimeFailure> = .None
+    for i in 0..ids.len() {
+        if Progress.cancelled() { break }
+        let item = Outcome { photo_id: ids[i].clone(), field: "recipe", status: "rejected" }
+        try {
+            let r = Backend.photo(ids[i])?
+            let recipe = masked(r.state.recipe,src.state.recipe,modules)?
+            let ack = commit_recipe(c,epoch,r,recipe)?
+            item.status = if ack.error is .Some { "rejected" } else { ack.status.clone() }
+            if ack.error is .Some(detail) && failure is .None {
+                failure = .Some(RuntimeFailure { code: detail.clone(), message: ack.status.clone() })
+            }
+            item.error = move ack.error
+            item.current_recipe_rev = .Some(ack.current_recipe_rev)
+            item.updated_at_ms = .Some(ack.updated_at_ms)
+        } catch {
+            RuntimeFailure { message, code } => {
+                if code == "OUTCOME_UNKNOWN" { item.status = "unknown" }
+                item.error = .Some(message.clone())
+                if failure is .None || code == "OUTCOME_UNKNOWN" {
+                    failure = .Some(RuntimeFailure { message: move message, code: move code })
+                }
+            },
+            err => item.error = .Some(error_message(err)),
+        }
+        results.push(move item)
+        Progress.advance(i+1,ids.len())
+    }
+    statuses(results,failure)?
+}
+
+test "byte-bounded batches acknowledge mixed outcomes and local records never disclose source paths" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, Quiet } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let epoch = log.epoch.clone()
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), LocalBackend } {
+            let id = std.enc.hex_32(std.hash.blake3("example"))
+            let meta = soret.catalog.PhotoMeta { id: id.clone(), filename: "one.jpg", width: 1, height: 1,
+                source_path: .Some("private"), original_key: "original/a", thumb_key: "thumb/a", preview_key: "preview/a" }
+            assert soret.catalog.Library.ingest(meta,b"one",b"p",b"t",b"")?
+            assert Backend.photo(id)?.meta.source_path is .None
+            let batch = Batch { client: "test", epoch: epoch.clone() }
+            batch.add(id,"rating",.SetRating(3),5)?
+            batch.add(id,"rating",.SetRating(2),1)?
+            batch.add(id,"rating",.SetRating(8),7)?
+            batch.flush()
+            assert batch.results[0].status == "applied" && batch.results[1].status == "superseded"
+            assert batch.results[2].status == "rejected" && batch.results[2].error is .Some
+            let text = std.text.repeat("a",16000)
+            for i in 0..150u64 {
+                batch.add(id,"caption",.SetCaption(text.clone()),i+8)?
+                assert batch.bytes <= BATCH_BYTES
+            }
+            assert batch.results.len() > 3 && batch.ops.len() < 150
+            assert batch.bytes == ops_body(epoch,batch.ops).len()
+            batch.flush()
+            assert batch.results.len() == 153 && Backend.photo(id)?.state.caption == text
+            let config = Config {}
+            let args = std.json.Value.parse("{\"path\":\"db\"}")?
+            assert call(config,epoch,"import_folder",args)?.error
+            let export = std.json.Value.parse("{\"photo_ids\":[\"$id\"],\"format\":\"jpeg\",\"out_dir\":\"db\"}")?
+            assert call(config,epoch,"export_photos",export)?.error
+            assert fresh_id("agent")? != fresh_id("agent")?
+        }
+    }
+}

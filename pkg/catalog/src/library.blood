@@ -42,8 +42,14 @@ pub shareable service Library {
     fn auto_stack(threshold_secs: u64, client_id: str) -> StackResult fails { Error, std.sys.IoError }
     fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta
     fn apply(ops: [SyncOp]) -> Applied fails { Error, std.sys.IoError }
+    fn apply_recipe_if_rev(photo_id: str, epoch: str, expected_recipe_rev: u64, recipe: Recipe, op_id: str, client_id: str) -> RecipeCommit fails { Error, std.sys.IoError }
     fn restore(id: str) -> bool fails { Error, std.sys.IoError }
-    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8]) -> bool fails { Error, std.sys.IoError }
+    fn ingest_checked(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8], restore_deleted: bool) -> bool fails { Error, std.sys.IoError }
+}
+
+pub fn Library.ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8], restore_deleted: bool = true)
+    -> bool needs { Library } fails { Error, std.sys.IoError } {
+    Library.ingest_checked(meta,original,preview,thumb,smart_preview,restore_deleted)?
 }
 
 // Service operations have fixed arity. Keep the public call compatible with
@@ -94,10 +100,10 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
         let result = db.with({ mut log =>
             let result = stack_unassigned(mut log, threshold_secs, client_id)?
             head_seq.store(log.seq(), .Release)
-            result
+            move result
         })
         if result.stacks_created > 0 { Changes.notify(result.seq) }
-        result
+        move result
     }
 
     fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta {
@@ -120,6 +126,16 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
         move result
     }
 
+    fn apply_recipe_if_rev(photo_id: str, epoch: str, expected_recipe_rev: u64, recipe: Recipe, op_id: str, client_id: str) -> RecipeCommit fails { Error, std.sys.IoError } {
+        let result = db.with({ mut log =>
+            let result = log.apply_recipe_if_rev(photo_id, epoch, expected_recipe_rev, recipe, op_id, client_id)?
+            head_seq.store(log.seq(), .Release)
+            move result
+        })
+        if result.status == "applied" { Changes.notify(result.seq) }
+        move result
+    }
+
     fn restore(id: str) -> bool fails { Error, std.sys.IoError } {
         let seq = db.with({ mut log =>
             if !restore_deleted(mut log, id)? { return 0u64 }
@@ -131,7 +147,7 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
         true
     }
 
-    fn ingest(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8]) -> bool fails { Error, std.sys.IoError } {
+    fn ingest_checked(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8], restore_deleted: bool) -> bool fails { Error, std.sys.IoError } {
         if meta.smart_preview_key is .Some(key) && key != blob_key("smart", meta.id, "hsp1")? {
             fail .InvalidParameter { detail: "invalid smart preview key" }
         }
@@ -162,6 +178,9 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
                 BlobStore.put(meta.thumb_key, thumb)?
                 if meta.smart_preview_key is .Some(key) { BlobStore.put_durable(key, smart_preview)? }
                 db.with({ mut log =>
+                    // A user can trash a duplicate during derivative repair.
+                    // Recheck the opt-in under the commit lock.
+                    if !fresh && !restore_deleted && log.photo(meta.id)?.state.deleted { return (0u64,false) }
                     let added = fresh || log.photo(meta.id)?.state.deleted
                     if !record_ingest(mut log, meta)? { return (0u64, false) }
                     photo_count.store(log.count(), .Release)

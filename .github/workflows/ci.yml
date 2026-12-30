@@ -29,6 +29,7 @@ jobs:
       - run: blood lint
       - run: make build
       - run: blood test --release
+      - run: python3 pkg/mcp/tests/protocol_test.py
       - run: make app
       - name: Render through the signed bundle
         run: python3 -B scripts/smoke_test.py
@@ -49,6 +50,7 @@ jobs:
       - run: blood lint
       - run: make build
       - run: blood test --release
+      - run: python3 pkg/mcp/tests/protocol_test.py
       - name: Verify the full Linux renderer and window libraries were linked
         run: |
           ldd soret-desktop > "$RUNNER_TEMP/libs"
@@ -72,6 +74,7 @@ jobs:
       - run: blood lint
       - run: ./scripts/build.ps1
       - run: blood test --release
+      - run: python pkg/mcp/tests/protocol_test.py
       - run: ./soret-server.exe --help
       - name: Verify GUI subsystem, help and headless WARP render
         run: python -B scripts/smoke_test.py

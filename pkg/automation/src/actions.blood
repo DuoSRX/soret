@@ -1,0 +1,200 @@
+namespace soret.automation
+
+pub struct Output {
+    pub json: str,
+    pub image: str = "",
+    pub error: bool = false,
+}
+
+priv fn failed(failure: RuntimeFailure) -> Output {
+    Output { error: true, json: std.json.encode(failure) }
+}
+
+priv fn output<T: std.Json>(value: T) -> Output { Output { json: std.json.encode(value) } }
+
+priv fn arg<T: std.Json>(args: std.json.Value, key: str) -> T fails { soret.catalog.Error } {
+    decode<T>(field(args,key)?)?
+}
+
+priv fn optional<T: std.Json>(args: std.json.Value, key: str) -> Option<T> fails { soret.catalog.Error } {
+    if args.get_view(key) is .Some(v) { return .Some(decode<T>(v)?) }
+    .None
+}
+
+priv fn ids_for(args: std.json.Value, key: str = "photo_ids", limit: u64 = 200) -> Vec<str> fails { soret.catalog.Error } {
+    let ids = arg<Vec<str>>(args,key)?
+    if ids.is_empty() || ids.len() > limit { fail bad("expected 1..$limit photo IDs") }
+    let seen = Set.new<str>()
+    let unique: Vec<str> = []
+    for id in move ids {
+        if !soret.catalog.valid_id(id) { fail bad("invalid photo ID") }
+        if seen.insert(id.clone()) { unique.push(move id) }
+    }
+    move unique
+}
+
+priv fn fresh_id(client: str) -> str needs { std.sys.Random } fails { RuntimeFailure } {
+    let bytes = std.sys.Random.bytes(16) ?? fail runtime("cannot generate operation ID")
+    "mcp-$client-${std.enc.hex_str(bytes)}"
+}
+
+priv fn commit_recipe(c: Config, epoch: str, r: soret.catalog.PhotoRecord, recipe: soret.catalog.Recipe)
+    -> soret.catalog.RecipeCommit needs { Backend, std.sys.Random } fails { soret.catalog.Error, RuntimeFailure } {
+    recipe.validate()?
+    let request = ConditionalRecipe { epoch: epoch.clone(), expected_recipe_rev: r.state.recipe_rev, recipe: recipe.clone(),
+        op_id: fresh_id(c.client)?, client_id: c.client.clone() }
+    // Conditional requests are always one photo per body. Never split a
+    // recipe into separately visible changes or replay on a different base.
+    if std.json.encode(request).len() > BATCH_BYTES { fail bad("recipe exceeds 2 MiB") }
+    Backend.commit(r.meta.id,request)?
+}
+
+priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, a: std.json.Value)
+    -> Output needs { Backend, std.sys.Random, Progress } fails { soret.catalog.Error, RuntimeFailure } {
+    if optional<u64>(a,"expected_recipe_rev")? is .Some(expected) && expected != r.state.recipe_rev {
+        return Output { error: true, json: "{\"status\":\"conflict\",\"error\":\"CONFLICT\",\"current_recipe_rev\":${r.state.recipe_rev},\"updated_at_ms\":${r.state.updated_at_ms}}" }
+    }
+    let base = r.state.recipe
+    let apply = true
+    let next = match name {
+        "patch_recipe" => {
+            apply = !(optional<bool>(a,"dry_run")? ?? false)
+            patch_recipe(base,field(a,"patch")?)?
+        },
+        "reset_recipe" => {
+            let all = optional<bool>(a,"all")? ?? false
+            let modules = optional<PatchMask>(a,"modules")?
+            if all == (modules is .Some) { fail bad("specify all:true or a non-empty modules object") }
+            if all { soret.catalog.Recipe {} } else { masked(base,soret.catalog.Recipe {},modules)? }
+        },
+        "auto_develop" => {
+            apply = optional<bool>(a,"apply")? ?? false
+            let mode = arg<str>(a,"mode")?
+            let proxy = Backend.proxy(r)?
+            match mode {
+                "tone" => soret.ingest.auto_tone(proxy,base),
+                "wb" => soret.ingest.auto_wb(proxy,base),
+                "both" => soret.ingest.auto_tone(proxy,soret.ingest.auto_wb(proxy,base)),
+                _ => fail bad("expected tone, wb or both"),
+            }
+        },
+        "edit_spots" => {
+            let ops = arg<Vec<std.json.Value>>(a,"ops")?
+            let auto = ops.any { op => op.get_view("auto_source") is .Some(v) && v.as_bool() == .Some(true) }
+            let proxy: Option<heme.core.RasterImage> = if auto { .Some(Backend.proxy(r)?) } else { .None }
+            apply_spot_ops(base,ops,proxy)?
+        },
+        "edit_masks" => apply_mask_ops(base,arg<Vec<std.json.Value>>(a,"ops")?)?,
+        _ => fail bad("unknown tool"),
+    }
+    next.validate()?
+    let status = "preview"
+    let rev = r.state.recipe_rev
+    if apply {
+        if Progress.cancelled() { fail runtime("cancelled") }
+        let result = commit_recipe(c,epoch,r,next)?
+        if result.error is .Some { return Output { json: std.json.encode(result), error: true } }
+        rev = result.current_recipe_rev
+        status = move result.status
+    }
+    let diff = object()
+    let old = encoded(base)?
+    let value = encoded(next)?
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let before = field(old,keys[i])?
+            if before.encode() == values[i].encode() { continue }
+            let change = object()
+            change.push("before",before)
+            change.push("after",values[i].clone())
+            diff.push(keys[i].clone(),std.json.ObjectBuilder.finish(move change))
+        }
+    }
+    let changes = std.json.ObjectBuilder.finish(move diff).encode()
+    Output { json: "{\"status\":\"$status\",\"recipe_rev\":$rev,\"recipe\":${value.encode()},\"diff\":$changes}" }
+}
+
+priv fn sample(r: soret.catalog.PhotoRecord, recipe: soret.catalog.Recipe, a: std.json.Value)
+    -> Output needs { Backend } fails { soret.catalog.Error, RuntimeFailure } {
+    let x = arg<f32>(a,"x")?
+    let y = arg<f32>(a,"y")?
+    if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 { fail bad("coordinates must be normalized") }
+    let kind = arg<str>(a,"kind")?
+    if kind == "map_coords" {
+        let (u,v) = soret.ingest.map_coords(recipe.crop,r.meta.width,r.meta.height,x,y,optional<bool>(a,"to_source")? ?? true)
+            ?? fail bad("cannot map coordinates")
+        return output(soret.ingest.Coordinates { x: u, y: v })
+    }
+    let proxy = Backend.proxy(r)?
+    match kind {
+        "wb" => output(heme.develop.wb_from_patch(proxy,x,y,soret.ingest.edits(recipe)) ?? fail runtime("cannot sample white balance")),
+        "color_range" => {
+            let (hue_deg,chroma) = soret.ingest.pick_color_range(proxy,recipe,x,y,optional<u64>(a,"mask_index")?)
+                ?? fail bad("cannot sample color")
+            output(soret.ingest.ColorPick { hue_deg,chroma })
+        },
+        "spot_source" => {
+            let (src_x,src_y) = soret.ingest.suggest_spot_source(proxy,recipe,x,y,optional<f32>(a,"radius")? ?? 0.025f32)
+                ?? fail runtime("cannot find spot source")
+            output(soret.ingest.SpotSource { src_x,src_y })
+        },
+        _ => fail bad("unknown sample kind"),
+    }
+}
+
+priv fn visual(name: str, r: soret.catalog.PhotoRecord, a: std.json.Value) -> Output
+    needs { Backend } fails { soret.catalog.Error, RuntimeFailure } {
+    let recipe = if a.get_view("recipe_patch") is .Some(patch) {
+        if a.get_view("recipe") is .Some { fail bad("choose recipe or recipe_patch") }
+        patch_recipe(r.state.recipe,patch)?
+    } else { optional<soret.catalog.Recipe>(a,"recipe")? ?? r.state.recipe.clone() }
+    recipe.validate()?
+    if name == "sample_photo" { return sample(r,recipe,a)? }
+    let input = decode<RenderInput>(excluding(a,["photo_id","recipe_patch","recipe"])?)?
+    input.recipe = .Some(move recipe)
+    let preview = Backend.render(r,input)?
+    let image = std.mem.replace(mut preview.image_base64,"")
+    Output { json: std.json.encode(preview), image: move image }
+}
+
+@derive(std.Json)
+priv struct ExportResult {
+    photo_id: str, path: str = "", bytes: u64 = 0, status: str = "rejected",
+    @std.Json(omit_empty)
+    error: Option<str> = .None,
+}
+
+priv fn export_photos(c: Config, a: std.json.Value) -> Output
+    needs { Backend, Progress, std.sys.Fs } fails { soret.catalog.Error, RuntimeFailure } {
+    if c.exports.is_empty() { fail runtime("export disabled: configure --allow-export ROOT") }
+    let dir = confined_dir(arg<str>(a,"out_dir")?,c.exports,false)?
+    let ids = ids_for(a)?
+    let input = decode<Export>(excluding(a,["photo_ids","out_dir"])?)?
+    if input.quality == 0 || input.quality > 100 { fail bad("quality outside 1..100") }
+    match input.format {
+        "jpeg" | "png" | "webp" | "avif" | "jxl" | "tiff" => {},
+        _ => fail bad("invalid export format"),
+    }
+    let results: Vec<ExportResult> = []
+    for i in 0..ids.len() {
+        if Progress.cancelled() { break }
+        let item = ExportResult { photo_id: ids[i].clone() }
+        try {
+            let r = Backend.photo(ids[i])?
+            if r.state.deleted { fail soret.catalog.Error.MissingPhoto }
+            let data = Backend.export_one(r,input)?
+            if Progress.cancelled() { break }
+            let checked = confined_dir(dir,c.exports,false)?
+            if checked != dir { fail runtime("export destination changed") }
+            item.path = write_exclusive(dir,r.meta.filename,input.format,data) ?? fail runtime("cannot save export")
+            item.bytes = data.len()
+            item.status = "exported"
+        } catch {
+            RuntimeFailure { message, .. } => item.error = .Some(move message),
+            err => item.error = .Some(error_message(err)),
+        }
+        results.push(move item)
+        Progress.advance(i+1,ids.len())
+    }
+    Output { json: "{\"results\":${std.json.encode(results)}}", error: results.any { item => item.error is .Some } }
+}
