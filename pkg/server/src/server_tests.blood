@@ -590,7 +590,7 @@ test "missing and damaged HSP1 bypass warm render caches and repair invalidates 
 priv layer PausedOriginal(started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>): std.sys.Fs
     needs { std.sys.Fs, std.sys.Clock } {
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        if path.ends_with("original/one.jpg") {
+        if path.replace("\\", "/").ends_with("original/one.jpg") {
             started.store(true, .Release)
             if !wait_flag(resume) { fail std.sys.io(.TimedOut, "export admission blocked") }
         }
