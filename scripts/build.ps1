@@ -29,7 +29,7 @@ try {
         $stage = Join-Path $work "soret-$Version-windows-x86_64"
         try {
             New-Item -ItemType Directory -Force dist, "$stage/assets" | Out-Null
-            Copy-Item soret-desktop.exe, soret-server.exe, soret-mcp.exe, soret-cli.exe, README.md $stage
+            Copy-Item soret-desktop.exe, soret-server.exe, soret-mcp.exe, soret-cli.exe, README.md, LICENSE $stage
             Copy-Item assets/icon.svg "$stage/assets/"
             Copy-Item web "$stage/web" -Recurse
             Remove-Item "$stage/web/tests" -Recurse -Force

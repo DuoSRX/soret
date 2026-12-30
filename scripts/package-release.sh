@@ -16,7 +16,7 @@ folder="soret-$version-$target"
 stage="$work/$folder"
 mkdir -p "$stage/assets"
 test -s web/soret.wasm
-cp soret-server soret-mcp soret-cli README.md "$stage/"
+cp soret-server soret-mcp soret-cli README.md LICENSE "$stage/"
 cp assets/icon.svg "$stage/assets/"
 cp -R web "$stage/"
 rm -rf "$stage/web/tests"
