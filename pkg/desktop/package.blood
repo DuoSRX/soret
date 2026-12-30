@@ -3,11 +3,7 @@ Package {
     entry: "soret.desktop.main"
     ffi: Ffi {
         symbols: ["AttachConsole", "GetStdHandle", "SetStdHandle"]
-        windows: Link {
-            c_sources: ["ffi/win_f16.c"]
-            c_flags: ["-std=c23"]
-            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
-        }
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
     deps: [
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
