@@ -1,49 +1,48 @@
 # Roadmap
 
-Planned work for Soret across the catalog server, WebAssembly editor, native desktop app, and agent/automation interfaces. Engine-level image/RAW/GPU work is tracked alongside this in Heme's `ROADMAP.md`.
+Planned work across the Soret desktop app, catalog server, browser editor, and automation tools. Lower-level image, RAW, and GPU kernel work is tracked alongside this in Heme's `ROADMAP.md`.
 
-## Top Priorities
+## Next up
 
-1. **GPU-Accelerated Develop Pipeline + Per-Stage Caching**
-   - **Per-stage profile (`G0`) + CPU per-stage caching (`DevelopCache`) + fast 1:1 RAW pan drafts (`G1`):** wire bounded `heme.develop` stage caching into Desktop, stateful Web Wasm sessions, and Server decoded-proxy leases, plus Bilinear lens-warp pan drafts in `heme.raw`.
-   - **GPU compute pipeline (`G2`–`G3`, Metal first, Vulkan/DX12/WebGPU next):** narrow Heme-owned compute service (`heme.develop.gpu` + `heme.gpu.metal`) with CPU oracle parity (`≤ 1 LSB`), IOSurface `.Surface` zero-copy display in `soret-desktop`, and VRAM-budgeted tiled 61 MP exports.
-   - Full reviewed architecture and verification plan: [GPU-PIPELINE-PLAN.md](GPU-PIPELINE-PLAN.md).
+### 1. GPU develop pipeline and per-stage caching
+- Profile each develop stage (`G0`), add bounded per-stage CPU caching (`DevelopCache`) across Desktop, WebAssembly sessions, and Server proxy renders, and add fast bilinear lens-warp pan drafts for 1:1 RAWs (`G1`).
+- Move the develop pipeline onto GPU compute (`G2`–`G3`, Metal first, then Vulkan/DX12/WebGPU) with `≤ 1 LSB` parity against the CPU reference, zero-copy IOSurface presentation on macOS Desktop, and VRAM-budgeted tiled 61 MP exports.
+- Plan: [GPU-PIPELINE-PLAN.md](GPU-PIPELINE-PLAN.md).
 
-2. **Native `heme.raw` Expansion**
-   - Promote camera RAW formats from the runtime LibRaw fallback to pure-Blood `heme.raw` as native decoders (LinearRaw/ProRAW/JXL DNG + lens opcodes, CR2/CR3, NEF, RAF/X-Trans, ORF, RW2, PEF, SRW) land.
+### 2. Native `heme.raw` decoders
+- Gradually promote camera formats off the runtime LibRaw fallback into pure-Blood `heme.raw` decoders: LinearRaw/ProRAW/JXL DNG and DNG lens opcodes, Canon CR2/CR3, Nikon NEF, Fujifilm RAF (Bayer and X-Trans), Olympus ORF, Panasonic RW2, Pentax PEF, and Samsung SRW.
 
-## Completed Milestones
+## Later
 
-- **Runtime LibRaw Fallback (Broader Camera RAW Support):** zero-compile-time-dependency, MIT-safe runtime loader (`pkg/libraw`, `dlopen` / `LoadLibraryExW` with LibRaw 0.21–0.22 ABI guards) wired across ingest (`HSP1` smart previews + EXIF), full-resolution exports (with GPS/metadata stripping), Desktop 1:1 linear Display P3 editing, and `catalog_info` capabilities — supporting Canon CR2/CR3/CRW, Fujifilm RAF (Bayer & X-Trans), Nikon NEF/NRW, Olympus/OM ORF, Panasonic RW2, Leica RWL, Pentax PEF, Hasselblad 3FR/FFF, Samsung SRW, Sigma X3F, and non-Bayer/ProRAW DNG while keeping Sony ARW & Bayer DNG on pure-Blood `heme.raw` and `web/soret.wasm` at zero host imports (290/290 release tests verified 100% green across macOS, Linux, and Windows CI).
-- **Agent Automation, MCP Server & Scriptable CLI (`soret-mcp`, `soret-cli`, `soret-desktop --control`):** compare-and-set recipe commits (`expected_recipe_rev`, epoch guards, idempotent `op_id`) + Desktop foreign-edit Undo snapshotting, shared `pkg/automation` library, pure-Blood `soret-mcp` (28 tools + MCP resources, closed-loop `render_preview`/`render_contact_grid`, culling, stacking, virtual copies, `patch_recipe`, `auto_develop`, `edit_spots`, `edit_masks`, selective copy/paste, confined import/export), scriptable `soret-cli`, and opt-in live Desktop control (`0600` Unix socket + lockfile on Unix, authenticated loopback TCP + pinned-handle owner verification on Windows, embedded loopback HTTP server, async settlement, live GPU screenshots), verified 100% green across macOS, Linux, and Windows CI (274/274 release tests + live E2E suites). Architecture record: [AGENT-AUTOMATION-PLAN.md](AGENT-AUTOMATION-PLAN.md).
-- **Cross-Platform Desktop (Windows, Linux & macOS Packaging):** native macOS (`arm64`), Linux (`ubuntu-24.04` / Vulkan), and Windows (`x86_64` / D3D12 WARP + `/SUBSYSTEM:WINDOWS`) server & desktop builds verified green in CI (234/234 release tests + live headless GPU rendering on all 3 platforms), macOS `Soret.app` bundle (`make app`), Windows/Linux release packaging (`scripts/build.ps1`, `scripts/package-release.sh`), CI-gated release workflow, and 1,000-photo real-world stress test (`scripts/stress_test.py`).
+### Local AI tools (optional downloadable models)
+- Bayer RAW neural denoise (e.g. RawNIND weights, downloaded on demand).
+- Semantic masks (Subject, Sky, Background, Object, Describe), Auto Mask brush, and edge refinement.
+- People and Faces view: XMP face region read/write, editable face boxes in Loupe, `person:` search, and optional local face detection/recognition.
 
-## Darkroom, AI & Retouching
+### Darkroom and retouching depth
+- Spots and removal: PatchMatch content-aware fill, Visualize Spots dust overlay, and red/pet eye removal.
+- Tone and color: parametric tone curve splits, on-image Targeted Adjustment Tool for Curves and HSL, Point Color, and Camera Calibration.
+- Optics and geometry: Auto Upright (Auto, Level, Vertical, Full, Guided) and Auto Straighten.
+- Lens Blur with synthetic depth-of-field bokeh and mask/brush refinement.
+- Preset Amount slider (0–200%), larger built-in preset set, and persistent Edit History / Snapshots.
+- Photo Merge: aligned, deghosted HDR Merge, Panorama stitching, and HDR Panorama to DNG.
 
-3. **Local AI & Semantic Tools (Optional Downloadable Models)**
-   - **AI Denoise:** Bayer RAW neural denoising (e.g. RawNIND weights, downloaded on demand).
-   - **Semantic masking:** Subject, Sky, Background, Object, and Describe masks (classical heuristics + optional local segmentation model such as SAM), plus **Auto Mask** brush and **Refine Edges**.
-   - **People & Faces view:** read/write XMP face names, editable face boxes in Loupe, `person:` search, and optional local face detection/recognition models.
+### Interop, migration, and self-hosting
+- XMP sidecar read/write and auto-write (including Lightroom `crs:` develop settings and XMP presets).
+- Lightroom `.lrcat` / Cloud library migration with resume and deduplication.
+- In-place folder workflows (Add in Place, Copy, Move, rename templates, watched folders) alongside Soret's managed blob store.
+- Self-hosted NAS deployment (`Dockerfile`, `docker-compose.yml`, HDD originals + SSD cache/catalog tiering, Tailscale access) and encrypted secondary backup.
+- Mobile-friendly web UI: responsive phone/tablet layouts, touch gestures (pinch-to-zoom, swipe, touch sliders and mask handles), and PWA installability.
 
-4. **Pro Darkroom & Retouching Depth**
-   - **Spots & removal:** PatchMatch content-aware Fill (non-generative), **Visualize Spots** high-contrast dust overlay, and **Red Eye / Pet Eye** removal.
-   - **Tone & color:** Parametric Tone Curve (movable region splits), **Targeted Adjustment Tool** (drag directly on the photo for Curves and HSL), **Point Color**, and **Camera Calibration** panel.
-   - **Geometry & optics:** **Auto Upright** (Auto, Level, Vertical, Full, Guided perspective) and **Auto Straighten**.
-   - **Lens Blur:** synthetic depth-of-field bokeh panel with focus shape and mask/brush refinement.
-   - **Presets & history:** **Preset Amount** slider (0–200%), expanded built-in preset library (beyond the initial 6 looks), and persistent **Named Versions / Edit History / Snapshots**.
-   - **Photo Merge:** auto-aligned, deghosted **HDR Merge**, **Panorama** stitching (spherical/cylindrical/perspective + boundary warp + auto crop), and **HDR Panorama → DNG**.
+### Culling, HDR output, and publishing
+- Survey view (multi-photo side-by-side culling) and Justified masonry grid.
+- HDR output and display: gain-map JPEG, PQ/HLG AVIF, PQ PNG/JXL, float TIFF, Visualize HDR overlay, and native EDR/HDR display.
+- Export extras: watermarks, output sharpening, target file-size cap, custom naming templates, and flat PSD export.
+- Print layouts (contact sheet PDF, picture package, ICC soft-proofing) and Slideshow playback/export.
 
-## Client/Server Sync, Migration & Output
+## Shipped
 
-5. **XMP Sidecar Interop, Lightroom Migration & NAS Client/Server Deployment**
-   - **XMP sidecar read/write & auto-write:** read and write standard `.xmp` sidecars including Lightroom `crs:` develop settings and XMP presets.
-   - **Lightroom `.lrcat` / Cloud migration:** bulk-import existing libraries (ratings, flags, labels, albums/collections, keywords, stacks, virtual copies, and non-destructive recipes) with resume and deduplication.
-   - **In-place folder workflows:** support Add in Place, Copy, Move, folder/rename templates, and watched folders alongside Soret's managed blob store.
-   - **NAS Docker, Tailscale & secondary backup:** `Dockerfile` + `docker-compose.yml` for self-hosted NAS deployment (RAID HDD originals + SSD catalog/thumbs/HSP1 tiering, Tailscale networking, multi-device desktop/web sync) and automated encrypted/rclone secondary backup (e.g. Files.com / Google Drive).
-   - **Mobile-compatible Web UI:** responsive phone/tablet layouts (collapsible drawer sidebars, bottom action/develop sheet, safe-area insets), touch-first gestures (pinch-to-zoom, pan, swipe between photos, touch sliders, tap-to-rate/flag culling, touch crop/brush/mask handles), and PWA installability for browsing, culling, and editing on iOS/Android over Tailscale.
-
-6. **Culling, Export, HDR & Publishing**
-   - **Culling & grid views:** **Survey view** (multi-photo side-by-side culling beyond 2-up Compare) and a **Justified Photo Grid** (aspect-ratio-preserving masonry alongside the square grid).
-   - **HDR output & display:** gain-map JPEG, PQ/HLG AVIF, PQ PNG/JPEG XL, and float TIFF export, **Visualize HDR** overlay, and native EDR/HDR display output.
-   - **Export extras:** text/image watermarks, output sharpening, target file-size limit, custom naming templates, and flat PSD export.
-   - **Print & Slideshow:** Print layout editor (Single Image, Contact Sheet PDF, Picture Package, Custom Package, ICC soft-proofing) and full-screen Slideshow playback & export.
+- Cross-platform desktop, server, and browser editor: native macOS arm64 (`Soret.app`), Linux x86_64 (Vulkan), and Windows x86_64 (D3D12) builds, release packaging, CI-gated release workflow, and 1,000-photo stress test.
+- Full everyday darkroom and local edits: linear Display P3 pipeline, `HSP1` HDR smart previews, 1:1 RAW rendering, Tone, Curves, HSL, 3-way Color Grading, B&W mix, Texture/Clarity/Dehaze/Grain/Defringe/Keystone, WB Eyedropper, Heal/Clone spots, 5 composable mask types with 15 local adjustments, Virtual Copies, Burst Stacks, Compare view, Smart Albums, and 16-bit TIFF / batch ZIP export.
+- Agent automation (`soret-mcp`, `soret-cli`, `soret-desktop --control`): compare-and-set recipes, native Undo snapshots, 28 MCP tools + resources, live desktop remote control and screenshots, and confined import/export. Architecture: [AGENT-AUTOMATION-PLAN.md](AGENT-AUTOMATION-PLAN.md).
+- Runtime LibRaw fallback (`pkg/libraw`): zero-compile-dependency MIT-safe runtime loader for LibRaw 0.21–0.22 covering Canon, Fujifilm, Nikon, Olympus, Panasonic, Leica, Pentax, Hasselblad, Samsung, Phase One, Sigma, and non-Bayer/ProRAW DNG across ingest, 1:1, and export while keeping Sony ARW and Bayer DNG on pure-Blood `heme.raw`.
