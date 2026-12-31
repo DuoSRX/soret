@@ -6,6 +6,8 @@ priv extern service Pinch {
     @target(os: "macos")
     fn next(mut x: f32,mut y: f32,mut delta: f32) -> i32 = "soret_magnify_next"
     @target(os: "macos")
+    fn hand(kind: i32) = "soret_magnify_hand"
+    @target(os: "macos")
     fn close() = "soret_magnify_close"
 }
 

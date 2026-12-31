@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|optical|zoom400|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip|settings|display|integrations] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT] [--headless-focus U,V]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|optical|optical-split|zoom400|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip|settings|display|integrations] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT] [--headless-focus U,V]]"
 
 priv struct Config {
     server: str = "",
@@ -81,7 +81,7 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 c.split = value == "split"
                 c.grade = value == "grade"
                 c.mode = match value {
-                    "grid" | "settings" | "display" | "integrations" => .Grid, "optical" | "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
+                    "grid" | "settings" | "display" | "integrations" => .Grid, "optical" | "optical-split" | "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
                     "spots" | "masks" | "matte" | "linear" | "radial" => .Loupe,
                     "zoom400" | "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
@@ -367,7 +367,10 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs { CatalogApi, h
     if c.view == "display" { s.settings = .Some(.Display) }
     if mode != .Grid { s.swap_rail() }
     s.mode = mode
-    if c.view == "optical" { s.optical.open = true }
+    if c.view == "optical" || c.view == "optical-split" {
+        s.optical.open = true
+        s.optical.split = c.view == "optical-split"
+    }
     if c.view == "zoom400" { s.viewport.zoom_scale = 4.0 }
     if c.focus is .Some((u,v)) {
         s.optical.u = u

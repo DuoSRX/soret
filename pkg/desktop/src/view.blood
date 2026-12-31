@@ -175,8 +175,20 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
             }
         }
         if s.optical.open && s.shown == s.id() && !s.developed.handle.is_none() {
-            optical_view(mut v,s,l.w,l.h)
+            optical_view(mut v,s,t,l.w,l.h)
         }
+    }
+    if s.optical.open && !s.eye {
+        let dragging = s.optical.grab is .Some
+        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move ev =>
+            match ev.kind {
+                .Wheel { .. } => .Send(Msg.PhotoWheel(false,move ev)),
+                .Down { button: .Left,.. } | .Up { button: .Left } | .Cancel => .Send(Msg.LensPointer(move ev)),
+                .Move if dragging => .Send(Msg.LensPointer(move ev)),
+                _ => .Pass,
+            }
+        }
+        return
     }
     if !s.cropping { photo_wheel(mut v,false) }
     if !s.cropping && !s.split && !s.eye && !s.local_mode() {

@@ -681,7 +681,7 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     let original: Option<Pixels> = .None
     if need_before || split {
         let neutral = heme.develop.Recipe { crop: r.crop }
-        if r != neutral || (recipe.optics != soret.catalog.Optics {}) {
+        if mix || r != neutral || (recipe.optics != soret.catalog.Optics {}) {
             let rect = source_rect(tile,area.source)
             if area.warp_window is .Some(w) { rect = heme.core.TileRect { x: rect.x+w.x,y: rect.y+w.y,..w } }
             if s.before is .Some(before) && before.rect == rect && before.crop == neutral.crop {

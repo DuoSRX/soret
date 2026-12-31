@@ -1,55 +1,131 @@
 namespace soret.desktop
 
+priv const LENS_FOOTER: f32 = 30.0
+priv const LENS_RADIUS: f32 = 14.0
+priv const LENS_MARGIN: f32 = 9.0
+
+@derive(Copy)
+priv enum LensGrab { Focus(ui.canvas.Pt), Panel(ui.canvas.Pt,ui.canvas.Pt), Divider(f32) }
+
 priv struct Optical {
     open: bool = false,
     pending: bool = false,
     scale: f32 = 1.0,
     u: f32 = 0.5,
     v: f32 = 0.5,
-    grab: Option<ui.canvas.Pt> = .None,
+    grab: Option<LensGrab> = .None,
+    parked: Option<ui.canvas.Pt> = .None,
+    wheel_travel: f32 = 0.0,
+    last_wheel: u64 = 0,
+    split: bool = false,
+    split_pos: f32 = 0.5,
     texture: Texture = Texture {},
     clean: Vec<u8> = [],
+    original: Vec<u8> = [],
+    uploaded_cut: u32 = 0,
     photo: str = "",
 }
 
 @derive(Copy)
 pub struct LensLayout {
     target: ui.canvas.Pt,
-    center: ui.canvas.Pt,
-    radius: f32,
-    photo: ui.Size,
+    focus: ui.Rect,
+    panel: ui.Rect,
+    photo: ui.Rect,
+    divider: f32,
 }
 
-priv fn lens_radius(w: f32, h: f32) -> f32 {
-    std.f32.floor(std.f32.min(145.0,std.f32.min(w,h)*0.21))
+priv fn lens_size(w: f32, h: f32) -> ui.Size {
+    let width = std.f32.clamp(std.f32.floor(std.f32.min(w,h)*0.39),224.0,272.0)
+    ui.Size { w: width,h: std.f32.min(width-20.0,h-2.0*LENS_MARGIN-LENS_FOOTER) }
 }
 
-priv fn lens_center(at: f32, size: f32, r: f32) -> f32 {
-    let margin = r+9.0
-    let offset = r*0.91
-    let right = at+offset <= size-margin || at < size*0.5
-    std.f32.clamp(at+(if right { offset } else { -offset }),margin,size-margin)
+priv fn panel_position(x: f32, length: f32, limit: f32, scale: f32) -> f32 {
+    std.f32.round(std.f32.clamp(x,LENS_MARGIN,limit-length-LENS_MARGIN)*scale)/scale
+}
+
+priv fn place_panel(f: ui.Rect, size: ui.Size, w: f32, h: f32, k: f32, parked: Option<ui.canvas.Pt>) -> ui.Rect {
+    let height = size.h+LENS_FOOTER
+    let x = f.x+(f.w-size.w)*0.5
+    let y = f.y+(f.h-height)*0.5
+    if parked is .Some(p) { x = p.x; y = p.y }
+    else {
+        let gap = 54.0f32
+        let right = w-f.right()
+        let below = h-f.bottom()
+        let across = std.f32.max(f.x,right)-size.w
+        let down = std.f32.max(f.y,below)-height
+        if across >= gap+LENS_MARGIN || across >= down {
+            x = if right >= size.w+gap+LENS_MARGIN || right >= f.x { f.right()+gap } else { f.x-gap-size.w }
+        } else {
+            y = if below >= f.y { f.bottom()+gap } else { f.y-gap-height }
+        }
+    }
+    ui.Rect.new(panel_position(x,size.w,w,k),panel_position(y,height,h,k),size.w,height)
+}
+
+// Intersect the sampled interval with the photo before enforcing the grip
+// minimum. At a corner, part of the lens is outside the source raster.
+priv fn focus_axis(focus: f32, pixels: f32, scale: f32, length: f32, full: i64) -> (f32,f32) {
+    let center = focus*length
+    let half = std.f32.round(pixels)/scale*length/full.to_f32()*0.5
+    let first = std.f32.max(0.0,center-half)
+    let end = std.f32.min(length,center+half)
+    let minimum = std.f32.min(length,18.0)
+    if end-first >= minimum { return (first,end-first) }
+    (std.f32.clamp(center-minimum*0.5,0.0,length-minimum),minimum)
 }
 
 pub fn State.lens_layout(s: State, w: f32, h: f32) -> LensLayout {
-    let tex = if s.before && !s.original.handle.is_none() { s.original } else { s.developed }
-    let photo = if tex.w > 0 && tex.h > 0 { fit(tex,w-36.0,h-36.0,0.0) } else { ui.Size { w,h } }
-    let target = ui.canvas.Pt.new(w*0.5+(s.optical.u-0.5)*photo.w,h*0.5+(s.optical.v-0.5)*photo.h)
-    let r = lens_radius(w,h)
+    let before = s.before && !s.original.handle.is_none()
+    let tex = if before { s.original } else { s.developed }
+    let fit_size = if tex.w > 0 && tex.h > 0 { fit(tex,w-36.0,h-36.0,0.0) } else { ui.Size { w,h } }
+    let photo = ui.Rect.new((w-fit_size.w)*0.5,(h-fit_size.h)*0.5,fit_size.w,fit_size.h)
+    let target = ui.canvas.Pt.new(photo.x+s.optical.u*photo.w,photo.y+s.optical.v*photo.h)
+    let size = lens_size(w,h)
     let k = s.bounds.scale
-    let center = ui.canvas.Pt.new(std.f32.round(lens_center(target.x,w,r)*k)/k,std.f32.round(lens_center(target.y,h,r)*k)/k)
-    LensLayout { target,center,radius: r,photo }
+    let c = if before { soret.catalog.Crop {} } else { s.projection().crop }
+    let m = s.record.meta
+    let (_,cw) = extent(std.num.max(1u32,if c.turns%2 == 0 { m.width } else { m.height }),c.left,c.right)
+    let (_,ch) = extent(std.num.max(1u32,if c.turns%2 == 0 { m.height } else { m.width }),c.top,c.bottom)
+    let (fx,fw) = focus_axis(s.optical.u,size.w*k,s.optical.scale,photo.w,cw)
+    let (fy,fh) = focus_axis(s.optical.v,size.h*k,s.optical.scale,photo.h,ch)
+    let focus = ui.Rect.new(photo.x+fx,photo.y+fy,fw,fh)
+    let panel = place_panel(focus,size,w,h,k,s.optical.parked)
+    let divider = panel.x+std.f32.round(std.f32.round(size.w*k)*s.optical.split_pos)/k
+    LensLayout { target,focus,panel,photo,divider }
 }
 
 pub fn LensLayout.hit(l: LensLayout, x: f32, y: f32) -> bool {
-    let at = ui.canvas.Pt.new(x,y)
-    ui.canvas.Pt.dist(at,l.center) <= l.radius || ui.canvas.Pt.dist(at,l.target) <= 12.0
+    l.panel.contains(x,y) || l.focus.inset(-3.0).contains(x,y)
+}
+
+pub fn LensLayout.on_divider(l: LensLayout, x: f32, y: f32) -> bool {
+    let height = l.panel.h-LENS_FOOTER
+    let knob = std.f32.abs(y-l.panel.y-height*0.5) <= 14.0
+    y < l.panel.y+height && std.f32.abs(x-l.divider) <= (if knob { 14.0 } else { 7.0 })
+}
+
+// Project the nearest point on the box onto the rounded card. The straight
+// edges and corner arcs share the same inset rectangle.
+pub fn LensLayout.tether(l: LensLayout) -> Option<(ui.canvas.Pt,ui.canvas.Pt)> {
+    let f = l.focus
+    let p = l.panel
+    if f.right() >= p.x && p.right() >= f.x && f.bottom() >= p.y && p.bottom() >= f.y { return .None }
+    let inner = p.inset(LENS_RADIUS)
+    let q = ui.canvas.Pt.new(std.f32.clamp(l.target.x,inner.x,inner.right()),std.f32.clamp(l.target.y,inner.y,inner.bottom()))
+    let a = ui.canvas.Pt.new(std.f32.clamp(q.x,f.x,f.right()),std.f32.clamp(q.y,f.y,f.bottom()))
+    let ratio = LENS_RADIUS/ui.canvas.Pt.dist(a,q)
+    .Some((a,q.translate((a.x-q.x)*ratio,(a.y-q.y)*ratio)))
 }
 
 pub fn State.close_optical(mut s: State) {
     if !s.optical.open { return }
     s.optical.open = false
     s.optical.grab = .None
+    s.optical.parked = .None
+    s.optical.wheel_travel = 0.0
+    s.pinch_travel = 0.0
     s.optical.pending = false
     // Compare and the optical crop are mutually exclusive. The second
     // worker slot holds the original and full-resolution AI derivative.
@@ -72,6 +148,15 @@ pub fn State.toggle_optical(mut s: State) {
     s.optical.pending = true
 }
 
+pub fn State.toggle_lens_split(mut s: State) {
+    let showing = s.optical.open && s.optical.split && !s.before
+    if !s.optical.open { s.toggle_optical() }
+    if !s.optical.open { return }
+    s.before = false
+    s.optical.split = !showing
+    s.optical.pending = true
+}
+
 pub fn State.lens_scale(mut s: State, scale: f32) {
     let next = std.f32.clamp(scale,1.0,8.0)
     if next == s.optical.scale { return }
@@ -79,117 +164,127 @@ pub fn State.lens_scale(mut s: State, scale: f32) {
     s.optical.pending = true
 }
 
-pub fn State.optical_drag(mut s: State, ev: ui.DragEvent) {
+@derive(Copy, Eq)
+priv enum LensCursor { Outside, Canvas, Grab, Drag, Divider, Button }
+
+pub fn State.lens_cursor(s: State, scene: ui.Scene<Msg>) -> LensCursor {
+    if !s.optical.open || s.eye || scene.eph.pointer is .Away { return .Outside }
+    if s.optical.grab is .Some(.Divider) { return .Divider }
+    if s.optical.grab is .Some { return .Drag }
+    let rect = pinch_canvas(s,scene)
+    let x = scene.eph.pointer_x
+    let y = scene.eph.pointer_y
+    if !rect.contains(x,y) { return .Outside }
+    x -= rect.x
+    y -= rect.y
+    let l = s.lens_layout(rect.w,rect.h)
+    if l.panel.contains(x,y) {
+        if s.optical.split && !s.before && l.on_divider(x,y) { return .Divider }
+        if y >= l.panel.bottom()-LENS_FOOTER && x >= l.panel.right()-108.0 { return .Button }
+    }
+    if l.hit(x,y) { .Grab } else { .Canvas }
+}
+
+pub fn State.lens_pointer(mut s: State, ev: ui.InputEvent) {
+    // Release capture even between photos. Only apply the final position
+    // when the displayed photo still matches the selection.
+    let released: Option<LensGrab> = match ev.kind {
+        .Up { button: .Left } => std.mem.replace(mut s.optical.grab,.None),
+        .Cancel => { s.optical.grab = .None; return },
+        .Down { button: .Left,.. } | .Move => .None,
+        _ => return,
+    }
+    if !s.optical.open || s.eye || s.shown != s.id() { return }
     let w = ev.rect.w
     let h = ev.rect.h
     let l = s.lens_layout(w,h)
-    let x = ev.x-ev.rect.x
-    let y = ev.y-ev.rect.y
-    if ev.kind == .Cancel { s.optical.grab = .None; return }
-    if ev.kind == .Start {
+    let x = ev.x
+    let y = ev.y
+    let p = l.panel
+    if ev.kind is .Down { button: .Left,clicks } {
         s.optical.grab = .None
-        if std.f32.abs(x-l.center.x) <= 23.0 && std.f32.abs(y-l.center.y-l.radius+12.0) <= 10.0 {
-            s.lens_scale(if s.optical.scale >= 8.0 { 1.0 } else { zoom_step(s.optical.scale,true) })
+        if p.contains(x,y) {
+            if s.optical.split && !s.before && l.on_divider(x,y) {
+                if clicks == 2 { s.optical.split_pos = 0.5; return }
+                s.optical.grab = .Some(.Divider(x-l.divider))
+            } else {
+                if y >= p.bottom()-LENS_FOOTER {
+                    if x >= p.right()-60.0 {
+                        s.lens_scale(if s.optical.scale >= 8.0 { 1.0 } else { zoom_step(s.optical.scale,true) })
+                        return
+                    }
+                    if x >= p.right()-108.0 { s.toggle_lens_split(); return }
+                    if clicks == 2 { s.optical.parked = .None; return }
+                }
+                s.optical.grab = .Some(.Panel(ui.canvas.Pt.new(x-p.x,y-p.y),ui.canvas.Pt.new(x,y)))
+            }
             return
         }
         if l.hit(x,y) {
-            s.optical.grab = .Some(ui.canvas.Pt.new(x-l.target.x,y-l.target.y))
-        } else if std.f32.abs(x-w*0.5) <= l.photo.w*0.5 && std.f32.abs(y-h*0.5) <= l.photo.h*0.5 {
-            s.optical.grab = .Some(ui.canvas.Pt.new(0.0,0.0))
+            s.optical.grab = .Some(.Focus(ui.canvas.Pt.new(x-l.target.x,y-l.target.y)))
+            return
         }
+        if l.photo.contains(x,y) { s.optical.grab = .Some(.Focus(ui.canvas.Pt.new(0.0,0.0))) }
     }
-    let grab = s.optical.grab ?? return
-    let u = unit((x-grab.x-w*0.5)/l.photo.w+0.5)
-    let t = unit((y-grab.y-h*0.5)/l.photo.h+0.5)
-    if ev.kind == .End { s.optical.grab = .None }
-    if u == s.optical.u && t == s.optical.v { return }
-    s.optical.u = u
-    s.optical.v = t
-    s.optical.pending = true
+    let grab = released ?? (s.optical.grab ?? return)
+    match grab {
+        .Panel(offset,start) => {
+            let dx = x-start.x
+            let dy = y-start.y
+            if s.optical.parked is .None && dx*dx+dy*dy <= 9.0 { return }
+            let pos = ui.canvas.Pt.new(panel_position(x-offset.x,p.w,w,s.bounds.scale),panel_position(y-offset.y,p.h,h,s.bounds.scale))
+            if pos.x != p.x || pos.y != p.y { s.optical.parked = .Some(pos) }
+        },
+        .Divider(offset) => s.optical.split_pos = std.f32.clamp((x-offset-p.x)/p.w,0.08,0.92),
+        .Focus(offset) => {
+            let u = unit((x-offset.x-l.photo.x)/l.photo.w)
+            let t = unit((y-offset.y-l.photo.y)/l.photo.h)
+            if u == s.optical.u && t == s.optical.v { return }
+            s.optical.u = u
+            s.optical.v = t
+            s.optical.pending = true
+        },
+    }
 }
 
 pub fn State.optical_job(mut s: State) -> Job {
     s.optical.pending = false
     let r = s.render_record()
     if s.before { r.state.recipe = soret.catalog.Recipe {} }
-    let radius = lens_radius(s.bounds.w,s.image_height(s.bounds.h))
-    let edge = std.f32.round(2.0*(radius-6.0)*s.bounds.scale).to_u32()
-    .Lens(move r,Viewport { w: edge,h: edge,u: s.optical.u,v: s.optical.v,zoom_scale: s.optical.scale,lens: true })
+    let size = lens_size(s.bounds.w,s.image_height(s.bounds.h))
+    let v = Viewport { w: std.f32.round(size.w*s.bounds.scale).to_u32(),h: std.f32.round(size.h*s.bounds.scale).to_u32(),
+        u: s.optical.u,v: s.optical.v,zoom_scale: s.optical.scale,lens: true }
+    .Lens(move r,v,s.optical.split && !s.before)
 }
 
-// Draw the two flared sides in a basis along the reticle-to-lens axis.
-// End inside the bezel so the circular image cuts the join cleanly.
-priv fn stem_point(l: LensLayout, along: f32, across: f32) -> ui.canvas.Pt {
-    let d = ui.canvas.Pt.dist(l.target,l.center)
-    let x = (l.center.x-l.target.x)/d
-    let y = (l.center.y-l.target.y)/d
-    l.target.translate(x*along-y*across,y*along+x*across)
+// The worker delivers registered, replicated halves. Moving the divider
+// only changes the upload, never the RAW tile or the development caches.
+priv fn lens_composite(after: [u8], before: [u8], width: u32, cut: u32) -> Vec<u8> {
+    let rgba = after.to_vec()
+    let stride = width.to_u64()*4
+    let bytes = cut.to_u64()*4
+    for row in 0..rgba.len()/stride {
+        let start = row*stride
+        let _ = std.slice.copy_from(mut rgba[start..start+bytes],before[start..start+bytes])
+    }
+    move rgba
 }
 
-priv fn stem(mut c: ui.canvas.Ctx, l: LensLayout) {
-    let distance = ui.canvas.Pt.dist(l.target,l.center)
-    // A circular fillet tangent to both rings. Its centre lies at the
-    // intersection of the rings expanded by the fillet radius.
-    let f = l.radius*0.25
-    let a = 9.0+f
-    let b = l.radius+f
-    let cx = (distance*distance+a*a-b*b)/(2.0*distance)
-    let cy = std.f32.sqrt(std.f32.max(0.0,a*a-cx*cx))
-    let start = std.f32.atan2(-cy,-cx)
-    let end = std.f32.atan2(-cy,distance-cx)
-    for side in [-1.0f32,1.0] {
-        let outer = stem_point(l,9.0*cx/a,side*9.0*cy/a)
-        let inner = stem_point(l,8.0,0.0)
-        for i in 1..25u64 {
-            let t = i.to_f32()/24.0
-            let (sn,cs) = std.f32.sin_cos(start+(end-start)*t)
-            let p = stem_point(l,cx+f*cs,side*(cy+f*sn))
-            let q = stem_point(l,8.0+(distance-l.radius-4.0)*t,0.0)
-            // Blood's sharp edge flags (AB, BC, CA) prevent antialiasing
-            // the internal edges twice. Only the outer arc needs coverage.
-            c.tri_solid(outer,inner,p,hex(0x242427),8 | 16)
-            c.tri_solid(p,inner,q,hex(0x242427),8 | 16 | 32)
-            c.line(outer,p,ui.canvas.StrokeStyle { width: 0.75,ink: hex(0x707075) })
-            outer = p
-            inner = q
-        }
-    }
+pub fn State.lens_cut(s: State) -> u32 {
+    if s.optical.original.is_empty() { return 0 }
+    if s.before { return s.optical.texture.w }
+    if !s.optical.split { return 0 }
+    std.f32.round(s.optical.texture.w.to_f32()*s.optical.split_pos).to_u32()
 }
 
-priv fn optical_view(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
-    let l = s.lens_layout(w,h)
-    let d = 2.0*l.radius
-    let left = l.center.x-l.radius
-    let top = l.center.y-l.radius
-    let size = ui.Size { w,h }
-    v.col("rim",at(left,top)) { mut v =>
-        let rim = v.style(ui.Style { bg: .Some(hex(0x242427)),corners: .Circle,border: .Some(hex(0x747477)),
-            border_w: 0.75,shadow_blur: 15.0,shadow_dy: 5.0,shadow_alpha: 0.52 })
-        v.rect("bezel",ui.Box.fixed(d,d).with_style(rim))
-    }
-    v.canvas("stem",size) { mut c,_time => stem(mut c,l) }
-    v.col("glass",at(left+6.0,top+6.0)) { mut v =>
-        let clip = v.style(ui.Style { bg: .Some(hex(0x161619)),corners: .Circle,clip_children: true })
-        v.stack("lens",ui.Box.fixed(d-12.0,d-12.0).with_style(clip)) { mut v =>
-            if !s.optical.texture.handle.is_none() && s.optical.photo == s.id() {
-                v.image("detail",ui.Size { w: d-12.0,h: d-12.0 },s.optical.texture.handle)
-            }
+pub fn State.upload_lens(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
+    let cut = s.lens_cut()
+    let ok = if cut == 0 { redisplay(mut win,mut s.optical.texture,s.optical.clean,s.clipping) }
+        else if cut == s.optical.texture.w { redisplay(mut win,mut s.optical.texture,s.optical.original,s.clipping) }
+        else {
+            let rgba = lens_composite(s.optical.clean,s.optical.original,s.optical.texture.w,cut)
+            redisplay(mut win,mut s.optical.texture,rgba,s.clipping)
         }
-    }
-    v.canvas("reticle",size) { mut c,_time =>
-        c.arc(l.center,l.radius-5.75,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 1.5,ink: hex(0x000000,0.72) })
-        c.arc(l.center,l.radius-6.5,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 0.65,ink: hex(0xffffff,0.38) })
-        c.arc(l.target,7.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 4.0,ink: hex(0x202023) })
-        c.arc(l.target,7.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 1.2,ink: hex(0xf4f4f6) })
-        c.arc(l.target,1.25,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 2.5,ink: hex(0x202023) })
-        c.arc(l.target,0.65,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 1.3,ink: hex(0xffffff,0.92) })
-    }
-    v.col("power",at(l.center.x-23.0,top+d-22.0)) { mut v =>
-        let pill = v.style(ui.Style { corners: .Capsule,bg: .Some(hex(0x222225)),border_w: 0.5,border: .Some(hex(0x59595e)),
-            shadow_blur: 3.0,shadow_dy: 1.0,shadow_alpha: 0.32 })
-        v.row("badge",ui.Box.fixed(46.0,20.0).with_style(pill).with_align(.Center).with_justify(.Center)) { mut v =>
-            let font = ui.Font { tabular_digits: true,..ui.Font.sized(11.5,ui.FACE_MEDIUM) }
-            v.text("label",percent_label(s.optical.scale),v.style(ui.Style { font,color: .Some(hex(0xf7f7f8)) }))
-        }
-    }
+    if ok { s.optical.uploaded_cut = cut }
+    ok
 }

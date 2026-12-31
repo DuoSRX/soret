@@ -78,3 +78,9 @@ void soret_magnify_close(void) {
     first = count = 0;
     pthread_mutex_unlock(&lock);
 }
+
+void soret_magnify_hand(int32_t kind) {
+    NSCursor *cursor = kind == 1 ? NSCursor.openHandCursor :
+        kind == 2 ? NSCursor.closedHandCursor : NSCursor.pointingHandCursor;
+    [cursor set];
+}

@@ -4,7 +4,7 @@ priv const ZOOM_STEPS: [f32; 5] = [0.0,1.0,2.0,4.0,8.0]
 priv const ZOOM_LABELS: [str; 5] = ["Fit","100%","200%","400%","800%"]
 
 @derive(Copy)
-priv enum ZoomAction { Set(f32), Step(bool), Optical }
+priv enum ZoomAction { Set(f32), Step(bool), Optical, OpticalSplit }
 
 priv fn percent_label(scale: f32) -> str { "${std.f32.round(scale*100.0).to_u64()}%" }
 
@@ -20,6 +20,7 @@ pub fn State.zoom_action(mut s: State, action: ZoomAction) {
     if s.cropping || s.id() == "" { return }
     match action {
         .Optical => s.toggle_optical(),
+        .OpticalSplit => s.toggle_lens_split(),
         .Step(up) => {
             if s.optical.open {
                 s.lens_scale(zoom_step(s.optical.scale,up))
@@ -78,8 +79,15 @@ priv fn zoom_at(mut s: State, x: f32, y: f32, w: f32, h: f32, factor: f32, toggl
     if s.mode == .Grid || s.cropping || s.proof.active || s.settings is .Some || s.local.handle != .None { return }
     if !pinch || toggle { s.pinch_travel = 0.0 }
     if s.optical.open && !toggle && s.lens_layout(w,h).hit(x,y) {
-        s.pinch_travel = 0.0
-        s.lens_scale(s.optical.scale*factor)
+        // A pinch consists of many small events. Step once per deliberate
+        // movement, ignoring jitter and resetting at the gesture boundary.
+        let delta = factor-1.0
+        if s.pinch_travel*delta < 0.0 { s.pinch_travel = 0.0 }
+        s.pinch_travel += delta
+        if std.f32.abs(s.pinch_travel) >= 0.16 {
+            s.lens_scale(zoom_step(s.optical.scale,delta > 0.0))
+            s.pinch_travel = 0.0
+        }
         return
     }
     let dx = (x-w*0.5)*s.bounds.scale
@@ -126,7 +134,19 @@ pub fn State.photo_wheel(mut s: State, peer: bool, ev: ui.InputEvent) {
     let lens = s.optical.open && s.lens_layout(ev.rect.w,ev.rect.h).hit(ev.x,ev.y)
     if lens || ev.mods.ctrl || ev.mods.cmd {
         if dy == 0.0 { return }
-        if lens && !precise { s.lens_scale(zoom_step(s.optical.scale,dy < 0.0)); return }
+        if lens {
+            if precise {
+                if ev.time_ns > s.optical.last_wheel+200000000 || s.optical.wheel_travel*dy < 0.0 {
+                    s.optical.wheel_travel = 0.0
+                }
+                s.optical.last_wheel = ev.time_ns
+                s.optical.wheel_travel += dy
+                if std.f32.abs(s.optical.wheel_travel) < 32.0 { return }
+                s.optical.wheel_travel = 0.0
+            }
+            s.lens_scale(zoom_step(s.optical.scale,dy < 0.0))
+            return
+        }
         let delta = if precise { -dy*0.006f32 } else if dy < 0.0 { 0.20 } else { -0.20 }
         zoom_at(mut s,ev.x,ev.y,ev.rect.w,ev.rect.h,std.f32.exp(std.f32.clamp(delta,-2.0,2.0)),false,peer)
     } else {
@@ -211,7 +231,7 @@ pub fn State.tool_center(s: State) -> Option<(f32,f32)> {
 
 pub fn State.zoom_gesture(mut s: State, ev: ui.DragEvent) {
     if s.mode == .Grid || s.cropping || s.eye || s.split || s.local_mode() || s.pair.active { return }
-    if s.optical.open { s.optical_drag(ev); return }
+    if s.optical.open { return }
     let dx = ev.x-ev.start_x
     let dy = ev.y-ev.start_y
     if ev.kind == .Start {

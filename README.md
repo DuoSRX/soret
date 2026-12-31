@@ -111,7 +111,7 @@ Desktop previews and full-resolution exports on Desktop and Server apply AI Deno
 
 ### Workspace and controls
 
-- Pixel-peeping zoom up to 800% and a draggable Optical Loupe for checking detail while the full photo stays in view.
+- Inspect detail at 100–800% with the Optical Loupe. Drag the Tethered Focus Box to sample a new spot, park the preview panel independently, and use **Split** to compare Before and After inside the lens.
 - Dark and light themes with an optional dark mat around the photo in light mode, red or neutral edit indicators, a toggleable histogram, and an optional millisecond render-time readout.
 - Eight reorderable tool cards (Light, Color, Curve, Color Grading, HSL Mixer, Detail, Optics, and Frame) whose custom order persists across your catalog.
 - Collapsible cards with hover reset and per-card bypass switches for quick A/B checks, plus an **All** / **Edited** filter to hide untouched panels.

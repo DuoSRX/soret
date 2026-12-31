@@ -10,6 +10,7 @@ priv struct Hover {
     show_at: u64 = 0,
     visible: bool = false,
     cursor: ui.PointerCursor = .Default,
+    lens: LensCursor = .Outside,
 }
 
 priv fn tooltip_text(id: ui.Id) -> str {
@@ -105,12 +106,26 @@ priv fn hover_info(scene: ui.Scene<Msg>, id: ui.Id, now: u64, meta: soret.catalo
     move h
 }
 
-pub fn State.hover_tick(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window, now: u64) -> bool needs { ui.WindowHost } {
+pub fn State.hover_tick(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window, now: u64) -> bool needs { ui.WindowHost, Pinch } {
     let id = scene.hovered()
-    if id != s.hover.id {
+    let lens = s.lens_cursor(scene)
+    if id != s.hover.id || lens != s.hover.lens {
         let redraw = s.hover.visible
+        let was_hand = s.hover.lens is .Grab | .Drag
         s.hover = hover_info(scene,id,now,s.record.meta)
+        s.hover.lens = lens
+        s.hover.cursor = match lens {
+            .Outside => s.hover.cursor,
+            .Canvas => .Default,
+            .Divider => .ResizeEW,
+            .Button | .Grab | .Drag => .Pointer,
+        }
         let _ = win.set_cursor(s.hover.cursor)
+        // Blood's portable hand cursor is a pointing hand. AppKit also
+        // distinguishes hovering a draggable region from holding it.
+        if std.os.target() is .MacOs && s.hover.cursor == .Pointer && (was_hand || lens is .Grab | .Drag) {
+            Pinch.hand(if lens == .Grab { 1 } else if lens == .Drag { 2 } else { 0 })
+        }
         return redraw
     }
     if !scene.pressed().is_none() || scene.is_dragging() || s.dragging {

@@ -321,6 +321,7 @@ pub fn State.center(mut s: State) {
 }
 
 priv fn State.begin_navigation(mut s: State) {
+    s.optical.grab = .None
     s.end_pan()
     s.cancel_pointer()
     s.commit_name()
@@ -419,6 +420,7 @@ priv fn State.panes(mut s: State, rail: bool, inspector: bool) {
 
 pub fn State.select(mut s: State, i: u64) {
     if i >= s.items.len() { return }
+    s.optical.grab = .None
     if s.history_focus != s.items[i].id { s.history_focus = "" }
     if !s.marked.contains(s.items[i].id) { s.clear_marks(); s.anchor = "" }
     if s.record.meta.id != s.items[i].id {
@@ -807,6 +809,7 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
 }
 
 pub fn State.key(mut s: State, key: ui.KeyIn) {
+    if s.eye && key == .Escape { s.eye = false; return }
     if key == .Escape && s.optical.open { s.close_optical(); return }
     if key == .Escape && s.card_drag is .Some { s.card_drag = .None; return }
     if s.proof.active { s.proof_key(key); return }
@@ -817,7 +820,6 @@ pub fn State.key(mut s: State, key: ui.KeyIn) {
         if s.panel == SPOTS { s.local_action(.DeleteSpot) }
         return
     }
-    if s.eye && key == .Escape { s.eye = false; return }
     if s.cropping && key == .Enter { s.end_crop(true); return }
     if s.cropping && key == .Escape { s.end_crop(false); return }
     if !s.pair.active && !s.cropping && s.editing() && s.point is .Some && (key is .Delete | .Backspace) {
@@ -878,6 +880,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Info => s.info = !s.info,
         .Clipping => s.clipping = !s.clipping,
         .Eye => {
+            s.optical.grab = .None
             s.end_pan()
             s.leave_local()
             if s.id() == "" { return }
@@ -960,6 +963,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .PanBy(dx,dy) => s.pan_by(dx,dy),
         .ZoomGesture(ev) => s.zoom_gesture(ev),
+        .LensPointer(ev) => s.lens_pointer(ev),
         .Zoom(action) => s.zoom_action(action),
         .PhotoWheel(peer,ev) => s.photo_wheel(peer,ev),
         .Drag(start,dx,dy) => drag_photo(mut s,false,start,dx,dy),

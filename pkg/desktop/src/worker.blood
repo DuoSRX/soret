@@ -34,7 +34,7 @@ priv enum Job {
     // Coverage of the one mask in this recipe.
     Matte(soret.catalog.PhotoSummary,soret.catalog.Recipe,str),
     Render(soret.catalog.PhotoRecord, Mode, Viewport, RenderFlags),
-    Lens(soret.catalog.PhotoRecord,Viewport),
+    Lens(soret.catalog.PhotoRecord,Viewport,bool),
     Peer(PeerRequest), ReleasePeer,
     Pick(soret.catalog.PhotoSummary,Mode,Region,soret.catalog.Recipe,Pick),
     Sample(str, Mode, Region, soret.catalog.Recipe, f32, f32),
@@ -67,7 +67,7 @@ priv enum Done {
     Matte(str,str,soret.catalog.Recipe,f32,Option<Pixels>),
     Versions(str,Vec<Version>), Proof(str,soret.catalog.Recipe,u64,u32,Option<Pixels>),
     Picture(str, Mode, Picture),
-    Lens(str,Pixels),
+    Lens(str,Pixels,Option<Pixels>),
     Saved(str),
     Peer(soret.catalog.PhotoRecord, Mode, Picture,u64,Option<u64>),
     Scanned(ImportQueue), Imported(soret.catalog.IngestReport),
@@ -248,11 +248,11 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             }
             .Matte(item.id.clone(),key.clone(),recipe.clone(),covers,move px)
         },
-        .Lens(r,v) => {
+        .Lens(r,v,split) => {
             slot.load(soret.catalog.summary(r),.Pixels,work.epoch)?
             slot.load_derivative(r.meta,r.state.recipe.denoise,.Pixels)
-            let pic = slot.render(.Pixels,v,r.state.recipe) ?? fail bad("Could not develop optical loupe")
-            .Lens(r.meta.id.clone(),move pic.developed)
+            let pic = slot.render(.Pixels,v,r.state.recipe,RenderFlags { need_before: split }) ?? fail bad("Could not develop optical loupe")
+            .Lens(r.meta.id.clone(),move pic.developed,move pic.original)
         },
         .Render(r, mode, v, flags) => {
             slot.load(soret.catalog.summary(r), mode, work.epoch)?
@@ -456,7 +456,7 @@ priv fn dispatch(mut slot: Slot, mut peer: Slot, work: Work, stop: std.tasks.Can
     let result = run_job(mut slot,work,stop,cancel_export)
     // Keep edits in sync once the original is resident. On navigation
     // return Fit before starting the full-resolution download and decode.
-    if work.optical is .Some(job) && job is .Lens(r,_) && peer.id == r.meta.id
+    if work.optical is .Some(job) && job is .Lens(r,_,_) && peer.id == r.meta.id
         && peer.source is .Some && !stop.is_cancelled() {
         let other = Work { job: job.clone(),generation: work.generation,epoch: work.epoch.clone() }
         let frame = run_job(mut peer,other,stop)
@@ -492,6 +492,8 @@ pub fn State.prune(mut s: State, mut win: ui.Window) needs { Surfaces, ui.Window
         if !s.optical.texture.handle.is_none() { win.release_image(s.optical.texture.handle) }
         s.optical.texture = Texture {}
         s.optical.clean = []
+        s.optical.original = []
+        s.optical.uploaded_cut = 0
         s.optical.photo = ""
     }
     s.prune_looks(mut win)
@@ -984,10 +986,13 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         .Proof(photo,recipe,index,edge,px) => { let state = s.install_proof(mut win,photo,move recipe,index,edge,move px); s.note_preview(state,ms) },
         .Matte(photo,key,recipe,covers,px) => { let state = s.install_matte(mut win,photo,move key,move recipe,covers,move px); s.note_preview(state,ms) },
         .Look(photo,key,version,px) => { let state = s.install_look(mut win,photo,move key,version,move px); s.note_preview(state,ms) },
-        .Lens(id,px) => {
+        .Lens(id,px,original) => {
             if !s.optical.open || id != s.id() { return }
-            if display(mut win,mut s.optical.texture,mut s.optical.clean,move px,s.clipping) { s.optical.photo = move id }
-            else { s.notice = "Could not upload optical loupe" }
+            s.optical.original = if original is .Some(before) && before.w == px.w && before.h == px.h { move before.rgba } else { [] }
+            s.optical.clean = move px.rgba
+            s.optical.texture = Texture { handle: s.optical.texture.handle,w: px.w,h: px.h }
+            if s.upload_lens(mut win) { s.optical.photo = move id }
+            else { s.optical.photo = ""; s.notice = "Could not upload optical loupe" }
         },
         .Picture(id, mode, pic) => {
             // During a long drag, present completed frames for this photo while

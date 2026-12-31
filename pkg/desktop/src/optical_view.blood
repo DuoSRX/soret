@@ -1,0 +1,132 @@
+namespace soret.desktop
+
+priv fn focus_guide(mut c: ui.canvas.Ctx, l: LensLayout, accent: u32, halo: u32) {
+    if l.tether() is .Some((a,b)) {
+        // Draw short segments explicitly so the GPU and outline renderers
+        // agree on dash length even on a long diagonal tether.
+        let count = std.num.clamp(std.f32.round(ui.canvas.Pt.dist(a,b)/8.0).to_u64(),1u64,96u64)
+        let dx = (b.x-a.x)/count.to_f32()
+        let dy = (b.y-a.y)/count.to_f32()
+        c.line(a,b,ui.canvas.StrokeStyle { width: 2.75,ink: hex(halo,0.78) })
+        for i in 0..count {
+            let start = a.translate(i.to_f32()*dx,i.to_f32()*dy)
+            c.line(start,start.translate(0.58*dx,0.58*dy),ui.canvas.StrokeStyle { width: 1.25,ink: hex(accent) })
+        }
+    }
+    c.arc(l.target,2.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 4.0,ink: hex(GUIDE) })
+    c.arc(l.target,1.15,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 2.3,ink: hex(0xffffff) })
+}
+
+// Rect borders draw inward. Center both closed outlines on the sampled area.
+priv fn focus_border(mut v: ui.View<Msg>, key: str, focus: ui.Rect, width: f32, color: ui.Color) {
+    let r = focus.inset(-width*0.5)
+    v.col(key,at(r.x,r.y)) { mut v =>
+        let style = v.style(ui.Style { border_w: width,border: .Some(color) })
+        v.rect("outline",ui.Box.fixed(r.w,r.h).with_style(style))
+    }
+}
+
+priv fn lens_tag(mut v: ui.View<Msg>, label: str, x: f32) {
+    v.col(label,at(x,10.0)) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(hex(GUIDE,0.82)),radius: 5.0 })
+        v.row("tag",ui.Box.fixed(54.0,20.0).with_style(style).with_align(.Center).with_justify(.Center)) { mut v =>
+            v.text("word",label,ink(mut v,0xffffff,10.0,ui.FACE_SEMIBOLD))
+        }
+    }
+}
+
+priv fn lens_tags(width: f32, cut: f32) -> (bool,bool) { (cut >= 70.0,width-cut >= 70.0) }
+
+priv fn lens_divider(mut v: ui.View<Msg>, size: ui.Size, cut: f32, accent: u32, halo: u32) {
+    let (left,right) = lens_tags(size.w,cut)
+    if left { lens_tag(mut v,"BEFORE",10.0) }
+    if right { lens_tag(mut v,"AFTER",size.w-64.0) }
+    v.canvas("wipe",size) { mut c,_time =>
+        let a = ui.canvas.Pt.new(cut,0.0)
+        let b = ui.canvas.Pt.new(cut,size.h)
+        let mid = ui.canvas.Pt.mid(a,b)
+        let white = ui.canvas.StrokeStyle { width: 1.5,ink: hex(0xffffff) }
+        c.line(a,b,ui.canvas.StrokeStyle { width: 3.0,ink: hex(0x000000,0.50) })
+        c.line(a,b,white)
+        c.arc(mid,6.25,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 12.5,ink: hex(GUIDE) })
+        if halo == 0xffffff { c.arc(mid,11.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 3.0,ink: hex(halo,0.85) }) }
+        c.arc(mid,11.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 1.5,ink: hex(accent) })
+        for sign in [-1.0f32,1.0] {
+            let tip = mid.translate(6.0*sign,0.0)
+            c.line(tip,mid.translate(3.0*sign,-3.0),white)
+            c.line(tip,mid.translate(3.0*sign,3.0),white)
+        }
+    }
+}
+
+priv fn source_label(s: State) -> str {
+    let m = s.record.meta
+    let w = std.num.max(1u32,m.width)
+    let h = std.num.max(1u32,m.height)
+    let c = if s.before { soret.catalog.Crop {} } else { s.projection().crop }
+    let (u,v) = heme.develop.view_to_source(soret.ingest.develop_crop(c),w.to_f32()/h.to_f32(),s.optical.u,s.optical.v)
+    let x = std.num.min(w-1,(unit(u)*w.to_f32()).to_u32())
+    let y = std.num.min(h-1,(unit(v)*h.to_f32()).to_u32())
+    "$x, $y px"
+}
+
+@derive(Copy)
+priv enum LensPill { Off, On, Magnification }
+
+priv fn lens_pill(mut v: ui.View<Msg>, word: str, width: f32, pill: LensPill, t: Theme) {
+    let (bg,border,ink) = match pill {
+        .Off => (hex(t.p.raise),hex(t.p.edge,0.65),t.p.text),
+        .On => (hex(t.p.cta),hex(t.p.cta),t.p.cta_text),
+        .Magnification => (hex(t.p.accent,0.14),hex(t.p.accent,0.38),t.p.accent_text),
+    }
+    let style = v.style(ui.Style { bg: .Some(bg),border: .Some(border),border_w: t.pixel,radius: 6.0 })
+    v.row(word,ui.Box.fixed(width,21.0).with_style(style).with_align(.Center).with_justify(.Center)) { mut v =>
+        let font = ui.Font { tabular_digits: true,..ui.Font.sized(11.5,ui.FACE_SEMIBOLD) }
+        v.text("word",word,v.style(ui.Style { font,color: .Some(hex(ink)) }))
+    }
+}
+
+priv fn optical_view(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, h: f32) {
+    let l = s.lens_layout(w,h)
+    let p = l.panel
+    let size = ui.Size { w: p.w,h: p.h-LENS_FOOTER }
+    let split = s.optical.split && !s.before
+    let accent = t.p.accent
+    // Light Neutral uses a nearly black accent, so reverse its halo.
+    let halo = if t.p.dark || t.p.blood { 0x000000u32 } else { 0xffffff }
+    let canvas = ui.Size { w,h }
+    v.canvas("focus",canvas) { mut c,_time => focus_guide(mut c,l,accent,halo) }
+    focus_border(mut v,"focus-halo",l.focus,4.0,hex(halo,0.76))
+    focus_border(mut v,"focus-border",l.focus,1.6,hex(accent))
+    v.col("preview",at(p.x,p.y)) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(hex(t.p.card)),radius: LENS_RADIUS,clip_children: true,
+            shadow_blur: 14.0,shadow_dy: 4.0,shadow_alpha: if t.p.dark { 0.55 } else { 0.32 } })
+        v.stack("panel",ui.Box.fixed(p.w,p.h).with_style(card)) { mut v =>
+            v.col("body",ui.Box.fill()) { mut v =>
+                let glass = v.style(ui.Style { bg: .Some(hex(t.p.well)),clip_children: true,
+                    radii: .Some(ui.CornerRadii { tl: LENS_RADIUS,tr: LENS_RADIUS }) })
+                v.stack("lens",ui.Box.fixed(size.w,size.h).with_style(glass)) { mut v =>
+                    if !s.optical.texture.handle.is_none() && s.optical.photo == s.id() {
+                        v.image("detail",size,s.optical.texture.handle)
+                    }
+                    if split { lens_divider(mut v,size,l.divider-p.x,accent,halo) }
+                }
+                v.rect("seam",ui.Box.fixed(p.w,t.pixel).with_style(fill(mut v,t.p.edge)))
+                v.row("footer",ui.Box { h: .Fill,pad: ui.Insets { left: 11.0,right: 7.0 },gap: 6.0,align: .Center }) { mut v =>
+                    let label = v.style(ui.Style { font: numeric_font(.Left,11.5),color: .Some(hex(t.p.soft)) })
+                    v.text_box("coordinates",source_label(s),.Fill,fixed(20.0),label)
+                    lens_pill(mut v,"Split",42.0,if split { .On } else { .Off },t)
+                    lens_pill(mut v,percent_label(s.optical.scale),50.0,.Magnification,t)
+                }
+            }
+            let rim = v.style(ui.Style { border_w: 1.0,border: .Some(hex(t.p.edge)),radius: LENS_RADIUS })
+            v.rect("rim",ui.Box.fill().with_style(rim))
+        }
+    }
+    if l.tether() is .Some((_,b)) {
+        v.canvas("anchor",canvas) { mut c,_time =>
+            c.arc(b,2.25,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 4.5,ink: hex(halo) })
+            c.arc(b,1.5,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 3.0,ink: hex(accent) })
+        }
+    }
+}

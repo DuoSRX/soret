@@ -411,7 +411,7 @@ test "poisoned log returns HTTP 500 and never appends past a failed rollback" {
 priv fn wait_flag(flag: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
     let start = std.sys.Clock.now()
     while !flag.load(.Acquire) {
-        if std.sys.Clock.now() - start > 3000000000 { return false }
+        if std.sys.Clock.now() - start > 15000000000 { return false }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     true

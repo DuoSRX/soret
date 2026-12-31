@@ -133,10 +133,24 @@ test "magnification replicates only the visible RAW tile including Split Before 
     }
 }
 
-test "optical reticle and lens move independently of the Fit canvas and flip at every edge" {
+test "optical focus box tracks full crop pixels and auto placement flips at edges" {
     let s = local_state()
-    s.key(.Char { ch: 108 })
-    assert s.optical.open
+    s.record.meta.width = 3200
+    s.record.meta.height = 2400
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    s.toggle_optical()
+    for scale in [1.0f32,2.0,4.0,8.0] {
+        s.lens_scale(scale)
+        let l = s.lens_layout(1036.0,786.0)
+        assert l.focus.w == std.f32.max(18.0,544.0/scale*1000.0/3200.0)
+        assert l.focus.h == std.f32.max(18.0,504.0/scale*750.0/2400.0)
+        assert l.focus.x+l.focus.w*0.5 == l.target.x
+        assert l.focus.y+l.focus.h*0.5 == l.target.y
+    }
+    assert focus_axis(0.0,544.0,1.0,1000.0,3200) == (0.0f32,85.0f32)
+    assert focus_axis(1.0,544.0,1.0,1000.0,3200) == (915.0f32,85.0f32)
+    s.record.meta.width = 9504
+    s.record.meta.height = 6336
     for w in [320.0f32,890.0,1150.0] {
         let h = if w < 400.0 { 240.0f32 } else { 634.0 }
         for u in [0.0f32,0.5,1.0] {
@@ -144,42 +158,217 @@ test "optical reticle and lens move independently of the Fit canvas and flip at 
                 s.optical.u = u
                 s.optical.v = v
                 let l = s.lens_layout(w,h)
-                assert l.center.x >= l.radius && l.center.x+l.radius <= w
-                assert l.center.y >= l.radius && l.center.y+l.radius <= h
-                assert ui.canvas.Pt.dist(l.center,l.target) > l.radius+10.0
-                if u == 1.0 { assert l.center.x < l.target.x }
-                if v == 1.0 { assert l.center.y < l.target.y }
+                assert l.focus.w == 18.0 && l.focus.h == 18.0
+                assert l.focus.x >= l.photo.x && l.focus.right() <= l.photo.right()
+                assert l.focus.y >= l.photo.y && l.focus.bottom() <= l.photo.bottom()
+                assert l.panel.x >= 0.0 && l.panel.right() <= w
+                assert l.panel.y >= 0.0 && l.panel.bottom() <= h
+                if w >= 890.0 {
+                    let (a,b) = l.tether() ?? fail bad("Missing tether")
+                    if u == 1.0 { assert a.x == l.focus.x && b.x == l.panel.right() }
+                    else { assert a.x == l.focus.right() && b.x == l.panel.x }
+                    assert a.y == b.y
+                }
             }
         }
     }
-    s.optical.u = 0.5
+    s.record.meta.width = 10
+    s.record.meta.height = 10
+    let l = s.lens_layout(890.0,634.0)
+    assert l.focus == l.photo && l.tether() is .None
+}
+
+test "optical vertical placement, rounded corner tether and parking bounds" {
+    let s = local_state()
+    s.record.meta.width = 6000
+    s.record.meta.height = 4000
+    s.toggle_optical()
+    for v in [0.0f32,1.0] {
+        s.optical.v = v
+        let l = s.lens_layout(380.0,700.0)
+        let (a,b) = l.tether() ?? fail bad("Missing vertical tether")
+        assert a.x == b.x
+        if v == 0.0 { assert a.y == l.focus.bottom() && b.y == l.panel.y }
+        else { assert a.y == l.focus.y && b.y == l.panel.bottom() }
+    }
     s.optical.v = 0.5
+    s.optical.parked = .Some(ui.canvas.Pt.new(-1000.0,1000.0))
+    let corner = s.lens_layout(1150.0,814.0)
+    assert corner.panel.x == LENS_MARGIN && corner.panel.bottom() == 814.0-LENS_MARGIN
+    let (a,b) = corner.tether() ?? fail bad("Missing diagonal tether")
+    assert a.x == corner.focus.x && a.y == corner.focus.bottom()
+    let arc = ui.canvas.Pt.new(corner.panel.right()-LENS_RADIUS,corner.panel.y+LENS_RADIUS)
+    assert std.f32.abs(ui.canvas.Pt.dist(b,arc)-LENS_RADIUS) < 0.001
+    let small = s.lens_layout(380.0,500.0)
+    assert small.panel.x >= 0.0 && small.panel.bottom() <= 500.0
+}
+
+test "navigation and white balance cancel a held focus box before pointer release" {
+    for eye in [false,true] {
+        let s = local_state()
+        s.record.meta.width = 6400
+        s.record.meta.height = 4800
+        s.toggle_optical()
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let rect = pinch_canvas(s,scene)
+        let target = s.lens_layout(rect.w,rect.h).target
+        let x = rect.x+target.x
+        let y = rect.y+target.y
+        route(mut scene,mut s,mut shell,.Down { x,y })
+        assert s.optical.grab is .Some(.Focus) && gesturing(s)
+        route(mut scene,mut s,mut shell,.Key { key: if eye { .Char { ch: 119 } } else { .Right } })
+        assert s.optical.grab is .None && !gesturing(s)
+        if eye {
+            assert s.eye
+            route(mut scene,mut s,mut shell,.Move { x: x-60.0,y })
+            assert s.optical.u == 0.5 && s.optical.v == 0.5
+            route(mut scene,mut s,mut shell,.Key { key: .Escape })
+            assert !s.eye && s.optical.open
+        } else {
+            assert s.id() == "b" && s.shown != s.id()
+        }
+        route(mut scene,mut s,mut shell,.Up { x: x-60.0,y })
+        if !eye { s.record = fixture("b"); s.shown = s.id() }
+        route(mut scene,mut s,mut shell,.Move { x: x+90.0,y: y+35.0 })
+        assert s.optical.grab is .None && !gesturing(s)
+        assert s.optical.u == 0.5 && s.optical.v == 0.5
+        route(mut scene,mut s,mut shell,.Key { key: .Escape })
+        assert !s.optical.open && s.mode == .Loupe
+    }
+}
+
+test "only left release or cancellation clears a loupe drag while a photo is loading" {
+    for cancel in [false,true] {
+        let s = local_state()
+        s.toggle_optical()
+        let rect = ui.Rect.new(0.0,0.0,1100.0,800.0)
+        let target = s.lens_layout(rect.w,rect.h).target
+        let ev = ui.InputEvent { kind: .Down { button: .Left,clicks: 1 },x: target.x,y: target.y,rect,mods: ui.Mods {},time_ns: 0 }
+        s.lens_pointer(ev)
+        for button in [ui.Button.Right,.Middle] {
+            s.lens_pointer(ui.InputEvent { kind: .Up { button },x: target.x-50.0,..ev })
+            assert s.optical.grab is .Some(.Focus) && s.optical.u == 0.5
+        }
+        s.shown = ""
+        s.lens_pointer(ui.InputEvent { kind: if cancel { .Cancel } else { .Up { button: .Left } },x: target.x+50.0,..ev })
+        assert s.optical.grab is .None && !gesturing(s) && s.optical.u == 0.5
+    }
+}
+
+test "loupe drag cursors persist over the inspector until release" {
+    for divider in [false,true] {
+        let s = local_state()
+        s.toggle_optical()
+        if divider { s.toggle_lens_split() }
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let rect = pinch_canvas(s,scene)
+        let l = s.lens_layout(rect.w,rect.h)
+        let x = rect.x+(if divider { l.divider } else { l.target.x })
+        let y = rect.y+(if divider { l.panel.y+60.0 } else { l.target.y })
+        let outside = rect.right()+25.0
+        assert outside < WINDOW_W
+        route(mut scene,mut s,mut shell,.Down { x,y })
+        route(mut scene,mut s,mut shell,.Move { x: outside,y })
+        assert s.lens_cursor(scene) == (if divider { LensCursor.Divider } else { .Drag })
+        route(mut scene,mut s,mut shell,.Up { x: outside,y })
+        assert s.lens_cursor(scene) == .Outside && !gesturing(s)
+    }
+}
+
+test "preview panel stays automatic until pointer travel exceeds three points" {
+    let s = local_state()
+    s.toggle_optical()
     let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
     defer scene.close()
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let rect = pinch_canvas(s,scene)
-    for lens in [true,false] {
-        let l = s.lens_layout(rect.w,rect.h)
-        let p = if lens { l.center } else { l.target }
-        pointer_drag(mut scene,mut s,mut shell,rect.x+p.x,rect.y+p.y,-35.0,20.0)
-        let next = s.lens_layout(rect.w,rect.h)
-        assert std.f32.abs(next.target.x-l.target.x+35.0) < 0.01
-        assert std.f32.abs(next.target.y-l.target.y-20.0) < 0.01
+    let p = s.lens_layout(rect.w,rect.h).panel
+    let x = rect.x+p.x+40.0
+    let y = rect.y+p.y+50.0
+    for dx in [-1.0f32,-3.0] {
+        pointer_drag(mut scene,mut s,mut shell,x,y,dx,0.0)
+        assert s.optical.parked is .None && s.lens_layout(rect.w,rect.h).panel == p
     }
+    pointer_drag(mut scene,mut s,mut shell,x,y,-3.0,2.0)
+    assert s.optical.parked is .Some && s.lens_layout(rect.w,rect.h).panel == p.offset(-3.0,2.0)
+}
+
+test "optical focus, parked panel and split divider drag independently" {
+    let s = local_state()
+    s.record.meta.width = 6400
+    s.record.meta.height = 4800
+    s.key(.Char { ch: 108 })
+    assert s.optical.open && !s.optical.split
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let rect = pinch_canvas(s,scene)
+    let l = s.lens_layout(rect.w,rect.h)
+    let x0 = rect.x+l.target.x
+    let y0 = rect.y+l.target.y
+    route(mut scene,mut s,mut shell,.Move { x: x0,y: y0 })
+    assert s.lens_cursor(scene) == .Grab
+    route(mut scene,mut s,mut shell,.Down { x: x0,y: y0 })
+    route(mut scene,mut s,mut shell,.Move { x: x0-80.0,y: y0+20.0 })
+    assert s.lens_cursor(scene) == .Drag && s.optical.u < 0.5
+    route(mut scene,mut s,mut shell,.Up { x: x0-80.0,y: y0+20.0 })
+    let next = s.lens_layout(rect.w,rect.h)
+    assert std.f32.abs(next.target.x-l.target.x+80.0) < 0.01
+    assert std.f32.abs(next.target.y-l.target.y-20.0) < 0.01
+    assert next.panel != l.panel && s.optical.parked is .None
+    pointer_drag(mut scene,mut s,mut shell,rect.x+next.panel.x+60.0,rect.y+next.panel.y+50.0,35.0,-50.0)
+    let parked = s.lens_layout(rect.w,rect.h)
+    assert parked.target == next.target && s.optical.parked is .Some
+    assert parked.panel.x == next.panel.x+35.0 && parked.panel.y == next.panel.y-50.0
+    pointer_drag(mut scene,mut s,mut shell,rect.x+next.target.x,rect.y+next.target.y,-40.0,30.0)
+    assert s.lens_layout(rect.w,rect.h).panel == parked.panel && s.optical.u < 0.4
     pointer_drag(mut scene,mut s,mut shell,rect.x+rect.w*0.5,rect.y+rect.h*0.5,0.0,0.0)
     assert s.optical.u == 0.5 && s.optical.v == 0.5 && s.mode == .Loupe
-    let l = s.lens_layout(rect.w,rect.h)
+    let p = parked.panel.offset(rect.x,rect.y)
     for scale in [2.0f32,4.0,8.0,1.0] {
-        pointer_drag(mut scene,mut s,mut shell,rect.x+l.center.x,rect.y+l.center.y+l.radius-12.0,0.0,0.0)
+        pointer_drag(mut scene,mut s,mut shell,p.right()-30.0,p.bottom()-15.0,0.0,0.0)
         assert s.optical.scale == scale
     }
-    pinch_event(mut s,rect,rect.x+l.center.x,rect.y+l.center.y,0.5,false)
-    assert s.optical.scale == 1.5 && s.mode == .Loupe
+    pinch_event(mut s,rect,p.x+30.0,p.y+20.0,0.5,false)
+    assert s.optical.scale == 2.0 && s.mode == .Loupe
     s.apply(.Zoom(.Step(true)))
-    assert s.optical.scale == 2.0
+    assert s.optical.scale == 4.0
+    for precise in [true,false] {
+        s.apply(.PhotoWheel(false,ui.InputEvent { kind: .Wheel { dx: 0.0,dy: 40.0,precise },
+            x: p.x+30.0-rect.x,y: p.y+20.0-rect.y,rect,mods: ui.Mods {},time_ns: 0 }))
+        assert s.optical.scale == (if precise { 2.0f32 } else { 1.0 })
+    }
+    pointer_drag(mut scene,mut s,mut shell,p.right()-85.0,p.bottom()-15.0,0.0,0.0)
+    assert s.optical.split && s.optical.split_pos == 0.5
+    for sign in [-1.0f32,1.0] {
+        let x = s.lens_layout(rect.w,rect.h).divider+rect.x
+        pointer_drag(mut scene,mut s,mut shell,x,p.y+75.0,sign*p.w,0.0)
+        assert s.optical.split_pos == (if sign < 0.0 { 0.08f32 } else { 0.92 })
+        let slid = s.lens_layout(rect.w,rect.h)
+        assert slid.panel == parked.panel && slid.target == l.target
+        assert lens_tags(p.w,slid.divider-slid.panel.x) == (sign > 0.0,sign < 0.0)
+    }
+    let line = s.lens_layout(rect.w,rect.h).divider+rect.x
+    clicks_at(mut scene,mut s,mut shell,ui.Rect.new(line-2.0,p.y+32.0,4.0,8.0))
+    assert s.optical.split_pos == 0.5
+    clicks_at(mut scene,mut s,mut shell,ui.Rect.new(p.x+8.0,p.bottom()-26.0,90.0,20.0))
+    assert s.optical.parked is .None
+    let auto = s.lens_layout(rect.w,rect.h)
+    pointer_drag(mut scene,mut s,mut shell,rect.x+auto.panel.x+30.0,rect.y+auto.panel.y+30.0,-120.0,0.0)
+    assert s.optical.parked is .Some && s.lens_layout(rect.w,rect.h).tether() is .None
     s.key(.Escape)
     assert s.mode == .Loupe && !s.optical.open
+    s.toggle_optical()
+    assert s.optical.parked is .None
+    s.key(.Escape)
     s.key(.Escape)
     assert s.mode == .Grid
 }
@@ -193,10 +382,13 @@ test "optical live editing links the current recipe and releases its texture eve
         assert s.mode == .Loupe && s.optical.open && s.optical.scale == 4.0
         assert s.optical.u == 0.375 && std.f32.abs(s.optical.v-130.0/480.0) < 0.001
         s.release_pixels = false
+        s.line = Line { open: true,text: "Toggle Optical Loupe Split" }
+        s.line_action(.Enter)
+        assert s.optical.split
         s.apply(.Slide(.Exposure,1.0))
         let work = s.take_work(1) ?? fail bad("Missing edit")
         let .Render(r,_,_,_) = work.job else { fail bad("Missing fit") }
-        let .Some(.Lens(lens,v)) = work.optical else { fail bad("Missing optical") }
+        let .Some(.Lens(lens,v,true)) = work.optical else { fail bad("Missing optical") }
         assert lens.state.recipe == r.state.recipe && r.state.recipe.tone.exposure_ev == 1.0
         let slot = Slot { id: "a",source: rgb_source(ramp_image()?) }
         defer slot.close()
@@ -204,18 +396,23 @@ test "optical live editing links the current recipe and releases its texture eve
         defer win.close()
         if !win.is_open() { return }
         let neutral = slot.render(.Pixels,v,soret.catalog.Recipe {})?
-        let pic = slot.render(.Pixels,v,lens.state.recipe)?
+        let pic = slot.render(.Pixels,v,lens.state.recipe,RenderFlags { need_before: true })?
         assert pic.developed.rgba != neutral.developed.rgba
-        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Lens("a",move pic.developed)) },2)
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Lens("a",move pic.developed,move pic.original)) },2)
         assert !s.optical.texture.handle.is_none() && !s.optical.clean.is_empty()
+        assert s.optical.original == neutral.developed.rgba && s.optical.uploaded_cut == v.w/2
+        s.optical.split_pos = 0.25
+        assert s.refresh_clipping(mut win) && s.optical.uploaded_cut == v.w/4
+        assert !s.optical.pending && !s.refresh_clipping(mut win)
         s.apply(.Clipping)
         assert s.refresh_clipping(mut win)
         s.apply(.Compare)
-        assert s.optical.pending && s.optical_job() is .Lens(before,_) && before.state.recipe == soret.catalog.Recipe {}
+        assert s.refresh_clipping(mut win) && s.optical.uploaded_cut == v.w
+        assert s.optical.pending && s.optical_job() is .Lens(before,_,false) && before.state.recipe == soret.catalog.Recipe {}
         s.apply(.Local(.Masks))
         s.prune(mut win)
-        assert !s.optical.open && s.optical.texture.handle.is_none() && s.optical.clean.is_empty()
-        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Lens("a",move neutral.developed)) },3)
+        assert !s.optical.open && s.optical.texture.handle.is_none() && s.optical.clean.is_empty() && s.optical.original.is_empty()
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Lens("a",move neutral.developed,.None)) },3)
         assert s.optical.texture.handle.is_none()
     }
 }
@@ -398,5 +595,58 @@ test "navigation settles Fit before the Optical Loupe requests the new original"
             let both = dispatch(mut primary,mut peer,edit,stop.token())
             assert both.linked is .Some((_,.Ok(.Lens)))
         }
+    }
+}
+
+test "optical split registers every replicated pixel across edits and warped rotated crops" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let slot = Slot { id: "a",source: rgb_source(ramp_image()?) }
+        defer slot.close()
+        for crop in [soret.catalog.Crop {},soret.catalog.Crop { turns: 3,flip_h: true,left: 0.12,top: 0.21,right: 0.9,bottom: 0.85 },
+            soret.catalog.Crop { turns: 1,flip_v: true,vertical: 25.0,horizontal: -20.0,distortion: 18.0,
+                left: 0.1,top: 0.12,right: 0.8,bottom: 0.92,angle_deg: -6.0 }] {
+            for scale in [1.0f32,2.0,4.0,8.0] {
+                let v = Viewport { lens: true,w: 103,h: 87,u: 0.57,v: 0.44,zoom_scale: scale }
+                let r = soret.catalog.Recipe { crop }
+                let neutral = slot.render(.Pixels,v,r)?
+                let previous: Vec<u8> = []
+                for exposure in [-1.0f32,1.0] {
+                    r.tone.exposure_ev = exposure
+                    let pic = slot.render(.Pixels,v,r,RenderFlags { need_before: true })?
+                    let before = pic.original ?? fail bad("No neutral lens")
+                    assert before.rgba == neutral.developed.rgba && pic.area == neutral.area
+                    assert pic.developed.w == v.w && pic.developed.h == v.h
+                    let cut = 47u32
+                    let composite = lens_composite(pic.developed.rgba,before.rgba,v.w,cut)
+                    let changed = false
+                    for i in 0..composite.len() {
+                        if i/4%v.w.to_u64() < cut.to_u64() {
+                            assert composite[i] == neutral.developed.rgba[i]
+                            if !previous.is_empty() { assert composite[i] == previous[i] }
+                        } else {
+                            assert composite[i] == pic.developed.rgba[i]
+                            if !previous.is_empty() && composite[i] != previous[i] { changed = true }
+                        }
+                    }
+                    if !previous.is_empty() { assert changed }
+                    previous = move composite
+                }
+            }
+        }
+    }
+}
+
+test "optical split keeps the original for a denoise-only edit" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let clean = ramp_image()?
+        for i in 0..clean.tile.f32_data.len() { clean.tile.f32_data[i] = 0.05 }
+        let slot = Slot { id: "a",source: rgb_source(ramp_image()?),ai_image: .Some(move clean),ai_model: "test" }
+        defer slot.close()
+        let v = Viewport { lens: true,w: 104,h: 90,u: 0.5,v: 0.5,zoom_scale: 4.0 }
+        let neutral = slot.render(.Pixels,v,soret.catalog.Recipe {})?
+        let r = soret.catalog.Recipe { denoise: soret.catalog.Denoise { ai_strength: 80.0,ai_model: "test" } }
+        let pic = slot.render(.Pixels,v,r,RenderFlags { need_before: true })?
+        let before = pic.original ?? fail bad("Missing AI before")
+        assert before.rgba == neutral.developed.rgba && before.rgba != pic.developed.rgba
     }
 }

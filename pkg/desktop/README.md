@@ -190,7 +190,11 @@ The same choices work with `--external-editor APP`. Supply only the application 
 
 Click a point in Fit to inspect it at the last zoom level (initially 100%). Click again without dragging to return to Fit. The arrow beside the **1:1** or zoom percentage tab lists 100%, 200%, 400% and 800%. At 100%, one image pixel maps to one physical display pixel. Higher levels replicate pixels without smoothing. Left and Right preserve the same relative location across a burst, even if the image dimensions change.
 
-Press **L** to inspect detail without losing the full composition. The Optical Loupe opens over Fit at the center of the zoomed view. Drag the lens or its target ring, or click another point in the photo. Click the percentage badge to cycle magnification, use **⌘+** or **⌘-**, or scroll or pinch over the lens. The full-resolution crop follows edits, Before and clipping warnings.
+Press **L** to open the Optical Loupe over Fit. Drag the **Tethered Focus Box** or click another point in the photo. The dot marks the sample, and the box shows the area in the lens with a minimum size so you can still grab it at 800%. The preview follows the box until you drag the panel to park it. Double-click the pixel coordinates or reopen the loupe to restore automatic placement.
+
+Click the percentage to cycle through 100%, 200%, 400% and 800%. You can also use **⌘+** and **⌘-**, scroll over the panel, or pinch on macOS. Press **Escape** to close the loupe.
+
+Click **Split** in the panel or choose **Toggle Optical Loupe Split** in the command bar. The left side shows Before and the right side follows live edits. Both use the same crop and orientation. Drag the divider to compare a detail or double-click it to recenter. **J** shows clipping on both sides. Press `\` to temporarily show Before across the whole photo and lens, then press it again to restore the split.
 
 Fit uses the HDR smart preview when available, with a JPEG fallback. When sensor decoding succeeds, Grid uses the neutral sensor rendering and measures the selected RAW histogram at Fit resolution. Reimporting an older RAW refreshes its stored derivatives without resetting edits. The zoomed viewport uses backing pixels, so its dimensions vary with display scale.
 
@@ -223,7 +227,7 @@ make desktop
 
 Headless rendering defaults to 1440 × 920 points at 2× scale. Use `--headless-size WIDTHxHEIGHT` to change the logical size. The headless `spots` and `masks` views add a temporary example if the photo has none. Use `linear` or `radial` for a specific gradient, or `spots1to1`, `masks1to1` and `radial1to1` to inspect a full-resolution tile. These examples leave the saved recipe unchanged.
 
-Use `--view optical` for the Optical Loupe or `--view zoom400` for 400% zoom. With `--headless-render`, pass `--headless-focus 0.6,0.35` to position the target in normalized photo coordinates measured from the top left.
+Use `--view optical` for the Optical Loupe, `--view optical-split` for its Before/After split, or `--view zoom400` for 400% zoom. The headless split example sets exposure to +1.25 EV in memory and leaves the saved recipe unchanged. With `--headless-render`, pass `--headless-focus 0.6,0.35` to position the target in normalized photo coordinates measured from the top left.
 
 Additional headless views include `compare`, `compare1to1`, `bw`, `clipping`, `info` (photo overlay), `metadata` (Info panel) and `export`. The headless B&W preview leaves the saved recipe unchanged.
 

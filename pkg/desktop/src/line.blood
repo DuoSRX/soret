@@ -127,6 +127,7 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "plus.magnifyingglass",title: "Zoom In",words: "enlarge",hint: "${m}+",msg: .Zoom(.Step(true)) },
         Verb { icon: "minus.magnifyingglass",title: "Zoom Out",words: "reduce",hint: "${m}−",msg: .Zoom(.Step(false)) },
         Verb { icon: "magnifyingglass",title: "Toggle Optical Loupe",words: "lens magnifier",hint: "L",on: s.optical.open,msg: .Zoom(.Optical) },
+        Verb { icon: "square.split.2x1",title: "Toggle Optical Loupe Split",words: "lens before after",on: s.optical.open && s.optical.split && !s.before,msg: .Zoom(.OpticalSplit) },
         Verb { icon: "square.split.2x1",title: "Before and after",words: "original compare",hint: "\\",on: s.before,msg: .Compare },
         Verb { icon: "exclamationmark.triangle",title: "Clipping warnings",words: "highlights shadows",hint: "J",on: s.clipping,msg: .Clipping },
         Verb { icon: "square.on.square",title: "Create virtual copy",words: "version duplicate vc",msg: .Library(.Virtual) },

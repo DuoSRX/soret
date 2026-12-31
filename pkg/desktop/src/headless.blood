@@ -109,9 +109,16 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     defer slot.close()
     let peer = Slot {}
     defer peer.close()
+    let sample_edit = view == "optical-split"
     while s.take_work(now_ms()) is .Some(work) {
         let result = dispatch(mut slot, mut peer, work, stop)
         s.settle(mut win, move result, now_ms())
+        if sample_edit && s.record.meta.id != "" {
+            // Headless example only. Never enqueue or persist a catalog edit.
+            sample_edit = false
+            s.record.state.recipe.tone.exposure_ev = 1.25
+            s.stale()
+        }
         s.resize(ui.WindowInfo { w: size_pt.w, h: size_pt.h, scale: 2.0 })
         if s.notice != "" { fail bad(s.notice.clone()) }
         s.prune(mut win)

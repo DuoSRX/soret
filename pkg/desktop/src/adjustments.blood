@@ -111,11 +111,15 @@ priv fn display(mut win: ui.Window, mut tex: Texture, mut clean: Vec<u8>, move p
 }
 
 pub fn State.refresh_clipping(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
-    if s.uploaded_clipping == s.clipping && !s.clipping_retry { return false }
+    if s.uploaded_clipping == s.clipping && !s.clipping_retry {
+        if s.lens_cut() == s.optical.uploaded_cut { return false }
+        if !s.upload_lens(mut win) { s.clipping_retry = true }
+        return true
+    }
     if s.clipping && s.developed.handle.is_external() { s.render = true }
     if !redisplay(mut win, mut s.developed, s.clean, s.clipping)
         || !redisplay(mut win, mut s.original, s.clean_original, s.clipping)
-        || !redisplay(mut win, mut s.optical.texture, s.optical.clean, s.clipping)
+        || !s.upload_lens(mut win)
         || !redisplay(mut win, mut s.pair.texture, s.pair.clean, s.clipping) {
         s.notice = "Could not upload clipping overlay"
         // A previous pane may already have changed. Even if the user toggles
