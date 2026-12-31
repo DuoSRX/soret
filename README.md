@@ -24,11 +24,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/darkroom-dark.jpg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/darkroom-light.jpg">
-    <img src="assets/screenshots/darkroom-dark.jpg" alt="Soret's darkroom developing a 61 MP Sony ARW sunset, with a live histogram and collapsible Light, Color, Curve, and Color Grading cards" width="100%">
-  </picture>
+  <img src="assets/screenshots/darkroom-dark.jpg" alt="Soret's darkroom developing a 61 MP Sony ARW sunset, with a live histogram and collapsible Light, Color, Curve, and Color Grading cards" width="100%">
 </p>
 <p align="center"><sub>Developing a 61 MP Sony A7R IV RAW in Soret Desktop (<kbd>⌘</kbd><kbd>⇧</kbd><kbd>L</kbd> toggles dark and light themes).</sub></p>
 
@@ -52,19 +48,19 @@ Soret leaves your source files untouched, recording edits in an append-only log 
     <td valign="top"><b>Masks</b><br><sub>Brush, gradient, luminance, and color range masks with boolean operations and per-component matte previews.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><a href="assets/screenshots/test-strip.jpg"><img src="assets/screenshots/test-strip.jpg" alt="Test strip showing the current sunset edit beside Ember, Portra Warm, Nordic Cool, and Silver B&amp;W, with the slider changes listed below each"></a></td>
+    <td width="50%"><a href="assets/screenshots/test-strip.jpg"><img src="assets/screenshots/test-strip.jpg" alt="Test strip comparing a Shiba Inu edit against Golden Hour, Cine Teal, Sakura Pop, and Tri-X B&amp;W looks, with slider diffs below each strip"></a></td>
     <td width="50%"><a href="assets/screenshots/presets.jpg"><img src="assets/screenshots/presets.jpg" alt="Presets drawer with eight built-in looks rendered as thumbnails of the current photo"></a></td>
   </tr>
   <tr>
-    <td valign="top"><b>Test strip</b> <kbd>T</kbd><br><sub>Side-by-side sheet comparing your edit to four looks or virtual copies, showing the exact slider diffs below each frame.</sub></td>
+    <td valign="top"><b>Test strip</b> <kbd>T</kbd><br><sub>Side-by-side sheet comparing your edit to four distinct looks or virtual copies, showing the exact slider diffs below each strip.</sub></td>
     <td valign="top"><b>Presets</b> <kbd>⇧</kbd><kbd>P</kbd><br><sub>Built-in looks and custom presets rendered directly on thumbnails of the open photo.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><a href="assets/screenshots/console-light.jpg"><img src="assets/screenshots/console-light.jpg" alt="Light mode with the two-column console showing tone, color grading wheels, curve, detail, and HSL controls beside a barred owl"></a></td>
+    <td width="50%"><a href="assets/screenshots/spots.jpg"><img src="assets/screenshots/spots.jpg" alt="Spot removal in Heal and Clone mode removing boats from a sunset harbor, showing target and source pins alongside radius, feather, and opacity controls"></a></td>
     <td width="50%"><a href="assets/screenshots/compare.jpg"><img src="assets/screenshots/compare.jpg" alt="Compare view with two edits of the same owl photo side by side, each with its own flag and rating"></a></td>
   </tr>
   <tr>
-    <td valign="top"><b>Show all</b> <kbd>Tab</kbd><br><sub>Expand every develop panel into a two-column console (shown here in light mode).</sub></td>
+    <td valign="top"><b>Spot removal</b> <kbd>Q</kbd><br><sub>Non-destructive Heal and Clone pins with automatic source matching, adjustable feathering, and draggable patch handles.</sub></td>
     <td valign="top"><b>Compare</b> <kbd>⇧</kbd><kbd>C</kbd><br><sub>Inspect two photos or virtual copies together using synchronized pan and independent ratings.</sub></td>
   </tr>
 </table>
