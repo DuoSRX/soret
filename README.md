@@ -2,97 +2,130 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-    <img src="assets/logo-dark.svg" width="192" height="64" alt="Soret">
+    <img src="assets/logo-dark.svg" width="240" height="80" alt="Soret">
   </picture>
 </p>
 
+<h3 align="center">Native RAW darkroom and photo library for macOS, Linux, and Windows.</h3>
+
 <p align="center">
-  Local-first photo library, non-destructive RAW developer, and browser editor written in <a href="https://github.com/anomalyco/blood">Blood</a>.
+  Non-destructive GPU editing and local catalog storage in a 9 MB native app.<br>
+  Runs completely offline, with optional self-hosted browser sync. Written in <a href="https://github.com/anomalyco/blood">Blood</a>.
 </p>
 
 <p align="center">
-  <a href="#download-and-run">Download</a> ·
-  <a href="#what-it-does">Features</a> ·
-  <a href="#camera-raw-support">RAW Support</a> ·
+  <a href="#download-and-run"><b>Download</b></a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#camera-raw-support">RAW support</a> ·
   <a href="#agent-and-cli-automation">MCP &amp; CLI</a> ·
   <a href="#build-from-source">Build</a> ·
   <a href="ROADMAP.md">Roadmap</a>
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/develop.jpg" alt="Soret Desktop showing split before/after RAW development of a 61 MP Sony ARW sunset" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/darkroom-dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/darkroom-light.jpg">
+    <img src="assets/screenshots/darkroom-dark.jpg" alt="Soret's darkroom developing a 61 MP Sony ARW sunset, with a live histogram and collapsible Light, Color, Curve, and Color Grading cards" width="100%">
+  </picture>
 </p>
+<p align="center"><sub>Developing a 61 MP Sony A7R IV RAW in Soret Desktop (<kbd>⌘</kbd><kbd>⇧</kbd><kbd>L</kbd> toggles dark and light themes).</sub></p>
 
-Soret is a fast, native alternative to Lightroom that runs completely offline on your own files. It comes as a GPU-rendered desktop app for macOS, Linux, and Windows, a self-hostable catalog server with a WebAssembly browser editor, and a native MCP server and CLI for AI-assisted culling and editing.
+Soret is a fast, local alternative to Lightroom built around a single catalog format and the [Heme](https://github.com/DuoSRX/heme) linear Display P3 imaging engine:
 
-Originals are never modified. Every edit lives in an append-only sync log (`sync.ndjson`), and the same linear Display P3 imaging engine ([Heme](https://github.com/DuoSRX/heme)) runs natively on desktop, on the server, and inside the browser.
+- **Desktop app:** GPU-rendered culling, RAW development, local masking, and retouching.
+- **Self-hosted web editor:** A lightweight server and 1.6 MB WebAssembly client for editing the same library in a browser, with live sync across machines.
+- **CLI and MCP server:** Terminal commands and 28 MCP tools that work against a catalog on disk, a remote server, or an open desktop window.
 
-## Measured numbers
-
-Measured on Apple Silicon against real 61 MP Sony A7R IV `.ARW` files (9504 × 6336) and a 1,000-photo mixed library:
-
-| Metric | Measured |
-| --- | --- |
-| Desktop binary (`soret-desktop`) | 8.4 MB native executable, no Electron or runtime |
-| Browser editor (`web/soret.wasm`) | 1.6 MB WebAssembly module, zero host imports |
-| Catalog search and filter queries | 0.26–0.43 ms median across 1,000 photos |
-| Folder import (thumbnails, previews, hashes) | 41.4 s for 1,000 photos (~24 photos/s) |
-| Live develop sliders (HDR preview, Wasm) | 21 ms median frame interval, zero server round-trips |
-| Live develop sliders (Desktop Loupe, 1800px) | ~28 ms per frame on 16-bit-headroom `HSP1` previews |
-| 1:1 RAW panning (61 MP Sony ARW) | < 0.7 ms on warmed tiles |
-| Full-resolution 61 MP RAW → JPEG export | ~3.0–3.5 s end-to-end |
+Soret leaves your source files untouched, recording edits in an append-only log (`sync.ndjson`) that renders identically across the desktop app, server exports, and browser client.
 
 ## Screenshots
 
 <table>
   <tr>
-    <td><img src="assets/screenshots/grid.jpg" alt="Library Grid with RAW badges, ratings, flags, tags, and live inspector"></td>
-    <td><img src="assets/screenshots/masks.jpg" alt="Local masking with composable radial gradient, ruby overlay, and local sliders"></td>
+    <td width="50%"><a href="assets/screenshots/library.jpg"><img src="assets/screenshots/library.jpg" alt="Justified library grid with flags, star ratings, color labels, stacks, virtual copies, albums, and a timeline bar"></a></td>
+    <td width="50%"><a href="assets/screenshots/masks.jpg"><img src="assets/screenshots/masks.jpg" alt="A mask on a Shiba Inu built from brush, radial, and luminance range components, with a ruby overlay and black-and-white matte previews"></a></td>
   </tr>
   <tr>
-    <td align="center"><sub>Library grid, facets, quick filters, and live histogram</sub></td>
-    <td align="center"><sub>Composable local masks with ruby overlay</sub></td>
+    <td valign="top"><b>Library</b><br><sub>Native-aspect justified grid, flags and ratings, stacks, and a draggable timeline bar for filtering by date.</sub></td>
+    <td valign="top"><b>Masks</b><br><sub>Brush, gradient, luminance, and color range masks with boolean operations and per-component matte previews.</sub></td>
   </tr>
   <tr>
-    <td colspan="2"><img src="assets/screenshots/compare.jpg" alt="Side-by-side Compare view with locked pan and independent culling"></td>
+    <td width="50%"><a href="assets/screenshots/test-strip.jpg"><img src="assets/screenshots/test-strip.jpg" alt="Test strip showing the current sunset edit beside Ember, Portra Warm, Nordic Cool, and Silver B&amp;W, with the slider changes listed below each"></a></td>
+    <td width="50%"><a href="assets/screenshots/presets.jpg"><img src="assets/screenshots/presets.jpg" alt="Presets drawer with eight built-in looks rendered as thumbnails of the current photo"></a></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><sub>Side-by-side Compare view with locked 1:1 pan and independent culling</sub></td>
+    <td valign="top"><b>Test strip</b> <kbd>T</kbd><br><sub>Side-by-side sheet comparing your edit to four looks or virtual copies, showing the exact slider diffs below each frame.</sub></td>
+    <td valign="top"><b>Presets</b> <kbd>⇧</kbd><kbd>P</kbd><br><sub>Built-in looks and custom presets rendered directly on thumbnails of the open photo.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="assets/screenshots/console-light.jpg"><img src="assets/screenshots/console-light.jpg" alt="Light mode with the two-column console showing tone, color grading wheels, curve, detail, and HSL controls beside a barred owl"></a></td>
+    <td width="50%"><a href="assets/screenshots/compare.jpg"><img src="assets/screenshots/compare.jpg" alt="Compare view with two edits of the same owl photo side by side, each with its own flag and rating"></a></td>
+  </tr>
+  <tr>
+    <td valign="top"><b>Show all</b> <kbd>Tab</kbd><br><sub>Expand every develop panel into a two-column console (shown here in light mode).</sub></td>
+    <td valign="top"><b>Compare</b> <kbd>⇧</kbd><kbd>C</kbd><br><sub>Inspect two photos or virtual copies together using synchronized pan and independent ratings.</sub></td>
   </tr>
 </table>
 
-## What it does
+## Performance
+
+Benchmarked on Apple Silicon with 61 MP Sony A7R IV `.ARW` files (9504 × 6336) and a mixed 1,000-photo catalog.
+
+| Measurement | Result |
+| --- | --- |
+| Desktop app (`soret-desktop`) | 9.0 MB native executable |
+| Browser editor (`web/soret.wasm`) | 1.6 MB WebAssembly module, zero host imports |
+| Search and filter 1,000 photos | 0.26–0.43 ms median |
+| Import 1,000 photos with thumbnails, previews, and hashes | 41.4 s (about 24 photos/s) |
+| Drag a develop slider, desktop at 1800 px | about 28 ms per frame |
+| Drag a develop slider, browser | 21 ms median frame interval, no server round trips |
+| Pan a 61 MP RAW at 1:1 | under 0.7 ms on warmed tiles |
+| Export a full-resolution 61 MP RAW to JPEG | about 3.0–3.5 s |
+
+## Features
+
+### Workspace and controls
+
+- Dark and light themes with an optional dark mat around the photo in light mode, red or neutral edit indicators, a toggleable histogram, and an optional millisecond render-time readout.
+- Eight reorderable tool cards (Light, Color, Curve, Color Grading, HSL Mixer, Detail, Optics, and Frame) whose custom order persists across your catalog.
+- Collapsible cards with hover reset and per-card bypass switches for quick A/B checks, plus an **All** / **Edited** filter to hide untouched panels.
+- Command bar (<kbd>⌘</kbd><kbd>K</kbd>) for finding photos, running actions, and setting values from the keyboard: type `shadows 30` to adjust a slider directly, or `export avif 80 2048` to prefill export options before confirming.
+
+On Windows and Linux, use <kbd>Ctrl</kbd> in place of <kbd>⌘</kbd>.
 
 ### Library and culling
-- Content-addressed local library stored in `~/Pictures/Soret Library` by default, with automatic deduplication and trash/restore.
-- Star ratings (0–5), Pick/Reject flags, color labels, titles, captions, tags, albums, capture-date shifting, and auto-advance culling.
-- Virtual copies (independent non-destructive recipes sharing one original) and burst stacking (manual or timestamp auto-stack, stack cover selection, collapse/expand).
-- Fast query language (`stars:>=4`, `raw:true`, `flag:pick`, `camera:sony`, `lens:50mm`, `iso:>=1600`, `date:2024-05`, `edited:true`, `similar:<id>`) and saved Smart Albums.
-- Virtualized grid built for large libraries, date hierarchy browsing, Filmstrip, and 2-up Compare with locked pan/zoom.
 
-### Non-destructive darkroom
-- Linear Display P3 floating-point pipeline with 4-stop highlight headroom (`HSP1` smart previews for fast editing and full-sensor 1:1 RCD demosaicing on desktop).
-- White balance (Temp, Tint, Auto WB, crop-aware WB eyedropper), Tone (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Auto Tone), and RGB + Master tone curves.
-- 8-band HSL color mixer, 3-way Color Grading wheels (Shadows, Midtones, Highlights, Balance, Blending), B&W conversion with 8-channel mix, Vibrance, Saturation, and built-in/custom presets.
-- Detail and optics: Texture, Clarity, Dehaze, Luminance and Chroma Denoise, Sharpening with edge masking, Vignette, Film Grain, Purple/Green Defringe, and camera lens distortion/CA correction.
-- Geometry: free/aspect-locked crop, straighten, 90° turns, flips, vertical/horizontal keystone, and lens distortion slider.
-- Live RGB histogram, shadow/highlight clipping overlay (`J`), before/after toggle (`\`), split-screen view (`|`), selective Copy/Paste settings, and per-photo Undo/Redo.
+- Justified thumbnail grid with adjustable row height and a monthly capture-count timeline bar.
+- Keyboard-driven culling with star ratings, Pick and Reject flags, color labels, tags, albums, titles, captions, and Auto-Advance.
+- Virtual copies for branching alternate edits from one original, alongside manual or capture-time burst stacks.
+- Structured search across EXIF, edit state, and visual similarity (`stars:>=4`, `raw:true`, `flag:pick`, `camera:sony`, `lens:50mm`, `iso:>=1600`, `date:2024-05`, `edited:true`, `similar:<id>`), with saved smart albums.
+- Content-addressed storage in `~/Pictures/Soret Library` by default, skipping duplicates automatically on import and keeping deleted photos in a restorable Trash.
 
-### Local masks and spot removal
-- Heal and Clone spot removal with automatic patch source suggestion and draggable target/source pins.
-- Five mask types — Linear Gradient, Radial Gradient, Brush, Luminance Range, and Color Range — with Add, Subtract, and Intersect composition, mask inversion, ruby overlay (`O`), and 15 local adjustments per mask.
+### Darkroom
 
-### Export and multi-device editing
-- Full-resolution export to JPEG, PNG, WebP, AVIF, JPEG XL, and 16-bit TIFF, plus batch ZIP download, saved export presets, resize limits, and optional GPS or full metadata stripping.
-- Run `soret-server` to edit the same library from any browser on your LAN (real-time SSE sync, durable offline outbox, client-side WebAssembly rendering) or connect multiple desktop clients to one server.
+- Floating-point linear Display P3 pipeline with four stops of highlight headroom in smart previews and full-sensor RCD demosaicing at 1:1 zoom.
+- White balance with neutral eyedropper, Auto WB, tone sliders, and Auto Tone, paired with master/RGB curves, an 8-band HSL mixer, 3-way color grading wheels, and an 8-channel B&W mix.
+- Texture, Clarity, Dehaze, luminance and chroma denoise, edge-masked sharpening, vignette, and film grain.
+- Crop, straighten, flip, and keystone geometry controls, plus lens distortion, chromatic aberration, and fringe correction.
+- Eight built-in looks and custom presets with a 0–200% Amount slider, plus a Test Strip view (<kbd>T</kbd>) that previews four candidates beside your current edit.
+- Live RGB histogram, clipping warnings (<kbd>J</kbd>), before/after (<kbd>&#92;</kbd>) and split view (<kbd>⇧</kbd><kbd>&#92;</kbd>), selective recipe copy and paste, and an Undo history that spans across photos.
 
-### Agent and CLI automation
-- Built-in pure-Blood MCP server (`soret-mcp`, 28 tools + MCP resources) and scriptable CLI (`soret-cli`).
-- Works headless against a catalog folder, remotely against `soret-server`, or attached to a live `soret-desktop --control auto` window where edits land in real time with native `Cmd+Z` Undo and live GPU screenshots.
+### Masks and retouching
+
+- Linear, Radial, Brush, Luma Range, and Color Range masks that combine via Add, Subtract, or Intersect operations and drive up to 15 local adjustments.
+- **Ruby**, **Matte**, and **Off** coverage modes, with live black-and-white matte thumbnails for both the composite mask and each component.
+- Heal and Clone spot tools with automatic source-patch selection and draggable target/source handles.
+
+### Export and sync
+
+- Full-resolution export to JPEG, PNG, WebP, AVIF, JPEG XL, and 16-bit TIFF, with size limits, saved presets, and options to strip GPS coordinates or all metadata.
+- Self-hosted multi-client mode via `soret-server`: edit from any browser on your network, download batch exports as a ZIP, or connect several desktop apps to one shared library. Changes sync live, and browser edits made offline queue locally until you reconnect.
 
 ## Download and run
 
-Grab the archive for your platform from [GitHub Releases](https://github.com/DuoSRX/soret/releases) (macOS arm64, Linux x86_64, Windows x86_64).
+Download the release archive for your platform from [GitHub Releases](https://github.com/DuoSRX/soret/releases) (macOS arm64, Linux x86_64, Windows x86_64).
 
 - **macOS:** open `Soret.app`. It is ad-hoc signed without Apple notarization; if Gatekeeper blocks first launch, check the checksum and allow it in System Settings → Privacy & Security → Open Anyway (or `xattr -dr com.apple.quarantine Soret.app`).
 - **Windows:** run `soret-desktop.exe`.
@@ -143,7 +176,9 @@ Soret loads LibRaw dynamically at runtime with no compile-time dependency or lin
 
 ## Agent and CLI automation
 
-Enable live control when starting Soret Desktop:
+`soret-mcp` exposes 28 Model Context Protocol tools for searching, culling, developing, masking, and exporting, while `soret-cli` provides scriptable commands for terminal workflows. Both can attach directly to a running Soret Desktop session: changes render live in the open window and push onto the native <kbd>⌘</kbd><kbd>Z</kbd> Undo stack.
+
+Start Soret Desktop with live control:
 
 ```sh
 ./soret-desktop --control auto
@@ -178,7 +213,7 @@ Or drive the same catalog from the terminal with `soret-cli`:
 ./soret-cli --control auto ui undo
 ```
 
-Both tools also work against a running server (`--server http://127.0.0.1:8090`) or offline against a closed catalog (`--data DIR`, add `--init` for a brand-new folder).
+Both tools also work against a running server (`--server http://127.0.0.1:8090`) or offline against a closed catalog (`--data DIR`, adding `--init` to create a new catalog).
 
 Security defaults:
 - Live desktop control is off unless `--control` is passed. On Unix it binds a private `0600` socket; on Windows it binds loopback TCP with a 256-bit token and file-owner verification. Local-mode `--control` also exposes the unauthenticated catalog HTTP API on an ephemeral loopback port, so only enable it on a trusted machine.
@@ -241,7 +276,7 @@ To assemble portable release archives locally on macOS or Linux, run `make build
 
 </details>
 
-## More docs
+## Documentation
 
 - [Desktop shortcuts and local catalog guide](pkg/desktop/README.md)
 - [Server API, smart previews, and export guide](pkg/server/README.md)
