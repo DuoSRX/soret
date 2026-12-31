@@ -9,7 +9,7 @@
 <h3 align="center">Native RAW darkroom and photo library for macOS, Linux, and Windows.</h3>
 
 <p align="center">
-  Non-destructive GPU editing and local catalog storage in a 9 MB native app.<br>
+  Non-destructive RAW editing and local catalog storage in a 9 MB native app.<br>
   Runs completely offline, with optional self-hosted browser sync. Written in <a href="https://github.com/anomalyco/blood">Blood</a>.
 </p>
 
@@ -30,7 +30,7 @@
 
 Soret is a fast, local alternative to Lightroom built around a single catalog format and the [Heme](https://github.com/DuoSRX/heme) linear Display P3 imaging engine:
 
-- **Desktop app:** GPU-rendered culling, RAW development, local masking, and retouching.
+- **Desktop app:** GPU-rendered interface for culling, RAW development, local masking, and retouching.
 - **Self-hosted web editor:** A lightweight server and 1.6 MB WebAssembly client for editing the same library in a browser, with live sync across machines.
 - **CLI and MCP server:** Terminal commands and 28 MCP tools that work against a catalog on disk, a remote server, or an open desktop window.
 
