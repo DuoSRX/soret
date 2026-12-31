@@ -1015,3 +1015,124 @@ test "legacy film defaults, sparse wire format, LUT identity and selective film 
     assert (try r.validate()) is .Err
     for key in ["../test.cube","/private/test.cube","luts/abc.cube","originals/abc.png"] { assert !valid_lut_key(key) }
 }
+
+test "durable history includes copy bases, restores and reset but ignores repairs and stale edits" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("history")?
+        let id = example(1).meta.id
+        let copy = example(2).meta.id
+        assert (try log.history(id)) is .Err
+        let base = Recipe { tone: Tone { exposure_ev: 0.65 } }
+        let next = base.clone()
+        next.tone.contrast = 15.0
+        let film = next.clone()
+        film.film = Film { enabled: true, stock: .Halation800T, grain: 20.0 }
+        let many = film.clone()
+        many.tone.shadows = 15.0
+        many.tone.blacks = -10.0
+        many.wb.tint = 6.0
+        let _ = log.append([
+            operation("import",1,.UpsertPhoto(example(1).meta)),
+            operation("light",2,.SetRecipe(base.clone())),
+            SyncOp { photo_id: copy.clone(), ..operation("copy",3,.CreateVirtualCopy { source_id: id.clone(), copy_label: "Proof" }) },
+            operation("contrast",4,.SetRecipe(next.clone())),
+            operation("film",5,.SetRecipe(film.clone())),
+            operation("repair",6,.UpsertPhoto(example(1).meta)),
+            operation("multiple",7,.SetRecipe(many.clone())),
+            operation("reset",8,.ResetRecipe),
+            SyncOp { photo_id: copy.clone(), ..operation("copy-reset",9,.ResetRecipe) },
+        ])?
+        let original = log.history(id)?
+        let _ = log.append([operation("restore",10,.SetRecipe(original[1].recipe.clone())),
+            operation("late",3,.SetRecipe(many.clone()))])?
+        let replay = SyncLog.open("history")?
+        let steps = replay.history(id)?
+        assert steps == log.history(id)? && steps.len() == 7
+        let labels = ["Original","Exposure +0.65","Contrast +15","Film · Halation 800T","3 adjustments","Reset","Exposure +0.65"]
+        for i in 0..steps.len() {
+            assert steps[i].label == labels[i] && steps[i].is_current == (i == 6)
+            if i < 6 { assert steps[i].recipe == original[i].recipe }
+        }
+        assert replay.history(id,1)? == [steps[6].clone()] && replay.history(id,0)?.is_empty()
+        assert steps[6].recipe == replay.photo(id)?.state.recipe && steps[6].seq == 10 && steps[6].client_id == "crestore"
+        let versions = replay.history(copy)?
+        assert versions.len() == 2 && versions[0].label == "Virtual Copy" && versions[0].recipe == base
+        assert versions[1].label == "Reset" && versions[1].is_current && versions[1].recipe.is_default()
+    }
+}
+
+test "snapshot names reject bidi formatting controls but allow right-to-left text" {
+    validate_snapshot("a","مساء")?
+    for c in [0x202au32,0x202b,0x202c,0x202d,0x202e,0x2066,0x2067,0x2068,0x2069] {
+        let name = "Day "
+        name.push_scalar(c)
+        name.push("light")
+        assert (try validate_snapshot("a",name)).is_err()
+    }
+}
+
+test "snapshot names, limits and tombstones survive replay without changing recipe revisions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("snapshots")?
+        let id = example(1).meta.id
+        let _ = log.append([operation("start",1,.UpsertPhoto(example(1).meta))])?
+        let old = std.json.encode(log.photo(id)?)
+        assert !old.contains("snapshots") && std.json.decode<PhotoRecord>(old)?.state.snapshots.is_empty()
+        let recipe = Recipe { tone: Tone { exposure_ev: 1.5 } }
+        for (key,name) in [("bad/id","one"),("","two"),("ok","  "),("ok",std.text.repeat("é",81)),(std.text.repeat("b",65),"long")] {
+            assert (log.append([operation("bad",2,.SaveSnapshot { snapshot_id: key.clone(), name: name.clone(), recipe: recipe.clone() })]) ?? []).is_empty()
+        }
+        let invalid = Recipe { tone: Tone { contrast: 200.0 } }
+        assert (log.append([operation("bad",2,.SaveSnapshot { snapshot_id: "x", name: "bad", recipe: move invalid })]) ?? []).is_empty()
+        let _ = log.append([operation("save",2,.SaveSnapshot { snapshot_id: "a-1", name: "  Été  ", recipe: recipe.clone() }),
+            operation("rename",3,.RenameSnapshot { snapshot_id: "a-1", name: "  Warm  " })])?
+        let record = SyncLog.open("snapshots")?.photo(id)?
+        assert record.state.recipe_rev == 0 && record.state.snapshots == [Snapshot { id: "a-1", name: "Warm", created_at_ms: 2, recipe: recipe.clone() }]
+        assert std.json.decode<PhotoRecord>(std.json.encode(record))? == record
+        assert (log.append([operation("dup",4,.SaveSnapshot { snapshot_id: "a-1", name: "other", recipe: Recipe {} })]) ?? []).is_empty()
+        let _ = log.append([operation("apply",5,.SetRecipe(recipe.clone())),operation("delete",6,.DeleteSnapshot("a-1")),
+            operation("again",7,.DeleteSnapshot("a-1"))])?
+        assert (log.append([operation("missing",8,.RenameSnapshot { snapshot_id: "a-1", name: "test" })]) ?? []).is_empty()
+        let replay = SyncLog.open("snapshots")?
+        assert replay.photo(id)?.state.snapshots.is_empty() && replay.history(id)?[1].label == "Warm"
+        let ops: Vec<SyncOp> = []
+        for i in 0..65u64 {
+            ops.push(operation("save$i",10+i,.SaveSnapshot { snapshot_id: "s$i", name: "Proof $i", recipe: recipe.clone() }))
+        }
+        assert (replay.append(ops) ?? []).is_empty() && replay.photo(id)?.state.snapshots.is_empty()
+        let result = commit(mut replay,ops,true,100)?
+        assert result.applied.len() == 64 && result.results[64].status == "rejected"
+        let _ = replay.append([operation("free",100,.DeleteSnapshot("s1")),ops[64].clone()])?
+        assert SyncLog.open("snapshots")?.photo(id)?.state.snapshots.len() == 64
+    }
+}
+
+test "history limits keep the predecessor label, collapse repeated values and isolate copy snapshots" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live } {
+        let log = SyncLog.open("timeline")?
+        let id = example(1).meta.id
+        let copy = example(2).meta.id
+        let ops: Vec<SyncOp> = [operation("start",1,.UpsertPhoto(example(1).meta))]
+        for i in 0..202u64 {
+            let tone = Tone { contrast: if i%2 == 0 { 4.0 } else { 8.0 } }
+            ops.push(operation("edit-$i",i+2,.SetRecipe(Recipe { tone })))
+        }
+        let _ = log.append(ops)?
+        let recipe = log.photo(id)?.state.recipe
+        let _ = log.append([
+            operation("repeat",210,.SetRecipe(recipe.clone())),
+            SyncOp { photo_id: copy.clone(), ..operation("copy",211,.CreateVirtualCopy { source_id: id.clone(),copy_label: "Copy" }) },
+            SyncOp { photo_id: copy.clone(), ..operation("save",212,.SaveSnapshot { snapshot_id: "copy", name: std.text.repeat("é",80),recipe: recipe.clone() }) },
+        ])?
+        let steps = log.history(id)?
+        assert steps.len() == 200 && steps[0].seq == 4 && steps[0].label == "Contrast +4"
+        assert steps[199].is_current && steps[199].recipe == recipe
+        assert log.history(id,500)?.len() == 203 && log.photo(id)?.state.snapshots.is_empty()
+        assert log.photo(copy)?.state.snapshots.len() == 1 && log.history(copy)?.len() == 1
+        for name in ["  ",std.text.repeat("é",81)] {
+            let op = SyncOp { photo_id: copy.clone(), ..operation("rename",213,.RenameSnapshot { snapshot_id: "copy",name: name.clone() }) }
+            assert (log.append([move op]) ?? []).is_empty()
+        }
+        assert SyncLog.open("timeline")?.history(id)? == steps
+    }
+}

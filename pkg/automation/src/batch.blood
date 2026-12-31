@@ -223,6 +223,23 @@ priv fn organize(c: Config, epoch: str, name: str, a: std.json.Value) -> Output
             }
             stack(mut batch,a,stamp)?
         },
+        "save_snapshot" | "rename_snapshot" | "delete_snapshot" => {
+            let id = arg<str>(a,"photo_id")?
+            let r = Backend.photo(id)?
+            let snapshot_id = if name == "save_snapshot" {
+                std.enc.hex_str(std.sys.Random.bytes(16) ?? fail runtime("cannot generate snapshot ID"))
+            } else { find_snapshot(r,arg<str>(a,"snapshot")?)?.id }
+            let kind: soret.catalog.SyncOpKind = match name {
+                "save_snapshot" => .SaveSnapshot { snapshot_id: snapshot_id.clone(), name: arg<str>(a,"name")?, recipe: r.state.recipe.clone() },
+                "rename_snapshot" => .RenameSnapshot { snapshot_id: snapshot_id.clone(), name: arg<str>(a,"name")? },
+                _ => .DeleteSnapshot(snapshot_id.clone()),
+            }
+            batch.add(id,"snapshot",move kind,std.num.max(stamp,r.state.updated_at_ms+1))?
+            batch.flush()
+            if batch.failure is .Some || batch.results[0].error is .Some { return statuses(batch.results,batch.failure)? }
+            if batch.results[0].status != "applied" { fail runtime("snapshot change superseded") }
+            return Output { json: "{\"snapshot_id\":${std.json.encode(snapshot_id)},\"status\":\"applied\"}" }
+        },
         "create_virtual_copy" => {
             let id = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail runtime("cannot generate photo ID"))
             let source = arg<str>(a,"source_photo_id")?

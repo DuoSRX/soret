@@ -39,6 +39,7 @@ priv shareable service Catalog {
     fn import_path(path: str, upload: bool, cancel: std.tasks.CancelToken) -> soret.catalog.IngestReport fails { soret.catalog.Error, Transient }
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, Transient }
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, Transient }
+    fn history(id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error, Transient }
     fn push(ops: [soret.catalog.SyncOp], epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error, Transient }
     fn delta(at: Cursor) -> soret.catalog.Delta fails { soret.catalog.Error, Transient }
     fn asset(item: soret.catalog.PhotoSummary, kind: Asset, epoch: str) -> Vec<u8> fails { soret.catalog.Error, Transient }
@@ -125,6 +126,10 @@ priv layer Local: Catalog needs { soret.ai.Native,soret.ingest.LibRaw, soret.cat
 
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error } {
         soret.catalog.Library.search(q.text, q.sort, q.offset, q.limit, q.collapse_stacks)?
+    }
+
+    fn history(id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error } {
+        soret.catalog.Library.history(id)?
     }
 
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error } {
@@ -410,6 +415,11 @@ priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource):
         let p = json<soret.catalog.Page>("$base/api/photos?q=$query&sort=${q.sort}&offset=${q.offset}&limit=${q.limit}&collapse_stacks=${q.collapse_stacks}", stop.token())?
         p.facets = json<soret.catalog.Facets>("$base/api/facets?q=$query", stop.token())?
         move p
+    }
+
+    fn history(id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error, Transient } {
+        if !soret.catalog.valid_id(id) { fail bad("Invalid content ID") }
+        json<Vec<soret.catalog.HistoryEntry>>("$base/api/photos/$id/history",stop.token())?
     }
 
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, Transient } {

@@ -48,6 +48,10 @@ pub layer LocalBackend: Backend needs {
         soret.catalog.Library.search(q.query, q.sort, q.offset, q.limit, q.collapse_stacks)?
     }
 
+    fn history(id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error, RuntimeFailure } {
+        soret.catalog.Library.history(id)?
+    }
+
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure } {
         let r = soret.catalog.Library.photo(id)?
         r.meta.source_path = .None

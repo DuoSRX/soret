@@ -80,7 +80,7 @@ priv fn schema_field(name: str, key: str, specs: [soret.automation.ControlSpec])
         "wait_settled" => "{\"type\":\"boolean\",\"default\":true}",
         "rail" | "inspector" | "before" | "split" | "clipping" | "bw" => BOOL.clone(),
         "steps" => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":1024}",
-        "panel" => choice(["basic","curves","color","grade","presets","metadata","export","paste","optics","spots","masks"]),
+        "panel" => choice(["basic","curves","color","grade","presets","metadata","export","paste","optics","spots","masks","history"]),
         "tool" => choice(["none","crop","spots","masks","wb"]),
         "compare_photo_id" | "photo_id" | "source_photo_id" | "cover_id" => ID.clone(),
         "photo_ids" | "target_photo_ids" => array(ID,1,if name == "render_contact_grid" { 16 } else { 200 }),

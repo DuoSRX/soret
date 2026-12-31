@@ -96,7 +96,7 @@ pub fn State.restore_headless(mut s: State,cache: str) needs { std.sys.Fs } {
 }
 
 priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str, size_pt: ui.Size) -> u8
-    needs { heme.develop.gpu.ComputeBackend, Surfaces, ui.MacUnsafeHost, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    needs { heme.develop.gpu.ComputeBackend, Surfaces, ui.MacUnsafeHost, std.sys.Random, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error, Transient } {
     let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
     let win = ui.Window.open(size_pt.w, size_pt.h, "Soret", if s.dark { .Dark } else { .Light }, mode)
@@ -109,10 +109,15 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     defer slot.close()
     let peer = Slot {}
     defer peer.close()
+    let sample_history = view == "history"
     let sample_edit = view == "optical-split" || view == "film"
     while s.take_work(now_ms()) is .Some(work) {
         let result = dispatch(mut slot, mut peer, work, stop)
         s.settle(mut win, move result, now_ms())
+        if sample_history && s.timeline.loaded {
+            sample_history = false
+            if s.timeline.steps.len() == 1 && s.record.state.snapshots.is_empty() { example_history(mut s)? }
+        }
         if sample_edit && s.record.meta.id != "" {
             // Headless example only. Never enqueue or persist a catalog edit.
             sample_edit = false
@@ -183,4 +188,44 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     std.sys.Fs.write_atomic(out, png)?
     std.sys.Stdio.eprintln("$out: ${size.w} × ${size.h}  $look")
     0
+}
+
+// Build the example through real logged operations, isolated from the user's
+// library. A populated catalog instead shows its own steps and snapshots.
+priv fn example_history(mut s: State) needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError, soret.catalog.Error } {
+    provide { std.sys.MemFs() } {
+        let log = soret.catalog.SyncLog.open("history-demo")?
+        let id = std.enc.hex_32(std.hash.blake3(s.record.meta.id))
+        let meta = soret.catalog.PhotoMeta { id: id.clone(),filename: s.record.meta.filename.clone(),
+            width: s.record.meta.width,height: s.record.meta.height,thumb_key: "thumbs/demo.jpg",
+            preview_key: "previews/demo.jpg",original_key: "originals/demo.arw" }
+        let light = soret.catalog.Recipe {}
+        light.tone.exposure_ev = 0.65
+        let tonal = light.clone()
+        tonal.tone.contrast = 15.0
+        let soft = tonal.clone()
+        soft.tone.highlights = -28.0
+        let film = soft.clone()
+        film.film = stock_recipe(.Halation800T)
+        let final_recipe = film.clone()
+        final_recipe.color.vibrance = 12.0
+        let kinds: Vec<soret.catalog.SyncOpKind> = [
+            .UpsertPhoto(move meta), .SetRecipe(move light), .SetRecipe(move tonal), .SetRecipe(soft.clone()),
+            .SaveSnapshot { snapshot_id: "soft",name: "Soft highlights",recipe: move soft },
+            .SetRecipe(film.clone()), .SaveSnapshot { snapshot_id: "cinema",name: "Warm cinema",recipe: move film },
+            .SetRecipe(move final_recipe),
+        ]
+        let ops: Vec<soret.catalog.SyncOp> = []
+        for i in 0..kinds.len() {
+            ops.push(soret.catalog.SyncOp { op_id: "demo-$i",photo_id: id.clone(),client_id: "Desktop",
+                timestamp_ms: 1766763000000+i*60000,kind: kinds[i].clone() })
+        }
+        let _ = log.append(ops)?
+        s.timeline.steps = log.history(id)?
+        s.timeline.loaded = true
+        let sample = log.photo(id)?
+        s.record.state.recipe = move sample.state.recipe
+        s.record.state.snapshots = move sample.state.snapshots
+        s.stale()
+    }
 }

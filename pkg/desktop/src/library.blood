@@ -271,6 +271,8 @@ pub fn State.cache_recipe(mut s: State, id: str, move recipe: soret.catalog.Reci
 }
 
 pub fn State.unload_record(mut s: State) {
+    s.cancel_history()
+    s.timeline = HistoryPanel {}
     let old = std.mem.replace(mut s.record,blank())
     if old.meta.id != "" { s.cache_recipe(old.meta.id,move old.state.recipe) }
 }
@@ -295,6 +297,10 @@ pub fn State.receive_record(mut s: State, move record: soret.catalog.PhotoRecord
         }
     }
     let fresh = s.record.meta.id != record.meta.id || s.record.state.recipe != record.state.recipe
+    if fresh || record.state.recipe_rev != s.record.state.recipe_rev || record.state.snapshots != s.record.state.snapshots {
+        s.clear_history_hover()
+        s.timeline.loaded = false
+    }
     s.record = move record
     if fresh { s.wake_cards(); s.recall_look() }
     s.check_selection()

@@ -1,0 +1,247 @@
+namespace soret.desktop
+
+priv fn history_state() -> State {
+    let s = line_state()
+    s.apply(.Panel(HISTORY))
+    s.record.state.recipe.tone.contrast = 18.0
+    let original = soret.catalog.Recipe {}
+    let light = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.65 } }
+    s.record.state.snapshots = [soret.catalog.Snapshot { id: "test", name: "Light", created_at_ms: 1766763000000, recipe: move light }]
+    s.timeline.steps = [
+        soret.catalog.HistoryEntry { seq: 1, timestamp_ms: 1766763000000, client_id: "soret", label: "Original", recipe: move original, is_current: false },
+        soret.catalog.HistoryEntry { seq: 3, timestamp_ms: 1766763060000, client_id: "desktop-test", label: "Contrast +18", recipe: s.record.state.recipe.clone(), is_current: true },
+    ]
+    s.timeline.loaded = true
+    move s
+}
+
+test "history keeps a Preset Amount drag in one queued edit and preserves explicit restores" {
+    let s = history_state()
+    s.apply(.Drawer(.Toggle))
+    s.apply(.Preset(1))
+    s.edits.clear()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let hit = panel_rect(scene,["root","body","drawer","strength","Amount","control","hit"])
+    let x = hit.x+hit.w/2.0
+    let y = hit.y+hit.h/2.0
+    let dx = (hit.w-THUMB)/4.0
+    route(mut scene,mut s,mut shell,.Down { x,y })
+    for i in 1..41u64 {
+        route(mut scene,mut s,mut shell,.Move { x: x-dx*i.to_f32()/40.0,y })
+    }
+    route(mut scene,mut s,mut shell,.Up { x: x-dx,y })
+    assert s.history_open() && std.f32.abs(s.look_strength()-0.5) < 0.011
+    assert s.edits.len() == 1 && s.edits[0].kind is .SetRecipe(r) && r == s.record.state.recipe
+    s.apply(.History(.Apply("saved-test")))
+    s.apply(.History(.Apply("step-1")))
+    s.apply(.Set(.Contrast,12.0))
+    assert s.edits.len() == 4
+    assert s.edits[1].kind is .SetRecipe(saved) && saved == s.record.state.snapshots[0].recipe
+    assert s.edits[2].kind is .SetRecipe(original) && original.is_default()
+}
+
+test "history and snapshot hovers match applying the recipe with Light bypassed" {
+    for key in ["step-3","saved-test"] {
+        for change_light in [false,true] {
+            let s = history_state()
+            s.set_bypass(LIGHT,true)
+            let before = s.render_record().state.recipe
+            assert before.tone.contrast == 0.0
+            let next = s.record.state.recipe.clone()
+            if change_light { next.tone.contrast = 25.0 }
+            if key == "saved-test" { next.color.vibrance = 10.0 }
+            s.timeline.steps[1].recipe = next.clone()
+            s.record.state.snapshots[0].recipe = next.clone()
+            s.apply(.History(.Hover(key.clone())))
+            let preview = s.render_record().state.recipe
+            assert s.timeline.hover is .Some
+            assert preview.tone.contrast == (if change_light { 25.0 } else { 0.0 })
+            if key == "step-3" && !change_light { assert preview == before }
+            s.apply(.History(.Apply(key.clone())))
+            assert s.record.state.recipe == next && s.render_record().state.recipe == preview
+        }
+    }
+}
+
+test "history catalog change cancels snapshot naming and restores window shortcuts" {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = history_state()
+        s.cursor.epoch = "old"
+        s.apply(.History(.Save))
+        assert s.typing && s.timeline.draft is .Some
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Page(Cursor { epoch: "new" },.None)) },1)
+        assert !s.typing && s.timeline.draft is .None && s.timeline.steps.is_empty()
+        let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        press_char(mut scene,mut s,mut shell,107,true)
+        assert s.line.open
+    }
+}
+
+test "history preview exits restore committed recipes on every route without edits" {
+    for key in ["saved-test","step-1"] {
+        for path in 0..16u64 {
+            let s = history_state()
+            let saved = s.record.clone()
+            s.apply(.History(.Hover(key.clone())))
+            assert s.timeline.hover is .Some && s.render_record().state.recipe != saved.state.recipe
+            assert s.record == saved
+            s.render = false
+            match path {
+                0 => s.apply(.History(.Leave(key.clone()))),
+                1 => s.key(.Char { ch: 109 }),
+                2 => s.key(.Char { ch: 113 }),
+                3 => s.key(.Char { ch: 99 }),
+                4 => s.key(.Escape),
+                5 => s.apply(.Settings(.Open)),
+                6 => s.apply(.ToggleInspector),
+                7 => s.apply(.Mode(.Grid)),
+                8 => s.apply(.Pair(.Toggle)),
+                9 => s.apply(.Proof(.Toggle)),
+                10 => s.apply(.Move(1)),
+                11 => s.apply(.Panel(5)),
+                12 => s.apply(.TogglePanes),
+                13 => s.apply(.Mode(.Pixels)),
+                14 => s.apply(.Line(.Open)),
+                _ => s.apply(.Compare),
+            }
+            assert s.timeline.hover is .None && s.edits.is_empty() && s.past.is_empty()
+            if path == 10 {
+                assert s.id() == "b" && s.timeline.steps.is_empty()
+                s.select(0)
+                s.receive_record(saved.clone())
+            }
+            assert s.record.state.recipe == saved.state.recipe && s.render_record().state.recipe == saved.state.recipe
+        }
+    }
+}
+
+test "history snapshot commands and restores use the normal Undo and Redo stack" {
+    let s = history_state()
+    s.apply(.Panel(0))
+    command(mut s,"history")
+    assert s.history_open()
+    command(mut s,"save snapshot")
+    assert s.timeline.draft is .Some(draft) && draft.name == "Snapshot 2"
+    s.apply(.History(.Text("  First pass  ")))
+    s.key(.Enter)
+    assert s.timeline.draft is .None && s.record.state.snapshots.len() == 2
+    let item = s.record.state.snapshots[1].clone()
+    assert item.name == "First pass" && item.recipe == s.record.state.recipe
+    s.apply(.History(.Rename(item.id.clone())))
+    s.apply(.History(.Text("Discard")))
+    s.key(.Escape)
+    assert s.record.state.snapshots[1].name == "First pass"
+    s.apply(.History(.Rename(item.id.clone())))
+    s.apply(.History(.Text("Second pass")))
+    s.key(.Enter)
+    assert s.record.state.snapshots[1].name == "Second pass"
+    s.apply(.History(.Delete(item.id.clone())))
+    assert s.record.state.snapshots.len() == 1
+    s.undo(false)
+    assert s.record.state.snapshots[1].name == "Second pass"
+    let saved = s.record.state.recipe.clone()
+    let n = s.past.len()
+    s.apply(.History(.Hover("saved-test")))
+    s.apply(.History(.Apply("saved-test")))
+    assert s.record.state.recipe == s.record.state.snapshots[0].recipe && s.timeline.hover is .None
+    assert s.toast.text == "Applied snapshot Light" && s.past.len() == n+1
+    s.apply(.Undo(false))
+    assert s.record.state.recipe == saved
+    s.apply(.History(.Apply("step-1")))
+    assert s.record.state.recipe.is_default() && s.timeline.steps.len() == 2
+    s.apply(.Undo(false))
+    assert s.record.state.recipe == saved
+    s.apply(.Undo(true))
+    assert s.record.state.recipe.is_default()
+}
+
+test "history tab, row hit targets and focused snapshot field fit both themes and window sizes" {
+    for dark in [false,true] {
+        for w in [1180.0f32,1440.0] {
+            let h = if w < 1200.0 { 720.0f32 } else { 900.0f32 }
+            let s = history_state()
+            s.dark = dark
+            s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+            let scene = ui.Scene.open<Msg>(4096,w,h)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            frame(mut scene,s,mut shell)
+            let right = w-RACK_W
+            for name in ["Edit","Spots","Masks","History","Info","Export"] {
+                let rect = panel_rect(scene,["root","body","rack","panels","primary",name.clone()])
+                assert rect.w >= 35.0 && rect.x >= right && rect.x+rect.w <= w
+                right = rect.x+rect.w
+            }
+            for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
+                if f.rule is .RowAlignmentDrift | .PillPadAsymmetry { continue }
+                let note = "${f.rule.slug()} ${f.detail} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}"
+                assert note == ""
+            }
+            let row = rack_id().child("saved").child("saved-test")
+            let apply = scene.rect_of(row.child("apply")) ?? fail bad("missing snapshot")
+            let rename = scene.rect_of(row.child("rename")) ?? fail bad("missing rename")
+            let delete = scene.rect_of(row.child("delete")) ?? fail bad("missing delete")
+            assert apply.x+apply.w <= rename.x && rename.x+rename.w <= delete.x && delete.x+delete.w <= w
+            route(mut scene,mut s,mut shell,.Move { x: apply.x+40.0,y: apply.y+20.0 })
+            assert s.timeline.hover is .Some
+            route(mut scene,mut s,mut shell,.Move { x: 400.0,y: 260.0 })
+            assert s.timeline.hover is .None
+            clicks_at(mut scene,mut s,mut shell,rename,1)
+            assert s.timeline.draft is .Some && s.past.is_empty()
+            assert scene.focused() == rack_id().child("snapshot-editor").child("name")
+            route(mut scene,mut s,mut shell,.Key { key: .Escape })
+            assert s.timeline.draft is .None && s.history_open()
+            clicks_at(mut scene,mut s,mut shell,apply,1)
+            assert s.record.state.recipe.tone.exposure_ev == 0.65 && s.past.len() == 1
+            let step = scene.rect_of(rack_id().child("steps-3").child("step-1").child("apply")) ?? fail bad("missing step")
+            route(mut scene,mut s,mut shell,.Move { x: step.x+30.0,y: step.y+20.0 })
+            assert s.timeline.hover is .Some && s.render_record().state.recipe.is_default()
+            route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 44 },mods: ui.Mods { cmd: true } })
+            assert s.settings is .Some && s.timeline.hover is .None && s.render_record().state.recipe.tone.exposure_ev == 0.65
+            route(mut scene,mut s,mut shell,.Key { key: .Escape })
+            clicks_at(mut scene,mut s,mut shell,step,1)
+            assert s.record.state.recipe.is_default() && s.past.len() == 2
+            s.undo(false)
+            assert s.record.state.recipe.tone.exposure_ev == 0.65
+            clicks_at(mut scene,mut s,mut shell,delete,1)
+            assert s.record.state.snapshots.is_empty() && s.record.state.recipe.tone.exposure_ev == 0.65
+            let save = scene.rect_of(rack_id().child("snapshots").child("save")) ?? fail bad("missing save")
+            clicks_at(mut scene,mut s,mut shell,save,1)
+            assert s.timeline.draft is .Some
+            route(mut scene,mut s,mut shell,.Key { key: .Enter })
+            assert s.timeline.draft is .None && s.record.state.snapshots[0].name == "Snapshot 1"
+        }
+    }
+}
+
+test "history worker reads the active photo, drops obsolete replies and reloads after sync" {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = history_state()
+        s.timeline.loaded = false
+        s.render = false
+        s.server = "http://localhost:8090"
+        let work = s.take_work(20) ?? fail bad("missing history work")
+        assert work.job is .History(id) && id == "a"
+        s.select(1)
+        s.settle(mut win,Result { generation: work.generation,value: .Ok(.History("a",[])) },30)
+        assert !s.timeline.loaded
+        s.receive_record(fixture("b"))
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.History("b",[])) },40)
+        assert s.timeline.loaded
+        let changed = s.record.clone()
+        changed.state.recipe_rev += 1
+        changed.state.recipe.tone.shadows = 40.0
+        s.receive_record(move changed)
+        assert !s.timeline.loaded
+    }
+}

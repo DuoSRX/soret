@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const PANEL_NAMES: [str; 11] = ["basic","curves","color","grade","presets","metadata","export","paste","optics","spots","masks"]
+priv const PANEL_NAMES: [str; 12] = ["basic","curves","color","grade","presets","metadata","export","paste","optics","spots","masks","history"]
 
 @derive(std.Json)
 priv struct UiArgs {
@@ -24,7 +24,7 @@ priv struct Inspection {
 }
 
 priv fn gesturing(s: State) -> bool {
-    s.dragging || s.number is .Some || s.fine is .Some || s.pan_drag || s.optical.grab is .Some || s.slider_press is .Some || s.local.name_draft is .Some || s.local.handle != .None
+    s.dragging || s.number is .Some || s.fine is .Some || s.pan_drag || s.optical.grab is .Some || s.slider_press is .Some || s.local.name_draft is .Some || s.timeline.draft is .Some || s.local.handle != .None
 }
 
 priv fn loaded(s: State) -> bool { s.id() != "" && s.record.meta.id == s.id() && !s.navigating }
@@ -35,6 +35,7 @@ priv fn settled(s: State) -> bool {
         || s.clipping_retry || s.optical.pending || s.pair.pending || s.id() != s.record.meta.id { return false }
     if s.id() == "" { return true }
     if s.mode != .Grid && (s.render || s.shown != s.id() || s.developed.handle.is_none()) { return false }
+    if s.history_open() && !s.timeline.loaded && s.timeline.retry.message == "" { return false }
     if s.proof.active && !s.proof_ready() { return false }
     if s.pair.active && (s.pair.record.meta.id == "" || s.pair.texture.handle.is_none()) { return false }
     if !s.pair.active && (s.mode == .Grid || s.film) {

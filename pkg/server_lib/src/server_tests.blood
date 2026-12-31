@@ -1130,6 +1130,52 @@ test "HTTP sync cannot register, move, remove or inject linked originals" {
     }
 }
 
+test "HTTP restores missing LUTs only from the same photo's history and snapshots" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", [],true,std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let id = soret.ingest.ingest_bytes(sample()?, "one.jpg").photo_ids[0]
+            let path = "/api/photos/$id"
+            let copy = std.enc.hex_32(std.hash.blake3("copy"))
+            let red = soret.catalog.import_lut(b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n")?
+            let green = soret.catalog.import_lut(b"LUT_1D_SIZE 2\n0 1 0\n0 1 0\n")?
+            let recipe = soret.catalog.Recipe {}
+            recipe.color.lut_key = .Some(red.clone())
+            let other = recipe.clone()
+            other.color.lut_key = .Some(green.clone())
+            let save = soret.catalog.SyncOpKind.SaveSnapshot { snapshot_id: "red", name: "Red", recipe: recipe.clone() }
+            assert post("/api/ops",std.json.encode(Batch { ops: [
+                edit_op(copy,"copy",1,.CreateVirtualCopy { source_id: id.clone(),copy_label: "Variant" }),
+                edit_op(id,"develop",2,.SetRecipe(recipe.clone())),
+                edit_op(id,"save-red",3,save.clone()),
+                edit_op(id,"save-green",4,.SaveSnapshot { snapshot_id: "green",name: "Green",recipe: other.clone() }),
+            ] })).status == 200
+            soret.catalog.BlobStore.delete(red)?
+            soret.catalog.BlobStore.delete(green)?
+            assert post("/api/ops",std.json.encode(Batch { ops: [
+                edit_op(id,"clear",5,.ResetRecipe), edit_op(id,"delete",6,.DeleteSnapshot("red")),
+            ] })).status == 200
+            let record = get(path).json<soret.catalog.PhotoRecord>()?
+            let steps = get("$path/history").json<Vec<soret.catalog.HistoryEntry>>()?
+            assert record.state.recipe.is_default() && record.state.snapshots.len() == 1
+            assert steps.len() == 3 && steps[1].recipe == recipe && record.state.snapshots[0].recipe == other
+            // Red is only in history. Green is only in a snapshot.
+            assert post("/api/ops",std.json.encode(Batch { ops: [edit_op(id,"restore",7,.SetRecipe(steps[1].recipe.clone()))] })).status == 200
+            assert get(path).json<soret.catalog.PhotoRecord>()?.state.recipe == recipe
+            assert post("/api/ops",std.json.encode(Batch { ops: [edit_op(id,"clear-again",8,.ResetRecipe)] })).status == 200
+            assert post("/api/sync",std.json.encode(Batch { ops: [edit_op(id,"undo-delete",9,move save)] })).status == 200
+            let apply = edit_op(id,"apply",10,.SetRecipe(record.state.snapshots[0].recipe.clone()))
+            assert post("/api/ops",std.json.encode(Batch { ops: [move apply] })).status == 200
+            let restored = get(path).json<soret.catalog.PhotoRecord>()?
+            assert restored.state.recipe == other && restored.state.snapshots[1].recipe == recipe
+            assert post("/api/ops",std.json.encode(Batch { ops: [edit_op(copy,"foreign",11,.SetRecipe(move recipe))] })).status == 400
+        }
+    }
+}
+
 test "HTTP rejects unknown LUT writes and renders saved edits across LUT loss and repair" {
     provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
@@ -1147,9 +1193,14 @@ test "HTTP rejects unknown LUT writes and renders saved edits across LUT loss an
             let clean = post("$path/develop",std.json.encode(DevelopInput { recipe: recipe.clone(),max_edge: 2048 }))
             assert clean.status == 200
             recipe.color.lut_key = .Some(key.clone())
+            let snapshot = std.json.encode(Batch { ops: [edit_op(id,"save",11,.SaveSnapshot {
+                snapshot_id: "look", name: "Red", recipe: recipe.clone(),
+            })] })
             let batch = std.json.encode(Batch { ops: [edit_op(id,"lut",10,.SetRecipe(recipe.clone()))] })
             for endpoint in ["/api/ops","/api/sync"] {
                 let response = post(endpoint,batch)
+                let rejected = post(endpoint,snapshot)
+                assert rejected.status == 400 && rejected.json<soret.catalog.Applied>()?.results[0].error == .Some("Unknown LUT key")
                 assert response.status == 400 && response.json<soret.catalog.Applied>()?.results[0].error == .Some("Unknown LUT key")
                 assert soret.catalog.Library.photo(id)?.state.recipe_rev == 0
             }
@@ -1163,6 +1214,15 @@ test "HTTP rejects unknown LUT writes and renders saved edits across LUT loss an
             assert missing.status == 200 && missing.body == clean.body
             assert get("$path/thumb").status == 200 && post("$path/export","{}").status == 200
             assert soret.catalog.Library.photo(id)?.state.recipe == recipe
+            assert get("/api/photos/${soret.catalog.CATALOG_OP_ID}/history").status == 404
+            let steps = get("$path/history").json<Vec<soret.catalog.HistoryEntry>>()?
+            assert steps.len() == 2 && steps[0].label == "Original" && steps[1].is_current && steps[1].recipe == recipe
+            assert post("/api/ops",snapshot).status == 200
+            assert post("/api/sync",std.json.encode(Batch { ops: [edit_op(id,"rename",12,.RenameSnapshot { snapshot_id: "look", name: "Scarlet" })] })).status == 200
+            assert get(path).json<soret.catalog.PhotoRecord>()?.state.snapshots[0].name == "Scarlet"
+            assert post("/api/ops",std.json.encode(Batch { ops: [edit_op(id,"delete",13,.DeleteSnapshot("look"))] })).status == 200
+            assert get(path).json<soret.catalog.PhotoRecord>()?.state.snapshots.is_empty()
+            assert get("$path/history").json<Vec<soret.catalog.HistoryEntry>>()? == steps
             // Editing unrelated sliders on a photo whose saved LUT blob is missing
             // still succeeds across /api/ops, /api/sync, and /recipe, while a new
             // unknown LUT key stays rejected.

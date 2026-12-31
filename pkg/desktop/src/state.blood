@@ -62,6 +62,9 @@ priv struct SliderPress {
     strength: f32,
 }
 
+@derive(Copy, Eq)
+priv enum EditSource { Normal, Previewed, Committed, Restore }
+
 pub struct State {
     control_work: Option<ControlWork> = .None,
     adjusting: bool = false,
@@ -139,6 +142,7 @@ pub struct State {
     drawer: bool = false,
     naming: bool = false,
     look: Option<LookMark> = .None,
+    timeline: HistoryPanel = HistoryPanel {},
     look_hover: Option<u64> = .None,
     look_tiles: Vec<LookTile> = [],
     look_photo: str = "",
@@ -292,6 +296,7 @@ pub struct State {
     dragging: bool = false,
     generation: u64 = 0,
     edits: Vec<soret.catalog.SyncOp> = [],
+    last_was_restore: bool = false,
     reveal: str = "",
     exports: ExportQueue = ExportQueue {},
     sending: u64 = 0,
@@ -335,6 +340,7 @@ priv fn State.begin_navigation(mut s: State) {
     s.end_pan()
     s.cancel_pointer()
     s.commit_name()
+    s.cancel_history()
     s.clear_look_hover()
     s.history_focus = ""
     s.navigating = true
@@ -423,6 +429,7 @@ pub fn State.show_inspector(mut s: State) { s.panes(s.rail,true) }
 priv fn State.panes(mut s: State, rail: bool, inspector: bool) {
     if s.rail == rail && s.inspector == inspector { return }
     s.rail = rail
+    if !inspector { s.cancel_history() }
     s.inspector = inspector
     let info = s.window
     s.resize(info)
@@ -455,6 +462,7 @@ pub fn State.select(mut s: State, i: u64) {
     s.dragging = false
     s.drag_recorded = false
     s.point = .None
+    s.cancel_history()
     s.clear_look_hover()
     s.card_drag = .None
     s.open_retry.clear(mut s.notice)
@@ -587,7 +595,7 @@ pub fn State.commit_slider(mut s: State) {
     if press.previous.id != s.record.meta.id || press.previous.recipe == s.record.state.recipe { return }
     s.remember(press.previous.id,press.previous.recipe,s.record.state.recipe)
     s.drag_recorded = s.dragging
-    s.enqueue(press.previous.id,.SetRecipe(s.record.state.recipe.clone()),true)
+    s.enqueue(press.previous.id,.SetRecipe(s.record.state.recipe.clone()),.Previewed)
     s.slider_edit = .Some((press.key,s.serial))
 }
 
@@ -600,7 +608,7 @@ pub fn State.end_slider(mut s: State) {
 
 // Capture the ID at edit time. A delayed commit can never follow selection
 // into the next photo. Only coalesce slider samples that haven't been sent.
-pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind, committed: bool = false) {
+pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind, source: EditSource = .Normal) {
     s.commit_slider()
     let id = s.id()
     if s.navigating || id == "" { return }
@@ -634,12 +642,14 @@ pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind, committed: 
         s.change_photos([move id],move kind)
         return
     }
-    if committed {
+    if source == .Committed {
+        s.clear_history_hover()
+        s.timeline.loaded = false
         overlay_op(mut s.record.state,kind)
         s.check_selection()
         s.before = false
         s.stale()
-    } else { s.enqueue(id, move kind) }
+    } else { s.enqueue(id, move kind, source) }
 }
 
 pub fn State.overlay_summary(mut s: State, id: str, kind: soret.catalog.SyncOpKind) {
@@ -676,7 +686,7 @@ priv fn overlay_items(mut items: Vec<soret.catalog.PhotoSummary>, id: str, kind:
     }
 }
 
-pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind, previewed: bool = false) {
+pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind, source: EditSource = .Normal) {
     if s.edits.is_empty() { s.outbox_epoch = s.cursor.epoch.clone() }
     let loaded = s.record.meta.id == id
     // A local multi-photo paste can change an inactive photo before it is reopened.
@@ -695,12 +705,14 @@ pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind,
         if kind is .SetRecipe | .ResetRecipe { s.pair.pending = true }
     }
     if loaded {
-        if !previewed { overlay_op(mut s.record.state, kind) }
+        if source != .Previewed { overlay_op(mut s.record.state, kind) }
         if kind is .SetRecipe | .ResetRecipe {
+            s.clear_history_hover()
             s.before = false
             s.check_selection()
-            if !previewed { s.stale() }
-            if !s.edits.is_empty() {
+            if source != .Previewed { s.stale() }
+            // Preserve both sides of an explicit restore, even before the next sync.
+            if source != .Restore && !s.last_was_restore && !s.edits.is_empty() {
                 let prev = s.edits[s.edits.len()-1]
                 if prev.photo_id == id && prev.timestamp_ms == 0 && prev.kind is .SetRecipe {
                     s.edits.truncate(s.edits.len()-1)
@@ -709,6 +721,7 @@ pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind,
         }
         s.stamp = std.num.max(s.stamp, s.record.state.updated_at_ms)
     }
+    s.last_was_restore = source == .Restore
     s.serial += 1
     s.edits.push(soret.catalog.SyncOp {
         op_id: "${s.client}-${s.serial}", client_id: s.client.clone(), timestamp_ms: 0,
@@ -721,12 +734,15 @@ pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind,
 pub fn State.render_record(s: State) -> soret.catalog.PhotoRecord {
     let r = s.record.clone()
     let hovered = false
-    if s.drawer_open() && s.look_hover is .Some(i) && s.look_at(i) is .Some(p) {
+    if s.history_open() && s.timeline.hover is .Some(preview) {
+        r.state.recipe = preview.recipe.clone()
+        hovered = true
+    } else if s.drawer_open() && s.look_hover is .Some(i) && s.look_at(i) is .Some(p) {
         r.state.recipe = apply_look(s.record.state.recipe,p.recipe)
         hovered = true
     }
     // Leave switched-off cards out of the picture, never out of the recipe.
-    // A preset under the pointer shows every card it would change.
+    // A hover preview shows every card that applying it would change.
     for i in CARD_ORDER {
         if !s.card_off(i) || i == FRAME && s.cropping { continue }
         if hovered && !same_card(s.record.state.recipe,r.state.recipe,i) { continue }
@@ -747,6 +763,7 @@ pub fn State.start_crop(mut s: State) {
     s.leave_local()
     if s.record.meta.id == "" { s.crop_on_open = true; s.open = true; return }
     s.eye = false
+    s.cancel_history()
     s.clear_look_hover()
     s.set_bypass(FRAME,false)
     s.switch_mode(.Loupe)
@@ -799,6 +816,7 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
     s.cropping = false
     s.crop_on_open = false
     s.split_ready = false
+    s.cancel_history()
     s.clear_look_hover()
     s.card_drag = .None
     if (mode == .Grid) != (s.mode == .Grid) { s.swap_rail() }
@@ -819,6 +837,11 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
 }
 
 pub fn State.key(mut s: State, key: ui.KeyIn) {
+    if s.timeline.draft is .Some && (key == .Enter || key == .Escape) {
+        if key == .Enter { s.history_action(.Commit) } else { s.cancel_history() }
+        return
+    }
+    if key == .Escape && s.timeline.hover is .Some { s.clear_history_hover(); return }
     if s.eye && key == .Escape { s.eye = false; return }
     if key == .Escape && s.optical.open { s.close_optical(); return }
     if key == .Escape && s.card_drag is .Some { s.card_drag = .None; return }
@@ -844,6 +867,8 @@ pub fn State.key(mut s: State, key: ui.KeyIn) {
 }
 
 pub fn State.apply(mut s: State, move msg: Msg) {
+    if msg is .History(action) && action is .Hover(_) | .Leave(_) { s.history_action(action); return }
+    if msg is .Panel | .Line(.Open) | .Compare | .Split | .Eye | .Undo | .Popup | .Hints { s.cancel_history() }
     // Crossing the presets with the pointer must not disturb an edit.
     if msg is .Drawer(action) && action is .Hover(_) | .Leave(_) { s.drawer_action(action); return }
     if !(msg is .SliderSample | .SliderEnd | .SliderReset | .Slide | .Set | .FineStart | .FineMove | .ScrubEnd | .NumberFocus
@@ -869,6 +894,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
     if s.proof.active && !keeps_proof(msg) { s.leave_proof() }
     let delete_point = msg is .DeletePoint
     match move msg {
+        .History(action) => s.history_action(action),
         .Settings(action) => s.settings_action(action),
         .Key(k) => s.key(k),
         .Local(action) => {
@@ -1191,6 +1217,12 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.typing = false
             s.panes(s.rail,true)
             s.leave_local()
+            if i == HISTORY {
+                s.clear_look_hover()
+                if s.mode == .Grid && s.id() != "" { s.switch_mode(.Loupe) }
+                s.before = false
+                s.eye = false
+            }
             s.panel = i
             if i == 5 && s.record.meta.linked_path is .Some { s.open = true }
             // The color panel used to swap its mixer for the B&W mix.
@@ -1289,10 +1321,12 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         | .SliderEnd | .ScrubEnd | .EndPan | .MetadataBlur) { return }
     if msg is .Settings { cmds.focus(ui.Id.none()) }
     if msg is .Find | .Line(.Open | .Export | .Cycle(_)) { cmds.focus(line_id().child("query")) }
+    let editing_snapshot = s.timeline.draft is .Some
     let line = msg is .Line && s.line.open
     if msg is .FieldTab(id) { s.finish_number(true); cmds.focus(id); return }
     if msg is .NumberDone | .SliderEnd | .DiscardMetadata | .Popup | .Dismiss | .MenuItem { cmds.focus(ui.Id.none()) }
     if msg is .Blur | .SliderReset | .Membership | .SavePreset | .Library | .Deliver | .Export { cmds.focus(ui.Id.none()) }
     s.apply(move msg)
-    if line && !s.line.open { cmds.focus(ui.Id.none()) }
+    if line && !s.line.open || editing_snapshot && s.timeline.draft is .None { cmds.focus(ui.Id.none()) }
+    if !editing_snapshot && s.timeline.draft is .Some { cmds.focus(rack_id().child("snapshot-editor").child("name")) }
 }

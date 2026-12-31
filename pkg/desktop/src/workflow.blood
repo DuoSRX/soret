@@ -175,6 +175,7 @@ pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapsh
 
 priv fn overlay_op(mut state: soret.catalog.PhotoState, kind: soret.catalog.SyncOpKind) {
     match kind {
+        .SaveSnapshot { .. } | .RenameSnapshot { .. } | .DeleteSnapshot(_) => state.apply_snapshot(kind,0),
         .SetTitle(text) => state.title = text.clone(),
         .SetCaption(text) => state.caption = text.clone(),
         .SetCapturedAt(date) => state.captured_at = date.clone(),

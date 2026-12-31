@@ -1,0 +1,170 @@
+namespace soret.catalog
+
+pub fn validate_snapshot(id: str, name: str) fails { Error } {
+    if !valid_slug(id) { fail .InvalidParameter { detail: "invalid snapshot ID" } }
+    if name.trim() == "" || name.contains("\n") || name.contains("\r") || name.contains("\t") {
+        fail .InvalidParameter { detail: "expected a single-line snapshot name" }
+    }
+    check_text(name, 80)?
+    for c: u32 in name.chars() {
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) {
+            fail .InvalidParameter { detail: "snapshot names cannot contain bidi formatting controls" }
+        }
+    }
+}
+
+pub fn PhotoState.apply_snapshot(mut state: PhotoState, kind: SyncOpKind, ms: u64) {
+    match kind {
+        .SaveSnapshot { snapshot_id, name, recipe } => {
+            // Desktop may overlay an unacknowledged save on an already updated record.
+            if state.snapshots.any({ s => s.id == snapshot_id }) { return }
+            state.snapshots.push(Snapshot { id: snapshot_id.clone(), name: name.clone(), created_at_ms: ms, recipe: recipe.clone() })
+        },
+        .RenameSnapshot { snapshot_id, name } => {
+            for i in 0..state.snapshots.len() {
+                if state.snapshots[i].id == snapshot_id { state.snapshots[i].name = name.clone(); return }
+            }
+        },
+        .DeleteSnapshot(id) => state.snapshots.retain { snapshot => snapshot.id != id },
+        _ => {},
+    }
+}
+
+// Project only winning changes onto the batch's pending IDs and count.
+// On replay each prior operation has already been published.
+priv fn prepare_snapshot(log: SyncLog, prior: [SyncOp], mut edits: Map<str, u64>, op: SyncOp, replay: bool = false) fails { Error } {
+    let id = match op.kind {
+        .SaveSnapshot { snapshot_id, .. } | .RenameSnapshot { snapshot_id, .. } | .DeleteSnapshot(snapshot_id) => snapshot_id.clone(),
+        _ => return,
+    }
+    let key = "${op.photo_id}/snapshot/$id"
+    let total = "${op.photo_id}/snapshots"
+    let count = 0u64
+    let exists = false
+    if log.slots.lookup(op.photo_id) is .Some(i) {
+        count = log.records[i].state.snapshots.len()
+        exists = log.records[i].state.snapshots.any { s => s.id == id }
+    }
+    if edits.lookup(key) is .Some(i) {
+        if !newer(op, prior[i]) { return }
+        exists = !(prior[i].kind is .DeleteSnapshot)
+    } else if log.winners.lookup(key) is .Some(i) && !newer(op, log.ops[i]) { return }
+    count = edits.lookup(total) ?? count
+    if op.kind is .SaveSnapshot {
+        if exists { fail .InvalidParameter { detail: "snapshot ID already exists" } }
+        if count >= 64 { fail .InvalidParameter { detail: "maximum 64 snapshots per photo" } }
+        count += 1
+    } else if op.kind is .RenameSnapshot && !exists {
+        fail .InvalidParameter { detail: "unknown snapshot" }
+    } else if op.kind is .DeleteSnapshot && exists { count -= 1 }
+    if !replay {
+        edits.insert(move key, prior.len())
+        edits.insert(move total, count)
+    }
+}
+
+pub fn Film.stock_name(f: Film) -> str {
+    if !f.enabled { return "Off" }
+    match f.stock {
+        .Portrait400 => "Portrait 400", .Daylight200 => "Daylight 200", .Cinema500T => "Cinema 500T",
+        .Halation800T => "Halation 800T", .VividSlide50 => "Vivid Slide 50", .NeutralSlide100 => "Neutral Slide 100",
+        .ClassicMono400 => "Classic Mono 400", .FineMono100 => "Fine Mono 100",
+    }
+}
+
+priv fn adjustment(mut labels: Vec<str>, name: str, before: f32, after: f32, digits: u64 = 0) {
+    if before == after { return }
+    let sign = if after > 0.0 { "+" } else { "" }
+    labels.push("$name $sign${std.text.fmt_f64_fixed(after.to_f64(), digits)}")
+}
+
+priv fn change_label(a: Recipe, b: Recipe) -> str {
+    let labels: Vec<str> = []
+    adjustment(mut labels, "Exposure", a.tone.exposure_ev, b.tone.exposure_ev, 2)
+    adjustment(mut labels, "Contrast", a.tone.contrast, b.tone.contrast)
+    adjustment(mut labels, "Highlights", a.tone.highlights, b.tone.highlights)
+    adjustment(mut labels, "Shadows", a.tone.shadows, b.tone.shadows)
+    adjustment(mut labels, "Whites", a.tone.whites, b.tone.whites)
+    adjustment(mut labels, "Blacks", a.tone.blacks, b.tone.blacks)
+    adjustment(mut labels, "Temperature", a.wb.temp, b.wb.temp)
+    adjustment(mut labels, "Tint", a.wb.tint, b.wb.tint)
+    adjustment(mut labels, "Vibrance", a.color.vibrance, b.color.vibrance)
+    adjustment(mut labels, "Saturation", a.color.saturation, b.color.saturation)
+    adjustment(mut labels, "Clarity", a.detail.clarity, b.detail.clarity)
+    adjustment(mut labels, "Texture", a.detail.texture, b.detail.texture)
+    adjustment(mut labels, "Dehaze", a.detail.dehaze, b.detail.dehaze)
+    adjustment(mut labels, "Vignette", a.detail.vignette, b.detail.vignette)
+    if a.detail.sharpen_amount != b.detail.sharpen_amount || a.detail.sharpen_masking != b.detail.sharpen_masking
+        || a.detail.sharpen_radius != b.detail.sharpen_radius { labels.push("Sharpening") }
+    if a.detail.grain_amount != b.detail.grain_amount || a.detail.grain_size != b.detail.grain_size
+        || a.detail.grain_roughness != b.detail.grain_roughness { labels.push("Grain") }
+    if a.color.bw != b.color.bw || a.color.bw_mix != b.color.bw_mix { labels.push("Black & White") }
+    if a.color.grade != b.color.grade { labels.push("Color Grade") }
+    if a.color.hsl != b.color.hsl { labels.push("Color Mixer") }
+    if a.color.defringe_purple != b.color.defringe_purple || a.color.defringe_green != b.color.defringe_green { labels.push("Defringe") }
+    if a.color.lut_key != b.color.lut_key || a.color.lut_strength != b.color.lut_strength || a.color.lut_name != b.color.lut_name { labels.push("LUT") }
+    if a.curves != b.curves { labels.push("Curves") }
+    if a.film != b.film { labels.push("Film · ${b.film.stock_name()}") }
+    if a.crop != b.crop { labels.push("Crop") }
+    if a.masks != b.masks { labels.push("Masks") }
+    if a.spots != b.spots { labels.push("Spots") }
+    if a.optics != b.optics { labels.push("Optics") }
+    if a.denoise != b.denoise { labels.push("Denoise") }
+    if labels.len() == 1 { labels[0].clone() } else { "${labels.len()} adjustments" }
+}
+
+// Sequence order is commit order. Ignore stale LWW writes and metadata
+// repairs. Keep step indices so a long history only clones the requested tail.
+pub fn SyncLog.history(log: SyncLog, photo_id: str, limit: u64 = 200) -> Vec<HistoryEntry> fails { Error } {
+    if !log.contains(photo_id) { fail .MissingPhoto }
+    if limit == 0 { return [] }
+    let steps: Vec<u64> = []
+    let last: Option<u64> = .None
+    let previous = Recipe {}
+    let snapshot_winners = Map.new<str, u64>()
+    let saved = PhotoState {}
+    let labels: Vec<str> = []
+    for i in 0..log.ops.len() {
+        let op = log.ops[i]
+        if op.photo_id != photo_id { continue }
+        let label = match op.kind {
+            .UpsertPhoto(_) => if steps.is_empty() { "Original" } else { continue },
+            .CreateVirtualCopy { .. } => {
+                previous = op.copy_recipe.clone() ?? Recipe {}
+                "Virtual Copy"
+            },
+            .SetRecipe(_) | .ResetRecipe => {
+                if last is .Some(j) && !newer(op, log.ops[j]) { continue }
+                last = .Some(i)
+                let next = if op.kind is .SetRecipe(r) { r.clone() } else { Recipe {} }
+                if previous == next { continue }
+                let text = if op.kind is .ResetRecipe { "Reset" } else { change_label(previous, next) }
+                if op.kind is .SetRecipe {
+                    for snapshot in saved.snapshots {
+                        if snapshot.recipe == next { text = snapshot.name.clone(); break }
+                    }
+                }
+                previous = move next
+                move text
+            },
+            .SaveSnapshot { .. } | .RenameSnapshot { .. } | .DeleteSnapshot(_) => {
+                let key = group(op.kind)
+                if snapshot_winners.lookup(key) is .Some(j) && !newer(op, log.ops[j]) { continue }
+                snapshot_winners.insert(move key, i)
+                saved.apply_snapshot(op.kind, op.timestamp_ms)
+                continue
+            },
+            _ => continue,
+        }
+        steps.push(i)
+        labels.push(move label)
+    }
+    let out: Vec<HistoryEntry> = []
+    for i in (steps.len()-std.num.min(limit, steps.len()))..steps.len() {
+        let op = log.ops[steps[i]]
+        let recipe = if op.kind is .SetRecipe(r) { r.clone() } else { op.copy_recipe.clone() ?? Recipe {} }
+        out.push(HistoryEntry { seq: op.seq, timestamp_ms: op.timestamp_ms, client_id: op.client_id.clone(),
+            label: labels[i].clone(), recipe: move recipe, is_current: i+1 == steps.len() })
+    }
+    move out
+}

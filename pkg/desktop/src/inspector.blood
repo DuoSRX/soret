@@ -415,10 +415,12 @@ priv fn edit_stack(mut v: ui.View<Msg>, s: State, t: Theme) {
 }
 
 priv fn panel_tabs(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.col("panels",ui.Box { h: fixed(38.0),pad: ui.Insets.xy(8.0,5.0) }) { mut v =>
+    v.col("panels",ui.Box { h: fixed(38.0),pad: ui.Insets.xy(5.0,5.0) }) { mut v =>
         v.row("primary",ui.Box { gap: 1.0 }) { mut v =>
-            let names = ["Edit","Spots","Masks","Info","Export"]
-            let panels = [0u64,SPOTS,MASKS,5,6]
+            let names = ["Edit","Spots","Masks","History","Info","Export"]
+            let panels = [0u64,SPOTS,MASKS,HISTORY,5,6]
+            // 273 pt of tabs, five gaps, two 5 pt insets and a divider fit the 290 pt rack.
+            let widths = [36.0f32,49.0,48.0,54.0,36.0,50.0]
             for i in 0..names.len() {
                 let active = if i == 0 { s.editing() } else { s.panel == panels[i] }
                 let msg: Msg = match i {
@@ -428,7 +430,7 @@ priv fn panel_tabs(mut v: ui.View<Msg>, s: State, t: Theme) {
                     hover_bg: .Some(hex(t.p.hover,if active { 1.0 } else { 0.5 })),pad: ui.Insets.xy(0.0,6.0),
                     color: .Some(hex(if active { t.p.text } else { t.p.soft })),hover_color: .Some(hex(t.p.text)),
                     font: ui.Font.aligned(11.5,if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },.Center) })
-                v.button_box(names[i],names[i],.Fill,fixed(28.0),style,move msg)
+                v.button_box(names[i],names[i],if s.console_open() { .Fill } else { fixed(widths[i]) },fixed(28.0),style,move msg)
             }
         }
     }
@@ -521,7 +523,8 @@ priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme, width: f32) {
         }
         if editing && !console { edited_filter(mut v,s,t) }
         else if s.panel == MASKS && meter { rule(mut v,"meter-line",t) }
-        if editing {
+        if s.panel == HISTORY { history_panel(mut v,s,t) }
+        else if editing {
             v.scroll("controls",ui.Box { h: .Fill,pad: ui.Insets { left: 8.0-t.pixel,right: 8.0,bottom: 6.0 } }) { mut v => edit_stack(mut v,s,t) }
         } else {
             v.scroll("panel${s.panel}",ui.Box {

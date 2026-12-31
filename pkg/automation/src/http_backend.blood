@@ -156,6 +156,11 @@ pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
         read<soret.catalog.Page>(path,stop.token())?
     }
 
+    fn history(id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error, RuntimeFailure } {
+        if !soret.catalog.valid_id(id) { fail bad("invalid photo ID") }
+        read<Vec<soret.catalog.HistoryEntry>>("$base/api/photos/$id/history",stop.token(),.Photo)?
+    }
+
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure } {
         if !soret.catalog.valid_id(id) { fail bad("invalid photo ID") }
         let r = read<soret.catalog.PhotoRecord>("$base/api/photos/$id",stop.token(),.Photo)?

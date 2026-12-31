@@ -208,6 +208,7 @@ pub shareable service Backend {
     fn predict(r: soret.catalog.PhotoRecord,q: soret.ai.Request) -> soret.ai.Prediction fails { soret.catalog.Error, RuntimeFailure }
     fn info() -> Info fails { soret.catalog.Error, RuntimeFailure }
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, RuntimeFailure }
+    fn history(id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error, RuntimeFailure }
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure }
     fn push(epoch: str, ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, RuntimeFailure }
     fn commit(id: str, input: ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, RuntimeFailure }

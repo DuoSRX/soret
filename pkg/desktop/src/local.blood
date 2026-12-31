@@ -92,6 +92,7 @@ pub fn State.enter_local(mut s: State, panel: u64) {
     if s.navigating || s.id() == "" || s.pair.active { return }
     s.close_optical()
     s.end_pan()
+    s.cancel_history()
     s.clear_look_hover()
     let hidden = !s.inspector
     s.show_inspector()

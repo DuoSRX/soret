@@ -17,6 +17,9 @@ pub enum SyncOpKind {
     RemoveFromAlbum(str),
     SetRecipe(Recipe),
     ResetRecipe,
+    SaveSnapshot { snapshot_id: str, name: str, recipe: Recipe },
+    RenameSnapshot { snapshot_id: str, name: str },
+    DeleteSnapshot(str),
     SetDeleted(bool),
     CreateVirtualCopy { source_id: str, copy_label: str },
     SetStack(Option<str>),
@@ -114,7 +117,7 @@ priv fn check_text(value: str, limit: u64) fails { Error } {
     }
 }
 
-priv fn valid_stack(id: str) -> bool {
+priv fn valid_slug(id: str) -> bool {
     if id.is_empty() || id.len() > 64 { return false }
     for c: u32 in id.chars() {
         if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) {
@@ -128,8 +131,12 @@ priv fn catalog_op(kind: SyncOpKind) -> bool { folder_op(kind) || kind is .SaveS
 
 // Normalize before validating, choosing an LWW key and publishing the op.
 // Apply this on replay too, for previously stored names with padding.
-priv fn normalize_album(mut op: SyncOp) {
+priv fn normalize_names(mut op: SyncOp) {
     match op.kind {
+        .SaveSnapshot { snapshot_id, name, recipe } => op.kind = .SaveSnapshot {
+            snapshot_id: snapshot_id.clone(), name: name.trim(), recipe: recipe.clone(),
+        },
+        .RenameSnapshot { snapshot_id, name } => op.kind = .RenameSnapshot { snapshot_id: snapshot_id.clone(), name: name.trim() },
         .SaveSmartAlbum { name, query } => op.kind = .SaveSmartAlbum { name: name.trim(), query: query.clone() },
         .DeleteSmartAlbum(name) => op.kind = .DeleteSmartAlbum(name.trim()),
         _ => {},
@@ -162,7 +169,7 @@ priv fn validate_op(op: SyncOp) fails { Error } {
             if name == "" { fail .InvalidParameter { detail: "empty smart album name" } }
             check_text(name, 100)?
         },
-        .SetStack(.Some(id)) => if !valid_stack(id) { fail .InvalidParameter { detail: "invalid stack ID" } },
+        .SetStack(.Some(id)) => if !valid_slug(id) { fail .InvalidParameter { detail: "invalid stack ID" } },
         .SetTitle(text) => check_text(text, 512)?,
         .SetCaption(text) => check_text(text, 16384)?,
         .SetCapturedAt(.Some(ts)) => if parse_capture(ts, false) is .None {
@@ -188,6 +195,12 @@ priv fn validate_op(op: SyncOp) fails { Error } {
             if v.trim() == "" { fail .InvalidParameter { detail: "empty membership" } }
         },
         .SetRecipe(r) => r.validate()?,
+        .SaveSnapshot { snapshot_id, name, recipe } => {
+            validate_snapshot(snapshot_id, name)?
+            recipe.validate()?
+        },
+        .RenameSnapshot { snapshot_id, name } => validate_snapshot(snapshot_id, name)?,
+        .DeleteSnapshot(id) => if !valid_slug(id) { fail .InvalidParameter { detail: "invalid snapshot ID" } },
         _ => {},
     }
 }
@@ -211,6 +224,7 @@ priv fn group(kind: SyncOpKind) -> str {
         .RemoveFromAlbum(v) => "album/$v",
         .SetRecipe(_) => "recipe",
         .ResetRecipe => "recipe",
+        .SaveSnapshot { snapshot_id, .. } | .RenameSnapshot { snapshot_id, .. } | .DeleteSnapshot(snapshot_id) => "snapshot/$snapshot_id",
         .SetDeleted(_) => "deleted",
     }
 }
@@ -239,7 +253,7 @@ priv fn membership(mut values: Vec<str>, value: str, add: bool) {
     }
 }
 
-priv fn assign(mut r: PhotoRecord, kind: SyncOpKind) {
+priv fn assign(mut r: PhotoRecord, kind: SyncOpKind, ms: u64) {
     match kind {
         .UpsertPhoto(v) => r.meta = v.clone(),
         .SetRating(v) => r.state.rating = v,
@@ -249,6 +263,7 @@ priv fn assign(mut r: PhotoRecord, kind: SyncOpKind) {
         .RemoveTag(v) => membership(mut r.state.tags, v, false),
         .AddToAlbum(v) => membership(mut r.state.albums, v, true),
         .RemoveFromAlbum(v) => membership(mut r.state.albums, v, false),
+        .SaveSnapshot { .. } | .RenameSnapshot { .. } | .DeleteSnapshot(_) => r.state.apply_snapshot(kind, ms),
         .SetRecipe(v) => r.state.recipe = v.clone(),
         .ResetRecipe => r.state.recipe = Recipe {},
         .SetDeleted(v) => r.state.deleted = v,
@@ -342,7 +357,7 @@ priv fn apply_photo(mut log: SyncLog, op: SyncOp, winner: bool) -> Option<u64> {
         if op.kind is .UpsertPhoto(m) && m.linked_hash is .Some(hash) && hash != m.id {
             log.replacements.insert(hash.clone(),m.id.clone())
         }
-        assign(mut log.records[i], op.kind)
+        assign(mut log.records[i], op.kind, op.timestamp_ms)
         return .Some(i)
     }
     .None
@@ -390,14 +405,16 @@ pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fa
     }
     let data = std.sys.Fs.read(path)?
     let created = Map.new<str, str>()
+    let snapshot_edits = Map.new<str, u64>()
     let start = 0u64
     for i in 0..data.len() {
         if data[i] != 10 { continue }
         let line = log.seq() + 1
         let op = std.json.decode_bytes<SyncOp>(data.view_of()[start..i]) ?? fail .CorruptLog { line }
-        normalize_album(mut op)
+        normalize_names(mut op)
         if op.seq != line || log.seen.contains(op.op_id)
             || (try validate_new(log, op, created, false, std.u64.MAX)).is_err() { fail .CorruptLog { line } }
+        if (try prepare_snapshot(log, [], mut snapshot_edits, op, true)).is_err() { fail .CorruptLog { line } }
         let _ = apply_logged(mut log, move op)
         start = i + 1
     }
@@ -470,6 +487,7 @@ priv fn validate_new(log: SyncLog, op: SyncOp, created: Map<str, str>, client: b
 priv fn prepare_entry(log: SyncLog, prior: [SyncOp], mut created: Map<str, str>,
     mut edits: Map<str, u64>, mut entry: SyncOp, client: bool) fails { Error } {
     let id = entry.photo_id.clone()
+    prepare_snapshot(log, prior, mut edits, entry)?
     if entry.kind is .UpsertPhoto {
         created.insert(id.clone(), id.clone())
     } else if entry.kind is .CreateVirtualCopy { source_id, copy_label } {
@@ -531,7 +549,7 @@ priv fn commit(mut log: SyncLog, ops: [SyncOp], client: bool, ceiling: u64) -> A
                 if folder_op(entry.kind) && ops.len() != 1 {
                     fail Error.InvalidParameter { detail: "folder changes require a separate transaction" }
                 }
-                normalize_album(mut entry)
+                normalize_names(mut entry)
                 validate_new(log, entry, created, client, ceiling)?
                 prepare_entry(log, accepted, mut created, mut edits, mut entry, client)?
                 pending.insert(op.op_id.clone())

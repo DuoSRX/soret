@@ -49,6 +49,8 @@ pub fn State.prompt_model(mut s: State,i: u64) {
 pub fn State.settings_action(mut s: State,action: SettingsAction) {
     match action {
         .Open => {
+            s.cancel_history()
+            s.clear_look_hover()
             s.close_optical()
             // The modal can take pointer capture before the editor gets its release.
             s.commit_slider()

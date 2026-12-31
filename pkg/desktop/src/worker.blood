@@ -25,7 +25,7 @@ priv enum Job {
     ReleasePixels, WarmPan,
     Browse(Query, Cursor, bool),
     Window(Query,u64), SelectIds(Query,u64), Meter(str,soret.catalog.PhotoRecord,u32),
-    Open(str),
+    Open(str), History(str),
     Push(Vec<soret.catalog.SyncOp>),
     Thumbs(Vec<soret.catalog.PhotoSummary>),
     // One preset thumbnail of the open photo.
@@ -59,7 +59,7 @@ priv enum Done {
     Page(Cursor, Option<soret.catalog.Page>),
     Window(u64,soret.catalog.Page), Selected(u64,soret.catalog.Page), Meter(str,heme.develop.Histogram),
     Record(soret.catalog.PhotoRecord), Offline(soret.catalog.PhotoRecord), FolderChanged,
-    Committed(str),
+    Committed(str), History(str,Vec<soret.catalog.HistoryEntry>),
     Picked(str,soret.catalog.Recipe,Pick,f32,f32),
     Adjusted(str, bool, soret.catalog.Recipe, soret.catalog.Recipe),
     EpochChanged(str),
@@ -77,7 +77,7 @@ priv enum Done {
     Prepared(PasteRequest, Vec<Snapshot>),
 }
 
-priv enum Retry { None, Window, Versions, Selection(u64), Meter(str), Peer, Batch(BatchRequest), Paste(PasteRequest), Browse(bool), Open(str), Render(str, Mode) }
+priv enum Retry { None, History(str), Window, Versions, Selection(u64), Meter(str), Peer, Batch(BatchRequest), Paste(PasteRequest), Browse(bool), Open(str), Render(str, Mode) }
 
 priv struct Result {
     retry: Retry = .None,
@@ -183,6 +183,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
                 heme.develop.RenderOptions { lut: Catalog.lut(r.state.recipe.color.lut_key)?,max_edge: edge,output_space: .Srgb,compute_histogram: false }) ?? fail bad("Cannot measure RAW preview")
             .Meter(key.clone(),visible_histogram(result.image.tile.u8_data,3))
         },
+        .History(id) => .History(id.clone(),Catalog.history(id)?),
         .Open(id) => {
             slot.select(id)
             let r = Catalog.photo(id)?
@@ -368,6 +369,7 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             let retry: Retry = match work.job {
                 .Window | .Look | .Matte | .Proof => .Window,
                 .Versions => .Versions,
+                .History(id) => .History(id.clone()),
                 .SelectIds(_,serial) => .Selection(serial),
                 .Meter(key,_,_) => .Meter(key.clone()),
                 .Peer(_) => .Peer,
@@ -384,6 +386,7 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             let retry: Retry = match work.job {
                 .Window => .Window,
                 .Versions => .Versions,
+                .History(id) => .History(id.clone()),
                 .SelectIds(_,serial) => .Selection(serial),
                 .Meter(key,_,_) => .Meter(key.clone()),
                 _ => .None,
@@ -690,6 +693,9 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         return .Some(.Render(s.render_record(), s.mode, s.viewport,
             s.render_flags()))
     }
+    if s.history_open() && !s.timeline.loaded && s.edits.is_empty() && ms >= s.timeline.retry.after {
+        return .Some(.History(s.id()))
+    }
     if s.optical.open && s.optical.pending && !s.navigating && s.record.meta.id != "" {
         return .Some(s.optical_job())
     }
@@ -851,6 +857,10 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 s.sending = 0
             } else {
                 match result.retry {
+                    .History(id) => {
+                        if !s.history_open() || s.id() != id { return }
+                        s.timeline.retry.wait(ms,detail)
+                    },
                     .Window => s.thumb_retry.wait(ms,detail),
                     // The built-in looks need no catalog.
                     .Versions => { if s.proof.active { s.proof.versions = .Some([]) }; return },
@@ -923,6 +933,8 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                     s.shift = .None
                     if s.pair.active { s.leave_pair() }
                     s.reset_local()
+                    s.cancel_history()
+                    s.timeline = HistoryPanel {}
                     s.record = blank()
                     s.batches.clear()
                     s.toast = Toast {}
@@ -979,7 +991,14 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 s.notice = "No neutral reference found for Auto WB"
             }
         },
+        .History(id,entries) => {
+            if s.id() != id || s.record.meta.id != id || s.navigating || !s.edits.is_empty() { return }
+            s.timeline.retry.clear(mut s.notice)
+            s.timeline.steps = move entries
+            s.timeline.loaded = true
+        },
         .Committed(message) => {
+            s.timeline.loaded = false
             s.outbox_dirty = true
             s.edits = s.edits.slice(s.sending, s.edits.len())
             s.sending = 0

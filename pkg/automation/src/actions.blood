@@ -50,6 +50,18 @@ priv fn commit_recipe(c: Config, epoch: str, r: soret.catalog.PhotoRecord, recip
     Backend.commit(r.meta.id,request)?
 }
 
+priv fn find_snapshot(r: soret.catalog.PhotoRecord, key: str) -> soret.catalog.Snapshot fails { soret.catalog.Error } {
+    for item in r.state.snapshots { if item.id == key { return item.clone() } }
+    let index: Option<u64> = .None
+    for i in 0..r.state.snapshots.len() {
+        if r.state.snapshots[i].name != key { continue }
+        if index is .Some { fail bad("ambiguous snapshot name, use its ID") }
+        index = .Some(i)
+    }
+    let i = index ?? fail bad("unknown snapshot")
+    r.state.snapshots[i].clone()
+}
+
 priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, a: std.json.Value)
     -> Output needs { Backend, std.sys.Random, Progress, Desktop } fails { soret.catalog.Error, RuntimeFailure } {
     if optional<u64>(a,"expected_recipe_rev")? is .Some(expected) && expected != r.state.recipe_rev {
@@ -70,6 +82,7 @@ priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, 
             if q.strength < 0.0 || q.strength > 100.0 { fail bad("Invalid strength") }
             soret.ai.apply(base,q,Backend.predict(r,q)?)?
         },
+        "apply_snapshot" => find_snapshot(r,arg<str>(a,"snapshot")?)?.recipe,
         "patch_recipe" => {
             apply = !(optional<bool>(a,"dry_run")? ?? false)
             patch_recipe(base,field(a,"patch")?)?

@@ -32,7 +32,7 @@ Soret is a fast, local alternative to Lightroom built around a single catalog fo
 
 - **Desktop app:** GPU-rendered interface for culling, RAW development, local masking, and retouching.
 - **Self-hosted web editor:** A lightweight server and 1.6 MB WebAssembly client for editing the same library in a browser, with live sync across machines.
-- **CLI and MCP server:** Terminal commands and up to 31 MCP tools that work against a catalog on disk, a remote server, or an open desktop window.
+- **CLI and MCP server:** Terminal commands and up to 37 MCP tools that work against a catalog on disk, a remote server, or an open desktop window.
 
 Soret leaves your source files untouched, recording edits in an append-only log (`sync.ndjson`) shared by the desktop app, server exports, and browser client.
 
@@ -135,6 +135,7 @@ On Windows and Linux, use <kbd>Ctrl</kbd> in place of <kbd>⌘</kbd>.
 - Texture, Clarity, Dehaze, luminance and chroma denoise, edge-masked sharpening, vignette, and film grain.
 - Crop, straighten, flip, and keystone geometry controls, plus lens distortion, chromatic aberration, and fringe correction.
 - Eight built-in looks and custom presets with a 0–200% Amount slider, plus a Test Strip view (<kbd>T</kbd>) that previews four candidates beside your current edit.
+- **History** keeps the latest 200 edit steps visible for each photo and virtual copy across restarts. Hover to preview, click to restore as a new edit, or save up to 64 named snapshots.
 - Live RGB histogram, clipping warnings (<kbd>J</kbd>), before/after (<kbd>&#92;</kbd>) and split view (<kbd>⇧</kbd><kbd>&#92;</kbd>), selective recipe copy and paste, and an Undo history that spans across photos.
 
 ### Masks and retouching
@@ -203,7 +204,7 @@ Soret loads LibRaw dynamically at runtime with no compile-time dependency or lin
 
 ## Agent and CLI automation
 
-`soret-mcp` exposes 24 Model Context Protocol tools plus 7 desktop controls for searching, culling, developing, masking, and exporting, while `soret-cli` provides scriptable commands for terminal workflows. Both can attach directly to a running Soret Desktop session: changes render live in the open window and push onto the native <kbd>⌘</kbd><kbd>Z</kbd> Undo stack.
+`soret-mcp` exposes 30 Model Context Protocol tools plus 7 desktop controls for searching, culling, developing, masking, and exporting, while `soret-cli` provides scriptable commands for terminal workflows. Both can attach directly to a running Soret Desktop session: changes render live in the open window and push onto the native <kbd>⌘</kbd><kbd>Z</kbd> Undo stack.
 
 In Desktop, open **Settings → Integrations** (⌘,) to enable live control and copy the MCP config.
 
@@ -242,13 +243,21 @@ With Desktop and the server closed, manage a local library from the terminal. Us
 
 Pass a registered path to `rescan` to limit it to one folder. Rescan leaves trashed photos in Trash. Use `remove-folder PATH` to unregister a folder and send its linked entries to Trash while leaving the files on disk. MCP `query_photos` accepts the same recursive `folder:` filter. `get_photo` reports `linked` or `managed` storage and omits local file paths.
 
+Use `photo_history` in MCP or `GET /api/photos/{id}/history` over HTTP to read edits in commit order. MCP also provides `list_snapshots`, `save_snapshot`, `apply_snapshot`, `rename_snapshot`, and `delete_snapshot`. Refer to a snapshot by ID or unique name.
+
 With Desktop running, use `soret-cli` to control the window.
 
 ```sh
 ./soret-cli --control auto ui inspect
 ./soret-cli --control auto query 'raw:true stars:>=4' --limit 20
 ./soret-cli --control auto render <ID> -o draft.jpg --set tone.exposure_ev=0.5
+./soret-cli --control auto history <ID> --json
+./soret-cli --control auto snapshot <ID> save "Before color"
 ./soret-cli --control auto develop <ID> --set tone.exposure_ev=0.5 --set color.vibrance=16
+./soret-cli --control auto snapshot <ID> list
+./soret-cli --control auto snapshot <ID> apply "Before color"
+./soret-cli --control auto snapshot <ID> rename "Before color" "Neutral"
+./soret-cli --control auto snapshot <ID> delete "Neutral"
 ./soret-cli --control auto contact --ids <ID1>,<ID2> -o sheet.jpg
 ./soret-cli --control auto ui screenshot -o window.png
 ./soret-cli --control auto ui undo

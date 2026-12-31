@@ -149,6 +149,8 @@ priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, style: ui.St
         "moon" => "☾",
         "arrow.counterclockwise" => "↺",
         "bandage" => "✚",
+        "bookmark" => "◇",
+        "clock.arrow.circlepath" => "↺",
         "camera.filters" => "◍",
         "chart.bar" => "▤",
         "circle" => "○",

@@ -1,6 +1,6 @@
 namespace soret.cli
 
-priv const USAGE: str = "soret-cli (--server URL | --data DIR [--init] | --control auto|PATH [--cache DIR] [--when-closed error | --when-closed headless --data DIR]) [--client-id ID] [--json] [--allow-export ROOT]...\n  ai status | ai download MODEL | ai mask ID subject|sky|background|object [--x F --y F --refine N --feather N] | ai denoise ID [--strength N --model ID]\n  add-folder PATH | folders | rescan [PATH] | relocate OLD NEW | remove-folder PATH (local only)\n  info | query [Q] [--limit N --offset N --sort SORT] | get ID | controls [SECTION]\n  render ID -o OUT.jpg [--max-edge N --quality N] [--set path=JSON]...\n  contact --ids ID,ID... -o OUT.jpg [--cols N --tile-px N]\n  develop ID --set path=JSON... [--dry-run] | auto ID --mode wb|tone|both [--apply]\n  copy ID [--label TEXT] | export --ids ID,ID... --out DIR [--format jpeg|png|webp|avif|jxl|tiff]\n  cull --ids ID,... [--rating N --flag Pick|Reject|None --color-label COLOR --add-tags TAG,...]\n  trash|restore --ids ID,... | stack [stack|unstack|auto_stack|set_cover] [--ids ID,... --stack-id ID --cover-id ID]\n  ui inspect | ui navigate [--mode grid|loupe|pixels|compare --photo-id ID --panel NAME --tool NAME]\n  ui undo|redo [--steps N] | ui trigger ACTION | ui screenshot -o OUT.png [--format png|jpeg --max-edge N]"
+priv const USAGE: str = "soret-cli (--server URL | --data DIR [--init] | --control auto|PATH [--cache DIR] [--when-closed error | --when-closed headless --data DIR]) [--client-id ID] [--json] [--allow-export ROOT]...\n  ai status | ai download MODEL | ai mask ID subject|sky|background|object [--x F --y F --refine N --feather N] | ai denoise ID [--strength N --model ID]\n  add-folder PATH | folders | rescan [PATH] | relocate OLD NEW | remove-folder PATH (local only)\n  info | query [Q] [--limit N --offset N --sort SORT] | get ID | controls [SECTION]\n  history ID | snapshot ID list|save NAME|apply NAME_OR_ID|rename OLD NEW|delete NAME_OR_ID\n  render ID -o OUT.jpg [--max-edge N --quality N] [--set path=JSON]...\n  contact --ids ID,ID... -o OUT.jpg [--cols N --tile-px N]\n  develop ID --set path=JSON... [--dry-run] | auto ID --mode wb|tone|both [--apply]\n  copy ID [--label TEXT] | export --ids ID,ID... --out DIR [--format jpeg|png|webp|avif|jxl|tiff]\n  cull --ids ID,... [--rating N --flag Pick|Reject|None --color-label COLOR --add-tags TAG,...]\n  trash|restore --ids ID,... | stack [stack|unstack|auto_stack|set_cover] [--ids ID,... --stack-id ID --cover-id ID]\n  ui inspect | ui navigate [--mode grid|loupe|pixels|compare --photo-id ID --panel NAME --tool NAME]\n  ui undo|redo [--steps N] | ui trigger ACTION | ui screenshot -o OUT.png [--format png|jpeg --max-edge N]"
 
 priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
 
@@ -103,8 +103,23 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
     }
     let ui = positional.len() >= 2 && positional[0] == "ui"
     let ai = positional.len() >= 2 && positional[0] == "ai"
-    if positional.is_empty() || positional.len() > (if ai { 4 } else if ui { 3 } else { 2 }) { fail bad(USAGE.clone()) }
+    let snapshot = !positional.is_empty() && positional[0] == "snapshot"
+    if positional.is_empty() || positional.len() > (if snapshot { 5 } else if ai { 4 } else if ui { 3 } else { 2 }) { fail bad(USAGE.clone()) }
     let name = match positional[0] {
+        "history" => "photo_history",
+        "snapshot" => {
+            if positional.len() < 3 { fail bad(USAGE.clone()) }
+            let action = positional[2]
+            let count = match action {
+                "list" => 3u64, "save" | "apply" | "delete" => 4, "rename" => 5,
+                _ => fail bad("unknown snapshot command"),
+            }
+            if positional.len() != count { fail bad(USAGE.clone()) }
+            fields.push("\"photo_id\":${std.json.encode(positional[1])}")
+            if action == "rename" || action == "save" { fields.push("\"name\":${std.json.encode(positional[count-1])}") }
+            if action != "save" && action != "list" { fields.push("\"snapshot\":${std.json.encode(positional[3])}") }
+            if action == "list" { "list_snapshots" } else { "${action}_snapshot" }
+        },
         "ai" => {
             if !ai { fail bad(USAGE.clone()) }
             if positional[1] == "status" && positional.len() == 2 { "ai_status" }
@@ -180,7 +195,25 @@ priv fn run(c: soret.automation.Config, cmd: Command) -> u8 needs {
         let data = std.enc.base64_decode_vec(result.image,.Standard) ?? fail bad("invalid preview")
         std.sys.Fs.write_atomic(cmd.file,data) ?? fail bad("cannot write ${cmd.file}")
     }
-    let text = if cmd.compact { result.json.clone() } else { std.json.format_pretty(result.json) ?? result.json.clone() }
+    let text = if cmd.compact { result.json.clone() }
+    else if cmd.name == "photo_history" && !result.error {
+        let rows = std.json.Cursor.new(result.json).field("entries") ?? fail bad("invalid history")
+        let lines: Vec<str> = []
+        while (rows.next_elem() ?? fail bad("invalid history")) is .Some(row) {
+            let entry = row.decode<soret.catalog.HistoryEntry>() ?? fail bad("invalid history step")
+            let mark = if entry.is_current { "*" } else { " " }
+            lines.push("$mark ${entry.seq}  ${entry.label}  ·  ${soret.catalog.history_time(entry.timestamp_ms)}  ${entry.client_id}")
+        }
+        std.text.join(lines,"\n")
+    } else if cmd.name == "list_snapshots" && !result.error {
+        let rows = std.json.Cursor.new(result.json).field("snapshots") ?? fail bad("invalid snapshots")
+        let lines: Vec<str> = []
+        while (rows.next_elem() ?? fail bad("invalid snapshots")) is .Some(row) {
+            let item = row.decode<soret.catalog.Snapshot>() ?? fail bad("invalid snapshot")
+            lines.push("${item.name}  ·  ${soret.catalog.history_time(item.created_at_ms)}  ${item.id}")
+        }
+        if lines.is_empty() { "No snapshots" } else { std.text.join(lines,"\n") }
+    } else { std.json.format_pretty(result.json) ?? result.json.clone() }
     std.sys.Stdio.write_out("$text\n") ?? fail bad("cannot write stdout")
     if result.error || result.json.contains("\"status\":\"rejected\"") { 1u8 } else { 0u8 }
 }

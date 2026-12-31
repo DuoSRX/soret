@@ -2,10 +2,6 @@
 
 Planned work across the Soret desktop app, catalog server, browser editor, and automation tools. Lower-level image, RAW, and GPU kernel work is tracked alongside this in Heme's `ROADMAP.md`.
 
-## In progress
-
-1. **Persistent edit history & snapshots** — Durable per-photo edit timeline that survives app restarts, clickable history scrubbing, and named Snapshots with instant preview, apply, rename, and delete.
-
 ## Next up
 
 1. **Live Multi-Photo Edit (Auto-Sync) & Survey Culling** — Apply slider and recipe adjustments live across all selected photos at once, plus multi-photo Survey view (`3–6` shots side-by-side) for fast burst culling.
@@ -39,6 +35,7 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 
 ## Shipped
 
+- **Persistent edit history & snapshots** — Each photo and virtual copy keeps its edit timeline across restarts. Preview and restore earlier steps, or save named recipes in Desktop, the CLI, and MCP.
 - **Physical film simulation** — Eight stocks, seven print and scan processes, scene-linear halation and bloom, format-dependent grain, a four-stock Test Strip, and catalog-backed `.cube` LUTs.
 - **In-place folder browsing** — Link existing folders, browse subfolders, and rescan or relocate roots without copying originals. Cached previews keep Grid and Fit edits available offline.
 - **Desktop darkroom & inspection (UI v3):** Dark and Light themes with Blood/Neutral accents, collapsible/reorderable adjustment cards with per-card bypass and hover reset, 100%–800% crisp pixel-peeping zoom, native macOS two-finger trackpad pinch & smart-magnify, draggable **Tethered Focus Box Optical Loupe (`L`)** with live **Before/After Split**, Compare view (`Shift+C`), Test Strip (`T`) look comparison, Presets drawer with live thumbnails, Justified Library grid with floating culling bar and date timeline, Command Bar (`⌘K`), clickable Export sentence, and native Settings (`⌘,`).
@@ -46,4 +43,4 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 - **Local AI tools & automatic installer:** Subject, Sky, Background, and click-to-select Object masks (zero-download Apple Vision on macOS 14.4+), editable raster mattes with log-luminance edge refinement and feathering, cached Bayer and RGB neural RAW denoise, and one-click in-app model & runtime downloads in Settings → AI Models.
 - **Core darkroom & library:** Linear Display P3 F32 pipeline, `HSP1` HDR smart previews, 1:1–8:1 RAW rendering, Tone, RGB/Master Curves, 8-band HSL, 3-way Color Grading, B&W mix, Texture/Clarity/Dehaze/Grain/Defringe/Keystone, WB Eyedropper, Heal/Clone spots, 6 composable mask types with 15 local adjustments, Virtual Copies, Burst Stacks, Smart Albums, structured search, and JPEG/PNG/WebP/AVIF/JXL/16-bit TIFF/ZIP export.
 - **RAW support:** Pure-Blood `heme.raw` for Sony ARW (with embedded lens/CA correction) and Bayer DNG, plus zero-compile-dependency MIT-safe runtime LibRaw fallback (`pkg/libraw`) for Canon, Fujifilm (Bayer & X-Trans), Nikon, Olympus, Panasonic, Leica, Pentax, Hasselblad, Samsung, Phase One, Sigma, and ProRAW/LinearRaw DNG.
-- **Cross-platform & agent automation:** Native macOS arm64 (`Soret.app` with bundled `soret-mcp`), Linux x86_64 (Vulkan), Windows x86_64 (D3D12), self-hosted server, and 0-host-import WebAssembly browser editor. 31 MCP tools (`soret-mcp`), `soret-cli`, live Desktop control toggle + one-click config copy in Settings → Integrations, compare-and-set recipes, and native Undo snapshots ([AGENT-AUTOMATION-PLAN.md](AGENT-AUTOMATION-PLAN.md)).
+- **Cross-platform & agent automation:** Native macOS arm64 (`Soret.app` with bundled `soret-mcp`), Linux x86_64 (Vulkan), Windows x86_64 (D3D12), self-hosted server, and 0-host-import WebAssembly browser editor. 37 MCP tools (`soret-mcp`), `soret-cli`, live Desktop control toggle + one-click config copy in Settings → Integrations, compare-and-set recipes, and native Undo ([AGENT-AUTOMATION-PLAN.md](AGENT-AUTOMATION-PLAN.md)).

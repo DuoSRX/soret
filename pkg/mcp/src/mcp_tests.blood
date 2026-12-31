@@ -15,7 +15,7 @@ test "first-party session advertises closed schemas and transports a full-size b
     let list = session.take_outbound()
     let root = std.json.Value.parse_bytes(list[0].bytes.view_of())?
     let tools = root.get("result")?.get("tools")?
-    assert tools.len() == 24
+    assert tools.len() == 30
     for i in 0..tools.len() {
         let tool = tools.at(i)?
         let hints = tool.get("annotations")?

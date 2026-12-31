@@ -319,6 +319,7 @@ pub fn State.drawer_action(mut s: State, action: DrawerAction) {
             s.reflow()
         },
         .Hover(i) => {
+            s.clear_history_hover()
             if !s.drawer_open() || s.cropping || s.dragging || s.record.meta.id == "" || s.look_hover == .Some(i) { return }
             let same = s.marked_look() == .Some(i)
             if same && s.look_hover is .None { return }

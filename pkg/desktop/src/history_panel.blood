@@ -1,0 +1,223 @@
+namespace soret.desktop
+
+priv const HISTORY: u64 = 11
+
+priv enum HistoryAction { Save, Rename(str), Delete(str), Text(str), Commit, Cancel, Hover(str), Leave(str), Apply(str) }
+priv struct SnapshotDraft { id: str = "", name: str }
+priv struct HistoryPreview { key: str, label: str, recipe: soret.catalog.Recipe }
+priv struct HistoryPanel {
+    steps: Vec<soret.catalog.HistoryEntry> = [],
+    loaded: bool = false,
+    retry: Backoff = Backoff {},
+    draft: Option<SnapshotDraft> = .None,
+    hover: Option<HistoryPreview> = .None,
+}
+
+pub fn State.history_open(s: State) -> bool {
+    s.panel == HISTORY && s.inspector && !s.navigating && !s.cropping && !s.pair.active && !s.proof.active
+        && s.record.meta.id != "" && s.record.meta.id == s.id()
+}
+
+pub fn State.clear_history_hover(mut s: State) {
+    if s.timeline.hover is .None { return }
+    s.timeline.hover = .None
+    s.stale()
+}
+
+pub fn State.cancel_history(mut s: State) {
+    s.clear_history_hover()
+    if s.timeline.draft is .Some { s.typing = false; s.timeline.draft = .None }
+}
+
+// Stable row identities keep delayed Leave and click events safe across sync.
+priv fn State.history_item(s: State, key: str) -> Option<HistoryPreview> {
+    for item in s.record.state.snapshots {
+        if key == "saved-${item.id}" {
+            return .Some(HistoryPreview { key: key.clone(), label: item.name.clone(), recipe: item.recipe.clone() })
+        }
+    }
+    for step in s.timeline.steps {
+        if key == "step-${step.seq}" {
+            return .Some(HistoryPreview { key: key.clone(), label: step.label.clone(), recipe: step.recipe.clone() })
+        }
+    }
+    .None
+}
+
+priv fn State.snapshot_change(mut s: State, move title: str, move before: soret.catalog.SyncOpKind, move after: soret.catalog.SyncOpKind) {
+    let id = s.id()
+    s.cancel_history()
+    s.enqueue(id,after.clone())
+    s.record_action(Action { title: move title, changes: [Change { id: move id, before: move before, after: move after }] })
+}
+
+priv fn State.commit_snapshot(mut s: State) {
+    let draft = s.timeline.draft ?? return
+    let name = draft.name.trim()
+    let key = if draft.id != "" { draft.id.clone() }
+        else { std.enc.hex_32(std.hash.blake3("${s.client}-${s.serial}-${s.id()}")) }
+    if (try soret.catalog.validate_snapshot(key,name)) is .Err {
+        s.toast = Toast { text: "Use a name of 1–80 characters" }
+        return
+    }
+    if draft.id == "" {
+        if s.record.state.snapshots.len() >= 64 { s.toast = Toast { text: "This photo has 64 snapshots" }; return }
+        s.snapshot_change("Saved snapshot $name",.DeleteSnapshot(key.clone()),
+            .SaveSnapshot { snapshot_id: move key, name: move name, recipe: s.record.state.recipe.clone() })
+        return
+    }
+    for item in s.record.state.snapshots {
+        if item.id != key { continue }
+        if item.name == name { s.cancel_history(); return }
+        let old = item.name.clone()
+        s.snapshot_change("Renamed snapshot $name",.RenameSnapshot { snapshot_id: key.clone(), name: move old },
+            .RenameSnapshot { snapshot_id: move key, name: move name })
+        return
+    }
+    s.cancel_history()
+    s.toast = Toast { text: "Snapshot no longer exists" }
+}
+
+pub fn State.history_action(mut s: State, action: HistoryAction) {
+    if action is .Save && !s.history_open() { s.apply(.Panel(HISTORY)) }
+    if !s.history_open() { return }
+    match action {
+        .Save => {
+            s.clear_history_hover()
+            let n = s.record.state.snapshots.len()+1
+            if n > 64 { s.toast = Toast { text: "This photo has 64 snapshots" }; return }
+            while s.record.state.snapshots.any({ item => item.name == "Snapshot $n" }) { n += 1 }
+            s.timeline.draft = .Some(SnapshotDraft { name: "Snapshot $n" })
+            s.typing = true
+        },
+        .Rename(id) | .Delete(id) => {
+            s.cancel_history()
+            for item in s.record.state.snapshots {
+                if item.id != id { continue }
+                if action is .Rename {
+                    s.timeline.draft = .Some(SnapshotDraft { id: id.clone(), name: item.name.clone() })
+                    s.typing = true
+                } else {
+                    let restore = soret.catalog.SyncOpKind.SaveSnapshot { snapshot_id: id.clone(), name: item.name.clone(), recipe: item.recipe.clone() }
+                    s.snapshot_change("Deleted snapshot ${item.name}",move restore,.DeleteSnapshot(id.clone()))
+                }
+                return
+            }
+        },
+        .Text(text) => if s.timeline.draft is .Some(draft) {
+            s.timeline.draft = .Some(SnapshotDraft { id: draft.id.clone(), name: text.clone() })
+        },
+        .Cancel => s.cancel_history(),
+        .Commit => s.commit_snapshot(),
+        .Hover(key) => {
+            if !s.darkroom() || s.dragging || s.settings is .Some || s.line.open || s.timeline.draft is .Some
+                || s.before || s.eye || s.popup is .Some { return }
+            if s.timeline.hover is .Some(current) && current.key == key { return }
+            let item = s.history_item(key) ?? return
+            s.clear_look_hover()
+            s.timeline.hover = .Some(move item)
+            s.stale()
+        },
+        .Leave(key) => if s.timeline.hover is .Some(item) && item.key == key { s.clear_history_hover() },
+        .Apply(key) => {
+            s.cancel_history()
+            let item = s.history_item(key) ?? return
+            if s.mode == .Grid { s.switch_mode(.Loupe) }
+            if item.recipe == s.record.state.recipe { return }
+            if item.recipe.crop != s.record.state.recipe.crop { s.center() }
+            s.edit(.SetRecipe(move item.recipe),.Restore)
+            s.recall_look()
+            let title = if key.starts_with("saved-") { "Applied snapshot ${item.label}" } else { "Restored ${item.label}" }
+            s.toast = Toast { text: move title, undo: true }
+        },
+    }
+}
+
+priv fn history_row(mut v: ui.View<Msg>, s: State, t: Theme, key: str, title: str, stamp: str, active: bool, snapshot: str = "") {
+    let saved = snapshot != ""
+    let hovered = s.timeline.hover is .Some(item) && item.key == key
+    let face = if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let w = if saved { 152.0f32 } else { 222.0f32 }
+    let label = short_text(mut v,title,ui.Font.sized(12.5,face),w)
+    let detail = short_text(mut v,stamp,ui.Font.sized(10.5,ui.FACE_REGULAR),w)
+    let style = v.style(ui.Style { radius: 7.0, bg: .Some(if active { hex(t.p.raise) } else { ui.Color.clear() }), hover_bg: .Some(hex(t.p.hover)) })
+    v.row(key,ui.Box { h: fixed(46.0),align: .Center,style,pad: ui.Insets { right: 4.0 } }) { mut v =>
+        v.row("apply",ui.Box { h: .Fill,align: .Center }) { mut v =>
+            v.row("marker",ui.Box { w: fixed(26.0),align: .Center,justify: .Center }) { mut v =>
+                if saved { symbol(mut v,"bookmark","bookmark",12.0,t.note) }
+                else { dot(mut v,"dot",if active { t.p.accent } else { t.p.faint },if active { 7.0 } else { 4.0 }) }
+            }
+            v.col("text",ui.Box { gap: 2.0 }) { mut v =>
+                v.text_box("title",label,.Fill,fixed(16.0),ink(mut v,t.p.text,12.5,face))
+                v.text_box("stamp",detail,.Fill,fixed(14.0),ink(mut v,t.p.soft,10.5))
+            }
+        }
+        v.on_click(.History(.Apply(key.clone())))
+        v.on_input { move ev =>
+            match ev.kind {
+                .Move if !hovered => .Send(Msg.History(.Hover(key.clone()))),
+                .Leave if hovered => .Send(Msg.History(.Leave(key.clone()))),
+                _ => .Pass,
+            }
+        }
+        v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },title)
+        if saved {
+            let button = v.style(ui.Style { radius: 5.0,bg: .Some(ui.Color.clear()),color: .Some(hex(t.p.soft)),hover_color: .Some(hex(t.p.text)),
+                hover_bg: .Some(hex(t.p.raise)),font: ui.Font.aligned(11.0,ui.FACE_MEDIUM,.Center),pad: ui.Insets.all(0.0) })
+            v.button_box("rename","Rename",fixed(52.0),fixed(24.0),button,.History(.Rename(snapshot.clone())))
+            v.describe(0,"Rename $title")
+            v.button_box("delete","×",fixed(24.0),fixed(24.0),button,.History(.Delete(snapshot.clone())))
+            v.describe(0,"Delete $title")
+        }
+    }
+}
+
+priv fn history_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let rows = s.record.state.snapshots
+    v.row("snapshots",ui.Box { h: fixed(44.0),align: .Center,pad: ui.Insets.xy(14.0,0.0) }) { mut v =>
+        v.text_box("header","SNAPSHOTS",.Fill,fixed(16.0),t.caption)
+        tool_button(mut v,"save","+ Save",64.0,25.0,t.button,.History(.Save),s.history_open() && rows.len() < 64,t)
+    }
+    if s.timeline.draft is .Some(draft) {
+        v.row("snapshot-editor",ui.Box { h: fixed(36.0),align: .Center,gap: 4.0,pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(hex(t.p.well)),radius: 6.0,color: .Some(hex(t.p.text)),
+                pad: ui.Insets.xy(7.0,4.0),font: ui.Font.sized(12.0,ui.FACE_REGULAR) })
+            v.field("name","Snapshot name",draft.name,ui.FieldSpec { h: fixed(28.0),style }) { move text => Msg.History(.Text(move text)) }
+            field_focus(mut v)
+            field_shortcuts(mut v)
+            v.on_key(.Enter,ui.Mods {},.History(.Commit))
+            v.on_key(.Escape,ui.Mods {},.History(.Cancel))
+            v.button_box("commit",if draft.id == "" { "Save" } else { "Rename" },fixed(66.0),fixed(26.0),t.primary,.History(.Commit))
+            v.button_box("cancel","×",fixed(24.0),fixed(26.0),t.quiet,.History(.Cancel))
+        }
+    }
+    let inset = ui.Insets.xy(9.0,0.0)
+    v.scroll("saved",ui.Box { h: fixed(if rows.is_empty() { 32.0 } else { std.num.min(rows.len(),4u64).to_f32()*46.0 }),pad: inset }) { mut v =>
+        if rows.is_empty() { v.text("hint","  Save a version to revisit later.",t.note) }
+        for i in 0..rows.len() {
+            let row = rows[rows.len()-1-i]
+            history_row(mut v,s,t,"saved-${row.id}",row.name,if row.created_at_ms == 0 { "Saving…" } else { soret.catalog.history_time(row.created_at_ms) },false,row.id)
+        }
+    }
+    v.spacer("space",.Fill,fixed(9.0))
+    rule(mut v,"divider",t)
+    let n = s.timeline.steps.len()
+    let count = if n == 1 { "1 step" } else { "$n steps" }
+    v.row("history",ui.Box { h: fixed(40.0),align: .Center,pad: ui.Insets.xy(14.0,0.0) }) { mut v =>
+        v.text("header","HISTORY   ·   $count",t.caption)
+    }
+    // A restore or a photo switch should always reveal the latest step.
+    let newest = if n == 0 { 0u64 } else { s.timeline.steps[n-1].seq }
+    v.scroll("steps-$newest",ui.Box { h: .Fill,pad: inset }) { mut v =>
+        if n == 0 {
+            let hint = if !s.history_open() { "Select a photo" } else if s.timeline.retry.message != "" { "History unavailable · Retrying…" }
+                else if !s.edits.is_empty() { "Waiting for changes to sync…" } else { "Loading history…" }
+            v.text("waiting",hint,t.note)
+        }
+        for i in 0..n {
+            let step = s.timeline.steps[n-1-i]
+            let source = if step.client_id.starts_with("desktop-") { "Desktop" } else { step.client_id.clone() }
+            history_row(mut v,s,t,"step-${step.seq}",step.label,"${soret.catalog.history_time(step.timestamp_ms)}   ·   $source",step.is_current)
+        }
+    }
+}

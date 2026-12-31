@@ -169,6 +169,7 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                     chip(mut v,label,"timing")
                 }
                 if s.eye { chip(mut v,"White balance   ·   Click a neutral area    Esc to cancel","eyedropper") }
+                if s.timeline.hover is .Some(item) { chip(mut v,"Preview   ·   ${item.label}","history-preview") }
                 if s.look_hover is .Some(i) && s.look_at(i) is .Some(p) { chip(mut v,"Preview   ·   ${p.name}","preview") }
                 if zoom && s.record.state.recipe.detail.dehaze != 0.0 { chip(mut v,"Dehaze is shown in Fit and Export only","dehaze") }
                 if zoom && s.area.omitted_spots > 0 { chip(mut v,spot_hint(s.area.omitted_spots),"omitted") }

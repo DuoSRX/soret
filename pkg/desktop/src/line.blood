@@ -109,6 +109,8 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "bandage",title: "Spots",words: "heal clone retouch dust",hint: "Q",msg: .Line(.Go(.Spots)) },
         Verb { icon: "rectangle.split.2x1",title: "Compare",words: "two photos side by side",hint: "⇧C",msg: .Line(.Go(.Compare)) },
         Verb { icon: "square.and.arrow.up",title: "Export…",words: "export save jpeg avif jxl tiff",msg: .Line(.Go(.Export)) },
+        Verb { icon: "clock.arrow.circlepath",title: "History & Snapshots",words: "edit history restore versions",on: s.panel == HISTORY,msg: .Panel(HISTORY) },
+        Verb { icon: "bookmark",title: "Save Snapshot…",words: "save snapshot named recipe",msg: .History(.Save) },
         Verb { icon: "gearshape",title: "Settings",words: "preferences display",hint: "${m},",msg: .Settings(.Open) },
         Verb { icon: "gearshape",title: "Integrations",words: "mcp external ai assistants",msg: .Settings(.Tab(.Integrations)) },
         Verb { icon: "arrow.down.circle",title: "AI Models",words: "manage local engine",msg: .Settings(.Open) },

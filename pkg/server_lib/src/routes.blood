@@ -34,6 +34,7 @@ priv const AI_CANCEL: u32 = 31
 priv const SYNC_POST: u32 = 32
 priv const LUT_UPLOAD: u32 = 33
 priv const LUT_READ: u32 = 34
+priv const HISTORY: u32 = 35
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -111,6 +112,7 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         b.add_with_plan(.Post, "/api/photos/{id}/color-pick", COLOR_PICK, json)?
         b.add_with_plan(.Post, "/api/photos/{id}/map-coords", MAP_COORDS, json)?
         b.add_with_plan(.Get, "/api/photos", PHOTOS, read)?
+        b.add_with_plan(.Get, "/api/photos/{id}/history", HISTORY, read)?
         b.add_with_plan(.Get, "/api/photos/{id}", PHOTO, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
         b.add_with_plan(.Get, "/api/photos/{id}/preview", PREVIEW, read)?
@@ -434,10 +436,12 @@ priv fn known_lut(id: str, recipe: soret.catalog.Recipe) -> bool needs { soret.c
     let key = recipe.color.lut_key ?? return true
     if !soret.catalog.valid_lut_key(key) { return false }
     if (soret.catalog.BlobStore.size(key) ?? .None) is .Some { return true }
-    if (try soret.catalog.Library.photo(id)) is .Ok(record) {
-        return record.state.recipe.color.lut_key == .Some(key.clone())
-    }
-    false
+    // A missing blob must not prevent restoring a LUT already used by this photo.
+    let record = soret.catalog.Library.photo(id) ?? return false
+    if record.state.recipe.color.lut_key == recipe.color.lut_key { return true }
+    if record.state.snapshots.any({ item => item.recipe.color.lut_key == recipe.color.lut_key }) { return true }
+    let steps = soret.catalog.Library.history(id) ?? return false
+    steps.any { step => step.recipe.color.lut_key == recipe.color.lut_key }
 }
 
 priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
@@ -532,6 +536,10 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
     if (route >= PHOTO && route <= DEVELOP) || route == SMART_PREVIEW || route == EXPORT
         || route == AUTO || route == WB_PICK || route == SPOT_SOURCE || route == MASK_OVERLAY
         || route == COLOR_PICK || route == MAP_COORDS { return handle_photo(req, params)? }
+    if route == HISTORY {
+        let id = req.param(0) ?? fail bad("Missing photo ID")
+        return http.Response.json(200, soret.catalog.Library.history(id)?)
+    }
     if route == SYNC {
         let seq = number(params, "since", 0)?
         let limit = std.num.min(1000u64, number(params, "limit", 500)?)
@@ -554,7 +562,11 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
                     if soret.catalog.folder_op(op.kind) || (op.kind is .UpsertPhoto(m) && m.linked_path is .Some) {
                         return http.Response.error_json(403,"local_only","Folder operations require local access")
                     }
-                    if op.kind is .SetRecipe(recipe) && !known_lut(op.photo_id, recipe) {
+                    let known = match op.kind {
+                        .SetRecipe(recipe) | .SaveSnapshot { recipe, .. } => known_lut(op.photo_id, recipe),
+                        _ => true,
+                    }
+                    if !known {
                         slots.push(.Some(soret.catalog.OpResult {
                             op_id: op.op_id.clone(), status: "rejected", seq: .None, error: .Some("Unknown LUT key"),
                         }))

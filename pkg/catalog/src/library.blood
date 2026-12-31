@@ -36,6 +36,7 @@ pub shareable service Library {
     fn stats() -> (u64, u64)
     fn contains(id: str) -> bool
     fn photo(id: str) -> PhotoRecord fails { Error }
+    fn history(photo_id: str) -> Vec<HistoryEntry> fails { Error }
     fn search_page(q: str, sort: str, offset: u64, limit: u64, collapse_stacks: bool) -> Page fails { Error }
     fn facets(q: str) -> Facets fails { Error }
     fn smart_albums() -> Vec<SmartAlbum>
@@ -82,6 +83,10 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
 
     fn stats() -> (u64, u64) {
         (photo_count.load(.Acquire), head_seq.load(.Acquire))
+    }
+
+    fn history(photo_id: str) -> Vec<HistoryEntry> fails { Error } {
+        db.with({ mut log => log.history(photo_id)? })
     }
 
     fn contains(id: str) -> bool { db.with { mut log => log.contains(id) } }

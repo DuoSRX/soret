@@ -67,7 +67,27 @@ pub struct PhotoMeta {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct HistoryEntry {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub client_id: str,
+    pub label: str,
+    pub recipe: Recipe,
+    pub is_current: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Snapshot {
+    pub id: str,
+    pub name: str,
+    pub created_at_ms: u64,
+    pub recipe: Recipe,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct PhotoState {
+    @std.Json(omit_empty)
+    pub snapshots: Vec<Snapshot> = [],
     pub rating: u8 = 0,
     pub flag: Flag = .None,
     pub color_label: ColorLabel = .None,

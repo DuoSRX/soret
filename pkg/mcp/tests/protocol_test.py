@@ -26,6 +26,7 @@ SUFFIX = ".exe" if os.name == "nt" else ""
 MCP, CLI, SERVER = [ROOT / ("soret-" + name + SUFFIX) for name in ("mcp", "cli", "server")]
 RAW = Path(os.environ.get("SORET_RAWS_DIR", Path.home() / "Desktop/raws"))
 TOOLS = set("""ai_status select_mask ai_denoise catalog_info query_photos get_photo list_controls render_preview render_contact_grid
+photo_history list_snapshots save_snapshot apply_snapshot rename_snapshot delete_snapshot
 sample_photo batch_cull trash_photos restore_photos manage_stacks create_virtual_copy
 manage_smart_albums import_folder patch_recipe reset_recipe auto_develop edit_spots
 edit_masks copy_paste_recipe export_photos""".split())
@@ -279,6 +280,18 @@ def exercise(s, photo, root, out):
     assert s.progress[-1]["progress"] == 1
     copy = s.call("create_virtual_copy", source_photo_id=photo)["photo_id"]
     assert re.fullmatch("[0-9a-f]{64}", copy) and photo != copy
+    original = s.call("photo_history", photo_id=copy)["entries"]
+    assert len(original) == 1 and original[0]["label"] == "Virtual Copy"
+    saved = s.call("save_snapshot", photo_id=copy, name="Initial")["snapshot_id"]
+    s.call("rename_snapshot", photo_id=copy, snapshot=saved, name="Baseline")
+    assert s.call("list_snapshots", photo_id=copy)["snapshots"][0]["name"] == "Baseline"
+    s.call("patch_recipe", photo_id=copy, patch={"tone": {"contrast": 37}})
+    restored = s.call("apply_snapshot", photo_id=copy, snapshot="Baseline")
+    assert restored["recipe"] == original[0]["recipe"]
+    s.call("delete_snapshot", photo_id=copy, snapshot=saved)
+    assert not s.call("list_snapshots", photo_id=copy)["snapshots"]
+    steps = s.call("photo_history", photo_id=copy)["entries"]
+    assert steps[-1]["label"] == "Baseline" and steps[-1]["is_current"] and not steps[0]["is_current"]
     cancellation(s, photo, copy)
     auto = s.call("auto_develop", photo_id=copy, mode="both")
     assert auto["status"] == "preview"
@@ -872,6 +885,9 @@ def live_control(work, server_url=None):
             initial = record["state"]["recipe"]
             rev = record["state"]["recipe_rev"]
             target = -13 if initial["tone"]["contrast"] != -13 else 8
+            assert s.call("ui_navigate", mode="loupe", photo_id=photo, panel="history",
+                          wait_settled=True)["state"]["panel"] == "history"
+            saved = s.call("save_snapshot", photo_id=photo, name="Before control")["snapshot_id"]
             assert s.call("ui_navigate", mode="loupe", photo_id=photo, panel="curves",
                           query="", clipping=True, rail=False, wait_settled=True)["state"]["panel"] == "curves"
             result = s.call("ui_apply_recipe", photo_id=photo, expected_recipe_rev=rev, patch={"tone":{"contrast":target}})
@@ -890,6 +906,11 @@ def live_control(work, server_url=None):
             assert cli(args, "ui", "redo")["undo_depth"] == 2
             assert cli(args, "ui", "trigger", "toggle_rail")["state"]["rail"]
             assert not s.call("ui_trigger", action="toggle_clipping")["state"]["clipping"]
+            applied = s.call("apply_snapshot", photo_id=photo, snapshot=saved)
+            assert applied["recipe"] == initial and s.call("ui_inspect")["undo_depth"] == 3
+            assert s.call("photo_history", photo_id=photo)["entries"][-1]["label"] == "Before control"
+            assert s.call("ui_undo")["undo_depth"] == 2
+            s.call("delete_snapshot", photo_id=photo, snapshot=saved)
             if server_url:
                 print("PASS server-mode Desktop URL, conditional control edit and Undo")
                 return
@@ -1217,6 +1238,15 @@ def run(work):
             assert (work/"sheet.jpg").read_bytes()[:2] == b"\xff\xd8"
             c = cli(args,"copy",photo,"--label","scripted")
             assert c["copy_label"] == "scripted"
+            target = c["photo_id"]
+            key = cli(args, "snapshot", target, "save", "First")["snapshot_id"]
+            cli(args, "snapshot", target, "rename", key, "Original look")
+            assert cli(args, "snapshot", target, "list")["snapshots"][0]["name"] == "Original look"
+            cli(args, "develop", target, "--set", "tone.contrast=-32")
+            cli(args, "snapshot", target, "apply", "Original look")
+            assert cli(args, "history", target)["entries"][-1]["label"] == "Original look"
+            cli(args, "snapshot", target, "delete", key)
+            assert not cli(args, "snapshot", target, "list")["snapshots"]
             exported = cli(args,"--allow-export",root,"export","--out",out,"--ids",c["photo_id"],"--format","png","--max-edge","128")
             assert Path(exported["results"][0]["path"]).read_bytes()[:4] == b"\x89PNG"
             assert cli(args,"develop",copy,"--set","tone.exposure_ev=1","--set","tone.contrast=5","--dry-run")["status"] == "preview"

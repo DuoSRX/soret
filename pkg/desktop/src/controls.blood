@@ -189,6 +189,7 @@ priv const FILTERS: [str; 6] = ["", "flag:pick", "flag:reject", "raw:true", "sta
 priv const FILTER_NAMES: [str; 6] = ["All Photos", "Picks", "Rejects", "RAW Only", "4★ +", "Trash"]
 
 priv enum Msg {
+    History(HistoryAction),
     Emulsion(FilmAction), Settings(SettingsAction), Local(LocalAction), Theme(ThemeAction), Cards(CardAction), Drawer(DrawerAction),
     Library(LibraryAction), Time(TimeAction), Line(LineAction), Pair(PairAction), Proof(ProofAction), Develop(Adjustment), Deliver(Delivery),
     FieldShortcut, FieldTab(ui.Id), Info, Clipping, Advance, Eye, Sample(f32, f32), Module(u64), Selective,

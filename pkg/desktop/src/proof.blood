@@ -50,6 +50,7 @@ pub fn State.enter_proof(mut s: State, stocks: bool = false) {
     s.sample = .None
     s.before = false
     if s.split { s.split = false; s.stale() }
+    s.cancel_history()
     s.clear_look_hover()
     let grid = s.mode == .Grid
     if s.mode != .Loupe { s.switch_mode(.Loupe) }
