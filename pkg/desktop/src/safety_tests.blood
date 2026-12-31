@@ -164,27 +164,35 @@ test "toast survives refresh and offers an inline undo until its timer expires" 
     assert !s.expire_toast(5000) && s.expire_toast(9500) && s.toast.text == ""
 }
 
+priv layer FixedPicker(reply: Option<str>, expect_folder: bool): FilePicker {
+    fn pick(_title: str, folder: bool) -> Option<str> fails { soret.catalog.Error } {
+        assert folder == expect_folder
+        reply.clone()
+    }
+}
+
 test "native picker requests distinguish upload folder and export and cancellation is inert" {
-    provide { ui.desktop.Host.Memory,std.sys.SystemProcess } {
-        let s = State {}
+    let s = State {}
+    provide { FixedPicker(.None, true) } {
         s.apply(.Library(.Choose(.Folder)))
         s.pick_path()
         assert s.import_request is .None && !s.import_bar
-        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["Photos"]))
+    }
+    provide { FixedPicker(.Some("Photos"), true) } {
         s.apply(.Library(.Choose(.Folder)))
         s.pick_path()
         assert s.import_request == .Some(("Photos",false))
-        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["Output"]))
+    }
+    provide { FixedPicker(.Some("Output"), true) } {
         s.apply(.Library(.Choose(.Destination)))
         s.pick_path()
         assert s.fields[5] == "Output"
+    }
+    provide { FixedPicker(.Some("one.jpg"), false) } {
         let remote = State { server: "http://server" }
-        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["one.jpg"]))
         remote.apply(.Library(.Choose(.File)))
         remote.pick_path()
-        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
-        assert calls[0].can_choose_directories && !calls[0].can_choose_files && calls[2].can_choose_directories
-        assert calls[3].can_choose_files && !calls[3].can_choose_directories && remote.import_request == .Some(("one.jpg",true))
+        assert remote.import_request == .Some(("one.jpg",true))
     }
 }
 

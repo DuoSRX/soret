@@ -3,30 +3,59 @@ namespace soret.desktop
 @derive(Copy, Eq)
 priv enum Picker { Folder, File, Destination }
 
-priv fn choose_path(picker: Picker) -> Option<str> needs { ui.desktop.Host,std.sys.Process } fails { ui.desktop.Error } {
-    let folder = picker != .File
-    let title = match picker { .Folder => "Import a folder", .File => "Import a photo", .Destination => "Choose export folder" }
-    let options = ui.desktop.OpenFileOptions { title: .Some(title.clone()),can_choose_files: !folder,can_choose_directories: folder }
-    // Blood 0.0.26 ships a stub on Linux. Use the system dialog helper
-    // without a shell, falling back to the editable path when unavailable.
-    let result = try ui.desktop.open_files(options)
-    if result is .Err(.Unsupported) && std.os.linux() {
-        let cmd = std.sys.command("zenity")
-        cmd.args = ["--file-selection","--title=$title"]
-        if folder { cmd.args.push("--directory") }
-        let out = std.sys.Process.run_status(cmd) ?? fail ui.desktop.Error.Unsupported
-        if out.status == (std.sys.Exit.Code { code: 1 }) { return .None }
-        if out.status != (std.sys.Exit.Code { code: 0 }) { fail ui.desktop.Error.Unsupported }
-        return .Some(out.stdout.strip_suffix("\n") ?? out.stdout.clone())
-    }
-    match move result {
-        .Ok(.Some(paths)) => if paths.is_empty() { .None } else { .Some(paths[0].clone()) },
-        .Ok(.None) => .None,
-        .Err(err) => fail err,
+priv extern service WinPicker {
+    @target(os: "windows")
+    fn pick(title: [u8], folder: i32, mut out: [u8]) -> i32 = "soret_pick_path"
+}
+
+priv service FilePicker {
+    fn pick(title: str, folder: bool) -> Option<str> fails { soret.catalog.Error }
+}
+
+priv layer SystemPicker: FilePicker needs { std.sys.Process, WinPicker } {
+    fn pick(title: str, folder: bool) -> Option<str> fails { soret.catalog.Error } {
+        if std.os.target() is .Windows {
+            let buf = Vec.filled<u8>(32768, 0)
+            let n = WinPicker.pick(std.bytes.of_str(title), if folder { 1 } else { 0 }, mut buf[..])
+            if n < 0 { fail bad("File chooser unavailable") }
+            if n == 0 { return .None }
+            let text = std.text.from_utf8_slice(buf.view_of()[..n.to_u64()]) ?? fail bad("Invalid path encoding")
+            return .Some(move text)
+        }
+        if std.os.macos() {
+            let cmd = std.sys.command("osascript")
+            let expr = if folder { "POSIX path of (choose folder with prompt (item 1 of argv))" }
+                else { "POSIX path of (choose file with prompt (item 1 of argv))" }
+            cmd.args = ["-e","on run argv","-e",move expr,"-e","end run","--",title.clone()]
+            let out = std.sys.Process.run_status(cmd) ?? fail bad("File chooser unavailable")
+            if out.status == (std.sys.Exit.Code { code: 0 }) {
+                let raw = out.stdout.strip_suffix("\n") ?? out.stdout.clone()
+                let clean = if raw.len() > 1 { raw.strip_suffix("/") ?? raw.clone() } else { move raw }
+                return if clean == "" { .None } else { .Some(move clean) }
+            }
+            if out.stderr.contains("-128") || out.stderr.contains("User canceled") { return .None }
+            fail bad("File chooser unavailable")
+        }
+        if std.os.linux() {
+            let cmd = std.sys.command("zenity")
+            cmd.args = ["--file-selection","--title=$title"]
+            if folder { cmd.args.push("--directory") }
+            let out = std.sys.Process.run_status(cmd) ?? fail bad("File chooser unavailable")
+            if out.status == (std.sys.Exit.Code { code: 1 }) { return .None }
+            if out.status != (std.sys.Exit.Code { code: 0 }) { fail bad("File chooser unavailable") }
+            return .Some(out.stdout.strip_suffix("\n") ?? out.stdout.clone())
+        }
+        fail bad("File chooser unavailable")
     }
 }
 
-pub fn State.pick_path(mut s: State) needs { ui.desktop.Host,std.sys.Process } {
+priv fn choose_path(picker: Picker) -> Option<str> needs { FilePicker } fails { soret.catalog.Error } {
+    let folder = picker != .File
+    let title = match picker { .Folder => "Import a folder", .File => "Import a photo", .Destination => "Choose export folder" }
+    FilePicker.pick(title, folder)?
+}
+
+pub fn State.pick_path(mut s: State) needs { FilePicker } {
     let picker = std.mem.replace(mut s.picker,.None) ?? return
     let path = choose_path(picker) ?? {
         s.notice = "File chooser unavailable. Enter a path instead."
