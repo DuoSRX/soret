@@ -201,7 +201,7 @@ test "cached pan keeps the exact spot expansion, mask overlay and visible crop" 
         let src = sensor_tile(frame,exact.source,r)?
         let .Some((_,overlay)) = pic.overlay else { fail bad("Missing ruby") }
         assert overlay.rgba == tile_overlay(src,edits,exact,0)?.rgba
-        assert pic.developed.rgba == render_region(src,mut edits,exact,false)?.rgba
+        assert pic.developed.rgba == develop_pixels(src,edits,tile_options(exact))?.rgba
     }
 }
 

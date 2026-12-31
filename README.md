@@ -220,7 +220,7 @@ MCP clients can also read `soret://catalog`, `soret://controls`, `soret://photo/
 
 ## Build from source
 
-Requires [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). Run `blood pkg fetch` once in the repo root.
+Requires [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Run `blood pkg fetch` once in the repo root.
 
 ### macOS (Apple silicon, macOS 14.4+)
 

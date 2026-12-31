@@ -6,11 +6,11 @@ Package {
         Dep { name: "soret.automation", source: .Path { path: "../automation" }, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "af1261e5735211ac7946b0db4192715d57ba7a15", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.ops", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "af1261e5735211ac7946b0db4192715d57ba7a15", path: "pkg/ops" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "af1261e5735211ac7946b0db4192715d57ba7a15", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "af1261e5735211ac7946b0db4192715d57ba7a15", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.raw", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "af1261e5735211ac7946b0db4192715d57ba7a15", path: "pkg/raw" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "6fd52e8cd5a1878b8e3a7018f9919d9b04bcac90", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "6fd52e8cd5a1878b8e3a7018f9919d9b04bcac90", path: "pkg/ops" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "6fd52e8cd5a1878b8e3a7018f9919d9b04bcac90", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "6fd52e8cd5a1878b8e3a7018f9919d9b04bcac90", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.raw", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "6fd52e8cd5a1878b8e3a7018f9919d9b04bcac90", path: "pkg/raw" }, caps: [.Fs, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [

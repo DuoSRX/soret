@@ -393,7 +393,7 @@ priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
     if route == DEVELOP {
         let input = std.json.decode_bytes<DevelopInput>(req.body_bytes())?
         input.recipe.validate()?
-        let rendered = render_source(record.meta, Previews.smart(record.meta)?, input.recipe, input.max_edge)?
+        let rendered = Previews.develop(record.meta, Previews.smart(record.meta)?, input.recipe, input.max_edge)?
         return http.Response.bytes(200, move rendered).with_content_type("image/jpeg").with_header("Cache-Control", "no-store")
     }
     let edge = number(params, "max_edge", 2048)?

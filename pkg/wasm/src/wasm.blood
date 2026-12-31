@@ -129,11 +129,42 @@ priv fn bins(values: [u64]) -> str {
     move json
 }
 
-priv fn render(src: heme.core.RasterImage, recipe_json: [u8], max_edge: u32,
+// Session ABI v1 is additive. Handles are opaque u64s (JS BigInt), scoped
+// to one instance. The runtime checks type, generation and exclusive access.
+priv struct Session {
+    image: heme.core.RasterImage,
+    cache: heme.develop.DevelopCache,
+}
+
+@export("session_version")
+pub fn session_version() -> u32 { 1 }
+
+@export("session_open")
+pub fn session_open(sprx: [u8]) -> u64 {
+    let image = proxy(sprx) ?? return 0
+    let session = Session { image: move image, cache: heme.develop.DevelopCache.new(67108864) }
+    let .Ok(handle) = std.hot.try_box_new(move session) else { return 0 }
+    handle
+}
+
+@export("session_close")
+pub fn session_close(handle: u64) -> i32 {
+    if std.hot.try_box_drop<Session>(handle) { 0 } else { -3 }
+}
+
+@export("session_develop")
+pub fn session_develop(handle: u64, recipe_json: [u8], mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
+    let session = std.hot.try_box_take<Session>(handle) ?? return -3
+    let n = render(mut session.cache, session.image, recipe_json, 0, mut out_rgba, mut out_meta_json)
+    if std.hot.try_box_put(handle, move session) is .Some { return -3 }
+    n
+}
+
+priv fn render(mut cache: heme.develop.DevelopCache, src: heme.core.RasterImage, recipe_json: [u8], max_edge: u32,
     mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
     let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
     recipe.validate() ?? return -1
-    let result = heme.develop.process(src, soret.ingest.edits(recipe), heme.develop.RenderOptions {
+    let result = heme.develop.process_cached(mut cache, "SPRX", src, soret.ingest.edits(recipe), heme.develop.RenderOptions {
         max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: true,
     }) ?? return -1
     let h = result.histogram ?? return -1
@@ -160,14 +191,16 @@ priv fn render(src: heme.core.RasterImage, recipe_json: [u8], max_edge: u32,
 @export("soret_develop_proxy_rgba")
 pub fn soret_develop_proxy_rgba(proxy_bytes: [u8], recipe_json: [u8], mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
     let image = proxy(proxy_bytes) ?? return -1
-    render(image, recipe_json, 0, mut out_rgba, mut out_meta_json)
+    let disabled = heme.develop.DevelopCache.new(0)
+    render(mut disabled, image, recipe_json, 0, mut out_rgba, mut out_meta_json)
 }
 
 @export("soret_develop_rgba")
 pub fn soret_develop_rgba(source_bytes: [u8], recipe_json: [u8], max_edge: u32,
     mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
     let image = decode(source_bytes) ?? return -1
-    render(image, recipe_json, max_edge, mut out_rgba, mut out_meta_json)
+    let disabled = heme.develop.DevelopCache.new(0)
+    render(mut disabled, image, recipe_json, max_edge, mut out_rgba, mut out_meta_json)
 }
 
 @export("soret_suggest_spot_source")

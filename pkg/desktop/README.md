@@ -1,6 +1,6 @@
 # Soret Desktop
 
-See the [platform build instructions](../../README.md#build-from-source) for Blood 0.0.26 and the native dependencies. From the workspace root, use `make desktop` on macOS or Linux and `.\scripts\build.ps1` on Windows. On macOS, `make app` also creates the ad-hoc signed `dist/Soret.app`.
+See the [platform build instructions](../../README.md#build-from-source) for Blood 0.0.28 and the native dependencies. From the workspace root, use `make desktop` on macOS or Linux and `.\scripts\build.ps1` on Windows. On macOS, `make app` also creates the ad-hoc signed `dist/Soret.app`.
 
 Launch **Soret.app**, **soret-desktop.exe** or **soret-desktop** without arguments to create or reopen the local catalog at `Pictures/Soret Library` under your home folder. Choose **Import a folder…** to start. You can also run the desktop from a shell.
 

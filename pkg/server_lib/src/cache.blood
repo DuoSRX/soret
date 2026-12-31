@@ -39,6 +39,7 @@ priv fn close_cache(move cache: std.sync.Mutex<Cache>) { let _ = std.sync.Mutex.
 priv struct SmartPreview {
     bytes: Vec<u8>,
     crc: str,
+    digest: str,
     decoded: Option<heme.core.RasterImage> = .None,
 }
 
@@ -64,8 +65,62 @@ priv fn render_source(meta: soret.catalog.PhotoMeta, smart: Option<SmartPreview>
     soret.ingest.render_developed_preview(base, recipe, edge)?
 }
 
+// Reserve two independent 160 MiB shares (including checked-out entries) so
+// 1600–2048 px and square HSP1 previews retain their decoded raster plus
+// DevelopCache checkpoints. Only idle leases live behind the lock.
+priv const LEASE_COUNT: u64 = 2
+priv const LEASE_BYTES: u64 = 167772160
+
+priv struct Lease {
+    digest: str,
+    image: heme.core.RasterImage,
+    stages: heme.develop.DevelopCache,
+}
+
+priv struct PreviewPool {
+    busy: u64 = 0,
+    idle: Vec<Lease> = [],
+}
+
+priv fn checkout(mut pool: PreviewPool, digest: str) -> (bool,Option<Lease>) {
+    if pool.busy == LEASE_COUNT { return (false,.None) }
+    pool.busy += 1
+    for i in 0..pool.idle.len() {
+        if pool.idle[i].digest == digest { return (true,try pool.idle.remove(i)) }
+    }
+    if pool.busy+pool.idle.len() > LEASE_COUNT { let _ = pool.idle.remove(0) ?? return (true,.None) }
+    (true,.None)
+}
+
+priv fn checkin(mut pool: PreviewPool, move lease: Option<Lease>) {
+    pool.busy -= 1
+    if move lease is .Some(entry) { pool.idle.push(move entry) }
+}
+
+priv fn close_pool(move pool: std.sync.Mutex<PreviewPool>) { let _ = std.sync.Mutex.into_inner(move pool) }
+
+priv fn leased_preview(pool: std.sync.Mutex<PreviewPool>, move source: SmartPreview, recipe: soret.catalog.Recipe, edge: u32)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let (reserved,slot) = pool.with { mut p => checkout(mut p,source.digest) }
+    defer {
+        if reserved { pool.with { mut p => checkin(mut p,std.mem.replace(mut slot,.None)) } }
+    }
+    if slot is .None {
+        let image = move source.decoded ?? heme.develop.decode_smart_preview_with_limit(source.bytes,soret.ingest.MAX_PREVIEW_PIXELS)?
+        let bytes = image.tile.f32_data.len()*4 + source.digest.len()
+        if !reserved || bytes >= LEASE_BYTES { return soret.ingest.render_preview_raster(image,recipe,edge)? }
+        slot = .Some(Lease { digest: move source.digest, image: move image,
+            stages: heme.develop.DevelopCache.new(LEASE_BYTES-bytes) })
+    }
+    let entry = std.mem.replace(mut slot,.None) ?? fail heme.core.HemeError.InvalidParameter { detail: "Missing preview lease" }
+    defer { slot = .Some(move entry) }
+    soret.ingest.render_preview_cached(mut entry.stages,entry.digest,entry.image,recipe,edge)?
+}
+
 priv shareable service Previews {
     fn smart(meta: soret.catalog.PhotoMeta) -> Option<SmartPreview> fails { soret.catalog.Error, std.sys.IoError }
+    fn develop(meta: soret.catalog.PhotoMeta, move smart: Option<SmartPreview>, recipe: soret.catalog.Recipe, edge: u32) -> Vec<u8>
+        fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError }
     fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError }
 }
@@ -73,6 +128,14 @@ priv shareable service Previews {
 priv layer CachedPreviews: Previews needs { soret.catalog.BlobStore, std.tasks.Tasks } {
     let cache: std.sync.Mutex<Cache> = std.sync.Mutex.new(Cache {})
     defer close_cache(move cache)
+    let pool: std.sync.Mutex<PreviewPool> = std.sync.Mutex.new(PreviewPool {})
+    defer close_pool(move pool)
+
+    fn develop(meta: soret.catalog.PhotoMeta, move smart: Option<SmartPreview>, recipe: soret.catalog.Recipe, edge: u32) -> Vec<u8>
+        fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+        if move smart is .Some(source) { return leased_preview(pool,move source,recipe,edge)? }
+        render_source(meta,.None,recipe,edge)?
+    }
 
     // Resolve the actual source before checking any validator or render cache.
     // Memoize successful decodes by full content hash in the same bounded LRU.
@@ -93,7 +156,7 @@ priv layer CachedPreviews: Previews needs { soret.catalog.BlobStore, std.tasks.T
             cache.with { mut c => cache_put(mut c, digest, b"") }
         }
         let crc = crc_hex(bytes.view_of().load_u32_le(12))
-        .Some(SmartPreview { bytes: move bytes, crc, decoded: move image })
+        .Some(SmartPreview { bytes: move bytes, crc, digest: move digest, decoded: move image })
     }
 
     fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>) -> Vec<u8>

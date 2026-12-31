@@ -501,6 +501,18 @@ test "content-versioned HSP1 is the source for temporary and saved renders and e
             let draft = post("$path/develop", std.json.encode(DevelopInput { recipe: recipe.clone(), max_edge: 2048 }))
             let expected = soret.ingest.render_developed_preview(smart, recipe, 2048)?
             assert draft.body == expected && get("$path/preview").body != expected
+            let body = std.json.encode(DevelopInput { recipe: recipe.clone(), max_edge: 2048 })
+            scope {
+                let first = fork {
+                    provide { Routes(http.LOOPBACK,8090) } { post("$path/develop",body).body }
+                }
+                let second = fork {
+                    provide { Routes(http.LOOPBACK,8090) } { post("$path/develop",body).body }
+                }
+                assert post("$path/develop",body).body == expected
+                assert std.tasks.Task.join_ok(move first) == expected
+                assert std.tasks.Task.join_ok(move second) == expected
+            }
             let _ = soret.catalog.Library.apply([edit_op(id, "edit", 5, .SetRecipe(recipe.clone()))])?
             assert get("$path/preview").body == expected
             assert get("$path/thumb").body == soret.ingest.render_developed_preview(smart, recipe, 400)?
@@ -947,5 +959,50 @@ test "embedded shutdown cancels an active batch before the next original" {
         let started = std.sync.Atomic.new(false)
         let resume = std.sync.Atomic.new(false)
         check_shutdown(id,move log,started,resume)?
+    }
+}
+
+test "preview leases reuse decoded pixels, stay within budget and return on errors and contention" {
+    provide { std.tasks.PoolTasks } {
+        let pool = std.sync.Mutex.new(PreviewPool {})
+        defer close_pool(move pool)
+        let m = heme.core.ImageMeta.new(64,48,.F32,.LinearDisplayP3,.Rgb)?
+        let recipe = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.25,contrast: 15.0 } }
+        for i in 0..5u64 {
+            let image = heme.core.RasterImage.from_f32(m,Vec.filled<f32>(m.total_samples(),(i+1).to_f32()*0.1))?
+            let bytes = heme.develop.encode_smart_preview(image,heme.develop.SmartPreviewOptions {})?
+            let key = std.enc.hex_32(std.hash.blake3(bytes))
+            let source = SmartPreview { bytes: bytes.clone(),digest: key.clone(),crc: crc_hex(bytes.view_of().load_u32_le(12)) }
+            let expected = soret.ingest.render_developed_preview(bytes,recipe,48)?
+            assert leased_preview(pool,source.clone(),recipe,48)? == expected
+            // A hit must not consult the compressed bytes.
+            let hit = SmartPreview { bytes: [],digest: key.clone(),crc: source.crc.clone() }
+            assert leased_preview(pool,hit.clone(),recipe,48)? == expected
+            let invalid: Option<Vec<u8>> = try leased_preview(pool,hit,recipe,0)
+            assert invalid is .None
+            pool.with { mut p =>
+                assert p.busy == 0 && p.idle.len() <= LEASE_COUNT
+                let total = 0u64
+                for entry in p.idle.view_of() {
+                    if entry.digest == key { assert entry.stages.stats().c4_hits > 0 }
+                    let used = entry.stages.used_bytes()+entry.image.tile.f32_data.len()*4+entry.digest.len()
+                    assert used <= LEASE_BYTES
+                    total += used
+                }
+                assert total <= 134217728
+            }
+            let (a,first) = pool.with { mut p => checkout(mut p,key) }
+            let (b,second) = pool.with { mut p => checkout(mut p,key) }
+            assert a && b && first is .Some && second is .None
+            assert leased_preview(pool,source.clone(),recipe,48)? == expected
+            assert pool.with({ mut p => p.busy }) == 2
+            pool.with { mut p =>
+                checkin(mut p,std.mem.replace(mut first,.None))
+                checkin(mut p,std.mem.replace(mut second,.None))
+            }
+        }
+        let bad = SmartPreview { bytes: [],digest: "damaged",crc: "" }
+        let failed: Option<Vec<u8>> = try leased_preview(pool,move bad,recipe,48)
+        assert failed is .None && pool.with({ mut p => p.busy }) == 0
     }
 }

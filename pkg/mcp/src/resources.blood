@@ -38,7 +38,10 @@ priv fn resource_text(uri: str, json: str) -> str fails { std.NotFound } {
 priv fn reply_resource(mut session: mcp.Session, id: mcp.CallId, uri: str, move result: std.Result<soret.automation.Output,soret.catalog.Error>) {
     if move result is .Ok(out) {
         if !out.error && (try resource_text(uri,out.json)) is .Ok(text) {
-            let _ = session.reply_resource_contents(id,[.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: move text }])
+            let _ = session.reply_resource_contents(id,[.Text { uri: uri.clone(), mime_type: .Some("application/json"), text: move text }]) ?? {
+                let _ = session.reply_error(id,jsonrpc.RpcError.internal_error("Invalid resource response"))
+                return
+            }
             return
         }
         if (try std.json.decode<soret.automation.RuntimeFailure>(out.json)) is .Ok(err) && err.code == "NOT_FOUND" {

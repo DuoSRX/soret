@@ -1,9 +1,9 @@
-// One worker owns one photo. Keep only the SPRX allocation between calls.
+// One worker owns one photo. Keep packed SPRX for pickers and a decoded session for edits.
 // Allocations and Wasm calls can grow memory and invalidate every JS view.
 const utf8 = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const EDGE = 1200;
-let wasm, proxy, pixels;
+let wasm, proxy, proxyCapacity, pixels, handle;
 
 async function load() {
   const response = await fetch('/soret.wasm');
@@ -13,7 +13,7 @@ async function load() {
     : await WebAssembly.instantiate(await response.arrayBuffer());
   const e = instance.exports;
   e.__wasm_call_ctors?.();
-  if (e.soret_wasm_version() !== 1) throw new Error('Unsupported Soret Wasm ABI');
+  if (e.soret_wasm_version() !== 1 || e.session_version?.() !== 1) throw new Error('Unsupported Soret Wasm ABI');
   return e;
 }
 
@@ -24,7 +24,7 @@ function allocate(n) {
   return [address, n];
 }
 
-function call(fn, input, size, prepare, extra = []) {
+function call(fn, input, size, prepare, extra = [], source = proxy) {
   const src = allocate(input.length);
   try {
     new Uint8Array(wasm.memory.buffer, ...src).set(input);
@@ -34,7 +34,7 @@ function call(fn, input, size, prepare, extra = []) {
       let meta;
       try {
         meta = allocate(metaSize);
-        const args = prepare ? [...src, EDGE] : [...proxy, ...src, ...extra];
+        const args = prepare ? [...src, EDGE] : [...source, ...src, ...extra];
         const n = fn(...args, ...out, ...meta);
         const memory = wasm.memory.buffer;
         if (n === -2) {
@@ -51,7 +51,10 @@ function call(fn, input, size, prepare, extra = []) {
         const count = data.width * data.height;
         if (!count || n !== (prepare ? 16 + count * 12 : count * 4)) throw new Error('Invalid raster size');
         if (prepare) {
-          proxy = out;
+          handle = wasm.session_open(out[0], n);
+          if (!handle) throw new Error('Invalid SPRX session');
+          proxyCapacity = out;
+          proxy = [out[0], n];
           pixels = count;
           return data;
         }
@@ -60,7 +63,7 @@ function call(fn, input, size, prepare, extra = []) {
         return data;
       } finally {
         if (meta) wasm.blood_free(...meta);
-        if (proxy !== out) wasm.blood_free(...out);
+        if (proxyCapacity !== out) wasm.blood_free(...out);
       }
     }
     throw new RangeError('Wasm output size changed during retry');
@@ -69,15 +72,22 @@ function call(fn, input, size, prepare, extra = []) {
   }
 }
 
+function closePhoto() {
+  if (handle) wasm.session_close(handle);
+  if (proxyCapacity) wasm.blood_free(...proxyCapacity);
+  handle = proxy = proxyCapacity = pixels = undefined;
+}
+
+let generation = 0;
 async function prepare(url) {
-  const [engine, response] = await Promise.all([load(), fetch(url)]);
+  const ticket = ++generation;
+  closePhoto();
+  const [engine, response] = await Promise.all([enginePromise ??= load(), fetch(url)]);
   if (!response.ok) throw new Error('Preview unavailable');
-  wasm = engine;
   const bytes = new Uint8Array(await response.arrayBuffer());
-  const data = call(wasm.soret_prepare_proxy, bytes, 16 + EDGE * EDGE * 12, true);
-  // Keep the allocation's capacity for its lifetime, but pass the exact length.
-  proxy[1] = 16 + pixels * 12;
-  return data;
+  if (ticket !== generation) throw new Error('Photo changed');
+  wasm = engine;
+  return call(wasm.soret_prepare_proxy, bytes, 16 + EDGE * EDGE * 12, true);
 }
 
 function jsonResult(input, fn, args, pick = false, map = false) {
@@ -101,13 +111,13 @@ function jsonResult(input, fn, args, pick = false, map = false) {
   } finally { wasm.blood_free(...src); }
 }
 
-let geometry;
+let enginePromise;
 
 async function run({ url, recipe, mode, x, y, radius, maskIndex, crop, srcW, srcH, toSource }) {
   if (url) return prepare(url);
   if (mode === 'map') {
     // The coordinate worker has no image and never waits behind a raster render.
-    wasm ??= await (geometry ??= load());
+    wasm ??= await (enginePromise ??= load());
     return jsonResult(crop, wasm.soret_map_coords, [srcW, srcH, x, y, +toSource], false, true);
   }
   if (mode === 'spot') return jsonResult(recipe, wasm.soret_suggest_spot_source, [x, y, radius]);
@@ -117,7 +127,7 @@ async function run({ url, recipe, mode, x, y, radius, maskIndex, crop, srcW, src
   const bytes = utf8.encode(JSON.stringify(recipe));
   return mode === 'overlay'
     ? call(wasm.soret_mask_overlay_rgba, bytes, pixels * 4, false, [maskIndex])
-    : call(wasm.soret_develop_proxy_rgba, bytes, pixels * 4, false);
+    : call(wasm.session_develop, bytes, pixels * 4, false, [], [handle]);
 }
 
 self.onmessage = async ({ data }) => {

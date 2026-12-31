@@ -113,7 +113,7 @@ priv fn reply(mut session: mcp.Session, id: mcp.CallId, move result: std.Result<
     }
     let content: Vec<mcp.Content> = [.Text { text: move out.json }]
     if out.image != "" { content.push(.Image { mime_type: move out.mime_type, data_base64: move out.image }) }
-    let _ = session.reply_tool(id,mcp.Tool.Result { content: move content, structured: .Some(move structured),
+    let _ = session.reply_tool(id,mcp.Tool.Result { content: move content, structured: .Some(structured.into_value()),
         status: if out.error { .Error } else { .Ok } })
 }
 

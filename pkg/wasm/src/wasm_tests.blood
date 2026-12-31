@@ -209,3 +209,38 @@ test "local edit ABI sizes both buffers, retries exactly and rejects invalid inp
     assert soret_map_coords(crop, 32, 16, 0.5, std.f32.NAN, 1, mut out[..]) == -1
     assert soret_map_coords(crop, 32, 16, 0.5, 0.5, 2, mut out[..]) == -1
 }
+
+test "session owns SPRX, reuses checkpoints, and rejects stale handles after photo switch" {
+    assert session_version() == 1 && session_open(b"bad") == 0
+    let buf = Vec.filled<u8>(16+32*16*12,0)
+    let _ = std.slice.copy_bytes(mut buf[..4],b"SPRX")
+    buf[4] = 32
+    buf[8] = 16
+    buf[12] = 2
+    let rgba = Vec.filled<u8>(2048,0)
+    let meta = Vec.filled<u8>(16384,0)
+    let reference = rgba.clone()
+    let json = meta.clone()
+    let old = 0u64
+    for value in [0.1f32,0.6f32] {
+        for i in 0..1536u64 { std.bytes.store_u32_le_slice(mut buf[..],16+4*i,value.to_bits()) }
+        let handle = session_open(buf)
+        assert handle != 0 && handle != old
+        assert session_develop(old,"{}",mut rgba[..],mut meta[..]) == -3
+        assert session_develop(handle,"bad",mut rgba[..],mut meta[..]) == -1
+        assert session_develop(handle,"{}",mut rgba[..4],mut meta[..]) == -2
+        for contrast in [15u32,25,35] {
+            let edits = "{\"tone\":{\"exposure_ev\":0.1,\"contrast\":$contrast}}"
+            assert soret_develop_proxy_rgba(buf,edits,mut reference[..],mut json[..]) == 2048
+            buf[0] = 0
+            assert session_develop(handle,edits,mut rgba[..],mut meta[..]) == 2048
+            buf[0] = 83
+            assert rgba == reference && json_data(meta) == json_data(json)
+        }
+        let session = std.hot.try_box_take<Session>(handle) ?? fail std.NotFound {}
+        assert session.cache.stats().c3_hits >= 2 && session.cache.used_bytes() <= 67108864
+        assert std.hot.try_box_put(handle,move session) is .None
+        assert session_close(handle) == 0 && session_close(handle) == -3
+        old = handle
+    }
+}

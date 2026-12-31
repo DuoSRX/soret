@@ -95,10 +95,14 @@ async function events() {
 
 // Compare the real Wasm ABI with the fallback using identical HSP/JPEG data.
 async function verifyAuto(page) {
-  const e = (await WebAssembly.instantiate(await (await fetch('/soret.wasm')).arrayBuffer())).instance.exports;
+  const { module, instance } = await WebAssembly.instantiate(await (await fetch('/soret.wasm')).arrayBuffer());
+  assert.deepEqual(WebAssembly.Module.imports(module), []);
+  const e = instance.exports;
   e.__wasm_call_ctors?.();
   const alloc = n => [e.blood_alloc(n, 16) >>> 0, n];
   const bytes = pair => new Uint8Array(e.memory.buffer, ...pair);
+  assert.equal(e.session_version(), 1);
+  let stale = 0n;
   const proxy = alloc(16 + 1200 * 1200 * 12), out = alloc(65536);
   for (const { id, filename } of page.items) {
     const buffer = new Uint8Array(await (await fetch(api.photoPath(id) + '/smart-preview')).arrayBuffer());
@@ -107,6 +111,27 @@ async function verifyAuto(page) {
     const n = e.soret_prepare_proxy(...input, 1200, ...proxy, ...out);
     e.blood_free(...input);
     assert.ok(n > 0);
+    const handle = e.session_open(proxy[0], n);
+    assert.ok(handle && handle !== stale);
+    const rgba = alloc((n - 16) / 3);
+    for (const contrast of [15, 21]) {
+      const data = new TextEncoder().encode(JSON.stringify({ tone: { exposure_ev: .25, contrast } }));
+      const json = alloc(data.length);
+      bytes(json).set(data);
+      assert.equal(e.session_develop(stale, ...json, ...rgba, ...out), -3);
+      assert.equal(e.soret_develop_proxy_rgba(proxy[0], n, ...json, ...rgba, ...out), rgba[1]);
+      const reference = bytes(rgba).slice(), meta = bytes(out).slice(0, bytes(out).indexOf(0) + 1);
+      bytes(rgba).fill(0);
+      bytes(out).fill(0);
+      assert.equal(e.session_develop(handle, ...json, ...rgba, ...out), rgba[1]);
+      assert.deepEqual(bytes(rgba), reference);
+      assert.deepEqual(bytes(out).subarray(0, meta.length), meta);
+      e.blood_free(...json);
+    }
+    e.blood_free(...rgba);
+    assert.equal(e.session_close(handle), 0);
+    assert.equal(e.session_close(handle), -3);
+    stale = handle;
     let recipe = defaultRecipe();
     for (const pass of [0, 1]) {
       if (pass) Object.assign(recipe.crop, { turns: 1, flip_v: true, angle_deg: 10, left: .2, right: .7, top: .2, bottom: .8 });
@@ -419,6 +444,8 @@ async function exercise() {
   const beforeThumb = await jpeg(await api.fetchThumb(id, 0));
   const before = await jpeg(await api.fetchPreview(id, 0));
   const draft = await jpeg(await api.renderDevelop(id, recipe));
+  const concurrent = await Promise.all(Array.from({ length: 4 }, async () => jpeg(await api.renderDevelop(id, recipe))));
+  for (const response of concurrent) assert.deepEqual(response, draft);
   const basePreview = await jpeg(await api.renderDevelop(id, { version: 1 }, undefined, 2048));
   assert.deepEqual(basePreview, before);
   assert.notDeepEqual(draft, before);

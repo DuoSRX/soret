@@ -49,12 +49,12 @@ runs:
         brew list --versions lld || brew install lld
         echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
-    - name: Install Blood 0.0.26 on Unix
+    - name: Install Blood 0.0.28 on Unix
       if: runner.os != 'Windows'
       shell: bash
       run: |
         set -eo pipefail
-        curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+        curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
     - name: Activate x64 Visual Studio C++ tools and Windows SDK
@@ -63,14 +63,14 @@ runs:
       with:
         arch: x64
 
-    - name: Install Blood 0.0.26 on Windows and verify SDK and LLVM
+    - name: Install Blood 0.0.28 on Windows and verify SDK and LLVM
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        $zip = Join-Path $env:RUNNER_TEMP 'blood-0.0.26-windows-x86_64.zip'
-        $dest = Join-Path $env:USERPROFILE '.blood\toolchains\v0.0.26'
-        Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip" -OutFile $zip
-        if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+        $zip = Join-Path $env:RUNNER_TEMP 'blood-0.0.28-windows-x86_64.zip'
+        $dest = Join-Path $env:USERPROFILE '.blood\toolchains\v0.0.28'
+        Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip" -OutFile $zip
+        if ((Get-FileHash $zip).Hash -ne '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b') {
           throw 'Unexpected Blood archive checksum'
         }
         Expand-Archive -Path $zip -DestinationPath $dest -Force

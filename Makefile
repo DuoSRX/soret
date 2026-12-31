@@ -4,7 +4,7 @@ export PATH := $(BLOOD_BIN):/opt/homebrew/opt/lld/bin:/usr/local/opt/lld/bin:$(P
 
 BLOOD ?= $(if $(wildcard $(BLOOD_BIN)/blood),$(BLOOD_BIN)/blood,blood)
 CPU ?= native
-# Blood 0.0.26 defaults to macOS 15.0 without an explicit native target.
+# Blood 0.0.28 defaults to macOS 15.0 without an explicit native target.
 ifeq ($(shell uname -s)-$(shell uname -m),Darwin-arm64)
 export MACOSX_DEPLOYMENT_TARGET ?= 14.4
 NATIVE_TARGET := --target macos-arm64

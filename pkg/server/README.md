@@ -1,6 +1,6 @@
 # Soret server
 
-From the workspace root, build and run a local catalog with Blood 0.0.26. The browser build also needs `wasm-ld` on PATH (on macOS, `brew install lld`) or `BLOOD_WASM_LD` set to its absolute path.
+From the workspace root, build and run a local catalog with Blood 0.0.28. The browser build also needs `wasm-ld` on PATH (on macOS, `brew install lld`) or `BLOOD_WASM_LD` set to its absolute path.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

@@ -106,21 +106,28 @@ priv fn plan_pan(area: Region, visible: heme.core.TileRect, recipe: soret.catalo
     (move plan,window)
 }
 
-priv fn render_region(img: heme.core.RasterImage, mut edits: heme.develop.Recipe, area: Region,
+priv fn render_region(mut stages: TileStages, key: str, img: heme.core.RasterImage, mut edits: heme.develop.Recipe, area: Region,
     histogram: bool) -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let opts = tile_options(area)
     opts.compute_histogram = histogram
-    if area.warp_window is .Some(window) { return develop_window(img,mut edits,window,move opts)? }
-    develop_pixels(img,edits,opts)?
+    if area.warp_window is .Some(window) {
+        if !histogram {
+            let scratch = TileStages { local: Lane {},warped: Lane {} }
+            return develop_window(mut scratch,key,img,mut edits,window,move opts)?
+        }
+        return develop_window(mut stages,key,img,mut edits,window,move opts)?
+    }
+    if !histogram { return develop_pixels(img,edits,opts)? }
+    lane_pixels(mut stages.edited,key,img,edits,opts)?
 }
 
 // Successive drafts often move past the small cushion by just a few rows.
 // Copy the overlap in linear light and demosaic only the new strips. Never
 // mix qualities, even for a single frame, or reuse a different lens mapping.
 priv fn pan_sensor(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: soret.catalog.Recipe,
-    method: heme.raw.DemosaicMethod, previous: Option<SourceTile>) -> heme.core.RasterImage
+    method: heme.raw.DemosaicMethod, previous: Option<SourceTile>, lens: heme.raw.LensResample = .CatmullRom) -> heme.core.RasterImage
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    if previous is .Some(old) && old.optics == recipe.optics && old.method == method {
+    if previous is .Some(old) && old.optics == recipe.optics && old.method == method && old.lens_resample == lens {
         let same = rect.intersect(old.rect)
         if same.area()*2 >= rect.area() {
             let out = heme.core.RasterImage.zeros(old.image.meta.with_size(rect.w,rect.h)?)?
@@ -143,7 +150,7 @@ priv fn pan_sensor(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: sore
                 heme.core.TileRect { x: same.right(),w: (rect.right()-same.right()).to_u32(),..same },
             ] {
                 if edge.is_empty() { continue }
-                let strip = sensor_tile(frame,edge,recipe,method)?
+                let strip = sensor_tile(frame,edge,recipe,method,lens)?
                 strip.tile.rect = edge
                 out.tile.blit_from(strip.tile,edge)?
             }
@@ -151,7 +158,7 @@ priv fn pan_sensor(frame: heme.raw.Frame, rect: heme.core.TileRect, recipe: sore
             return move out
         }
     }
-    sensor_tile(frame,rect,recipe,method)?
+    sensor_tile(frame,rect,recipe,method,lens)?
 }
 
 // The idle task owns scratch pixels. It never writes a displayed image,
@@ -191,7 +198,8 @@ priv fn warm_pan(move request: WarmRequest, active: std.sync.Atomic<u64>) -> Opt
     let r = soret.ingest.edits(plan.recipe)
     r.detail.dehaze = 0.0
     r.crop = soret.ingest.develop_crop(area.crop)
-    let pixels = render_region(img,mut r,area,false) ?? return .None
+    let stages = TileStages {}
+    let pixels = render_region(mut stages,"",img,mut r,area,false) ?? return .None
     if pixels.w != window.w || pixels.h != window.h || active.load(.Acquire) != ticket { return .None }
     let tile = SourceTile { optics: plan.recipe.optics,rect: area.source,image: move img }
     let cache = PanCache { recipe: move plan.recipe,window,pixels: move pixels }
@@ -200,6 +208,8 @@ priv fn warm_pan(move request: WarmRequest, active: std.sync.Atomic<u64>) -> Opt
 
 pub fn Slot.install_pan(mut s: Slot, move pan: WarmedPan, ticket: u64) {
     if pan.ticket != ticket { return }
+    s.tile_gen += 1
+    s.before = .None
     s.tile = .Some(move pan.tile)
     s.pan_cache = .Some(move pan.cache)
 }

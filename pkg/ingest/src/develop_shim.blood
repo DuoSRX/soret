@@ -272,9 +272,19 @@ pub fn render_developed_preview(source_bytes: [u8], recipe: soret.catalog.Recipe
 // Reuse a freshly validated HSP1 raster instead of decoding its JXL twice.
 pub fn render_preview_raster(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    let disabled = heme.develop.DevelopCache.new(0)
+    render_preview_cached(mut disabled,"",src,recipe,max_edge)?
+}
+
+pub fn render_preview_cached(mut cache: heme.develop.DevelopCache, key: str, src: heme.core.RasterImage,
+    recipe: soret.catalog.Recipe, max_edge: u32)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     recipe.validate()?
     if max_edge == 0 { fail heme.core.HemeError.InvalidParameter { detail: "max_edge must be positive" } }
-    jpeg_bytes(develop(src, recipe, max_edge)?, if max_edge <= 400 { 82 } else { 88 })?
+    let output = heme.develop.process_cached_parallel(mut cache,key,src,edits(recipe),heme.develop.RenderOptions {
+        max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: false,
+    })?
+    jpeg_bytes(output.image, if max_edge <= 400 { 82 } else { 88 })?
 }
 
 // Match the developer's rounded crop boundaries after rotation. A crop or
