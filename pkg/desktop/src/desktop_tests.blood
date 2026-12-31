@@ -7,7 +7,7 @@ priv fn example() -> Vec<u8> fails { heme.core.HemeError } {
 }
 
 test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
-    provide { soret.ingest.WithoutLibRaw, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
         std.test.with_temp_dir("soret-loopback", { root =>
             let bytes = example()?
             let log = soret.catalog.SyncLog.open(root)?
@@ -337,7 +337,7 @@ test "mirrored rotations remap asymmetric crops and all eight transforms stay in
 }
 
 test "GPU eviction retains only visible IDs and current recipe revisions" {
-    provide { ui.WindowHost } {
+    provide { NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         for i in 0..80u64 {
@@ -409,7 +409,7 @@ test "disk cache eviction respects both bounds and leaves other files alone" {
 }
 
 test "local catalog, raster zoom, export and repeat folder opening preserve edits and trash" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("photos")?
         std.sys.Fs.write_atomic(soret.catalog.join_path("photos", "source.jpg"), example()?)?
         let log = soret.catalog.SyncLog.open("db")?
@@ -510,7 +510,7 @@ test "native slider pointer changes the recipe and 1:1 dragging pans in device p
 }
 
 test "edit acknowledgements cannot drop subsequent edits or paint a stale photo" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         s.apply(.Rate(4))
@@ -536,7 +536,7 @@ priv fn sample_page(ids: [str], total: u64) -> soret.catalog.Page {
 }
 
 test "stale page responses retain cross-page targets and culling waits for the new rows" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         s.offset = PAGE_SIZE-3
@@ -564,7 +564,7 @@ test "stale page responses retain cross-page targets and culling waits for the n
 }
 
 test "sync keeps an off-page Loupe or RAW photo editable by ID until navigation" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         for mode in [Mode.Loupe, Mode.Pixels] {
             let s = sample_state()
@@ -590,7 +590,7 @@ test "sync keeps an off-page Loupe or RAW photo editable by ID until navigation"
 }
 
 test "recipe scrubbing wins over pending reload and saves once after the final sample" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         s.sync = true
@@ -636,7 +636,7 @@ test "operation acknowledgement distinguishes conflicts, rejections and malforme
 }
 
 test "512 exact RAW slices across all EXIF orientations, quarter turns, flips, crops and pans" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let cases = 0u64
         for tag in 1..9u16 {
             let frame = synthetic_frame()
@@ -677,7 +677,7 @@ test "512 exact RAW slices across all EXIF orientations, quarter turns, flips, c
 }
 
 test "1:1 reuses the linear tile and neutral comparison, omits dehaze and frees the sensor on exit" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let slot = Slot { id: "a", source: raw_source(synthetic_frame()) }
         defer slot.close()
         let v = Viewport { w: 51, h: 47 }
@@ -721,7 +721,7 @@ test "1:1 reuses the linear tile and neutral comparison, omits dehaze and frees 
 // One real HTTP failure per job. This also exercises transport classification
 // and JSON notices without relying on external servers or wall-clock sleeps.
 priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work, permanent: bool = false) -> Result
-    needs { soret.ingest.LibRaw, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Catalog } fails { std.sys.IoError } {
+    needs { Surfaces, heme.develop.gpu.ComputeBackend, soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Catalog } fails { std.sys.IoError } {
     scope {
         let task = fork {
             let slot = Slot {}
@@ -743,7 +743,7 @@ priv fn unavailable(listener: std.os.Fd, stop: std.tasks.CancelToken, work: Work
 }
 
 test "HTTP 503 re-arms browse, sync, open and render and never poisons a thumbnail" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { heme.develop.gpu.ComputeSim, ui.MacUnsafeHost, NoSurfaces, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -829,7 +829,7 @@ test "quit cancels stalled HTTP headers and original body reads and bounds the f
 }
 
 test "closing the worker interrupts the active thumbnail and skips remaining items" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks } {
+    provide { heme.gpu.metal.Native, NoSurfaces, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -866,7 +866,7 @@ test "closing the worker interrupts the active thumbnail and skips remaining ite
 }
 
 test "1:1 RAW Heal source outside the viewport and local masks match full-frame slices" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks } {
         // Leave real image content beyond both sides of the clarity margin.
         let frame = synthetic_frame(151, 775)
         let full = sensor_tile(frame, heme.core.TileRect.from_size(767, 143))?
@@ -914,7 +914,7 @@ test "1:1 RAW Heal source outside the viewport and local masks match full-frame 
 }
 
 test "1:1 RAW omits distant clones on a 61 MP frame and reuses the snapped tile while dragging" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let slot = Slot { id: "large", source: raw_source(synthetic_frame(6344, 9512, true)) }
         defer slot.close()
         let v = Viewport { w: 256, h: 192, x: 0, y: 0 }
@@ -981,7 +981,7 @@ test "1:1 budget always includes the viewport, filter and denoise margins" {
 }
 
 test "warped 1:1 RAW keeps framing and neutral comparison stable when a spot grows the tile" {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let slot = Slot { id: "warp", source: raw_source(synthetic_frame(335, 563)) }
         defer slot.close()
         let v = Viewport { x: 37, y: 31, w: 191, h: 121 }
@@ -1025,7 +1025,7 @@ test "disabled local edits keep the cached viewport and spatial masks clamp at t
 
 @timeout(ms: 180000)
 test "optional LibRaw camera sample uses linear RGB for 1:1, pan, masks, spots and Split" {
-    provide { soret.libraw.Native, soret.libraw.Runtime, std.sys.Host, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.libraw.Native, soret.libraw.Runtime, std.sys.Host, std.tasks.PoolTasks } {
         let sample = std.sys.Env.var_non_empty("SORET_LIBRAW_SAMPLE")
         assert sample is .None || soret.ingest.LibRaw.version() != ""
         if sample is .Some(path) {

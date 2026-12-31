@@ -107,7 +107,7 @@ priv fn plan_pan(area: Region, visible: heme.core.TileRect, recipe: soret.catalo
 }
 
 priv fn render_region(mut stages: TileStages, key: str, img: heme.core.RasterImage, mut edits: heme.develop.Recipe, area: Region,
-    histogram: bool) -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    histogram: bool, external: bool = false) -> Pixels needs { heme.develop.gpu.ComputeBackend, Surfaces, std.tasks.Tasks } fails { heme.core.HemeError } {
     let opts = tile_options(area)
     opts.compute_histogram = histogram
     if area.warp_window is .Some(window) {
@@ -115,10 +115,10 @@ priv fn render_region(mut stages: TileStages, key: str, img: heme.core.RasterIma
             let scratch = TileStages { local: Lane {},warped: Lane {} }
             return develop_window(mut scratch,key,img,mut edits,window,move opts)?
         }
-        return develop_window(mut stages,key,img,mut edits,window,move opts)?
+        return develop_window(mut stages,key,img,mut edits,window,move opts,external)?
     }
     if !histogram { return develop_pixels(img,edits,opts)? }
-    lane_pixels(mut stages.edited,key,img,edits,opts)?
+    lane_pixels(mut stages.edited,key,img,edits,opts,external)?
 }
 
 // Successive drafts often move past the small cushion by just a few rows.
@@ -199,7 +199,7 @@ priv fn warm_pan(move request: WarmRequest, active: std.sync.Atomic<u64>) -> Opt
     r.detail.dehaze = 0.0
     r.crop = soret.ingest.develop_crop(area.crop)
     let stages = TileStages {}
-    let pixels = render_region(mut stages,"",img,mut r,area,false) ?? return .None
+    let pixels = provide { heme.develop.gpu.ComputeSim, NoSurfaces } { render_region(mut stages,"",img,mut r,area,false) ?? return .None }
     if pixels.w != window.w || pixels.h != window.h || active.load(.Acquire) != ticket { return .None }
     let tile = SourceTile { optics: plan.recipe.optics,rect: area.source,image: move img }
     let cache = PanCache { recipe: move plan.recipe,window,pixels: move pixels }

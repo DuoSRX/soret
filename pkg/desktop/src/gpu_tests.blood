@@ -1,0 +1,260 @@
+namespace soret.desktop
+
+priv fn peak_delta(a: [u8], b: [u8]) -> u64 {
+    assert a.len() == b.len() && !a.is_empty()
+    let peak = 0u64
+    for i in 0..a.len() {
+        let x = a[i].to_u64()
+        let y = b[i].to_u64()
+        peak = std.num.max(peak,if x > y { x-y } else { y-x })
+    }
+    peak
+}
+
+priv fn ramp_image() -> heme.core.RasterImage fails { heme.core.HemeError } {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(256,128,.F32,.LinearSrgb,.Rgb)?)?
+    for i in 0..32768u64 {
+        let x = (i%256).to_f32()/255.0
+        let y = (i/256).to_f32()/127.0
+        img.tile.f32_data[3*i] = x
+        img.tile.f32_data[3*i+1] = y
+        img.tile.f32_data[3*i+2] = x*y
+    }
+    move img
+}
+
+priv fn capture_photo(mut win: ui.Window, handle: ui.ImageId) -> Vec<u8> needs { ui.WindowHost } {
+    let scene = ui.Scene.open<u64>(32,256.0,128.0)
+    defer scene.close()
+    let kind = scene.step_host_with(handle,mut win) { id, mut v =>
+        v.image("ramp",ui.Size { w: 256.0,h: 128.0 },id)
+    }
+    let _ = win.present_offscreen(mut scene,kind,true)
+    let data = Vec.filled<u8>(win.pixel_size().byte_len(),0)
+    assert win.read_pixels(mut data.view_of_mut()) == data.len()
+    move data
+}
+
+priv fn metal_available() -> bool needs { heme.develop.gpu.ComputeBackend } {
+    if (try heme.develop.gpu.ComputeBackend.create_buffer(4)) is .Ok(id) {
+        heme.develop.gpu.ComputeBackend.destroy_buffer(id)
+        return true
+    }
+    false
+}
+
+test "Metal desktop surface matches uploaded sRGB ramp and J switches to tinted pixels" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native, heme.gpu.metal.Metal, DisplayHistogram, DisplayRing(true), ui.WindowHost, ui.MacUnsafeHost,
+        std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemStdio } {
+        if !metal_available() { return }
+        let win = ui.Window.open(256.0,128.0,"Ramp",.Dark,.Headless {})
+        defer win.close()
+        assert win.has_cap(ui.CAP_EXTERNAL_TEX)
+        let img = ramp_image()?
+        let slot = Slot { id: "a",preview: .Some(img.clone()),hdr: true }
+        defer slot.close()
+        let r = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.25 } }
+        let cpu = develop(img,r,256)?
+        let uploaded = win.upload_image(cpu.rgba,256,128)
+        assert !uploaded.is_none()
+        let reference = capture_photo(mut win,uploaded)
+        win.release_image(uploaded)
+        let state = sample_state()
+        state.mode = .Loupe
+        state.external = true
+        let frame = slot.render(.Loupe,Viewport {},r,state.render_flags())?
+        assert frame.engine == "HSP1 · Metal" && frame.developed.surface != 0 && frame.developed.rgba.is_empty()
+        assert Surfaces.reserve(256,128) == 0
+        state.settle(mut win,Result { generation: state.generation,value: .Ok(.Picture("a",.Loupe,move frame)) },1)
+        assert state.developed.handle.is_external()
+        let actual = capture_photo(mut win,state.developed.handle)
+        let peak = peak_delta(reference,actual)
+        std.sys.Stdio.eprintln("sRGB ramp upload vs IOSurface peak=$peak")
+        assert peak == 0 && actual[0] != actual[actual.len()-4]
+        state.key(.Char { ch: 106 })
+        assert state.refresh_clipping(mut win) && state.render && !state.render_flags().external
+        let raster = slot.render(.Loupe,Viewport {},r,state.render_flags())?
+        assert raster.developed.surface == 0 && raster.developed.metal
+        assert raster.developed.histogram == state.developed.hist
+        assert raster.developed.histogram == visible_histogram(raster.developed.rgba)
+        assert peak_delta(cpu.rgba,raster.developed.rgba) <= 1
+        state.settle(mut win,Result { generation: state.generation,value: .Ok(.Picture("a",.Loupe,move raster)) },2)
+        assert !state.developed.handle.is_external()
+        let tint = win.upload_image(clipping_pixels(state.clean),256,128)
+        assert capture_photo(mut win,tint) == capture_photo(mut win,state.developed.handle)
+        win.release_image(tint)
+        state.mode = .Grid
+        state.prune(mut win)
+        slot.select("b")
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+test "Metal desktop warped local tile, Before, Split, histogram and CPU fallback" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native, heme.gpu.metal.Metal, DisplayHistogram, DisplayRing(true), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if !metal_available() { return }
+        let img = ramp_image()?
+        let v = Viewport { w: 104,h: 72,x: 87,y: 26 }
+        let r = soret.catalog.Recipe { crop: soret.catalog.Crop { vertical: 15.0,angle_deg: 3.0 },
+            tone: soret.catalog.Tone { contrast: 12.0,exposure_ev: 0.4 },
+            spots: [soret.catalog.Spot { mode: .Clone,x: 0.5,y: 0.5,src_x: 0.12,src_y: 0.3,radius: 0.05 }] }
+        let slot = Slot { id: "a",preview: .Some(img.clone()),source: rgb_source(img.clone()) }
+        defer slot.close()
+        let cpu = Slot { id: "a",preview: .Some(img.clone()),source: rgb_source(move img) }
+        defer cpu.close()
+        assert !soret.libraw.gpu_enabled(.Some("0"))
+        for mode in [Mode.Loupe,Mode.Pixels] {
+            for split in [false,true] {
+                let flags = RenderFlags { split,need_before: true }
+                let reference = provide { NoSurfaces } { cpu.render(mode,v,r,flags)? }
+                let frame = slot.render(mode,v,r,flags)?
+                assert !reference.developed.metal && frame.developed.metal
+                if mode == .Pixels { assert frame.area.warp_window is .Some }
+                assert peak_delta(reference.developed.rgba,frame.developed.rgba) <= 1
+                assert visible_histogram(frame.developed.rgba) == frame.developed.histogram
+                let .Some(a) = reference.original else { fail bad("Missing CPU comparison") }
+                let .Some(b) = frame.original else { fail bad("Missing GPU comparison") }
+                assert same_pixels(a,b)
+            }
+        }
+        assert cpu.fit.cache is .Some && cpu.fit.gpu is .None
+        assert slot.fit.gpu is .Some && slot.stages.warped.gpu is .Some
+        slot.release_pixels()
+        assert slot.stages.warped.gpu is .None && slot.fit.gpu is .Some
+        slot.select("b")
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+@timeout(ms: 180000)
+test "Metal desktop ring retirement, pan, resize, capture and close" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native, heme.gpu.metal.Metal, DisplayHistogram, DisplayRing(true), ui.WindowHost,
+        ui.MacUnsafeHost, std.sys.Host, std.tasks.PoolTasks } {
+        if !metal_available() { return }
+        let count = if std.sys.Env.var_non_empty("SORET_GPU_STRESS") is .Some { 1000u64 } else { 2u64 }
+        let img = ramp_image()?
+        let readback = Vec.filled<u8>(256*128*4,0)
+        for i in 0..count {
+            let win = ui.Window.open(256.0,128.0,"Retire",.Dark,.Headless {})
+            defer win.close()
+            let state = sample_state()
+            state.mode = .Pixels
+            state.external = true
+            let slot = Slot { id: "a",source: rgb_source(img.clone()) }
+            defer slot.close()
+            let r = soret.catalog.Recipe {}
+            for j in 0..5u64 {
+                r.tone.exposure_ev = 0.125+(i%10+j).to_f32()*0.01
+                let view = Viewport { w: if j < 3 { 128 } else { 144 },h: 80,x: (i%50+j).to_i64(),y: 12 }
+                let pic = slot.render(.Pixels,view,r,state.render_flags())?
+                assert pic.developed.surface != 0 && pic.developed.surface != state.developed.surface
+                assert pic.developed.w == view.w
+                state.settle(mut win,Result { generation: state.generation,value: .Ok(.Picture("a",.Pixels,move pic)) },j)
+                assert state.developed.handle.is_external()
+                if j == 2 || j == 4 { let _ = capture_photo(mut win,state.developed.handle) }
+            }
+            // A stale queued result is discarded, never rebound to the next photo.
+            let stale = slot.render(.Pixels,Viewport {},r,state.render_flags())?
+            let queued = stale.developed.surface
+            assert queued != 0
+            state.selected = 1
+            state.prune(mut win)
+            // The host registry must retain the queued token across prune,
+            // then forget it after the stale result has been consumed.
+            assert heme.gpu.metal.Native.pixels(queued,mut readback[..]) == 0
+            state.settle(mut win,Result { generation: state.generation,value: .Ok(.Picture("a",.Pixels,move stale)) },6)
+            state.prune(mut win)
+            assert state.developed.handle.is_none()
+            assert heme.gpu.metal.Native.pixels(queued,mut readback[..]) != 0
+            slot.select("b")
+            assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+        }
+        std.sys.Stdio.eprintln("completed $count resize and window close cycles")
+    }
+}
+
+test "Metal desktop device loss returns CPU raster and retires all handles" {
+    if !std.os.macos() { return }
+    provide { heme.develop.gpu.ComputeSim, heme.gpu.metal.Native, DisplayRing(true), std.tasks.PoolTasks, std.sys.Clock.Live } {
+        heme.develop.gpu.SimControl.lose_device()
+        let img = ramp_image()?
+        let slot = Slot { id: "a",preview: .Some(img.clone()) }
+        defer slot.close()
+        let r = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.7 } }
+        let pic = slot.render(.Loupe,Viewport {},r,RenderFlags { external: true })?
+        assert pic.engine == "JPEG" && same_pixels(pic.developed,develop(img,r,0)?)
+        assert slot.fit.gpu is .Some(g) && g.stats().fallbacks == 1
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+// Warm slider medians include histogram and CPU upload or IOSurface binding.
+// Decode, demosaic and the first shader compilation are outside the samples.
+@timeout(ms: 180000)
+test "DSC07311 native desktop slider benchmark" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native, soret.ingest.WithoutLibRaw, ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.tasks.PoolTasks } {
+        let path = std.sys.Env.var_non_empty("SORET_GPU_BENCH") ?? return
+        let bytes = std.sys.Fs.read(path)?
+        let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
+        provide { heme.gpu.metal.Metal, DisplayHistogram, DisplayRing(enabled) } {
+            let win = ui.Window.open(900.0,816.0,"Bench",.Dark,.Headless {})
+            defer win.close()
+            let smart = soret.ingest.build_smart_preview_for_raw(bytes)?
+            let image = heme.develop.decode_smart_preview(smart)?
+            let frame = heme.raw.decode_frame_parallel(bytes,heme.raw.DecodeOptions { preserve_exif: false })?
+            let slot = Slot { id: "a",preview: .Some(move image),hdr: true,source: raw_source(move frame) }
+            defer slot.close()
+            let state = sample_state()
+            state.external = win.has_cap(ui.CAP_EXTERNAL_TEX)
+            for mode in [Mode.Loupe,Mode.Pixels] {
+                state.mode = mode
+                let view = if mode == .Loupe { Viewport { w: 1600,h: 1000 } } else { Viewport { w: 1800,h: 1632,x: 1200,y: 1000 } }
+                let r = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.35 },
+                    detail: soret.catalog.Detail { clarity: 15.0 },denoise: soret.catalog.Denoise { chroma: 15.0 } }
+                let times: Vec<u64> = []
+                let hud: Vec<u64> = []
+                for j in 0..12u64 {
+                    r.tone.highlights = j.to_f32()*2.0-30.0
+                    let start = std.sys.Clock.now()
+                    let pic = slot.render(mode,view,r,state.render_flags())?
+                    state.settle(mut win,Result { generation: state.generation,value: .Ok(.Picture("a",mode,move pic)) },j)
+                    let elapsed = std.sys.Clock.now()-start
+                    assert !state.developed.handle.is_none() && state.developed.handle.is_external() == enabled
+                    if j != 0 { times.push(elapsed); hud.push(state.elapsed) }
+                }
+                times.sort()
+                hud.sort()
+                std.sys.Stdio.eprintln("${state.engine} ${state.developed.w}x${state.developed.h} median ms HUD=${ms(hud[5])} through binding=${ms(times[5])}")
+            }
+        }
+    }
+}
+
+test "Metal desktop refuses three busy surfaces and an unbound pending handoff" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native, DisplayRing(true), ui.WindowHost, ui.MacUnsafeHost } {
+        let win = ui.Window.open(256.0,128.0,"Busy surfaces",.Dark,.Headless {})
+        defer win.close()
+        let first = Surfaces.reserve(256,128)
+        assert first != 0 && Surfaces.reserve(256,128) == 0
+        // Even before the host increments its use count, the UI owns first.
+        Surfaces.settled(first)
+        for i in 1..3u64 {
+            let ptr = Surfaces.reserve(256,128)
+            assert ptr != 0 && ptr != first
+            assert win.bind_external(ui.ExternalSlot { raw: i.to_u32()+1 },.Surface,ptr,false)
+            assert heme.gpu.metal.iosurface_is_in_use(ptr)
+            Surfaces.settled(first)
+        }
+        assert Surfaces.reserve(256,128) == 0
+        assert bind_photo(mut win,first)
+        Surfaces.settled(0)
+        assert Surfaces.reserve(256,128) == 0
+        for i in 1..4u64 { win.clear_external(ui.ExternalSlot { raw: i.to_u32() }) }
+        Surfaces.clear()
+    }
+}

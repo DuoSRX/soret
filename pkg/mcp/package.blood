@@ -3,6 +3,7 @@ Package {
     ffi: Ffi {}
     entry: "soret.mcp.main"
     deps: [
+        Dep { name: "heme.gpu.metal", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/gpu_metal" }, allow_ffi: true, caps: [.Fs, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.libraw", source: .Path { path: "../libraw" }, allow_ffi: true, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }

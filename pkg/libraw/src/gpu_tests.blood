@@ -1,0 +1,43 @@
+namespace soret.libraw
+
+@timeout(ms: 240000)
+test "DSC07311 tiled native export benchmark and full-frame parity" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native, soret.ingest.WithoutLibRaw, std.sys.Host, std.tasks.PoolTasks } {
+        let path = std.sys.Env.var_non_empty("SORET_GPU_BENCH") ?? return
+        let bytes = std.sys.Fs.read(path)?
+        let r = soret.catalog.Recipe {
+            tone: soret.catalog.Tone { exposure_ev: 0.35,contrast: 12.0,highlights: -30.0 },
+            denoise: soret.catalog.Denoise { luma: 15.0,chroma: 20.0 },
+            detail: soret.catalog.Detail { clarity: 15.0,dehaze: 18.0,texture: 23.0,sharpen_amount: 45.0,vignette: -22.0,grain_amount: 17.0 },
+        }
+        let enabled = gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
+        provide { NativeExport(enabled) } {
+            let start = std.sys.Clock.now()
+            let (jpeg,_) = soret.ingest.export_full_resolution(bytes,r,"jpeg",92,0)?
+            let took = std.sys.Clock.now()-start
+            std.sys.Stdio.eprintln("DSC07311 full ARW to JPEG92 GPU=$enabled ms=${took.to_f64()/1000000.0} bytes=${jpeg.len()}")
+            assert !jpeg.is_empty()
+        }
+        if !enabled { return }
+        let src = soret.ingest.decode_original_raster(bytes)?
+        let opts = heme.develop.RenderOptions { output_space: .Srgb,compute_histogram: false }
+        let recipe = soret.ingest.edits(r)
+        let start = std.sys.Clock.now()
+        let cpu = heme.develop.process_parallel(src,recipe,opts)?
+        let middle = std.sys.Clock.now()
+        let (gpu,stats) = tiled_export(src,recipe,opts)?
+        let end = std.sys.Clock.now()
+        assert cpu.image.meta == gpu.image.meta && gpu.image.meta.bounds().area() >= 60000000
+        let a = cpu.image.tile.u8_data.view_of()
+        let b = gpu.image.tile.u8_data.view_of()
+        let peak = 0u64
+        for i in 0..a.len() {
+            let x = a[i].to_u64()
+            let y = b[i].to_u64()
+            peak = std.num.max(peak,if x > y { x-y } else { y-x })
+        }
+        std.sys.Stdio.eprintln("DSC07311 ${gpu.image.meta.width}x${gpu.image.meta.height} develop CPU ns=${middle-start} GPU ns=${end-middle} peak=$peak $stats")
+        assert peak <= 1 && stats.fallbacks == 0 && stats.tiles > 1 && stats.peak_bytes <= 402653184
+    }
+}

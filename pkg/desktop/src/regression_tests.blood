@@ -1,7 +1,7 @@
 namespace soret.desktop
 
 test "stale zero revision paste reads real crops and preserves undo across selection changes" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             for i in 0..2u64 {
@@ -64,7 +64,7 @@ test "an empty selective mask queues no reads, edits or history" {
 }
 
 test "batch export yields to sync and thumbnails and cancels before starting more files" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         s.fields[5] = "out"
@@ -101,7 +101,7 @@ test "batch export yields to sync and thumbnails and cancels before starting mor
 test "long imports have a full header budget and cancelled workers leave remaining files alone" {
     let timeout = timeout_for(.Import)
     assert timeout.headers_ms == 1800000 && timeout.total_ms == 0
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let stop = std.tasks.CancelSource.new()
@@ -224,7 +224,7 @@ test "keystone corrections mirror and turn with every developed pixel" {
 }
 
 test "capture shift is submitted once across repeated clicks and worker latency" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         s.fields[8] = "1"
@@ -341,7 +341,7 @@ test "compare click moves the keyboard target and Swap follows the focused photo
 }
 
 test "collapsed unstack resolves hidden members even when a search shows just the cover" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let stop = std.tasks.CancelSource.new()
@@ -507,7 +507,7 @@ test "foreign recipes during a pan or before the first drag sample remain undoab
 }
 
 test "switches preserve one foreign edit on return, ignore local overlays and clear history on epoch reset" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         s.cursor.epoch = "one"
@@ -551,7 +551,7 @@ priv layer PartialExport: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "desktop export removes a partial file without disturbing earlier exports" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let report = soret.ingest.ingest_bytes(example()?,"big.raw")

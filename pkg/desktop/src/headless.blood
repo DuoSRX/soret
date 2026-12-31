@@ -49,7 +49,7 @@ priv fn Survey.is_sound(s: Survey) -> bool {
 // Supply an example only for offscreen verification. Render directly from
 // the in-memory record without queuing a catalog mutation.
 priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: str)
-    needs { ui.WindowHost, Catalog, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, heme.core.HemeError, Transient } {
+    needs { heme.develop.gpu.ComputeBackend, Surfaces, ui.MacUnsafeHost, ui.WindowHost, Catalog, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, heme.core.HemeError, Transient } {
     let r = s.record.state.recipe.clone()
     if s.panel == SPOTS {
         if r.spots.is_empty() {
@@ -76,12 +76,13 @@ priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: st
 }
 
 priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str, size_pt: ui.Size) -> u8
-    needs { soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    needs { heme.develop.gpu.ComputeBackend, Surfaces, ui.MacUnsafeHost, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error, Transient } {
     let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
     let win = ui.Window.open(size_pt.w, size_pt.h, "Soret", if s.dark { .Dark } else { .Light }, mode)
     defer win.close()
     if !win.is_open() { fail bad("No GPU surface for offscreen rendering") }
+    s.external = std.os.macos() && win.has_cap(ui.CAP_EXTERNAL_TEX)
     s.prepare_wheel(mut win)
     s.resize(ui.WindowInfo { w: size_pt.w, h: size_pt.h, scale: 2.0 })
     let slot = Slot {}

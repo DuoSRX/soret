@@ -159,7 +159,7 @@ test "spot and gradient zoom project the selected source point through the crop"
 }
 
 test "selected RAW grid meter exactly matches the Fit histogram and clipping counts" {
-    provide { std.sys.Host,std.tasks.PoolTasks,soret.ingest.WithoutLibRaw } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, std.sys.Host,std.tasks.PoolTasks,soret.ingest.WithoutLibRaw } {
         let root = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? return
         let path = soret.catalog.join_path(root,"DSC07311.ARW")
         if !std.sys.Fs.exists(path)? { return }

@@ -30,7 +30,7 @@ priv fn invoke(c: soret.automation.Config, epoch: str, call: mcp.Tool.Call) -> s
 }
 
 priv layer Local(c: soret.automation.Config, epoch: str): Execute needs {
-    soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks,
+    soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks,
 } {
     fn run(job: Job, bus: std.sync.Channel<Signal>) -> soret.automation.Output fails { soret.catalog.Error } {
         provide { Reporting(job.call.id,job.cancel,bus), soret.automation.Offline, soret.automation.LocalBackend } {
@@ -212,31 +212,34 @@ priv fn serve(live: bool = false) needs { Execute, std.sys.Stdio, std.tasks.Task
 }
 
 pub fn main() -> u8 {
-    provide { soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
-        try {
-            let rest: Vec<str> = []
-            let c = soret.automation.options(args,mut rest)?
-            if c.headless_fallback { std.sys.Stdio.eprintln("Desktop is closed. Opening headless catalog ${c.data}") }
-            if !rest.is_empty() { fail soret.catalog.Error.InvalidParameter { detail: "unexpected argument ${rest[0]}" } }
-            if c.server != "" {
-                let stop = std.tasks.CancelSource.new()
-                defer stop.close()
-                let info = provide { soret.automation.Quiet, soret.automation.HttpBackend(c.server.clone(),stop) } { soret.automation.initial_info()? }
-                let live = c.desktop is .Some
-                provide { Remote(c,info.epoch) } { serve(live)? }
-            } else {
-                let lock = soret.automation.lock_catalog(c.data,c.init)?
-                defer std.sys.Fs.Lock.release(move lock)
-                let log = soret.catalog.SyncLog.open(c.data) ?? fail soret.catalog.Error.InvalidParameter { detail: "cannot open catalog" }
-                let epoch = log.epoch.clone()
-                provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log),
-                    Local(c,epoch) } { serve()? }
+    provide { heme.gpu.metal.Native, soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
+        provide { soret.libraw.NativeExport(enabled) } {
+            let args = std.os.args()
+            if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+            try {
+                let rest: Vec<str> = []
+                let c = soret.automation.options(args,mut rest)?
+                if c.headless_fallback { std.sys.Stdio.eprintln("Desktop is closed. Opening headless catalog ${c.data}") }
+                if !rest.is_empty() { fail soret.catalog.Error.InvalidParameter { detail: "unexpected argument ${rest[0]}" } }
+                if c.server != "" {
+                    let stop = std.tasks.CancelSource.new()
+                    defer stop.close()
+                    let info = provide { soret.automation.Quiet, soret.automation.HttpBackend(c.server.clone(),stop) } { soret.automation.initial_info()? }
+                    let live = c.desktop is .Some
+                    provide { Remote(c,info.epoch) } { serve(live)? }
+                } else {
+                    let lock = soret.automation.lock_catalog(c.data,c.init)?
+                    defer std.sys.Fs.Lock.release(move lock)
+                    let log = soret.catalog.SyncLog.open(c.data) ?? fail soret.catalog.Error.InvalidParameter { detail: "cannot open catalog" }
+                    let epoch = log.epoch.clone()
+                    provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log),
+                        Local(c,epoch) } { serve()? }
+                }
+                0u8
+            } catch {
+                err => { std.sys.Stdio.eprintln("soret-mcp: ${soret.automation.error_message(err)}"); 2u8 },
             }
-            0u8
-        } catch {
-            err => { std.sys.Stdio.eprintln("soret-mcp: ${soret.automation.error_message(err)}"); 2u8 },
         }
     }
 }

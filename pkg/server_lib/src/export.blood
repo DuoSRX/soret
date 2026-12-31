@@ -12,7 +12,7 @@ priv fn check_export(record: soret.catalog.PhotoRecord, input: ExportInput) fail
 }
 
 priv fn export_photo(record: soret.catalog.PhotoRecord, input: ExportInput) -> (Vec<u8>, str)
-    needs { soret.ingest.LibRaw, soret.catalog.BlobStore, std.tasks.Tasks }
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.BlobStore, std.tasks.Tasks }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
     let recipe = input.recipe ?? record.state.recipe.clone()
     let source = soret.catalog.BlobStore.get(record.meta.original_key)?
@@ -37,7 +37,7 @@ priv fn entry_name(index: u64, filename: str, format: str) -> str {
 }
 
 priv fn export_batch(input: BatchExportInput) -> http.Response
-    needs { soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, soret.automation.Progress }
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, soret.automation.Progress }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
     if input.photo_ids.is_empty() || input.photo_ids.len() > 200 { fail bad("expected 1 to 200 photos") }
     let options = ExportInput { format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,

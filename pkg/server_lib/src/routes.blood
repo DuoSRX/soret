@@ -317,7 +317,7 @@ priv fn overlay_png(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
 }
 
 priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
-    needs { soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.tasks.Tasks }
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.tasks.Tasks }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
     let id = req.param(0) ?? fail bad("missing photo id")
     let record = soret.catalog.Library.photo(id)?
@@ -417,7 +417,7 @@ priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
 }
 
 priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tasks.CancelToken>) -> http.Response
-    needs { soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.automation.Progress }
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.automation.Progress }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
     let route = req.route_id()
     if route == STATIC {
@@ -572,7 +572,7 @@ priv layer RequestProgress(stop: std.tasks.CancelSource, active: std.sync.Mutex<
 priv fn release_requests(move active: std.sync.Mutex<Set<u64>>) { let _ = std.sync.Mutex.into_inner(move active) }
 
 priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, move stop: std.tasks.CancelSource): Api needs {
-    soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+    soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
 } {
     let exporting: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 

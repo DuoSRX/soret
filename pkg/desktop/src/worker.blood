@@ -83,7 +83,7 @@ priv struct Result {
 
 priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output,
     cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> str
-    needs { soret.ingest.LibRaw, Catalog, std.tasks.Tasks, std.sys.Fs } fails { soret.catalog.Error, Transient } {
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.tasks.Tasks, std.sys.Fs } fails { soret.catalog.Error, Transient } {
     if FORMATS[opts.format] == "webp" {
         soret.ingest.check_webp_dimensions(r.meta.width,r.meta.height,r.state.recipe.crop,opts.edge)?
     }
@@ -133,7 +133,7 @@ priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applie
 
 priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
     cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Done
-    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
+    needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
     match work.job {
         .Control(job) => .Control(perform_control(job,stop)),
         .WarmPan => .Released,
@@ -332,7 +332,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
 
 priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
     cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result
-    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let generation = work.generation
     try {
         Result { generation, value: .Ok(perform(mut slot, work, stop,cancel_export)?) }
@@ -382,7 +382,19 @@ priv fn receive_work(jobs: std.sync.Channel<Work>, mut editors: Vec<Editor>, not
 
 priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, notices: std.sync.Channel<str>, stop: std.tasks.CancelToken,
     cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
-    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
+    needs { heme.gpu.metal.Native, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        if Surfaces.enabled() {
+            provide { heme.gpu.metal.Metal, DisplayHistogram } { worker_loop(jobs,results,notices,stop,cancel_export) }
+            return
+        }
+    }
+    provide { heme.develop.gpu.ComputeSim } { worker_loop(jobs,results,notices,stop,cancel_export) }
+}
+
+priv fn worker_loop(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, notices: std.sync.Channel<str>, stop: std.tasks.CancelToken,
+    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let slot = Slot {}
     defer slot.close()
     let peer = Slot {}
@@ -427,7 +439,7 @@ priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, 
 
 priv fn dispatch(mut slot: Slot, mut peer: Slot, work: Work, stop: std.tasks.CancelToken,
     cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result
-    needs { soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     if work.job is .ReleasePixels { peer.release_pixels() }
     if work.job is .Peer | .ReleasePeer { return run_job(mut peer,work,stop) }
     let result = run_job(mut slot,work,stop,cancel_export)
@@ -456,7 +468,7 @@ priv fn State.visible_keys(s: State) -> Set<str> {
 
 // Physical GPU ownership stays on the window thread. Only the rows in the
 // current window survive a page change, with no library-sized texture array.
-pub fn State.prune(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+pub fn State.prune(mut s: State, mut win: ui.Window) needs { Surfaces, ui.WindowHost } {
     s.prune_looks(mut win)
     s.prune_mattes(mut win)
     s.prune_proof(mut win)
@@ -483,7 +495,9 @@ pub fn State.prune(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
     if s.mode == .Grid || s.shown != s.id() {
         s.clean = []
         s.clean_original = []
-        win.release_image(s.developed.handle)
+        if s.developed.handle.is_external() { win.clear_external(ui.ExternalSlot { raw: 1 }) }
+        else { win.release_image(s.developed.handle) }
+        Surfaces.clear()
         win.release_image(s.original.handle)
         s.developed = Texture {}
         s.original = Texture {}
@@ -564,7 +578,7 @@ priv fn next_export(mut queue: ExportQueue) -> Job {
 }
 
 pub fn State.render_flags(s: State) -> RenderFlags {
-    RenderFlags { split: s.split,need_before: s.before || s.split,interactive: s.panning,matte: s.local.cover == .Matte }
+    RenderFlags { external: s.external && !s.clipping,split: s.split,need_before: s.before || s.split,interactive: s.panning,matte: s.local.cover == .Matte }
 }
 
 priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
@@ -716,7 +730,8 @@ pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
 }
 
 pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
-    needs { ui.WindowHost } {
+    needs { ui.MacUnsafeHost, Surfaces, ui.WindowHost } {
+    defer Surfaces.settled(s.developed.surface)
     // Upload linked frames before the next window presentation. The peer
     // cannot starve even when pointer moves outpace the sensor renderer.
     let Result { generation, retry, value, linked } = move result
@@ -737,7 +752,7 @@ priv fn present_region(mut visible: Region, mut viewport: Viewport, move area: R
 }
 
 pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
-    needs { ui.WindowHost } {
+    needs { ui.MacUnsafeHost, ui.WindowHost } {
     s.busy = false
     s.adjusting = false
     s.preparing_batch = false
@@ -933,9 +948,14 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             // During a long drag, present completed frames for this photo while
             // the newest sample waits. Never rewind the requested coordinates.
             if mode != s.mode || id != s.id() { return }
+            // J can change while the surface is in flight. Ask for a raster
+            // instead of displaying a frame without its warning tint.
+            if pic.developed.surface != 0 && s.clipping { s.render = true; return }
+            let external = pic.developed.surface != 0
             // Keep measured bins during a drag but refresh warnings from the current slice.
             if pic.interactive { retain_bins(mut pic.developed.histogram,s.developed.hist) }
             if !display(mut win, mut s.developed, mut s.clean, move pic.developed, s.clipping) {
+                if external { s.external = false; s.render = true; return }
                 s.notice = "Could not upload photo"
                 s.render_retry.wait(ms, s.notice)
                 s.render = true

@@ -1,0 +1,27 @@
+namespace soret.libraw
+
+pub fn gpu_enabled(setting: Option<str>) -> bool { std.os.macos() && setting != .Some("0") }
+
+pub layer NativeExport(enabled: bool): soret.ingest.ExportEngine needs { std.tasks.Tasks, heme.gpu.metal.Native } {
+    fn process(src: heme.core.RasterImage, recipe: heme.develop.Recipe, opts: heme.develop.RenderOptions)
+        -> heme.develop.Output fails { heme.core.HemeError } {
+        if !(std.os.target() is .MacOs) { return heme.develop.process_parallel(src,recipe,opts)? }
+        if enabled {
+            let (out,_) = tiled_export(src,recipe,opts)?
+            return move out
+        }
+        heme.develop.process_parallel(src,recipe,opts)?
+    }
+}
+
+// Heme tiles large frames under the 384 MiB GPU budget and retries
+// compute failures on CPU. No checkpoints survive the request.
+priv fn tiled_export(src: heme.core.RasterImage, recipe: heme.develop.Recipe, opts: heme.develop.RenderOptions)
+    -> (heme.develop.Output,heme.develop.gpu.Stats) needs { std.tasks.Tasks, heme.gpu.metal.Native } fails { heme.core.HemeError } {
+    provide { heme.gpu.metal.Metal } {
+        let gpu = heme.develop.gpu.GpuDevelopSession.new(402653184,0)
+        defer gpu.close()
+        let output = gpu.process("export",src,recipe,opts)?
+        (move output,gpu.stats())
+    }
+}

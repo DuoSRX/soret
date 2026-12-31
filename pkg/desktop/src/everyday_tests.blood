@@ -106,14 +106,14 @@ test "eyedropper uses the resident preview or 1:1 tile and clipping leaves sourc
     }
     let base = look(1)
     let slot = Slot { id: "a", preview: .Some(image.clone()) }
-    defer slot.close()
+    defer { provide { heme.develop.gpu.ComputeSim } { slot.close() } }
     let r = slot.sample_wb(.Loupe,Region {},base,0.5,0.25)?
     assert r.wb != base.wb && r.tone == base.tone && r.color == base.color
     assert (try slot.sample_wb(.Loupe,Region {},base,0.5,0.75)) is .Err
     let area = Region { source: image.meta.bounds() }
     slot.tile = .Some(SourceTile { rect: area.source, optics: base.optics, image: move image })
     assert slot.sample_wb(.Pixels,area,base,0.5,0.25)? == r
-    provide { ui.WindowHost } {
+    provide { NoSurfaces, ui.MacUnsafeHost, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         s.record.state.recipe = base.clone()
         s.settle(mut win,Result { generation: s.generation, value: .Ok(.Adjusted("a",false,base.clone(),move r)) },10)
@@ -442,7 +442,7 @@ test "startup errors show details and a visible Close button" {
 }
 
 test "standalone import, virtual copy, metadata and batch TIFF export use the open catalog" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let stop = std.tasks.CancelSource.new()
@@ -575,7 +575,7 @@ test "auto stack honors covers and collapse on real catalog pages, then unstack 
 }
 
 test "RAW sensor cache keys include both optical switches" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let slot = Slot { source: raw_source(synthetic_frame()) }
         defer slot.close()
         let v = Viewport { w: 60, h: 40 }
@@ -591,7 +591,7 @@ test "RAW sensor cache keys include both optical switches" {
 }
 
 test "locked RAW drag dispatches two cached slots and releases the comparison on exit" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Local } {
             let stop = std.tasks.CancelSource.new()

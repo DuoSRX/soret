@@ -128,7 +128,7 @@ test "metadata drafts membership edits and saved object deletes round trip" {
 }
 
 test "batch membership undo keeps pre-existing tags and handles delayed worker responses" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = sample_state()
         s.apply(.MarkAll)
@@ -198,7 +198,7 @@ test "native picker requests distinguish upload folder and export and cancellati
 }
 
 test "import progress survives unrelated changes and cancel stops between files" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let s = sample_state()
         for item in s.items { s.tiles.push(Tile { key: tile_key(item),texture: Texture {} }) }
         s.imports = ImportQueue { files: ["a.jpg","b.jpg","c.jpg"],total: 3 }

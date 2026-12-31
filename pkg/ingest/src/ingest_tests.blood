@@ -344,7 +344,7 @@ priv fn raw_fixture(jpeg: [u8], dng: bool) -> Vec<u8> {
 }
 
 test "DNG uses embedded preview and TIFF orientation, and reports missing previews" {
-    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let bytes = raw_fixture(jpeg_bytes(pattern()?, 88)?, true)
@@ -413,7 +413,7 @@ priv fn bayer_dng_fixture() -> Vec<u8> {
 }
 
 test "Bayer DNG generates HSP1 smart preview and exports full-resolution sensor data" {
-    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let bytes = bayer_dng_fixture()
@@ -487,7 +487,7 @@ test "HSP1 retains recoverable over-white samples and rejects damage" {
 }
 
 test "spatial adjustments, HSL, grade and curves change pixels before compression" {
-    provide { std.tasks.PoolTasks } {
+    provide { CpuExport, std.tasks.PoolTasks } {
         let img = pattern()?
         for i in 0..img.meta.bounds().area() {
             img.tile.u8_data[i * 3] = (60 + (i * 17) % 180).to_u8()
@@ -514,7 +514,7 @@ test "spatial adjustments, HSL, grade and curves change pixels before compressio
 }
 
 test "all export containers use full sensor pixels, preserve EXIF and consume orientation once" {
-    provide { WithoutLibRaw, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.tasks.PoolTasks } {
         let jpeg = jpeg_bytes(pattern()?, 85)?
         let raw = raw_fixture(jpeg, false)
         let recipe = soret.catalog.Recipe {}
@@ -536,7 +536,7 @@ test "all export containers use full sensor pixels, preserve EXIF and consume or
 }
 
 test "grayscale, alpha and CMYK are converted to RGB for develop" {
-    provide { std.tasks.PoolTasks } {
+    provide { CpuExport, std.tasks.PoolTasks } {
         for layout in [heme.core.ChannelLayout.Gray, .GrayAlpha, .Rgba, .Cmyk] {
             let space: heme.core.ColorSpace = match layout { .Cmyk => .Cmyk, .Rgba => .Srgb, _ => .GraySrgb }
             let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(32, 24, .U8, space, layout)?)?
@@ -605,7 +605,7 @@ test "large export assembly preserves edge groups, dimensions, colors and EXIF" 
     }
 }
 
-priv fn export_rejection(bytes: [u8], format: str) -> str needs { LibRaw, std.tasks.Tasks }
+priv fn export_rejection(bytes: [u8], format: str) -> str needs { ExportEngine, LibRaw, std.tasks.Tasks }
     fails { heme.core.HemeError, soret.catalog.Error } {
     try {
         let _ = export_full_resolution(bytes, soret.catalog.Recipe {}, format, 90, 0)?
@@ -617,7 +617,7 @@ priv fn export_rejection(bytes: [u8], format: str) -> str needs { LibRaw, std.ta
 }
 
 test "export rejects an oversized PNG IHDR before reading any image payload" {
-    provide { WithoutLibRaw, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.tasks.PoolTasks } {
         let header: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
         header.push_u32_be(13000)
         header.push_u32_be(13000)
@@ -629,7 +629,7 @@ test "export rejects an oversized PNG IHDR before reading any image payload" {
 }
 
 test "WebP export checks the turned crop before rendering and accepts a smaller output" {
-    provide { WithoutLibRaw, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.tasks.PoolTasks } {
         let wide = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(16384, 8)?)?
         let png = heme.codecs.encode_png(wide, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
         assert export_rejection(png, "webp")?.contains("16383")
@@ -729,7 +729,7 @@ priv fn wide_profile() -> Vec<u8> {
 }
 
 test "custom ICC conversion happens before preview and thumbnail resampling" {
-    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let image = pattern()?
@@ -800,7 +800,7 @@ priv fn check_camera(doc: heme.codecs.ExifDocument) {
 }
 
 test "GPS removal drops GPS, Photoshop XMP and IPTC in all formats and TIFF keeps 16-bit RGB and camera EXIF" {
-    provide { WithoutLibRaw, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.tasks.PoolTasks } {
         let recipe = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.25 } }
         for le in [true, false] {
             let src = location_jpeg(le)?
@@ -841,7 +841,7 @@ test "GPS removal drops GPS, Photoshop XMP and IPTC in all formats and TIFF keep
 }
 
 test "malformed EXIF is discarded without failing TIFF or GPS-stripped exports" {
-    provide { WithoutLibRaw, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.tasks.PoolTasks } {
         let md = heme.codecs.ImageMetadata.empty()
         md.exif = heme.codecs.build_exif_orientation(.Normal)
         let _ = md.exif.pop()? // Truncated IFD next pointer.

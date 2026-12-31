@@ -72,7 +72,7 @@ test "LibRaw runtime discovery honors opt-out and required CI runtime" {
 }
 
 test "LinearRaw DNG uses full oriented P3, HSP1 and privacy-aware exports" {
-    provide { Native, Runtime, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, Native, Runtime, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let src = linear_dng()?
         assert heme.raw.sniff_brand(src) == .Some(.Dng)
         assert (try heme.raw.decode_frame_parallel(src, heme.raw.DecodeOptions {})) is .Err
@@ -211,7 +211,7 @@ test "truncated CR3, ORF and RW2 sensor data cannot be added to the catalog" {
 }
 
 test "a LinearRaw import with a usable embedded JPEG needs its sensor decoder for catalog export" {
-    provide { Native, Runtime, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, Native, Runtime, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let src = linear_dng()?
         let small = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 24)?)?
         let jpeg = heme.codecs.encode_jpeg(small, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?

@@ -93,7 +93,7 @@ test "local projection round-trips cropped Fit, flipped and expanded RAW tiles i
 }
 
 test "local spot placement runs on cached linear pixels, selects, drags, re-picks and deletes in separate undo steps" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let win = ui.Window.headless(.Dark)
@@ -352,7 +352,7 @@ test "local selective paste protects spots and masks by default and accepts eith
 }
 
 test "local color re-pick meters the active mask input on both Fit and panned tiles" {
-    provide { std.tasks.PoolTasks,std.sys.Clock.Live,ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, std.tasks.PoolTasks,std.sys.Clock.Live,ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = local_state()
         s.apply(.Local(.Masks))
@@ -388,7 +388,7 @@ test "local color re-pick meters the active mask input on both Fit and panned ti
 }
 
 test "local worker renders ruby on the GPU and releases it on toggle, tool exit, navigation and Grid" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let stop = std.tasks.CancelSource.new()
@@ -433,7 +433,7 @@ test "local worker renders ruby on the GPU and releases it on toggle, tool exit,
 }
 
 test "local RAW samples and ruby match the displayed tile across crop, quarter turn, expansion and warp" {
-    provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.tasks.PoolTasks,std.sys.Clock.Live } {
         let slot = Slot { id: "a",source: raw_source(synthetic_frame(320,256,true)) }
         defer slot.close()
         let v = Viewport { w: 80,h: 60,x: 40,y: 76 }
@@ -470,7 +470,7 @@ test "local RAW samples and ruby match the displayed tile across crop, quarter t
 }
 
 test "local late suggestions cannot undo Clear All, leaving the tool or a photo switch" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         for change in 0..3u64 {
             let s = local_state()
@@ -623,7 +623,7 @@ test "local linear guides span the viewport through all three pins under keyston
 }
 
 test "local queued and in-flight spots show pending rings, reject duplicate clicks and keep intervening edits" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         let s = local_state()
         s.apply(.Local(.Spots))
@@ -659,7 +659,7 @@ test "local queued and in-flight spots show pending rings, reject duplicate clic
 }
 
 test "local RAW Auto Source loads and retains the full preview for oversized and edge targets without dropping the sensor" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.WithoutLibRaw, std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             assert soret.ingest.ingest_bytes(example()?,"test.jpg").added == 1
@@ -770,7 +770,7 @@ priv fn ruby_at(px: Pixels, pin: ui.canvas.Pt) -> u8 {
 }
 
 test "local off-center RAW gradient handles follow ruby coverage through pan, rotation, expansion and keystone" {
-    provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.tasks.PoolTasks,std.sys.Clock.Live } {
         let slot = Slot { id: "a",source: raw_source(synthetic_frame(648,808,true)) }
         defer slot.close()
         let v = Viewport { w: 160,h: 116,x: 91,y: 331 }

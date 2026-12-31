@@ -201,7 +201,7 @@ test "reordering within Edited keeps hidden cards in place" {
 }
 
 test "switching a card off changes the picture but not the recipe, and its sliders switch it back on" {
-    provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.tasks.PoolTasks,std.sys.Clock.Live } {
         let s = local_state()
         s.record.state.recipe.tone.exposure_ev = -1.5
         s.record.state.recipe.color.saturation = -40.0
@@ -571,7 +571,7 @@ test "saved presets keep looks only, and saving and deleting can be undone" {
 }
 
 test "preset thumbnails render on the worker, follow the crop and are released with the drawer" {
-    provide { soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let stop = std.tasks.CancelSource.new()

@@ -5,7 +5,7 @@ priv fn same_pixels(a: Pixels, b: Pixels) -> bool {
 }
 
 test "Loupe load preserves edited checkpoints across Before, Split and a visit to Pixels" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let item = soret.catalog.summary(fixture("a"))
@@ -39,7 +39,7 @@ test "Loupe load preserves edited checkpoints across Before, Split and a visit t
 }
 
 test "settled 1:1 and warped local edits match independent uncached renders through crop and filter changes" {
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         let img = sensor_tile(synthetic_frame(152,196),heme.core.TileRect.from_size(180,136))?
         let slot = Slot { id: "a",source: rgb_source(img.clone()) }
         defer slot.close()
@@ -85,7 +85,7 @@ test "settled 1:1 and warped local edits match independent uncached renders thro
 }
 
 test "lens quality alone invalidates tile reuse and overlap even with identical RCD demosaicing" {
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         let frame = synthetic_frame(248,320)
         let r = soret.catalog.Recipe {}
         let v = Viewport { w: 96,h: 72,x: 50,y: 60 }
@@ -110,7 +110,7 @@ test "lens quality alone invalidates tile reuse and overlap even with identical 
 // HSP1 preparation and one warm-up pair from the steady-state medians.
 @timeout(ms: 180000)
 test "DSC07311 stage cache slider and RAW draft lens timings" {
-    provide { soret.ingest.WithoutLibRaw,std.sys.Host,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.WithoutLibRaw,std.sys.Host,std.tasks.PoolTasks } {
         let raws = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? return
         let path = soret.catalog.join_path(raws,"DSC07311.ARW")
         if !std.sys.Fs.exists(path)? { return }

@@ -141,7 +141,7 @@ test "Keep is one Undo step, Tweak continues in the darkroom and Keep as new loo
 }
 
 test "strips read other versions from the catalog, render on the worker and save as copies" {
-    provide { soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let stop = std.tasks.CancelSource.new()
@@ -308,7 +308,7 @@ priv fn first_shift(s: State, next: soret.catalog.Recipe) -> str {
 }
 
 test "a strip is ready only with a picture on the GPU, and a refused upload ends in a clean failure" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let s = proof_state()
         let edge = s.proof_edge()
         draw_strips(mut s)

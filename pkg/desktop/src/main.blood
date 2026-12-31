@@ -109,7 +109,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64
 
 priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     base: str, controlled: bool, input: std.sync.Channel<ControlCall>, replies: [std.sync.Channel<Answer>])
-    needs { soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals } {
+    needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals } {
     // Leave room for a foreground request immediately after a fire-and-forget warm.
     let jobs = std.sync.Channel.new<Work>(2)
     let results = std.sync.Channel.new<Result>(1)
@@ -163,6 +163,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                     let leased = runner.take_slot(ix)
                     if move leased is .Some(lw) {
                         defer runner.restore_slot(ix, move lw)
+                        if !ready { s.external = std.os.macos() && lw.sh.has_cap(ui.CAP_EXTERNAL_TEX) }
                         let ring = s.disk_px
                         s.prepare_wheel(mut lw.sh)
                         if s.disk_px != ring { changed = true }
@@ -249,8 +250,8 @@ priv fn flush(mut s: State, ms: u64) -> str needs {
     move message
 }
 
-priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
-    soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
+priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces,
+    soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
     std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
@@ -306,7 +307,14 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
     if c.view == "masks" || c.view == "matte" || c.view == "masks1to1" || c.view == "linear" || c.view == "radial" || c.view == "radial1to1" {
         s.panel = MASKS
     }
-    if c.out != "" { return headless(mut s, c.out, stop.token(), c.view,c.size_pt)? }
+    if c.out != "" {
+        if std.os.target() is .MacOs {
+            if Surfaces.enabled() {
+                provide { heme.gpu.metal.Metal, DisplayHistogram } { return headless(mut s,c.out,stop.token(),c.view,c.size_pt)? }
+            }
+        }
+        provide { heme.develop.gpu.ComputeSim } { return headless(mut s,c.out,stop.token(),c.view,c.size_pt)? }
+    }
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     interactive(mut s,c,url,stop,mut runner)?
@@ -327,8 +335,8 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
     0
 }
 
-priv fn launch(move c: Config) -> u8 needs {
-    soret.ingest.LibRaw, ui.WindowHost, FilePicker, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
+priv fn launch(move c: Config) -> u8 needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces,
+    soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
     std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let stop = std.tasks.CancelSource.new()
@@ -422,19 +430,22 @@ priv fn report_error(interactive: bool, message: str, code: u8 = 1) -> u8 needs 
 }
 
 pub fn main() -> u8 {
-    provide { soret.libraw.Native, soret.libraw.Runtime, ui.WindowHost, WinPicker, SystemPicker, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
-        let args = std.os.args()
-        let help = args.contains("--help") || args.contains("-h")
-        let interactive = !args.contains("--headless-render") && !args.contains("--control")
-        if help || !interactive { enable_stderr() }
-        if help { std.sys.Stdio.eprintln(USAGE); return 0u8 }
-        try { launch(options(args)?)? } catch {
-            soret.catalog.Error.InvalidParameter { detail } => report_error(interactive, detail, 2),
-            std.sys.IoError { path, kind } => report_error(interactive, "Cannot access $path ($kind)"),
-            Transient { detail } => report_error(interactive, detail),
-            soret.catalog.Error.MissingPhoto => report_error(interactive, "Photo not found"),
-            soret.catalog.Error.CorruptLog { line } => report_error(interactive, "Corrupt catalog at line $line"),
-            err => report_error(interactive, "${std.text.show(err)}"),
+    provide { heme.gpu.metal.Native, soret.libraw.Native, soret.libraw.Runtime, ui.MacUnsafeHost, ui.WindowHost, WinPicker, SystemPicker, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
+        let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
+        provide { soret.libraw.NativeExport(enabled), DisplayRing(enabled) } {
+            let args = std.os.args()
+            let help = args.contains("--help") || args.contains("-h")
+            let interactive = !args.contains("--headless-render") && !args.contains("--control")
+            if help || !interactive { enable_stderr() }
+            if help { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+            try { launch(options(args)?)? } catch {
+                soret.catalog.Error.InvalidParameter { detail } => report_error(interactive, detail, 2),
+                std.sys.IoError { path, kind } => report_error(interactive, "Cannot access $path ($kind)"),
+                Transient { detail } => report_error(interactive, detail),
+                soret.catalog.Error.MissingPhoto => report_error(interactive, "Photo not found"),
+                soret.catalog.Error.CorruptLog { line } => report_error(interactive, "Corrupt catalog at line $line"),
+                err => report_error(interactive, "${std.text.show(err)}"),
+            }
         }
     }
 }

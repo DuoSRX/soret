@@ -1,0 +1,15 @@
+namespace soret.ingest
+
+// Wire at the native roots. Each export owns its provider and session, even
+// when several server requests are running concurrently.
+pub shareable service ExportEngine {
+    fn process(src: heme.core.RasterImage, recipe: heme.develop.Recipe, opts: heme.develop.RenderOptions)
+        -> heme.develop.Output fails { heme.core.HemeError }
+}
+
+pub layer CpuExport: ExportEngine needs { std.tasks.Tasks } {
+    fn process(src: heme.core.RasterImage, recipe: heme.develop.Recipe, opts: heme.develop.RenderOptions)
+        -> heme.develop.Output fails { heme.core.HemeError } {
+        heme.develop.process_parallel(src,recipe,opts)?
+    }
+}

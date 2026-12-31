@@ -260,7 +260,7 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
     // picture profile out of both derivatives, including LibRaw imports.
     let image = source(bytes, mut meta, mut smart)?
     if !smart.is_empty() { meta.neutral_preview = .Some(true) }
-    let preview = if meta.neutral_preview == .Some(true) { develop(image, soret.catalog.Recipe {}, 2048)? }
+    let preview = if meta.neutral_preview == .Some(true) { provide { CpuExport } { develop(image, soret.catalog.Recipe {}, 2048)? } }
         else { scaled(move image, 2048)? }
     let encoded = jpeg_bytes(preview, 88)?
     let thumb = scaled(move preview, 400)?

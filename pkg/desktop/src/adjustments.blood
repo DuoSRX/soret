@@ -79,7 +79,7 @@ priv fn clipping_pixels(clean: [u8]) -> Vec<u8> {
 }
 
 // Only the current image, its before view and the second compare pane keep
-// clean RGBA. Switching the warning overlay never queues development.
+// clean RGBA. A surface needs a single raster render when J turns on.
 priv fn redisplay(mut win: ui.Window, mut tex: Texture, clean: [u8], clipping: bool) -> bool needs { ui.WindowHost } {
     if clean.is_empty() { return true }
     let handle = if clipping { win.replace_image(tex.handle, clipping_pixels(clean), tex.w.to_u64(), tex.h.to_u64()) }
@@ -90,9 +90,19 @@ priv fn redisplay(mut win: ui.Window, mut tex: Texture, clean: [u8], clipping: b
 }
 
 priv fn display(mut win: ui.Window, mut tex: Texture, mut clean: Vec<u8>, move px: Pixels, clipping: bool) -> bool
-    needs { ui.WindowHost } {
-    let next = Texture { handle: tex.handle, w: px.w, h: px.h, hist: move px.histogram }
+    needs { ui.MacUnsafeHost, ui.WindowHost } {
+    if px.surface != 0 {
+        if !bind_photo(mut win,px.surface) { return false }
+        if !tex.handle.is_external() { win.release_image(tex.handle) }
+        tex = Texture { handle: ui.ImageId.external(ui.ExternalSlot { raw: 1 }),surface: px.surface,
+            w: px.w,h: px.h,hist: move px.histogram }
+        clean = []
+        return true
+    }
+    let handle = if tex.handle.is_external() { ui.ImageId.none() } else { tex.handle }
+    let next = Texture { handle, w: px.w, h: px.h, hist: move px.histogram }
     if !redisplay(mut win, mut next, px.rgba, clipping) { return false }
+    if tex.handle.is_external() { win.clear_external(ui.ExternalSlot { raw: 1 }) }
     clean = move px.rgba
     tex = move next
     true
@@ -100,6 +110,7 @@ priv fn display(mut win: ui.Window, mut tex: Texture, mut clean: Vec<u8>, move p
 
 pub fn State.refresh_clipping(mut s: State, mut win: ui.Window) -> bool needs { ui.WindowHost } {
     if s.uploaded_clipping == s.clipping && !s.clipping_retry { return false }
+    if s.clipping && s.developed.handle.is_external() { s.render = true }
     if !redisplay(mut win, mut s.developed, s.clean, s.clipping)
         || !redisplay(mut win, mut s.original, s.clean_original, s.clipping)
         || !redisplay(mut win, mut s.pair.texture, s.pair.clean, s.clipping) {

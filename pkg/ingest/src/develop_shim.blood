@@ -243,8 +243,8 @@ priv fn oriented_rgb(move image: heme.core.RasterImage) -> heme.core.RasterImage
 }
 
 priv fn develop(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32, sixteen_bit: bool = false)
-    -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let output = heme.develop.process_parallel(src, edits(recipe), heme.develop.RenderOptions {
+    -> heme.core.RasterImage needs { ExportEngine } fails { heme.core.HemeError } {
+    let output = ExportEngine.process(src, edits(recipe), heme.develop.RenderOptions {
         max_edge, output_space: .Srgb, output_format: if sixteen_bit { .U16 } else { .U8 }, compute_histogram: false,
     })?
     move output.image
@@ -405,20 +405,20 @@ pub struct ExportOptions {
 }
 
 pub fn export_full_resolution(original_bytes: [u8], recipe: soret.catalog.Recipe, format: str, quality: u8, max_edge: u32)
-    -> (Vec<u8>, str) needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    -> (Vec<u8>, str) needs { ExportEngine, LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     export_with_options(original_bytes, recipe, ExportOptions { format: format.clone(), quality, max_edge })?
 }
 
 /// A catalog export may fall back only when import recorded a JPEG-only DNG.
 pub fn export_catalog_photo(original_bytes: [u8], meta: soret.catalog.PhotoMeta, recipe: soret.catalog.Recipe, options: ExportOptions)
-    -> (Vec<u8>, str) needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    -> (Vec<u8>, str) needs { ExportEngine, LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let preview_only = meta.smart_preview_key is .None && meta.smart_preview_size == .Some(0)
     export_with_options(original_bytes, recipe, options, preview_only)?
 }
 
 pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, options: ExportOptions,
     allow_embedded_dng: bool = true)
-    -> (Vec<u8>, str) needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
+    -> (Vec<u8>, str) needs { ExportEngine, LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     recipe.validate()?
     let format = options.format
     let quality = options.quality

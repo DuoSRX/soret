@@ -11,7 +11,7 @@ pub fn lock_catalog(data: str, init: bool) -> std.sys.Fs.Lock needs { std.sys.Fs
 }
 
 pub layer LocalBackend: Backend needs {
-    soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Progress,
+    soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Progress,
 } {
     fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } {
         let delta = soret.catalog.Library.since(0,1,.None)

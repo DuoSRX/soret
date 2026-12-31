@@ -34,7 +34,7 @@ Soret is a fast, local alternative to Lightroom built around a single catalog fo
 - **Self-hosted web editor:** A lightweight server and 1.6 MB WebAssembly client for editing the same library in a browser, with live sync across machines.
 - **CLI and MCP server:** Terminal commands and 28 MCP tools that work against a catalog on disk, a remote server, or an open desktop window.
 
-Soret leaves your source files untouched, recording edits in an append-only log (`sync.ndjson`) that renders identically across the desktop app, server exports, and browser client.
+Soret leaves your source files untouched, recording edits in an append-only log (`sync.ndjson`) shared by the desktop app, server exports, and browser client.
 
 ## Screenshots
 
@@ -79,6 +79,10 @@ Benchmarked on Apple Silicon with 61 MP Sony A7R IV `.ARW` files (9504 × 6336) 
 | Drag a develop slider, browser | 21 ms median frame interval, no server round trips |
 | Pan a 61 MP RAW at 1:1 | under 0.7 ms on warmed tiles |
 | Export a full-resolution 61 MP RAW to JPEG | about 3.0–3.5 s |
+
+On macOS, Soret uses Metal for desktop development and native exports. The render-time readout shows `Metal` for GPU-rendered frames. Loupe and settled 1:1 views can display IOSurfaces directly. Enabling clipping warnings with **J** requests pixels for the red and blue overlay. Large exports use tiles with a 384 MiB GPU buffer budget per request.
+
+Set `SORET_GPU=0` before starting the app or server to use CPU development and export. Soret also uses the CPU on other platforms and retries failed GPU work on the CPU. The browser editor always uses WebAssembly.
 
 ## Features
 
@@ -264,6 +268,16 @@ make test-mcp                                   # MCP stdio, resources, CLI, liv
 make test-web                                   # Node 22.7+, headless Firefox, HTTP burst
 make test-libraw-shim                           # macOS/Linux LibRaw loader & bounds checks
 SORET_RAWS_DIR=/path/to/raws make stress        # 1,000-photo import, search, HTTP & GPU render
+```
+
+On a Mac with Metal, run the display stress test and compare warm slider timings and full-resolution export with a local Sony RAW file.
+
+```sh
+SORET_GPU_STRESS=1 MTL_DEBUG_LAYER=1 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/desktop --release -k "Metal desktop" --show-output
+for gpu in 0 1; do
+  SORET_GPU=$gpu SORET_GPU_BENCH=/path/to/DSC07311.ARW BLOOD_NO_VERDICT_CACHE=1 \
+    blood test pkg/desktop pkg/libraw --release -k "DSC07311" --show-output
+done
 ```
 
 To test LibRaw end-to-end against real RAWs locally, run `SORET_REQUIRE_LIBRAW=1 blood test pkg/libraw --release` (optionally with `SORET_RAWS_DIR`) or `SORET_LIBRAW_SAMPLE=/path/to/photo.RAF blood test pkg/desktop --release -k "optional LibRaw"`.

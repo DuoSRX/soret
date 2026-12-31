@@ -344,7 +344,7 @@ test "a provisional slider click renders immediately and saves once after the mu
 }
 
 test "a live record arriving between neutral slider clicks leaves Redo and earlier unsent edits intact" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         defer win.close()
         let s = local_state()

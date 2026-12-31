@@ -152,26 +152,29 @@ priv fn run(c: soret.automation.Config, cmd: Command) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, soret.automation.Quiet } {
-        let args = std.os.args()
-        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
-        try {
-            let rest: Vec<str> = []
-            let c = soret.automation.options(args,mut rest)?
-            if c.headless_fallback { std.sys.Stdio.eprintln("Desktop is closed. Opening headless catalog ${c.data}") }
-            let cmd = parse(rest)?
-            if c.server != "" {
-                let stop = std.tasks.CancelSource.new()
-                defer stop.close()
-                provide { soret.automation.Connected, soret.automation.HttpBackend(c.server.clone(),stop) } { return run(c,cmd)? }
+    provide { heme.gpu.metal.Native, soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, soret.automation.Quiet } {
+        let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
+        provide { soret.libraw.NativeExport(enabled) } {
+            let args = std.os.args()
+            if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+            try {
+                let rest: Vec<str> = []
+                let c = soret.automation.options(args,mut rest)?
+                if c.headless_fallback { std.sys.Stdio.eprintln("Desktop is closed. Opening headless catalog ${c.data}") }
+                let cmd = parse(rest)?
+                if c.server != "" {
+                    let stop = std.tasks.CancelSource.new()
+                    defer stop.close()
+                    provide { soret.automation.Connected, soret.automation.HttpBackend(c.server.clone(),stop) } { return run(c,cmd)? }
+                }
+                let lock = soret.automation.lock_catalog(c.data,c.init)?
+                defer std.sys.Fs.Lock.release(move lock)
+                let log = soret.catalog.SyncLog.open(c.data) ?? fail bad("cannot open catalog")
+                provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log),
+                    soret.automation.Offline, soret.automation.LocalBackend } { run(c,cmd)? }
+            } catch {
+                err => { std.sys.Stdio.eprintln("soret-cli: ${soret.automation.error_message(err)}"); 2u8 },
             }
-            let lock = soret.automation.lock_catalog(c.data,c.init)?
-            defer std.sys.Fs.Lock.release(move lock)
-            let log = soret.catalog.SyncLog.open(c.data) ?? fail bad("cannot open catalog")
-            provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore(c.data.clone()), soret.catalog.Database(move log),
-                soret.automation.Offline, soret.automation.LocalBackend } { run(c,cmd)? }
-        } catch {
-            err => { std.sys.Stdio.eprintln("soret-cli: ${soret.automation.error_message(err)}"); 2u8 },
         }
     }
 }

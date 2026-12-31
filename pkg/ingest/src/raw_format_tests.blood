@@ -83,7 +83,7 @@ test "TIFF RAW markers take priority over thumbnail IFDs independent of filename
 }
 
 test "without LibRaw a camera TIFF cannot silently become its IFD0 image" {
-    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             let bytes = camera_tiff("Nikon", false)?
@@ -122,7 +122,7 @@ priv layer OversizedRaw: LibRaw {
 }
 
 test "LibRaw WebP preflight rejects an oversized crop before unpacking" {
-    provide { OversizedRaw, std.tasks.PoolTasks } {
+    provide { CpuExport, OversizedRaw, std.tasks.PoolTasks } {
         assert export_rejection(b"FUJIFILMCCD-RAW ", "webp")?.contains("16383")
     }
 }
@@ -155,7 +155,7 @@ priv fn flat_tiff(value: u8, compression: u16 = 1, make: str = "Canon") -> Vec<u
 }
 
 test "PackBits, flat 16-bit strips and RGB camera TIFFs with thumbnail SubIFDs stay TIFF through export and 1:1" {
-    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { CpuExport, WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
             for compression in [32770u16,32772] {
@@ -194,7 +194,7 @@ priv layer LimitedRaw(at_probe: bool): LibRaw {
 
 test "DNG sensor limits never fall through to an embedded JPEG on import, 1:1 or export" {
     for at_probe in [true, false] {
-        provide { LimitedRaw(at_probe), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        provide { CpuExport, LimitedRaw(at_probe), std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
             let bytes = raw_fixture(jpeg_bytes(pattern()?, 88)?, true)
             let log = soret.catalog.SyncLog.open("db")?
             provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {

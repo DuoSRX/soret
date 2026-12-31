@@ -2,7 +2,7 @@ namespace soret.desktop
 
 @timeout(ms: 180000)
 test "61 MP Retina pan pipeline timings for the visible 1800 by 1632 viewport" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Host, std.tasks.PoolTasks } {
         for name in ["DSC07311.ARW","DSC01459.ARW"] {
             let raws = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? continue
             let path = soret.catalog.join_path(raws, name)
@@ -60,7 +60,7 @@ test "61 MP Retina pan pipeline timings for the visible 1800 by 1632 viewport" {
 }
 
 test "a cached pan preserves exact visible pixels, histogram, eyedropper and a lazily requested Before" {
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         let frame = synthetic_frame(728,1064,true)
         let slot = Slot { id: "a",source: raw_source(frame.clone()) }
         defer slot.close()
@@ -96,7 +96,7 @@ test "overscan respects crop and budget, draft demosaic never survives a settled
     let visible = heme.core.TileRect { x: 0,y: 20,w: 3900,h: 3000 }
     let window = pan_window(visible,Region { max_x: 3700,max_y: 1900 },384)
     assert window.contains_rect(visible) && window.area() <= 12000000 && window.x == 0 && window.y >= 0
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         let slot = Slot { id: "a",source: raw_source(synthetic_frame(728,1408,true)) }
         defer slot.close()
         let v = Viewport { w: 128,h: 64,x: 0,y: 0 }
@@ -176,7 +176,7 @@ test "overlapping sensor strips are identical to a fresh render across both axes
 }
 
 test "cached pan keeps the exact spot expansion, mask overlay and visible crop" {
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         let frame = synthetic_frame(648,1032)
         let slot = Slot { id: "a",source: raw_source(frame.clone()) }
         defer slot.close()
@@ -222,7 +222,7 @@ priv fn warm_test_slot(mut slot: Slot) needs { std.tasks.Tasks } fails { soret.c
 }
 
 test "entering Split, Eye, Spots, Masks or Before mid drag forces exact RAW and refreshes the histogram" {
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         for ch in [124u32,87,81,77,92] {
             let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
             defer scene.close()
@@ -272,7 +272,7 @@ test "Compare, crop, view changes and photo navigation end captured pans" {
 }
 
 test "vignette and grain use the visible bounds on a warmed hit, a draft and a fresh settle" {
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         let frame = synthetic_frame(488,1040)
         for (vignette,grain) in [(-60.0f32,50.0f32),(-60.0,0.0),(0.0,50.0)] {
             let slot = Slot { id: "a",source: raw_source(frame.clone()) }
@@ -336,7 +336,7 @@ test "idle overscan runs only after presentation and yields to newer work" {
 }
 
 test "warps never warm and cancelled or late warm results cannot replace a newer viewport" {
-    provide { std.sys.Clock.Live,std.tasks.PoolTasks } {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live,std.tasks.PoolTasks } {
         let slot = Slot { id: "a",source: raw_source(synthetic_frame(308,640)) }
         defer slot.close()
         let v = Viewport { x: 100,y: 90,w: 100,h: 70 }

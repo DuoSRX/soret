@@ -15,7 +15,7 @@ priv fn post(path: str, text: str) -> http.TestRes needs { http.Exchange } {
 }
 
 test "HTTP catalog, photos, render, cache validators, sidecars, sync, edits, import" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -112,7 +112,7 @@ test "HTTP catalog, photos, render, cache validators, sidecars, sync, edits, imp
 }
 
 test "HTTP static files, escaped traversal and symlinks" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.new()?
         defer temp.close_quiet()
         let root = temp.join("public")?
@@ -176,7 +176,7 @@ test "preview LRU promotes hits and evicts old revisions" {
 }
 
 test "request gate rejects foreign hosts, cross-site writes and simple forms before dispatch" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -232,7 +232,7 @@ priv fn edit_op(id: str, name: str, ms: u64, move kind: soret.catalog.SyncOpKind
 }
 
 test "HTTP batch outcomes, skew, strict recipe contract and sync reset detection" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -278,7 +278,7 @@ test "HTTP batch outcomes, skew, strict recipe contract and sync reset detection
 }
 
 test "HTTP full facets and public photo, sidecar, upload and sync omit local paths" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -310,7 +310,7 @@ test "HTTP full facets and public photo, sidecar, upload and sync omit local pat
 }
 
 test "developed 400px thumbnail uses revision and renderer cache keys" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -391,7 +391,7 @@ priv layer FailedRollback: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "poisoned log returns HTTP 500 and never appends past a failed rollback" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = std.enc.hex_32(std.hash.blake3("id"))
         let log = seeded_log(id)?
         let prior = std.sys.Fs.stat(soret.catalog.join_path("db", "sync.ndjson"))?.len
@@ -429,7 +429,7 @@ priv layer PausedFlush(started: std.sync.Atomic<bool>, resume: std.sync.Atomic<b
 
 priv fn check_readers(id: str, move log: soret.catalog.SyncLog,
     started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>)
-    needs { soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
     let key = std.crypto.SipKey.from_bytes([1u8; 16])
     provide {
         PausedFlush(started, resume), http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), Broadcast,
@@ -458,7 +458,7 @@ priv fn check_readers(id: str, move log: soret.catalog.SyncLog,
 }
 
 test "health and SSE connect see last committed stats while a writer holds the catalog mutex" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = std.enc.hex_32(std.hash.blake3("id"))
         let log = seeded_log(id)?
         let started = std.sync.Atomic.new(false)
@@ -468,7 +468,7 @@ test "health and SSE connect see last committed stats while a writer holds the c
 }
 
 test "content-versioned HSP1 is the source for temporary and saved renders and exports use the original" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -530,7 +530,7 @@ priv fn revalidate(url: str, tag: str) -> http.TestRes needs { http.Exchange } {
 }
 
 test "missing and damaged HSP1 bypass warm render caches and repair invalidates stale ETags" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -606,7 +606,7 @@ priv layer PausedOriginal(started: std.sync.Atomic<bool>, resume: std.sync.Atomi
 
 priv fn check_concurrent_export(id: str, move log: soret.catalog.SyncLog,
     started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>)
-    needs { soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     provide {
         PausedOriginal(started, resume), http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -634,7 +634,7 @@ priv fn check_concurrent_export(id: str, move log: soret.catalog.SyncLog,
 }
 
 test "a concurrent export gets 503 and Retry-After while reads and later exports succeed" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = std.enc.hex_32(std.hash.blake3("id"))
         let log = seeded_log(id)?
         let started = std.sync.Atomic.new(false)
@@ -644,7 +644,7 @@ test "a concurrent export gets 503 and Retry-After while reads and later exports
 }
 
 test "HTTP export rejects excessive dimensions before opening the original and checks the actual header" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = std.enc.hex_32(std.hash.blake3("wide"))
         let log = seeded_log(id)?
         let meta = log.photo(id)?.meta
@@ -681,7 +681,7 @@ test "HTTP export rejects excessive dimensions before opening the original and c
 }
 
 test "batch preflight names missing and deleted IDs and rejects oversized RGB16 before reading originals" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = std.enc.hex_32(std.hash.blake3("large"))
         let deleted = std.enc.hex_32(std.hash.blake3("trashed"))
         let log = seeded_log(id)?
@@ -714,7 +714,7 @@ test "batch preflight names missing and deleted IDs and rejects oversized RGB16 
 }
 
 test "copy shares originals with master, stack covers and smart albums work over HTTP and replay" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         let id = std.enc.hex_32(std.hash.blake3("master"))
         let copy = std.enc.hex_32(std.hash.blake3("copy"))
@@ -774,7 +774,7 @@ test "copy shares originals with master, stack covers and smart albums work over
 }
 
 test "HTTP WB patch, TIFF and ZIP honor input checks and same-origin policy" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -824,7 +824,7 @@ test "HTTP WB patch, TIFF and ZIP honor input checks and same-origin policy" {
 }
 
 test "local edit POSTs share the request gate and return native picks, mapping and RGBA8 PNG" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         provide {
             http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
@@ -890,7 +890,7 @@ test "local edit POSTs share the request gate and return native picks, mapping a
 }
 
 test "conditional recipe route distinguishes epoch replacement and conflicts, render measures before overlays" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let log = soret.catalog.SyncLog.open("db")?
         let epoch = log.epoch.clone()
         provide {
@@ -928,7 +928,7 @@ test "conditional recipe route distinguishes epoch replacement and conflicts, re
 
 priv fn check_shutdown(id: str, move log: soret.catalog.SyncLog,
     started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>)
-    needs { soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
@@ -953,7 +953,7 @@ priv fn check_shutdown(id: str, move log: soret.catalog.SyncLog,
 }
 
 test "embedded shutdown cancels an active batch before the next original" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = std.enc.hex_32(std.hash.blake3("id"))
         let log = seeded_log(id)?
         let started = std.sync.Atomic.new(false)

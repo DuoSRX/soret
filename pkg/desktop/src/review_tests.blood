@@ -45,7 +45,7 @@ test "Undo returns to the Compare candidate without disturbing the anchored pane
 }
 
 test "Undo cancels a pending tag before the prior rating during selection, queue and worker read" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         for stage in 0..3u64 {
             let s = sample_state()
@@ -283,7 +283,7 @@ test "thumb drag checkpoints coalesce and shutdown forces the last preference" {
 }
 
 test "worker locates an uncached Undo target in the refreshed Grid query" {
-    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, ui.WindowHost } {
         let log = soret.catalog.SyncLog.open("history")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("history"),soret.catalog.Database(move log),Local } {
             let stop = std.tasks.CancelSource.new()
@@ -365,7 +365,7 @@ test "Undo removes the newer rating and preserves an older queued or running tag
 }
 
 test "cancelled paste and capture time reads discard late results and offline retries" {
-    provide { ui.WindowHost } {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
         let win = ui.Window.headless(.Dark)
         for offline in [false,true] {
             let s = sample_state()

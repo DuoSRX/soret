@@ -24,6 +24,7 @@ priv fn layout(w: f32, h: f32, scale: f32, rail: bool, inspector: bool = true, t
 }
 
 priv struct Texture {
+    surface: u64 = 0,
     handle: ui.ImageId = ui.ImageId.none(),
     w: u32 = 0,
     h: u32 = 0,
@@ -73,6 +74,7 @@ pub struct State {
     info: bool = false,
     compare_on_open: bool = false,
     preview_bw: bool = false,
+    external: bool = false,
     clipping: bool = false,
     uploaded_clipping: bool = false,
     clipping_retry: bool = false,
