@@ -6,18 +6,19 @@ Package {
         windows: Link { c_sources: ["win/control_owner.c"], libs: ["advapi32", "ole32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
     deps: [
+        Dep { name: "soret.ai", source: .Path { path: "../ai" }, allow_ffi: true, caps: [.Env, .Process, .Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.libraw", source: .Path { path: "../libraw" }, allow_ffi: true, caps: [.Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "soret.server_lib", source: .Path { path: "../server_lib" }, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
-        Dep { name: "soret.automation", source: .Path { path: "../automation" }, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
+        Dep { name: "soret.server_lib", source: .Path { path: "../server_lib" }, allow_ffi: true, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
+        Dep { name: "soret.automation", source: .Path { path: "../automation" }, allow_ffi: true, caps: [.Fs, .Clock, .Random, .Scheduler, .Net, .Process, .Env] }
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.ops", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/ops" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.raw", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/raw" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.develop.gpu", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/develop_gpu" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.gpu.metal", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/gpu_metal" }, allow_ffi: true, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.ops", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/ops" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.raw", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/raw" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop.gpu", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/develop_gpu" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.gpu.metal", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/gpu_metal" }, allow_ffi: true, caps: [.Fs, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

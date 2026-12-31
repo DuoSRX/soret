@@ -2,9 +2,27 @@ namespace soret.automation
 
 // HttpStream derives Host (including the port) from the URL. A JSON request
 // body supplies Content-Type. This client never follows redirects.
-pub fn request(url: str, body: str = "") -> http.ClientRequest fails { soret.catalog.Error } {
+pub fn request(url: str, body: str = "", job_id: str = "") -> http.ClientRequest fails { soret.catalog.Error } {
     let req = if body == "" { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
-    req.with_header("X-Soret-Client", "1") ?? fail bad("Invalid client header")
+    let client = req.with_header("X-Soret-Client", "1") ?? fail bad("Invalid client header")
+    if job_id == "" { return move client }
+    client.with_header("X-Soret-Job-Id", job_id) ?? fail bad("Invalid job ID")
+}
+
+pub fn ai_job_id() -> str needs { std.sys.Random } fails { soret.catalog.Error } {
+    std.enc.hex_str(std.sys.Random.bytes(16) ?? fail bad("Cannot generate AI job ID"))
+}
+
+// The inference connection and its token may already be gone. Bound this
+// best-effort request independently, including when the client is exiting.
+pub fn cancel_remote_ai(base: str, job_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    if job_id == "" { return }
+    let req = request("$base/api/ai/cancel","{\"job_id\":${std.json.encode(job_id)}}") ?? return
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let timeout = http.ClientTimeout { connect_ms: 2000, headers_ms: 2000, total_ms: 2000, idle_ms: 2000 }
+    let _ = exchange(move req,stop.token(),timeout,4096) ?? return
 }
 
 pub struct Response { pub data: Vec<u8>, pub tag: str, pub status: u16, pub retry_after: u64 }
@@ -54,7 +72,7 @@ priv fn response_failure(kind: Wire, move detail: str) -> RuntimeFailure {
 
 priv const EXPORT_WAIT_NS: u64 = 300000000000
 
-priv fn send(url: str, stop: std.tasks.CancelToken, kind: Wire = .Read, body: str = "") -> Vec<u8>
+priv fn send(url: str, stop: std.tasks.CancelToken, kind: Wire = .Read, body: str = "", job_id: str = "") -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { soret.catalog.Error, RuntimeFailure } {
     let limit = if kind == .Export { soret.ingest.MAX_EXPORT_BYTES } else { 67108864u64 }
     let timeout = http.ClientTimeout { connect_ms: 2000, headers_ms: 1800000, total_ms: 0, idle_ms: 60000 }
@@ -65,7 +83,7 @@ priv fn send(url: str, stop: std.tasks.CancelToken, kind: Wire = .Read, body: st
     let start = std.sys.Clock.now()
     loop {
         if stop.is_cancelled() { fail runtime("cancelled") }
-        let req = request(url,body)?
+        let req = request(url,body,job_id)?
         let response = try { exchange(move req,stop,timeout,limit)? } catch {
             err => {
                 if !lost_reply && replay { lost_reply = true; continue }
@@ -116,7 +134,14 @@ priv fn ops_body(epoch: str, ops: [soret.catalog.SyncOp]) -> str {
 }
 
 pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, Progress } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks, Progress } {
+    fn predict(r: soret.catalog.PhotoRecord,q: soret.ai.Request) -> soret.ai.Prediction fails { soret.catalog.Error, RuntimeFailure } {
+        let job_id = ai_job_id()?
+        defer { if stop.is_cancelled() { cancel_remote_ai(base,job_id) } }
+        let data = send("$base/api/photos/${r.meta.id}/ai",stop.token(),.Read,std.json.encode(q),job_id)?
+        std.json.decode_bytes<soret.ai.Prediction>(data) ?? fail runtime("invalid server response")
+    }
+
     fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } {
         let health = read<Health>("$base/health",stop.token())?
         let delta = read<soret.catalog.Delta>("$base/api/sync?since=0&limit=1",stop.token())?

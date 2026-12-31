@@ -105,11 +105,15 @@ priv fn encode_smart(linear: heme.core.RasterImage) -> Vec<u8>
     })?
 }
 
+pub fn sensor_preview(frame: heme.raw.Frame) -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    encode_smart(sensor(frame,true)?)?
+}
+
 pub fn build_smart_preview_for_raw(raw_bytes: [u8]) -> Vec<u8>
     needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError } {
     if heme.raw.sniff_brand(raw_bytes) is .Some(brand) {
         match try heme.raw.decode_frame_parallel(raw_bytes, heme.raw.DecodeOptions { max_pixels: MAX_EXPORT_PIXELS }) {
-            .Ok(frame) => return encode_smart(sensor(frame, true)?)?,
+            .Ok(frame) => return sensor_preview(frame)?,
             .Err(err) => if brand == .SonyArw || err is .LimitExceeded { fail err },
         }
     } else if fallback_format(raw_bytes) is .None {

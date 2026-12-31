@@ -11,6 +11,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -24,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SUFFIX = ".exe" if os.name == "nt" else ""
 MCP, CLI, SERVER = [ROOT / ("soret-" + name + SUFFIX) for name in ("mcp", "cli", "server")]
 RAW = Path(os.environ.get("SORET_RAWS_DIR", Path.home() / "Desktop/raws"))
-TOOLS = set("""catalog_info query_photos get_photo list_controls render_preview render_contact_grid
+TOOLS = set("""ai_status select_mask ai_denoise catalog_info query_photos get_photo list_controls render_preview render_contact_grid
 sample_photo batch_cull trash_photos restore_photos manage_stacks create_virtual_copy
 manage_smart_albums import_folder patch_recipe reset_recipe auto_develop edit_spots
 edit_masks copy_paste_recipe export_photos""".split())
@@ -162,6 +163,9 @@ def server(data, root):
 def schema_checks(s):
     tools = {tool["name"]: tool for tool in s.request("tools/list", {})["tools"]}
     assert set(tools) == TOOLS
+    ai = s.call("ai_status")
+    assert ai == s.call("catalog_info")["capabilities"]["ai"]
+    assert {"vision_available", "ort_available", "ort_version", "models_installed"} <= ai.keys()
     for name, tool in tools.items():
         assert tool["inputSchema"]["additionalProperties"] is False
         hints = tool["annotations"]
@@ -906,7 +910,134 @@ def live_control(work, server_url=None):
 
 
 
+def remote_ai_cancellation(work):
+    if sys.platform not in ("darwin", "linux"):
+        return
+    from unittest.mock import patch
+
+    root = work / "cancel-ai"
+    photos = root / "photos"
+    photos.mkdir(parents=True)
+    runtime = root / "slow.so"
+    log = root / "tiles"
+    data = root / "catalog"
+    shared = "-dynamiclib" if sys.platform == "darwin" else "-shared"
+    subprocess.run([os.environ.get("CC", "cc"), shared, "-fPIC", ROOT / "pkg/ai/tests/slow_runtime.c",
+                    "-ldl", "-lpthread", "-lm", "-o", runtime], check=True)
+    (root / "model_rgb.onnx").write_bytes(b"test")
+    shutil.copyfile(ROOT / "scripts/ci_fixture.png", photos / "small.png")
+
+    def chunk(kind, payload):
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+
+    # Sixteen 384 px tile cores, each delayed by 250 ms in the mock runtime.
+    header = struct.pack(">2I5B", 1536, 1536, 8, 2, 0, 0, 0)
+    (photos / "large.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                                      chunk(b"IDAT", zlib.compress(bytes(1536 * (1 + 3 * 1536)))) + chunk(b"IEND", b""))
+
+    def wait_for(marker, timeout):
+        deadline = time.monotonic() + timeout
+        while not log.exists() or marker not in log.read_text():
+            assert time.monotonic() < deadline, f"missing inference event {marker}"
+            time.sleep(.01)
+
+    with patch.dict(os.environ, SORET_AI="1", SORET_MODELS_DIR=str(root), SORET_ORT_PATH=str(runtime),
+                    SORET_TEST_TILE_LOG=str(log)), server(data, photos) as port, \
+            Session("--server", f"http://127.0.0.1:{port}", "--allow-import", photos) as s:
+        assert s.call("import_folder", path=str(photos))["added"] == 2
+        ids = {item["filename"]: item["id"] for item in s.call("query_photos")["items"]}
+        small = f"/api/photos/{ids['small.png']}/ai"
+        large = f"/api/photos/{ids['large.png']}/ai"
+
+        # Hold the original connection open. Cancellation must work even
+        # without a disconnect, including for callers that omit the ID.
+        for headers, cancel in [({"X-Soret-Job-Id": "direct"}, {"job_id": "direct"}), ({}, {})]:
+            log.write_text("")
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+                conn.request("POST", large, b'{"kind":"denoise"}', {"Content-Type": "application/json", **headers})
+                wait_for("T", 5)
+                api(port, "/api/ai/cancel", {"job_id": "wrong"}, (404,))
+                api(port, "/api/ai/cancel", cancel)
+                response = conn.getresponse()
+                assert response.status == 400 and b"cancelled" in response.read()
+                assert log.read_text() in ("TF", "TTF")
+
+        log.write_text("")
+        with subprocess.Popen([CLI, "--server", f"http://127.0.0.1:{port}", "ai", "denoise", ids["large.png"]],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as cli_job:
+            wait_for("T", 5)
+            cli_job.send_signal(signal.SIGINT)
+            assert cli_job.wait(timeout=3) != 0
+            wait_for("F", 1.5)
+            assert log.read_text() in ("TF", "TTF")
+
+        log.write_text("")
+        token = s.send("tools/call", {"name": "ai_denoise", "arguments": {"photo_id": ids["large.png"]}})
+        wait_for("T", 10)
+        api(port, "/api/ai/cancel", {"job_id": "stale"}, (404,))
+        api(port, small, {"kind": "denoise"}, (503,))
+        s.send("notifications/cancelled", {"requestId": token}, True)
+        wait_for("F", 1.5)
+        assert log.read_text() in ("TF", "TTF")
+        assert not any(p.is_file() for p in (data / "ai-denoise").rglob("*"))
+        assert api(port, small, {"kind": "denoise"})[0] == 200
+        assert s.call("get_photo", photo_id=ids["large.png"])["state"]["recipe_rev"] == 0
+        assert len([p for p in (data / "ai-denoise").rglob("*") if p.is_file()]) == 2
+    print("PASS remote AI cancellation releases admission between tiles without publishing derivatives")
+
+
+def denoise_checks(work):
+    # Opt in with an existing runtime. The graph is a synthetic ONNX opset 17
+    # Sub(input, input) on [1,3,512,512] float32, with no trained parameters.
+    runtime = os.environ.get("SORET_TEST_ORT_PATH")
+    if not runtime:
+        return
+    from unittest.mock import patch
+
+    root = work / "denoise"
+    photos, out = root / "photos", root / "export"
+    photos.mkdir(parents=True)
+    out.mkdir()
+    shutil.copyfile(ROOT / "scripts/ci_fixture.png", photos / "test.png")
+    model = root / "model_rgb.onnx"
+    model.write_bytes(base64.b64decode(
+        "CAg6WwoSCgJpbgoCaW4SA291dCIDU3ViEgR0ZXN0Wh4KAmluEhgKFggBEhIKAggBCgIIAwoDCIAE"
+        "CgMIgARiHwoDb3V0EhgKFggBEhIKAggBCgIIAwoDCIAECgMIgARCAhAR"))
+    with patch.dict(os.environ, SORET_MODELS_DIR=str(root), SORET_ORT_PATH=runtime), \
+            server(work / "ort-data", root) as port, \
+            Session("--server", f"http://127.0.0.1:{port}", "--allow-import", root, "--allow-export", root) as s:
+        assert s.call("ai_status")["ort_available"]
+        s.call("import_folder", path=str(photos))
+        photo = s.call("query_photos")["items"][0]["id"]
+        result = s.call("ai_denoise", photo_id=photo, strength=100)
+        model_id = result["recipe"]["denoise"]["ai_model"]
+        assert model_id.startswith("denoise-rgb-")
+        copy = s.call("create_virtual_copy", source_photo_id=photo)["photo_id"]
+        cache = work / "ort-data" / "ai-denoise"
+        files = {p for p in cache.rglob("*") if p.is_file()}
+        assert len(files) == 2
+        again = s.call("ai_denoise", photo_id=copy, model=model_id, strength=100)
+        assert again["recipe"]["denoise"]["ai_model"] == model_id
+        assert {p for p in cache.rglob("*") if p.is_file()} == files
+        model.unlink()
+
+        def export(target=photo):
+            result = s.call("export_photos", photo_ids=[target], out_dir=str(out), format="png")["results"][0]
+            return Path(result["path"]).read_bytes()
+
+        black = export()
+        assert export(copy) == black
+        s.call("patch_recipe", photo_id=photo, patch={"denoise": {"ai_strength": 50}})
+        half = export()
+        s.call("patch_recipe", photo_id=photo, patch={"denoise": {"ai_strength": 0}})
+        original = export()
+        assert len(black) < len(half) and half != original
+    print("PASS remote ONNX denoise and cached export with model removed")
+
+
 def run(work):
+    remote_ai_cancellation(work)
+    denoise_checks(work)
     transport(work)
     root, data = work/"allowed", work/"catalog"
     offline_checks(work, data)

@@ -11,15 +11,19 @@ pub fn lock_catalog(data: str, init: bool) -> std.sys.Fs.Lock needs { std.sys.Fs
 }
 
 pub layer LocalBackend: Backend needs {
-    soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Progress,
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Progress,
 } {
+    fn predict(r: soret.catalog.PhotoRecord,q: soret.ai.Request) -> soret.ai.Prediction fails { soret.catalog.Error } {
+        provide { AiProgress } { soret.ai.predict(r.meta,q)? }
+    }
+
     fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } {
         let delta = soret.catalog.Library.since(0,1,.None)
         let (total, seq) = soret.catalog.Library.stats()
         let facets = soret.catalog.Library.facets("")?
         let version = soret.ingest.LibRaw.version()
         Info { epoch: move delta.epoch, seq, total, mode: "local", smart_albums: facets.smart_albums.clone(),
-            facets: move facets, capabilities: Capabilities { libraw_available: version != "",
+            facets: move facets, capabilities: Capabilities { ai: soret.ai.ai_capabilities(), libraw_available: version != "",
                 libraw_version: move version, cas_recipe: true, render_endpoint: true, import_restricted: true } }
     }
 
@@ -65,7 +69,7 @@ pub layer LocalBackend: Backend needs {
         let bytes = soret.catalog.BlobStore.get(r.meta.original_key) ?? fail runtime("cannot read original")
         let (data, _) = try {
             soret.ingest.export_catalog_photo(bytes, r.meta, r.state.recipe, soret.ingest.ExportOptions {
-                format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
+                derivative: soret.ai.cached(r.meta,r.state.recipe.denoise,true),format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
                 strip_gps: input.strip_gps, strip_metadata: input.strip_metadata,
             })?
         } catch {

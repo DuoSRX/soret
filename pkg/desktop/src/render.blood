@@ -147,7 +147,16 @@ priv fn expand_region(mut area: Region, mut r: heme.develop.Recipe) {
     let pad = 0u32
     for m in r.masks.view_of() {
         let a = m.adjustments
-        if !m.enabled || m.opacity == 0.0 || m.components.is_empty() || (a == heme.develop.MaskAdjustments {}) { continue }
+        if !m.enabled || m.opacity == 0.0 || m.components.is_empty() { continue }
+        // A selected matte still needs its guide halo before the first edit.
+        for c in m.components.view_of() {
+            if c.shape is .Raster { refine,feather,.. } && (refine > 0.0 || feather > 0.0) {
+                active = true
+                pad = std.num.min(256u32,pad+80)
+                break
+            }
+        }
+        if (a == heme.develop.MaskAdjustments {}) { continue }
         active = true
         if a.clarity != 0.0 || a.texture != 0.0 || a.dehaze != 0.0 || a.sharpen != 0.0
             || a.denoise_luma != 0.0 || a.highlights != 0.0 || a.shadows != 0.0 {
@@ -385,6 +394,12 @@ priv fn original_tile(src: Original, rect: heme.core.TileRect, recipe: soret.cat
 // This object never leaves the worker. Discard all large allocations as soon
 // as the active content ID changes. Returning from 1:1 to fit can reuse HSP1.
 pub struct Slot {
+    blend: BlendCache = BlendCache {},
+    ai_model: str = "",
+    ai_full: bool = false,
+    ai_frame: Option<heme.raw.Frame> = .None,
+    ai_tile: Option<(u64,heme.core.TileRect,heme.core.RasterImage)> = .None,
+    ai_image: Option<heme.core.RasterImage> = .None,
     id: str = "",
     preview: Option<heme.core.RasterImage> = .None,
     preview_gen: u64 = 0,
@@ -405,6 +420,20 @@ pub struct Slot {
     before: Option<Before> = .None,
 }
 
+pub fn Slot.load_derivative(mut s: Slot,meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,mode: Mode) needs { Catalog } {
+    let full = mode == .Pixels
+    if s.ai_full != full { s.ai_image = .None; s.ai_frame = .None; s.ai_tile = .None; s.ai_model = "" }
+    if d.ai_strength <= 0.0 || d.ai_model == "" || s.ai_model == d.ai_model { return }
+    let bytes = Catalog.derivative(meta,d,full)
+    s.ai_full = full
+    s.ai_tile = .None
+    s.ai_frame = if full && s.source is .Some(source) {
+        source.with { src => if src is .Raw(frame) { soret.ingest.decode_cfa(bytes,frame.probe) } else { .None } }
+    } else { .None }
+    s.ai_image = soret.ingest.derivative(bytes,full)
+    s.ai_model = if s.ai_frame is .Some || s.ai_image is .Some { d.ai_model.clone() } else { "" }
+}
+
 pub fn Slot.select(mut s: Slot, id: str) needs { heme.develop.gpu.ComputeBackend } {
     if s.id != id {
         s.close()
@@ -413,6 +442,7 @@ pub fn Slot.select(mut s: Slot, id: str) needs { heme.develop.gpu.ComputeBackend
 }
 
 pub fn Slot.close(move s: Slot) needs { heme.develop.gpu.ComputeBackend } {
+    s.blend.clear()
     s.fit.reset()
     s.stages.edited.reset()
     s.stages.warped.reset()
@@ -423,6 +453,8 @@ pub fn Slot.set_source(mut s: Slot, move next: Option<std.sync.Shared<Original>>
     if std.mem.replace(mut s.source,move next) is .Some(source) { std.sync.Shared.release(move source) }
     s.warm = .None
     s.tile = .None
+    s.ai_tile = .None
+    if s.ai_full { s.ai_image = .None; s.ai_frame = .None; s.ai_model = "" }
     s.tile_gen += 1
     s.stages.edited.reset()
     s.stages.warped.reset()
@@ -511,12 +543,18 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     flags: RenderFlags = RenderFlags {}, ruby: Option<u64> = .None) -> Picture
     needs { heme.develop.gpu.ComputeBackend, Surfaces, std.tasks.Tasks, std.sys.Clock } fails { heme.core.HemeError } {
     let start = std.sys.Clock.now()
+    let d = recipe.denoise
+    let mix = d.ai_strength > 0.0 && s.ai_model != "" && s.ai_model == d.ai_model
     let RenderFlags { external, split, need_before, interactive, matte } = flags
     if mode == .Loupe && s.preview is .Some(img) {
         let edge = std.num.max(v.w, v.h)
         let kind = if s.hdr { "HSP1" } else { "JPEG" }
         let key = source_key(s.id,mode,kind,s.preview_gen,img.meta.bounds(),recipe.optics)
-        let developed = lane_pixels(mut s.fit,key,img,soret.ingest.edits(recipe),heme.develop.RenderOptions { max_edge: edge, output_space: .Srgb },external)?
+        let opts = heme.develop.RenderOptions { max_edge: edge,output_space: .Srgb }
+        let developed = if mix && s.ai_image is .Some(clean) {
+            let input = s.blend.mix(key,img,clean,img.meta.bounds(),d)?
+            lane_pixels(mut s.fit,"$key/${d.ai_model}/${d.ai_strength}",input,soret.ingest.edits(recipe),opts,external)?
+        } else { lane_pixels(mut s.fit,key,img,soret.ingest.edits(recipe),opts,external)? }
         if developed.metal { kind = "$kind · Metal" }
         let elapsed = std.sys.Clock.now() - start
         let neutral = if split { soret.catalog.Recipe { crop: recipe.crop } } else { soret.catalog.Recipe {} }
@@ -583,7 +621,21 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     } else {
         let key = source_key(s.id,mode,if raw { "RAW" } else { "RGB" },s.tile_gen,plan.source,
             tile.optics,tile.method,tile.lens_resample)
-        let px = if tile.rect == plan.source {
+        if mix && s.ai_frame is .Some(frame) && !(s.ai_tile is .Some((gen,rect,_)) && gen == s.tile_gen && rect == plan.source) {
+            let clean = sensor_tile(frame,plan.source,recipe,tile.method,tile.lens_resample)?
+            s.ai_tile = .Some((s.tile_gen,plan.source,move clean))
+        }
+        let px = if mix && s.ai_tile is .Some((_,_,clean)) {
+            let rect = plan.source
+            let input = if tile.rect == rect { s.blend.mix(key,tile.image,clean,clean.meta.bounds(),d)? }
+                else { s.blend.mix(key,raster_tile(tile.image,source_rect(tile,rect))?,clean,clean.meta.bounds(),d)? }
+            render_region(mut s.stages,"$key/${d.ai_model}/${d.ai_strength}",input,mut r,plan,!interactive,external)?
+        } else if mix && s.ai_image is .Some(clean) && clean.meta.bounds() == area.full && (!raw || recipe.optics == soret.catalog.Optics {}) {
+            let rect = plan.source
+            let input = if tile.rect == rect { s.blend.mix(key,tile.image,clean,rect,d,true)? }
+                else { s.blend.mix(key,raster_tile(tile.image,source_rect(tile,rect))?,clean,rect,d,true)? }
+            render_region(mut s.stages,"$key/${d.ai_model}/${d.ai_strength}",input,mut r,plan,!interactive,external)?
+        } else if tile.rect == plan.source {
             render_region(mut s.stages,key,tile.image,mut r,plan,!interactive,external)?
         } else {
             let input = raster_tile(tile.image,source_rect(tile,plan.source))?

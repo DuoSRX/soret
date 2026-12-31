@@ -9,12 +9,14 @@ const radius = ['radius', 'Size (radius)', .002, .25, .001];
 const feather = ['feather', 'Feather', 0];
 const opacity = ['opacity', 'Opacity', 0];
 const shapeSliders = {
+  Raster: [['refine', 'Refine Edges', 0], feather],
   Radial: [['angle_deg', 'Rotation', -180, 180, .1], feather],
   Brush: [radius, feather, ['flow', 'Flow', 0]],
   LumaRange: [['low', 'Low', 0, 1, .01], ['high', 'High', 0, 1, .01], feather],
   ColorRange: [['range', 'Range', 0], feather],
 };
 const hints = {
+  Raster: 'Refine the saved selection against the photo edges.',
   Linear: 'Drag either end to change the gradient, or drag the middle pin to move it.',
   Radial: 'Drag the center to move, the edges to resize, or the rotation pin to rotate.',
   Brush: 'Paint on the photo. Hold Alt / Option to subtract. Use [ and ] to resize.',
@@ -388,8 +390,9 @@ export class LocalTools {
       const [select, invert, remove] = row.children;
       const kind = Object.keys(c.shape)[0], pending = c === this.pendingBrush;
       const prefix = { Add: '+', Subtract: '−', Intersect: '∩' }[c.op];
-      select.title = c.op + ' ' + shapeNames[kind];
-      select.textContent = prefix + ' ' + shapeNames[kind] + (pending ? status : '');
+      const label = kind === 'Raster' ? (c.shape.Raster.label || 'Raster') : shapeNames[kind];
+      select.title = c.op + ' ' + label;
+      select.textContent = prefix + ' ' + label + (pending ? status : '');
       select.onclick = () => {
         if (pending) return;
         this.pendingBrush = null;

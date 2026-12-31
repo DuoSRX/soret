@@ -21,7 +21,14 @@ priv struct Cursor { seq: u64 = 0, epoch: str = "" }
 priv enum Asset { Thumb, Smart, Original }
 
 // A remote session never interprets a server-supplied path as a local path.
+priv layer AiProgress(cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>): soret.ai.Progress {
+    fn cancelled() -> bool { cancel.load(.Acquire) }
+    fn advance(done: u64,total: u64) { if total > 0 { percent.store(done*100/total,.Release) } }
+}
+
 priv shareable service Catalog {
+    fn predict(id: str,q: soret.ai.Request,cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> soret.ai.Prediction fails { soret.catalog.Error,Transient }
+    fn derivative(meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,full: bool) -> Vec<u8>
     fn commit(id: str, input: soret.automation.ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, Transient }
     fn auto_stack(client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, Transient }
     fn import_path(path: str, upload: bool, cancel: std.tasks.CancelToken) -> soret.catalog.IngestReport fails { soret.catalog.Error, Transient }
@@ -80,7 +87,13 @@ priv fn import_folder(dir: str, stop: std.tasks.CancelToken, options: soret.inge
     move report
 }
 
-priv layer Local: Catalog needs { soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+priv layer Local: Catalog needs { soret.ai.Native,soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    fn predict(id: str,q: soret.ai.Request,cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> soret.ai.Prediction fails { soret.catalog.Error } {
+        let r = soret.catalog.Library.photo(id)?
+        provide { AiProgress(cancel,percent) } { soret.ai.predict(r.meta,q)? }
+    }
+    fn derivative(meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,full: bool) -> Vec<u8> { soret.ai.cached(meta,d,full) }
+
     fn auto_stack(client: str) -> soret.catalog.StackResult fails { soret.catalog.Error } {
         // Group unassigned bursts and commit memberships and covers in one DB transaction.
         soret.catalog.Library.auto_stack(2, client) ?? fail bad("Could not stack bursts")
@@ -275,7 +288,45 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
 }
 
 priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource): Catalog
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    fn predict(id: str,q: soret.ai.Request,cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> soret.ai.Prediction fails { soret.catalog.Error,Transient } {
+        let job_id = soret.automation.ai_job_id()?
+        let req = soret.automation.request("$base/api/photos/$id/ai",std.json.encode(q),job_id)?
+        let request_stop = std.tasks.CancelSource.new()
+        defer request_stop.close()
+        let result: Option<soret.ai.Prediction> = .None
+        scope {
+            let watcher = fork {
+                while !request_stop.token().wait_timeout(50000000) {
+                    if cancel.load(.Acquire) || stop.is_cancelled() {
+                        request_stop.cancel()
+                        soret.automation.cancel_remote_ai(base,job_id)
+                        break
+                    }
+                }
+            }
+            let reply = try { send(move req,request_stop.token(),.Import,16777216)? } catch {
+                err => {
+                    request_stop.cancel()
+                    std.tasks.Task.join_ok(move watcher)
+                    if cancel.load(.Acquire) { fail bad("AI operation cancelled") }
+                    fail err
+                },
+            }
+            request_stop.cancel()
+            std.tasks.Task.join_ok(move watcher)
+            result = try std.json.decode_bytes<soret.ai.Prediction>(reply.data)
+        }
+        percent.store(100,.Release)
+        result ?? fail bad("Invalid inference response")
+    }
+    fn derivative(meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,full: bool) -> Vec<u8> {
+        if d.ai_strength <= 0.0 || d.ai_model == "" { return [] }
+        let q = soret.ai.Request { kind: if full { "full" } else { "preview" },model: d.ai_model.clone() }
+        let reply = fetch("$base/api/photos/${meta.id}/ai-derivative",stop.token(),.Original,std.json.encode(q),soret.ingest.MAX_EXPORT_BYTES) ?? return []
+        move reply.data
+    }
+
     fn auto_stack(client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, Transient } {
         let body = "{\"client_id\":${std.json.encode(client)},\"threshold_secs\":2}"
         let reply = fetch("$base/api/stacks/auto", stop.token(), .Normal, body)?

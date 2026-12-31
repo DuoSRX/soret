@@ -17,7 +17,7 @@ priv fn export_photo(record: soret.catalog.PhotoRecord, input: ExportInput) -> (
     let recipe = input.recipe ?? record.state.recipe.clone()
     let source = soret.catalog.BlobStore.get(record.meta.original_key)?
     soret.ingest.export_catalog_photo(source, record.meta, recipe, soret.ingest.ExportOptions {
-        format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
+        derivative: soret.ai.cached(record.meta,recipe.denoise,true),format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
         strip_gps: input.strip_gps, strip_metadata: input.strip_metadata,
     })?
 }

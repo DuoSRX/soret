@@ -121,6 +121,7 @@ pub fn options(args: [str], mut rest: Vec<str>) -> Config
 
 @derive(std.Json)
 pub struct Capabilities {
+    pub ai: soret.ai.Capabilities = soret.ai.Capabilities {},
     pub libraw_available: bool = false,
     pub libraw_version: str = "",
     pub cas_recipe: bool = false,
@@ -180,7 +181,13 @@ pub fn initial_info() -> Info needs { Backend } fails { soret.catalog.Error } {
     }
 }
 
+pub layer AiProgress: soret.ai.Progress needs { Progress } {
+    fn advance(done: u64,total: u64) { Progress.advance(done,total) }
+    fn cancelled() -> bool { Progress.cancelled() }
+}
+
 pub shareable service Backend {
+    fn predict(r: soret.catalog.PhotoRecord,q: soret.ai.Request) -> soret.ai.Prediction fails { soret.catalog.Error, RuntimeFailure }
     fn info() -> Info fails { soret.catalog.Error, RuntimeFailure }
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, RuntimeFailure }
     fn photo(id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure }

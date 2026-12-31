@@ -13,10 +13,15 @@ priv struct Popup {
 }
 
 priv fn menu_count(menu: Menu) -> u64 {
-    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), .Display => DISPLAY_ITEMS.len(), _ => SHAPES.len() }
+    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), .Display => DISPLAY_ITEMS.len(), _ => SHAPES.len()+SEMANTIC.len() }
 }
 
 pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
+    if i >= SHAPES.len() && (menu is .Append | .NewMask) {
+        if menu is .Append(op) { s.apply(.Local(.Operation(op))) }
+        s.apply(.Local(.Semantic(i-SHAPES.len(),menu == .NewMask)))
+        return
+    }
     match menu {
         .Sort => s.apply(.Sort(i)),
         .Balance => s.apply(.Develop(.Wb(i))),
@@ -80,7 +85,7 @@ priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
                 for i in 0..menu_count(p.menu) {
                     let label = match p.menu {
                         .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), .Aspect => ASPECTS[i].clone(),
-                        .Display => DISPLAY_ITEMS[i].clone(), _ => SHAPE_NAMES[i].clone(),
+                        .Display => DISPLAY_ITEMS[i].clone(), _ => if i < SHAPES.len() { SHAPE_NAMES[i].clone() } else { SEMANTIC[i-SHAPES.len()].clone() },
                     }
                     let on = match p.menu {
                         .Sort => s.sort == i, .Balance => wb_index(s.record.state.recipe.wb) == i,

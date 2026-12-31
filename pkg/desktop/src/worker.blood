@@ -91,7 +91,7 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output,
     if cancel_export.load(.Acquire) { fail bad("Export cancelled") }
     let (data, _) = try {
         soret.ingest.export_catalog_photo(bytes,r.meta,r.state.recipe,soret.ingest.ExportOptions {
-            format: FORMATS[opts.format].clone(), quality: opts.quality, max_edge: opts.edge,
+            derivative: Catalog.derivative(r.meta,r.state.recipe.denoise,true),format: FORMATS[opts.format].clone(), quality: opts.quality, max_edge: opts.edge,
             strip_gps: opts.strip_gps, strip_metadata: opts.strip_metadata,
         })?
     } catch {
@@ -247,6 +247,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
         },
         .Render(r, mode, v, flags) => {
             slot.load(soret.catalog.summary(r), mode, work.epoch)?
+            slot.load_derivative(r.meta,r.state.recipe.denoise,mode)
             let pic = slot.render(mode, v, r.state.recipe, flags, work.ruby) ?? fail bad("Could not render ${r.meta.filename}")
             if pic.interactive {
                 pic.developed.histogram = visible_histogram(pic.developed.rgba,4,true)
@@ -271,6 +272,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             }
             let r = if req.record is .Some(cached) { cached.clone() } else { Catalog.photo(id)? }
             slot.load(soret.catalog.summary(r),req.mode,work.epoch)?
+            slot.load_derivative(r.meta,r.state.recipe.denoise,req.mode)
             let pic = slot.render(req.mode,req.viewport,r.state.recipe,RenderFlags { interactive: req.interactive }) ?? fail bad("Cannot compare ${r.meta.filename}")
             .Peer(move r,req.mode,move pic,req.serial,pos)
         },

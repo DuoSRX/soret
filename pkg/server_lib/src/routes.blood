@@ -28,6 +28,9 @@ priv const COLOR_PICK: u32 = 25
 priv const MAP_COORDS: u32 = 26
 priv const RECIPE: u32 = 27
 priv const RENDER: u32 = 28
+priv const AI: u32 = 29
+priv const DERIVATIVE: u32 = 30
+priv const AI_CANCEL: u32 = 31
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -82,10 +85,18 @@ priv fn trusted_request(req: http.Request, addr: u32, port: u16) -> bool {
     mime.splitn(";", 2)[0].trim().eq_ignore_ascii_case("application/json")
 }
 
+priv fn tracked_request(route: u32) -> bool {
+    route == FOLDER || route == BATCH_EXPORT || route == AI
+}
+
 priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub, soret.catalog.Library } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let read = http.BodyPlan.Worker { max_bytes: .Some(0) }
         let json = http.BodyPlan.Worker { max_bytes: .Some(8388608) }
+        b.add_with_plan(.Post, "/api/photos/{id}/ai", AI, json)?
+        // Keep cancellation on the reactor even when all workers are busy.
+        b.add_with_plan(.Post, "/api/ai/cancel", AI_CANCEL, .Buffer { max_bytes: .Some(4096) })?
+        b.add_with_plan(.Post, "/api/photos/{id}/ai-derivative", DERIVATIVE, json)?
         b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
         b.add_with_plan(.Get, "/api/facets", FACETS, read)?
         b.add_with_plan(.Get, "/api/smart-albums", SMART_ALBUMS, read)?
@@ -117,7 +128,7 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        if meta.route_id == FOLDER || meta.route_id == BATCH_EXPORT { Api.disconnect(meta.request_id) }
+        if tracked_request(meta.route_id) { Api.disconnect(meta.request_id) }
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -247,11 +258,14 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
     let rev = r.state.recipe_rev
     let developed = !r.state.recipe.is_default() || r.meta.smart_preview_key is .Some && r.meta.neutral_preview != .Some(true)
     let smart: Option<SmartPreview> = if route == PREVIEW || (route == THUMB && developed) { Previews.smart(r.meta)? } else { .None }
-    let version = source_version(smart)
+    // Use one snapshot for validation, cache lookup and rendering. A pasted
+    // recipe can acquire its derivative without a new recipe revision.
+    let derivative = if route == ORIGINAL { [] } else { soret.ai.cached(r.meta,r.state.recipe.denoise,false) }
+    let version = source_version(smart,derivative)
     let tag = if route == PREVIEW { "\"${r.meta.id}-preview-$rev-$edge-$version\"" }
         else if route == THUMB { "\"${r.meta.id}-thumb-$rev-$version\"" }
         else { "\"${r.meta.id}-$route\"" }
-    let immutable = route == THUMB && rev == 0 && explicit_rev == .Some(0u64)
+    let immutable = route == THUMB && rev == 0 && explicit_rev == .Some(0u64) && r.state.recipe.denoise.ai_strength <= 0.0
     let policy = if immutable { "public, max-age=31536000, immutable" } else { "private, no-cache" }
     match http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(tag.clone())) {
         .NotModified => return http.Response.empty(304).with_header("ETag", tag).with_header("Cache-Control", policy),
@@ -267,7 +281,7 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
         let mime = if r.meta.thumb_key.ends_with(".webp") { "image/webp" } else { "image/jpeg" }
         http.Response.bytes(200, soret.catalog.BlobStore.get(r.meta.thumb_key)?).with_content_type(mime)
     } else {
-        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge }, smart)?).with_content_type("image/jpeg")
+        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge }, smart, derivative, version)?).with_content_type("image/jpeg")
     }
     res.with_header("ETag", tag).with_header("Cache-Control", policy)
 }
@@ -417,7 +431,7 @@ priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
 }
 
 priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tasks.CancelToken>) -> http.Response
-    needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.automation.Progress }
+    needs { soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.automation.Progress }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
     let route = req.route_id()
     if route == STATIC {
@@ -431,9 +445,20 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
         let restricted = !roots.is_empty()
         let version = soret.ingest.LibRaw.version()
         let available = version != ""
-        let caps = "{\"libraw_available\":$available,\"libraw_version\":${std.json.encode(version)},\"import_scan\":$restricted,\"cas_recipe\":true,\"render_endpoint\":true,\"import_restricted\":$restricted}"
+        let caps = "{\"ai\":${std.json.encode(soret.ai.ai_capabilities())},\"libraw_available\":$available,\"libraw_version\":${std.json.encode(version)},\"import_scan\":$restricted,\"cas_recipe\":true,\"render_endpoint\":true,\"import_restricted\":$restricted}"
         let health = "{\"status\":\"ok\",\"engine\":\"soret\",\"version\":\"${soret.catalog.version()}\",\"photos\":$count,\"seq\":$seq,\"import_restricted\":$restricted,\"capabilities\":$caps}"
         return http.Response.text(200, health).with_content_type("application/json")
+    }
+    if route == AI || route == DERIVATIVE {
+        let record = soret.catalog.Library.photo(req.param(0) ?? fail bad("Missing photo ID"))?
+        let input = std.json.decode_bytes<soret.ai.Request>(req.body_bytes())?
+        if route == DERIVATIVE {
+            let d = soret.catalog.Denoise { ai_strength: 100.0,ai_model: input.model.clone() }
+            return http.Response.bytes(200,soret.ai.cached(record.meta,d,input.kind == "full")).with_content_type("application/octet-stream")
+        }
+        provide { soret.automation.AiProgress } {
+            return http.Response.json(200,soret.ai.predict(record.meta,input)?).with_header("Cache-Control","no-store")
+        }
     }
     if route == RECIPE || route == RENDER {
         let id = req.param(0) ?? fail bad("missing photo id")
@@ -558,29 +583,51 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
     http.Response.status_json(404)
 }
 
-// Worker requests can outlive their HTTP connection. Check both the
-// reactor's close notification and the Desktop stop token between files.
-priv layer RequestProgress(stop: std.tasks.CancelSource, active: std.sync.Mutex<Set<u64>>, id: u64): soret.automation.Progress
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CancelInput { job_id: str = "" }
+
+priv struct Requests {
+    ids: Set<u64>,
+    inference: Option<u64> = .None,
+    job_id: str = "",
+    cancel: std.tasks.CancelSource,
+}
+
+priv fn cancel_inference(requests: Requests, job_id: str) -> bool {
+    if requests.inference is .None || job_id != "" && requests.job_id != job_id { return false }
+    // Only the worker can release admission, after leaving native inference.
+    requests.cancel.cancel()
+    true
+}
+
+// A normal TCP close may go unnoticed until after a worker returns.
+priv layer RequestProgress(stop: std.tasks.CancelSource, active: std.sync.Mutex<Requests>, id: u64): soret.automation.Progress
     needs { std.tasks.Tasks } {
     fn advance(_done: u64, _total: u64) {}
     fn cancelled() -> bool {
         if stop.is_cancelled() { return true }
-        !active.with({ mut ids => ids.contains(id) })
+        active.with { mut requests =>
+            !requests.ids.contains(id) || (requests.inference == .Some(id) && requests.cancel.is_cancelled())
+        }
     }
 }
 
-priv fn release_requests(move active: std.sync.Mutex<Set<u64>>) { let _ = std.sync.Mutex.into_inner(move active) }
+priv fn release_requests(move active: std.sync.Mutex<Requests>) {
+    let requests = std.sync.Mutex.into_inner(move active)
+    requests.cancel.close()
+}
 
 priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, move stop: std.tasks.CancelSource): Api needs {
-    soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
 } {
     let exporting: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
-    let active: std.sync.Mutex<Set<u64>> = std.sync.Mutex.new(Set.new<u64>())
+    let active: std.sync.Mutex<Requests> = std.sync.Mutex.new(Requests { ids: Set.new<u64>(), cancel: std.tasks.CancelSource.new() })
     defer std.tasks.CancelSource.close(move stop)
     defer release_requests(move active)
 
-    fn disconnect(id: u64) { let _ = active.with { mut ids => ids.remove(id) } }
+    fn disconnect(id: u64) { let _ = active.with { mut requests => requests.ids.remove(id) } }
 
     fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
         if meta.cancelled || stop.is_cancelled() { return http.Response.status_json(503) }
@@ -593,9 +640,38 @@ priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, mov
             if !admitted { return http.Response.status_json(503).with_header("Retry-After", "2") }
         }
         defer { if export { exporting.store(false, .Release) } }
-        let tracked = req.route_id() == FOLDER || req.route_id() == BATCH_EXPORT
-        if tracked { let _ = active.with { mut ids => ids.insert(meta.request_id) } }
-        defer { if tracked { let _ = active.with { mut ids => ids.remove(meta.request_id) } } }
+        if req.route_id() == AI_CANCEL {
+            let input = std.json.decode_bytes<CancelInput>(req.body_bytes()) ?? return http.Response.status_json(400)
+            let cancelled = active.with { mut requests => cancel_inference(requests,input.job_id) }
+            return http.Response.status_json(if cancelled { 200 } else { 404 })
+        }
+        let inference = req.route_id() == AI
+        let tracked = tracked_request(req.route_id())
+        if tracked {
+            let job_id = req.header("X-Soret-Job-Id") ?? ""
+            let admitted = active.with { mut requests =>
+                if inference {
+                    if requests.inference is .Some { return false }
+                    requests.inference = .Some(meta.request_id)
+                    requests.job_id = job_id.clone()
+                }
+                let _ = requests.ids.insert(meta.request_id)
+                true
+            }
+            if !admitted { return http.Response.status_json(503).with_header("Retry-After", "2") }
+        }
+        defer {
+            if tracked {
+                active.with { mut requests =>
+                    let _ = requests.ids.remove(meta.request_id)
+                    if inference {
+                        requests.inference = .None
+                        requests.job_id = ""
+                        std.tasks.CancelSource.close(std.mem.replace(mut requests.cancel,std.tasks.CancelSource.new()))
+                    }
+                }
+            }
+        }
         try {
             provide { RequestProgress(stop,active,meta.request_id) } { dispatch(req, web, roots,.Some(stop.token()))? }
         } catch {

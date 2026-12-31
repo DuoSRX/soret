@@ -43,7 +43,7 @@ export async function catalog() {
   return { temp, base, start, stop };
 }
 
-export function png(value, width = 512, height = 384) {
+function pngRows(width, height, depth, colorType, rows) {
   function int(n) {
     const b = Buffer.alloc(4);
     b.writeUInt32BE(n);
@@ -53,11 +53,27 @@ export function png(value, width = 512, height = 384) {
     const data = Buffer.concat([Buffer.from(type), body]);
     return Buffer.concat([int(body.length), data, int(crc32(data))]);
   }
-  const row = Buffer.concat([Buffer.of(0), Buffer.alloc(width * 3, Buffer.of(value, 80, 90))]);
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'),
-    chunk('IHDR', Buffer.concat([int(width), int(height), Buffer.of(8, 2, 0, 0, 0)])),
-    chunk('IDAT', deflateSync(Buffer.concat(Array(height).fill(row)))),
+    chunk('IHDR', Buffer.concat([int(width), int(height), Buffer.of(depth, colorType, 0, 0, 0)])),
+    chunk('IDAT', deflateSync(Buffer.concat(rows))),
     chunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+export function png(value, width = 512, height = 384) {
+  const row = Buffer.concat([Buffer.of(0), Buffer.alloc(width * 3, Buffer.of(value, 80, 90))]);
+  return pngRows(width, height, 8, 2, Array(height).fill(row));
+}
+
+export function grayMatte(depth, samples) {
+  const rows = Array.from({ length: 16 }, (_, y) => {
+    const row = Buffer.alloc(1 + 2 * depth);
+    for (let x = 0; x < 16; x++) {
+      const bit = x * depth;
+      row[1 + (bit >> 3)] |= samples[y * 16 + x] << (8 - depth - bit % 8);
+    }
+    return row;
+  });
+  return pngRows(16, 16, depth, 0, rows).toString('base64');
 }

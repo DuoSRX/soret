@@ -23,7 +23,7 @@ test "the left tool rail starts each shape, switches to spots and leaves room fo
         assert s.panel == MASKS && s.held_shape() == .Some(SHAPES[i])
         // An unused brush leaves its empty mask for the next shape.
         let masks = s.record.state.recipe.masks
-        if SHAPES[i] != .Brush { assert shape_kind(masks[s.local.mask].components[0].shape) == SHAPES[i] }
+        if SHAPES[i] != .Brush { assert shape_kind(masks[s.local.mask].components[0].shape) == .Some(SHAPES[i]) }
     }
     assert s.record.state.recipe.masks.len() == 4
     clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","tools","Clone"]),1)
@@ -140,5 +140,34 @@ test "matte thumbnails render for the mask, its parts and its neighbors, and onl
             s.prune_mattes(mut win)
             assert s.mattes.is_empty()
         }
+    }
+}
+
+test "semantic menus, object targeting, asynchronous settlement and Undo" {
+    provide { ui.MacUnsafeHost,NoSurfaces,ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = mask_state(1180.0,720.0)
+        for menu in [Menu.NewMask,.Append(.Add),.Append(.Subtract),.Append(.Intersect)] {
+            assert menu_count(menu) == SHAPES.len()+4
+        }
+        s.menu_item(.NewMask,SHAPES.len()+3)
+        assert s.local.object == .Some(true) && s.ai_queue is .None
+        press(mut s,320.0,240.0)
+        let job = s.take_ai() ?? fail bad("Missing selection job")
+        let q = job.request
+        assert q.kind == "object" && q.x == 0.5 && q.y == 0.5
+        let p = soret.ai.Prediction { shape: .Some(.Raster { label: "Object",width: 1,height: 1,
+            matte_png_b64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==" }) }
+        s.finish_ai(AiReply { job: move job,result: .Ok(move p) })
+        assert s.record.state.recipe.masks.len() == 1 && s.ruby_index() == .Some(0)
+        s.apply(.Local(.Adjust(.Refine,75.0,false)))
+        s.apply(.Local(.Adjust(.Feather,25.0,false)))
+        assert s.record.state.recipe.masks[0].components[0].shape is .Raster { refine,feather,.. } && refine == 75.0 && feather == 25.0
+        s.menu_item(.Append(.Intersect),SHAPES.len()+1)
+        assert s.ai_queue is .Some((_,sky)) && sky.mask_index == .Some(0) && sky.op == "intersect" && sky.kind == "sky"
+        s.ai_queue = .None
+        for _ in 0..3u64 { s.undo(false) }
+        assert s.record.state.recipe.masks.is_empty()
     }
 }

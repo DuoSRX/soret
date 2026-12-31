@@ -12,7 +12,7 @@ import { appendPoint, axes, brushDefaults, component, limits, maskName, newMask,
 import { shiftCapture } from '../dates.js';
 import { terms, toggleFilter } from '../filters.js';
 import { defaultRecipe, transformCrop } from '../develop.js';
-import { catalog, png } from './fixture.mjs';
+import { catalog, grayMatte, png } from './fixture.mjs';
 
 const { temp, base, start, stop } = await catalog();
 const rawDir = process.env.SORET_RAWS_DIR;
@@ -102,6 +102,29 @@ async function verifyAuto(page) {
   const alloc = n => [e.blood_alloc(n, 16) >>> 0, n];
   const bytes = pair => new Uint8Array(e.memory.buffer, ...pair);
   assert.equal(e.session_version(), 1);
+  // Match the proxy and mask grids so every output pixel samples one
+  // known gray value. Include both flat extremes and all legal bit depths.
+  const tiny = alloc(16 + 256 * 12), overlay = alloc(256 * 4), info = alloc(4096);
+  bytes(tiny).fill(0);
+  bytes(tiny).set(Buffer.from('SPRX'));
+  const header = new DataView(e.memory.buffer, tiny[0], 16);
+  header.setUint32(4, 16, true);
+  header.setUint32(8, 16, true);
+  header.setUint32(12, 1, true);
+  for (const levels of [0, 1, 2, 4, 16, 256]) {
+    const depth = levels < 2 ? 1 : Math.log2(levels);
+    const samples = Array.from({ length: 256 }, (_, i) => levels < 2 ? levels : i % levels);
+    const Raster = { width: 16, height: 16, refine: 0, matte_png_b64: grayMatte(depth, samples) };
+    const data = new TextEncoder().encode(JSON.stringify({ masks: [{ components: [{ shape: { Raster } }] }] }));
+    const recipe = alloc(data.length);
+    bytes(recipe).set(data);
+    assert.equal(e.soret_mask_overlay_rgba(...tiny, ...recipe, 0, ...overlay, ...info), overlay[1]);
+    assert.deepEqual([...bytes(overlay).filter((_, i) => i % 4 === 3)],
+      samples.map(v => Math.round(v * 165 / (2 ** depth - 1))));
+    assert.equal(e.soret_develop_proxy_rgba(...tiny, ...recipe, ...overlay, ...info), overlay[1]);
+    e.blood_free(...recipe);
+  }
+  for (const pair of [tiny, overlay, info]) e.blood_free(...pair);
   let stale = 0n;
   const proxy = alloc(16 + 1200 * 1200 * 12), out = alloc(65536);
   for (const { id, filename } of page.items) {
@@ -114,6 +137,22 @@ async function verifyAuto(page) {
     const handle = e.session_open(proxy[0], n);
     assert.ok(handle && handle !== stale);
     const rgba = alloc((n - 16) / 3);
+    // A one-pixel white, grayscale PNG selects every pixel. Exercise both
+    // Wasm entry points and check exact overlay alpha and pixel equality.
+    const matte = { width: 1, height: 1, refine: 0,
+      matte_png_b64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==' };
+    const local = { masks: [{ components: [{ shape: { Raster: matte } }], adjustments: { exposure_ev: .5 } }] };
+    const encoded = new TextEncoder().encode(JSON.stringify(local));
+    const selection = alloc(encoded.length);
+    bytes(selection).set(encoded);
+    assert.equal(e.soret_mask_overlay_rgba(proxy[0], n, ...selection, 0, ...rgba, ...out), rgba[1]);
+    assert.ok(bytes(rgba).every((v, i) => v === [225, 45, 55, 165][i % 4]));
+    assert.equal(e.soret_develop_proxy_rgba(proxy[0], n, ...selection, ...rgba, ...out), rgba[1]);
+    const expected = bytes(rgba).slice();
+    bytes(rgba).fill(0);
+    assert.equal(e.session_develop(handle, ...selection, ...rgba, ...out), rgba[1]);
+    assert.deepEqual(bytes(rgba), expected);
+    e.blood_free(...selection);
     for (const contrast of [15, 21]) {
       const data = new TextEncoder().encode(JSON.stringify({ tone: { exposure_ev: .25, contrast } }));
       const json = alloc(data.length);

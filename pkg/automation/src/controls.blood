@@ -44,9 +44,11 @@ pub fn controls(section: str = "all") -> Vec<ControlSpec> {
         slider(mut s,"color.grade.$wheel.luminance")
     }
     for path in ["color.grade.blending","denoise.luma_detail","detail.grain_roughness"] { slider(mut s,path,0.0,100.0,1.0,50.0) }
-    for path in ["color.defringe_purple","color.defringe_green","denoise.chroma","denoise.luma","detail.sharpen_masking","detail.grain_amount"] {
+    for path in ["color.defringe_purple","color.defringe_green","denoise.ai_strength","denoise.chroma","denoise.luma","detail.sharpen_masking","detail.grain_amount"] {
         slider(mut s,path,0.0,100.0)
     }
+    s.push(ControlSpec { path: "denoise.ai_model",section: "denoise",kind: "string",max: 128.0,
+        default: .Str { value: "" },notes: "Derivative model ID returned by ai_denoise" })
     slider(mut s,"color.lut_strength",0.0,1.0,0.01,1.0)
     slider(mut s,"detail.grain_size",0.0,100.0,1.0,25.0)
     slider(mut s,"detail.sharpen_amount",0.0,150.0)
@@ -75,7 +77,17 @@ pub fn controls(section: str = "all") -> Vec<ControlSpec> {
     for key in ["sharpen","denoise_luma"] { slider(mut s,"masks.adjustments.$key",0.0,100.0) }
     choices(mut s,"masks.components.op",["Add","Subtract","Intersect"])
     let p = "masks.components.shape"
-    choices(mut s,p,["Linear","Radial","Brush","LumaRange","ColorRange"])
+    choices(mut s,p,["Linear","Radial","Brush","LumaRange","ColorRange","Raster"])
+    for key in ["width","height"] {
+        s.push(ControlSpec { path: "$p.Raster.$key",section: "masks",kind: "integer",min: 1.0,max: 2048.0,
+            default: std.json.Value.from_f64(1.0) })
+    }
+    for key in ["label","matte_png_b64"] {
+        s.push(ControlSpec { path: "$p.Raster.$key",section: "masks",kind: "string",
+            max: if key == "label" { 80.0 } else { 700000.0 },default: .Str { value: "" } })
+    }
+    slider(mut s,"$p.Raster.refine",0.0,100.0,1.0,50.0)
+    slider(mut s,"$p.Raster.feather",0.0,100.0)
     for key in ["Linear.x0","Linear.y0","Linear.x1","Linear.y1","Radial.cx","Radial.cy","Brush.points.x","Brush.points.y"] {
         slider(mut s,"$p.$key",0.0,1.0,0.001,0.0,uv)
     }
@@ -111,7 +123,7 @@ pub fn modules() -> Vec<ModuleSpec> {
         ModuleSpec { name: "bw", fields: ["color.bw","color.bw_mix"] },
         ModuleSpec { name: "defringe", fields: ["color.defringe_purple","color.defringe_green"] },
         ModuleSpec { name: "optics", fields: ["optics.lens_correction","optics.remove_ca"] },
-        ModuleSpec { name: "denoise", fields: ["denoise.chroma","denoise.luma","denoise.luma_detail"] },
+        ModuleSpec { name: "denoise", fields: ["denoise.ai_strength","denoise.ai_model","denoise.chroma","denoise.luma","denoise.luma_detail"] },
         ModuleSpec { name: "detail", fields: ["detail.clarity","detail.dehaze","detail.texture","detail.sharpen_amount",
             "detail.sharpen_radius","detail.sharpen_masking","detail.vignette"] },
         ModuleSpec { name: "sharpen", fields: ["detail.sharpen_amount","detail.sharpen_radius","detail.sharpen_masking"] },

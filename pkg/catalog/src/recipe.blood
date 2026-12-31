@@ -102,9 +102,11 @@ pub struct Color {
     pub defringe_green: f32 = 0.0f32,
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Denoise {
+    pub ai_strength: f32 = 0.0f32,
+    pub ai_model: str = "",
     pub chroma: f32 = 0.0f32,
     pub luma: f32 = 0.0f32,
     pub luma_detail: f32 = 50.0f32,
@@ -181,6 +183,8 @@ pub struct BrushPoint {
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
 pub enum MaskShape {
+    Raster { label: str = "", width: u32, height: u32, matte_png_b64: str,
+        refine: f32 = 50.0f32, feather: f32 = 0.0f32 },
     Linear { x0: f32, y0: f32, x1: f32, y1: f32 },
     Radial { cx: f32, cy: f32, rx: f32, ry: f32, angle_deg: f32 = 0.0f32, feather: f32 = 50.0f32 },
     Brush { points: Vec<BrushPoint>, radius: f32, feather: f32 = 50.0f32, flow: f32 = 100.0f32 },
@@ -281,8 +285,29 @@ priv fn percent(v: f32) -> bool { within(v, 0.0f32, 100.0f32) }
 
 priv fn patch_radius(r: f32) -> bool { within(r, 0.001f32, 0.25f32) }
 
+// Shared with native and Wasm renderers. Bound decompression by the declared
+// dimensions and refuse color, transparency and high-depth PNGs.
+pub fn matte_alpha(width: u32, height: u32, data: str) -> Vec<u8> fails { Error } {
+    if width < 1 || height < 1 || width > 2048 || height > 2048 || data.len() > 700000 {
+        fail .InvalidParameter { detail: "invalid raster dimensions or size" }
+    }
+    let bytes = heme.ops.decode_base64(data) ?? fail .InvalidParameter { detail: "invalid matte base64" }
+    if bytes.len() < 33 || bytes[25] != 0 || !(bytes[24] == 1 || bytes[24] == 2 || bytes[24] == 4 || bytes[24] == 8) { fail .InvalidParameter { detail: "expected grayscale PNG" } }
+    let dec = heme.codecs.decode_png(bytes,heme.codecs.DecodeOptions {
+        max_width: width, max_height: height, preserve_metadata: false,
+    }) ?? fail .InvalidParameter { detail: "invalid matte PNG" }
+    let meta = dec.image.meta
+    if meta.width != width || meta.height != height || meta.layout != .Gray || meta.format != .U8 {
+        fail .InvalidParameter { detail: "matte PNG does not match recipe" }
+    }
+    move dec.image.tile.u8_data
+}
+
 priv fn valid_shape(shape: MaskShape) -> bool {
     match shape {
+        .Raster { label,width,height,matte_png_b64,refine,feather } =>
+            label.len() <= 80 && percent(refine) && percent(feather)
+                && (try matte_alpha(width,height,matte_png_b64)) is .Ok,
         .Linear { x0, y0, x1, y1 } => unit_point(x0, y0) && unit_point(x1, y1),
         .Radial { cx, cy, rx, ry, angle_deg, feather } =>
             unit_point(cx, cy) && within(rx, 0.002f32, 2.0f32) && within(ry, 0.002f32, 2.0f32)
@@ -308,12 +333,18 @@ priv fn validate_local(r: Recipe) fails { Error } {
             fail .InvalidParameter { detail: "invalid spot" }
         }
     }
+    let matte_bytes = 0u64
     let brush_points = 0u64
     for m in r.masks.view_of() {
         if m.name.len() > 80 || !percent(m.opacity) || m.components.len() > 64 {
             fail .InvalidParameter { detail: "invalid mask name, opacity or component count" }
         }
         for c in m.components.view_of() {
+            if c.shape is .Raster { width,height,.. } {
+                let size = width.to_u64()*height.to_u64()
+                if size > 16777216-matte_bytes { fail .InvalidParameter { detail: "recipe exceeds 16 MiB of mattes" } }
+                matte_bytes += size
+            }
             if c.shape is .Brush { points, .. } {
                 brush_points += points.len()
                 if brush_points > 4096 { fail .InvalidParameter { detail: "recipe exceeds 4096 brush points" } }
@@ -349,7 +380,8 @@ pub fn Recipe.validate(r: Recipe) fails { Error } {
         r.color.vibrance, r.color.saturation, g.balance, d.clarity, d.dehaze, d.vignette,
         d.texture, c.vertical, c.horizontal, c.distortion])?
     sliders(mixer(r.color.bw_mix))?
-    for v in [r.denoise.chroma, r.denoise.luma, r.denoise.luma_detail, d.sharpen_masking, g.blending,
+    if r.denoise.ai_model.len() > 128 { fail .InvalidParameter { detail: "invalid AI model ID" } }
+    for v in [r.denoise.ai_strength, r.denoise.chroma, r.denoise.luma, r.denoise.luma_detail, d.sharpen_masking, g.blending,
         r.color.defringe_purple, r.color.defringe_green, d.grain_amount, d.grain_size, d.grain_roughness] {
         if !within(v, 0.0f32, 100.0f32) { fail .InvalidParameter { detail: "strength outside [0,100]" } }
     }
@@ -413,7 +445,7 @@ pub fn Recipe.apply_masked(dst: Recipe, src: Recipe, mask: RecipeMask) -> Recipe
         out.color.defringe_purple = src.color.defringe_purple
         out.color.defringe_green = src.color.defringe_green
     }
-    if mask.denoise { out.denoise = src.denoise }
+    if mask.denoise { out.denoise = src.denoise.clone() }
     if mask.detail { out.detail = src.detail }
     let grain = if mask.grain { src.detail } else { dst.detail }
     out.detail.grain_amount = grain.grain_amount

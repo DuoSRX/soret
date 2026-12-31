@@ -258,3 +258,56 @@ test "Metal desktop refuses three busy surfaces and an unbound pending handoff" 
         Surfaces.clear()
     }
 }
+
+test "Metal AI strength reuses both inputs and releases the blend pipeline" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native,heme.gpu.metal.Metal,DisplayRing(true),std.tasks.PoolTasks } {
+        if !metal_available() { return }
+        let cache = BlendCache {}
+        let src = ramp_image()?
+        let clean = heme.core.RasterImage.zeros(src.meta)?
+        for a in [25.0f32,50.0,100.0] {
+            let r = cache.mix("preview",src,clean,src.meta.bounds(),soret.catalog.Denoise { ai_strength: a,ai_model: "fixture" })?
+            assert cache.pipeline != 0
+            assert std.f32.abs(r.tile.f32_data[3*255]-(1.0-a/100.0)) < 0.00001
+        }
+        cache.clear()
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+@timeout(ms: 180000)
+test "opt-in Sony Raster Metal render and warm AI blend timings" {
+    if !std.os.macos() { return }
+    provide { soret.ai.Native,soret.ai.Quiet,heme.gpu.metal.Native,heme.gpu.metal.Metal,DisplayHistogram,DisplayRing(true),
+        std.sys.Host,std.tasks.PoolTasks,soret.ingest.WithoutLibRaw } {
+        let dir = std.sys.Env.var_non_empty("SORET_AI_FIXTURES") ?? return
+        if !soret.ai.ai_capabilities().vision_available { return }
+        for name in ["DSC07311.ARW","DSC05610.ARW"] {
+            let raw = std.sys.Fs.read(soret.catalog.join_path(dir,name))?
+            let smart = soret.ingest.build_smart_preview_for_raw(raw)?
+            let src = heme.develop.decode_smart_preview(smart)?
+            let shape = soret.ai.select(src,"subject")?
+            let r = soret.catalog.Recipe { masks: [soret.catalog.Mask { components: [soret.catalog.MaskComponent { shape: move shape }],
+                adjustments: soret.catalog.MaskAdjustments { exposure_ev: 0.8 } }] }
+            let slot = Slot { id: name.clone(),preview: .Some(src.clone()),hdr: true }
+            defer slot.close()
+            let frame = slot.render(.Loupe,Viewport { w: 1024,h: 1024 },r)?
+            assert frame.developed.metal
+            let cpu = develop(src,r,1024)?
+            let peak = peak_delta(cpu.rgba,frame.developed.rgba)
+            std.sys.Stdio.eprintln("$name local exposure Metal/CPU peak $peak")
+            assert peak <= 1
+            let clean = heme.core.RasterImage.zeros(src.meta)?
+            let d = soret.catalog.Denoise { ai_strength: 50.0,ai_model: "fixture" }
+            let _ = slot.blend.mix(name,src,clean,src.meta.bounds(),d)?
+            assert slot.blend.pipeline != 0
+            let start = std.sys.Clock.now()
+            for i in 0..20u64 {
+                d.ai_strength = i.to_f32()*5.0
+                let _ = slot.blend.mix(name,src,clean,src.meta.bounds(),d)?
+            }
+            std.sys.Stdio.eprintln("$name warm blend ms ${(std.sys.Clock.now()-start).to_f64()/20000000.0}")
+        }
+    }
+}

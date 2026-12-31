@@ -1,0 +1,210 @@
+namespace soret.desktop
+
+priv layer PausedPrediction(started: std.sync.Channel<bool>,resume: std.sync.Channel<bool>): Catalog needs { Catalog } {
+    fn predict(_id: str,_q: soret.ai.Request,cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> soret.ai.Prediction
+        fails { soret.catalog.Error } {
+        // Simulate an uninterruptible native call that only observes the
+        // cancellation after the foreground worker has rendered a new photo.
+        let _ = started.try_send(true)
+        let _ = resume.recv_timeout(5000000000)
+        if cancel.load(.Acquire) { percent.store(3,.Release) }
+        soret.ai.Prediction { model: "late" }
+    }
+    ..
+}
+
+priv fn paused_worker(jobs: std.sync.Channel<AiJob>,replies: std.sync.Channel<AiReply>,cancel: std.sync.Atomic<bool>,
+    percent: std.sync.Atomic<u64>,started: std.sync.Channel<bool>,resume: std.sync.Channel<bool>) needs { Catalog } {
+    provide { PausedPrediction(started,resume) } { ai_worker(jobs,replies,cancel,percent) }
+}
+
+test "photo navigation cancels inference while the next open and render finish independently" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,soret.ingest.CpuExport,soret.ingest.WithoutLibRaw,
+        std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let s = sample_state()
+            s.mode = .Loupe
+            let jpeg = example()?
+            let id = std.enc.hex_32(std.hash.blake3(jpeg))
+            let meta = soret.catalog.PhotoMeta { id: id.clone(),filename: "b.jpg",width: 80,height: 48,
+                original_key: "original/b.jpg",preview_key: "preview/b.jpg",thumb_key: "thumb/b.jpg" }
+            assert soret.catalog.Library.ingest(meta,jpeg,jpeg,jpeg,b"")?
+            s.items[1] = soret.catalog.summary(Catalog.photo(id)?)
+            let jobs = std.sync.Channel.new<AiJob>(1)
+            let replies = std.sync.Channel.new<AiReply>(1)
+            defer std.sync.Channel.release(move jobs)
+            defer std.sync.Channel.release(move replies)
+            let started = std.sync.Channel.new<bool>(1)
+            let resume = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move started)
+            defer std.sync.Channel.release(move resume)
+            let cancel = std.sync.Atomic.new(false)
+            let percent = std.sync.Atomic.new(0u64)
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let slot = Slot {}
+            defer slot.close()
+            scope {
+                let task = fork { paused_worker(jobs,replies,cancel,percent,started,resume) }
+                defer std.tasks.Task.join_ok(move task)
+                defer std.sync.Channel.close(jobs)
+                s.apply(.Local(.Neural))
+                assert s.tick_ai(jobs,replies,cancel,percent) && !s.busy
+                assert started.recv_timeout(3000000000) is .Ok
+                s.select(1)
+                let _ = s.tick_ai(jobs,replies,cancel,percent)
+                assert cancel.load(.Acquire) && s.ai_view is .Some
+                let work = s.take_work(1) ?? fail bad("Open stalled")
+                let .Record(r) = perform(mut slot,work,stop.token())? else { fail bad("Expected open") }
+                assert r.meta.id == id
+                s.busy = false
+                s.receive_record(move r)
+                s.render = true
+                let render = s.take_work(2) ?? fail bad("Render stalled")
+                let .Picture(shown,_,pic) = perform(mut slot,render,stop.token())? else { fail bad("Expected render") }
+                assert shown == id && !pic.developed.rgba.is_empty() && replies.try_recv() is .Err
+                assert resume.try_send(true) is .Ok
+            }
+            assert percent.load(.Acquire) == 3 && s.tick_ai(jobs,replies,cancel,percent)
+            assert s.ai_view is .None && s.busy && s.edits.is_empty() && s.record.state.recipe.denoise.ai_strength == 0.0
+        }
+    }
+}
+
+test "virtual copy inherits one physical AI cache for export, fit and 1:1" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,soret.ingest.CpuExport,soret.ingest.WithoutLibRaw,
+        std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let jpeg = example()?
+            let report = soret.ingest.ingest_bytes(jpeg,"a.jpg")
+            let id = report.photo_ids[0]
+            let copy = std.enc.hex_32(std.hash.blake3("copy"))
+            let model = "denoise-rgb-$id"
+            let d = soret.catalog.Denoise { ai_model: model.clone(),ai_strength: 100.0 }
+            let recipe = soret.catalog.Recipe { denoise: d.clone() }
+            let clean = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(80,48,.F32,.LinearSrgb,.Rgb)?)?
+            soret.catalog.BlobStore.put(soret.ai.derivative_key(id,model,true),soret.ingest.encode_derivative(clean))?
+            let smart = heme.develop.encode_smart_preview(clean,heme.develop.SmartPreviewOptions {})?
+            soret.catalog.BlobStore.put(soret.ai.derivative_key(id,model,false),smart)?
+            let ops = [soret.catalog.SyncOp { op_id: "edit",client_id: "test",timestamp_ms: now_ms(),photo_id: id.clone(),kind: .SetRecipe(recipe.clone()) },
+                soret.catalog.SyncOp { op_id: "copy",client_id: "test",timestamp_ms: now_ms()+1,photo_id: copy.clone(),
+                    kind: .CreateVirtualCopy { source_id: id.clone(),copy_label: "Copy" } }]
+            assert Catalog.push(ops,"")?.applied.len() == 2
+            let outputs: Vec<Vec<u8>> = []
+            for photo in [id.clone(),copy.clone()] {
+                let r = Catalog.photo(photo)?
+                assert r.state.recipe == recipe
+                let data = Catalog.derivative(r.meta,d,true)
+                assert !data.is_empty()
+                let opts = soret.ingest.ExportOptions { format: "png",derivative: move data }
+                let (png,_) = soret.ingest.export_catalog_photo(jpeg,r.meta,r.state.recipe,opts)?
+                let decoded = heme.codecs.decode_png(png,heme.codecs.DecodeOptions {})?
+                assert decoded.image.tile.u8_data[99] == 0
+                outputs.push(move png)
+                let slot = Slot {}
+                defer slot.close()
+                for mode in [Mode.Loupe,.Pixels] {
+                    slot.load(soret.catalog.summary(r),mode,"")?
+                    slot.load_derivative(r.meta,d,mode)
+                    let before = slot.render(mode,Viewport {},soret.catalog.Recipe {})?
+                    let after = slot.render(mode,Viewport {},r.state.recipe)?
+                    assert peak_delta(before.developed.rgba,after.developed.rgba) > 20
+                    outputs.push(move after.developed.rgba)
+                }
+            }
+            for i in 0..3u64 { assert outputs[i] == outputs[i+3] }
+            for full in [true,false] { assert !soret.catalog.BlobStore.exists(soret.ai.derivative_key(copy,model,full))? }
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "Sony CFA identity stays registered on export and 1:1 with optics on and off" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,soret.ingest.CpuExport,soret.ingest.WithoutLibRaw,std.sys.Host,std.tasks.PoolTasks } {
+        let dir = std.sys.Env.var_non_empty("SORET_RAWS_DIR") ?? return
+        let path = soret.catalog.join_path(dir,"DSC07311.ARW")
+        if !std.sys.Fs.exists(path)? { return }
+        let raw = std.sys.Fs.read(path)?
+        let frame = heme.raw.decode_frame_parallel(raw,heme.raw.DecodeOptions { max_pixels: soret.ingest.MAX_EXPORT_PIXELS })?
+        let bytes = soret.ingest.encode_cfa(frame)
+        let clean = soret.ingest.decode_cfa(bytes,frame.probe) ?? fail bad("Invalid CFA")
+        let model = "denoise-rawnind-bayer"
+        let slot = Slot { id: "sony",source: raw_source(move frame),ai_frame: .Some(move clean),ai_model: model.clone(),ai_full: true }
+        defer slot.close()
+        let v = Viewport { w: 512,h: 384,x: 120,y: 200 }
+        let previous: Vec<u8> = []
+        for enabled in [true,false] {
+            let r = soret.catalog.Recipe { optics: soret.catalog.Optics { lens_correction: enabled,remove_ca: enabled } }
+            let before = slot.render(.Pixels,v,r)?
+            let opts = soret.ingest.ExportOptions { format: "png",max_edge: 1024,strip_metadata: true }
+            let (original,_) = soret.ingest.export_with_options(raw,r,opts)?
+            r.denoise = soret.catalog.Denoise { ai_model: model.clone(),ai_strength: 100.0 }
+            let after = slot.render(.Pixels,v,r)?
+            assert slot.ai_tile is .Some
+            let tile_peak = peak_delta(before.developed.rgba,after.developed.rgba)
+            opts.derivative = bytes.clone()
+            let (exported,_) = soret.ingest.export_with_options(raw,r,opts)?
+            let a = heme.codecs.decode_png(original,heme.codecs.DecodeOptions {})?
+            let b = heme.codecs.decode_png(exported,heme.codecs.DecodeOptions {})?
+            let export_peak = peak_delta(a.image.tile.u8_data,b.image.tile.u8_data)
+            std.sys.Stdio.eprintln("Sony optics $enabled export peak $export_peak 1:1 peak $tile_peak")
+            assert tile_peak <= 1 && export_peak <= 1
+            if !previous.is_empty() { assert peak_delta(previous,after.developed.rgba) > 1 }
+            previous = move after.developed.rgba
+        }
+    }
+}
+
+priv fn read_ai_post(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError,soret.catalog.Error } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 8192 {
+        if std.sys.Net.recv(conn,mut data)? == 0 { break }
+        let text = std.text.from_utf8_slice(data.view_of()) ?? fail bad("Invalid request")
+        if text.contains("\r\n\r\n") && text.ends_with("}") { return move text }
+    }
+    fail bad("Incomplete AI request")
+}
+
+@timeout(ms: 10000)
+test "remote AI cancellation posts the matching unique ID on a second connection" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        provide { Remote(move url,"",stop) } {
+            let previous = ""
+            for kind in ["denoise","subject"] {
+                let cancel = std.sync.Atomic.new(false)
+                let percent = std.sync.Atomic.new(0u64)
+                scope {
+                    let task = fork {
+                        let result: Option<soret.ai.Prediction> = try Catalog.predict("one",soret.ai.Request { kind: kind.clone() },cancel,percent)
+                        result is .None
+                    }
+                    errdefer std.tasks.Task.cancel(move task)
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let req = read_ai_post(conn)?
+                    assert req.starts_with("POST /api/photos/one/ai ")
+                    let id = ""
+                    for line in req.lower().split("\r\n") {
+                        if line.starts_with("x-soret-job-id:") { id = line.splitn(":",2)[1].trim() }
+                    }
+                    assert id != "" && id != previous
+                    cancel.store(true,.Release)
+                    let second = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move second)
+                    let post = read_ai_post(second)?
+                    assert post.starts_with("POST /api/ai/cancel ") && post.ends_with("{\"job_id\":\"$id\"}")
+                    std.sys.Net.send(second,b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                    assert std.tasks.Task.join_ok(move task) && percent.load(.Acquire) == 0
+                    previous = move id
+                }
+            }
+        }
+    }
+}

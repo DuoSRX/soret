@@ -155,6 +155,10 @@ pub struct State {
     pan_drag: bool = false,
     pan_deadline: u64 = 0,
     warm_at: Option<(u64,u64)> = .None,
+    ai_queue: Option<(str,soret.ai.Request)> = .None,
+    ai_view: Option<AiView> = .None,
+    ai_cancel: bool = false,
+    ai_percent: u64 = 0,
     auto: Option<bool> = .None,
     split_ready: bool = false,
     before: bool = false,
@@ -406,7 +410,11 @@ pub fn State.select(mut s: State, i: u64) {
     if i >= s.items.len() { return }
     if s.history_focus != s.items[i].id { s.history_focus = "" }
     if !s.marked.contains(s.items[i].id) { s.clear_marks(); s.anchor = "" }
-    if s.record.meta.id != s.items[i].id { s.finish_number(true); s.commit_name() }
+    if s.record.meta.id != s.items[i].id {
+        if s.ai_view is .Some { s.ai_cancel = true }
+        s.finish_number(true)
+        s.commit_name()
+    }
     s.pinned = ""
     s.selected = i
     s.reveal(s.offset+i)
@@ -743,6 +751,7 @@ pub fn State.end_crop(mut s: State, save: bool) {
 
 pub fn State.switch_mode(mut s: State, mode: Mode) {
     if mode == s.mode { return }
+    if s.ai_view is .Some { s.ai_cancel = true }
     s.history_focus = ""
     s.zoom_click = .None
     if mode == .Pixels && s.tool_center() is .Some((u,v)) {

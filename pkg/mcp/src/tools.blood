@@ -20,7 +20,7 @@ priv fn choice(values: [str]) -> str { "{\"type\":\"string\",\"enum\":${std.json
 priv fn spec_schema(s: soret.automation.ControlSpec) -> str {
     match s.kind {
         "enum" => choice(s.enum_values),
-        "string" => "{\"type\":\"string\",\"maxLength\":80}",
+        "string" => "{\"type\":\"string\",\"maxLength\":${s.max.to_u64()}}",
         "boolean" => BOOL.clone(),
         "points" => "{\"type\":\"array\",\"items\":$POINT,\"anyOf\":[{\"maxItems\":0},{\"minItems\":2}]}",
         _ => "{\"type\":\"${s.kind}\",\"minimum\":${std.json.encode(s.min)},\"maximum\":${std.json.encode(s.max)}}",
@@ -51,6 +51,7 @@ priv fn properties(specs: [soret.automation.ControlSpec], prefix: str) -> str {
                 "Linear" => obj(sub,["x0","y0","x1","y1"]),
                 "Radial" => obj(sub,["cx","cy","rx","ry"]),
                 "Brush" => obj(sub,["points","radius"]),
+                "Raster" => obj(sub,["width","height","matte_png_b64"]),
                 _ => obj(sub),
             }
         }
@@ -103,7 +104,10 @@ priv fn schema_field(name: str, key: str, specs: [soret.automation.ControlSpec])
         "captured_at" => "{\"type\":[\"string\",\"null\"]}",
         "add_tags" | "remove_tags" | "add_albums" | "remove_albums" => array(TEXT,0,200),
         "mode" => if name == "ui_navigate" { choice(["grid","loupe","pixels","compare"]) } else { choice(["tone","wb","both"]) },
-        "kind" => choice(["wb","color_range","spot_source","map_coords"]),
+        "refine" | "feather" | "strength" => "{\"type\":\"number\",\"minimum\":0,\"maximum\":100}",
+        "model" => TEXT.clone(),
+        "op" => choice(["add","subtract","intersect"]),
+        "kind" => if name == "select_mask" { choice(["subject","sky","background","object"]) } else { choice(["wb","color_range","spot_source","map_coords"]) },
         "x" | "y" => "{\"type\":\"number\",\"minimum\":0,\"maximum\":1}",
         "radius" => "{\"type\":\"number\",\"minimum\":0.001,\"maximum\":0.25,\"default\":0.025}",
         "action" => if name == "ui_trigger" { choice(soret.automation.trigger_names()) } else if name == "manage_stacks" { choice(["auto_stack","stack","unstack","set_cover"]) } else { choice(["save","delete"]) },

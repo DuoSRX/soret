@@ -1,0 +1,67 @@
+namespace soret.desktop
+
+// One pair of immutable linear inputs per Slot. Strength is a push constant.
+// The Heme develop API accepts host rasters, so only the mixed result is read
+// back. A changed photo, source tile, lens setting or model invalidates both.
+pub struct BlendCache {
+    key: str = "",
+    pipeline: u64 = 0,
+    buffers: [u64; 3] = [0; 3],
+}
+
+pub fn BlendCache.clear(mut cache: BlendCache) needs { heme.develop.gpu.ComputeBackend } {
+    for id in cache.buffers { if id != 0 { heme.develop.gpu.ComputeBackend.destroy_buffer(id) } }
+    if cache.pipeline != 0 { heme.develop.gpu.ComputeBackend.destroy_pipeline(cache.pipeline) }
+    cache = BlendCache {}
+}
+
+priv fn BlendCache.compute(mut cache: BlendCache,key: str,src: heme.core.RasterImage,clean: heme.core.RasterImage,
+    rect: heme.core.TileRect,strength: f32) -> heme.core.RasterImage
+    needs { heme.develop.gpu.ComputeBackend } fails { heme.develop.gpu.ComputeError,heme.core.HemeError } {
+    let size = rect.area()*3
+    if size > 11184810 || !clean.meta.bounds().contains_rect(rect) { fail .Unsupported }
+    let meta = clean.meta.with_size(rect.w,rect.h)?
+    if cache.key != key {
+        cache.clear()
+        let code = "#include <metal_stdlib>\nusing namespace metal;\nkernel void blend_linear(device const float *src [[buffer(0)]], device const float *clean [[buffer(1)]], device float *out [[buffer(2)]], constant float &a [[buffer(3)]], uint i [[thread_position_in_grid]]) { out[i] = mix(src[i],clean[i],a); }"
+        cache.pipeline = heme.develop.gpu.ComputeBackend.create_pipeline(code,"blend_linear",256,1,1)?
+        for i in 0..3u64 { cache.buffers[i] = heme.develop.gpu.ComputeBackend.create_buffer(size*4)? }
+        if src.meta == meta {
+            heme.develop.gpu.ComputeBackend.write_floats(cache.buffers[0],src.tile.f32_data)?
+        } else {
+            let linear = soret.ingest.linear_proxy(src,meta.color_space == .LinearDisplayP3,0)?
+            if linear.meta != meta { fail .Unsupported }
+            heme.develop.gpu.ComputeBackend.write_floats(cache.buffers[0],linear.tile.f32_data)?
+        }
+        if rect == clean.meta.bounds() {
+            heme.develop.gpu.ComputeBackend.write_floats(cache.buffers[1],clean.tile.f32_data)?
+        } else {
+            let tile = raster_tile(clean,rect)?
+            heme.develop.gpu.ComputeBackend.write_floats(cache.buffers[1],tile.tile.f32_data)?
+        }
+        cache.key = key.clone()
+    }
+    let cmd = heme.develop.gpu.ComputeBackend.begin()?
+    defer heme.develop.gpu.ComputeBackend.destroy_command(cmd)
+    let params: Vec<u8> = []
+    params.push_u32_le(std.f32.to_bits(strength/100.0))
+    heme.develop.gpu.ComputeBackend.dispatch(cmd,cache.pipeline,cache.buffers,params,size.to_u32(),1,1)?
+    heme.develop.gpu.ComputeBackend.submit(cmd)?
+    let image = heme.core.RasterImage.zeros(meta)?
+    heme.develop.gpu.ComputeBackend.wait(cmd)?
+    heme.develop.gpu.ComputeBackend.read_floats(cache.buffers[2],mut image.tile.f32_data)?
+    move image
+}
+
+pub fn BlendCache.mix(mut cache: BlendCache,key: str,src: heme.core.RasterImage,clean: heme.core.RasterImage,
+    rect: heme.core.TileRect,d: soret.catalog.Denoise,tile: bool = false) -> heme.core.RasterImage
+    needs { heme.develop.gpu.ComputeBackend,Surfaces,std.tasks.Tasks } fails { heme.core.HemeError } {
+    if std.os.target() is .MacOs {
+        if Surfaces.enabled() && (tile || rect == clean.meta.bounds()) {
+            let result: Option<heme.core.RasterImage> = try cache.compute("$key/${d.ai_model}",src,clean,rect,d.ai_strength)
+            if result is .Some(image) { return move image }
+            cache.clear()
+        }
+    }
+    soret.ingest.blend(src,clean,d.ai_strength,rect.x.to_u32(),rect.y.to_u32(),tile)?
+}

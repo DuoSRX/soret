@@ -1,0 +1,130 @@
+namespace soret.ingest
+
+// Private lossless, little-endian linear RGB cache. HSP1 caps the carrier
+// at 134M samples, too small for three channels of a 61 MP sensor.
+pub fn encode_derivative(image: heme.core.RasterImage) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(20+image.tile.f32_data.len()*4)
+    out.push_u32_le(0x31444153)
+    out.push_u32_le(image.meta.width)
+    out.push_u32_le(image.meta.height)
+    out.push_u32_le(if image.meta.color_space == .LinearDisplayP3 { 2 } else { 1 })
+    for v in image.tile.f32_data.view_of() { out.push_u32_le(std.f32.to_bits(v)) }
+    let crc = std.hash.crc32(out.view_of())
+    out.push_u32_le(crc)
+    move out
+}
+
+pub fn derivative(bytes: [u8],full: bool) -> Option<heme.core.RasterImage> {
+    if bytes.is_empty() { return .None }
+    if !full { return try heme.develop.decode_smart_preview_with_limit(bytes,MAX_PREVIEW_PIXELS) }
+    if bytes.len() < 20 || bytes.load_u32_le(0) != 0x31444153 { return .None }
+    let w = bytes.load_u32_le(4)
+    let h = bytes.load_u32_le(8)
+    let n = w.to_u64()*h.to_u64()
+    if n > MAX_EXPORT_PIXELS || bytes.len() != 20+n*12 || bytes.load_u32_le(bytes.len()-4) != std.hash.crc32(bytes[..bytes.len()-4]) { return .None }
+    let space: heme.core.ColorSpace = if bytes.load_u32_le(12) == 2 { .LinearDisplayP3 } else { .LinearSrgb }
+    let meta = heme.core.ImageMeta.new(w,h,.F32,space,.Rgb) ?? return .None
+    let image = heme.core.RasterImage.zeros(meta) ?? return .None
+    for i in 0..n*3 {
+        let v = std.f32.from_bits(bytes.load_u32_le(16+i*4))
+        if !std.f32.is_finite(v) { return .None }
+        image.tile.f32_data[i] = v
+    }
+    .Some(move image)
+}
+
+// Source remains immutable for Before and for subsequent strength changes.
+pub fn blend(src: heme.core.RasterImage,clean: heme.core.RasterImage,strength: f32,
+    x: u32 = 0,y: u32 = 0,tile: bool = false) -> heme.core.RasterImage needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let out = if src.meta.format == .F32 && src.meta.color_space == clean.meta.color_space && src.meta.layout == .Rgb {
+        heme.core.RasterImage.zeros(src.meta)?
+    } else { linear_proxy(src,clean.meta.color_space == .LinearDisplayP3,0)? }
+    let linear = src.meta == out.meta
+    let a = strength/100.0
+    let stride = out.tile.stride_elems
+    let w = out.meta.width.to_u64()
+    let h = out.meta.height.to_u64()
+    let cw = clean.meta.width.to_u64()
+    let ch = clean.meta.height.to_u64()
+    let resize = !tile && (w != cw || h != ch)
+    std.tasks.par_for_chunks_mut(mut out.tile.f32_data.view_of_mut(),stride) { j,mut row =>
+        let sy = if resize { j*ch/h } else { std.num.min(ch-1,y.to_u64()+j) }
+        for i in 0..w {
+            let sx = if resize { i*cw/w } else { std.num.min(cw-1,x.to_u64()+i) }
+            for k in 0..3u64 {
+                let p = 3*i+k
+                let v = if linear { src.tile.f32_data[j*src.tile.stride_elems+p] } else { row[p] }
+                row[p] = v+(clean.tile.f32_data[sy*clean.tile.stride_elems+3*sx+k]-v)*a
+            }
+        }
+    }
+    move out
+}
+
+pub fn blend_cached(mut src: heme.core.RasterImage,bytes: [u8],d: soret.catalog.Denoise,full: bool)
+    needs { std.tasks.Tasks } {
+    if d.ai_strength <= 0.0 { return }
+    let clean = derivative(bytes,full) ?? return
+    if full && src.meta.bounds() != clean.meta.bounds() { return }
+    src = blend(src,clean,d.ai_strength) ?? return
+}
+
+test "linear derivative handles fractional strength, corruption and missing cache" {
+    provide { std.tasks.PoolTasks } {
+        let meta = heme.core.ImageMeta.new(4,3,.F32,.LinearDisplayP3,.Rgb)?
+        let src = heme.core.RasterImage.zeros(meta)?
+        let clean = heme.core.RasterImage.zeros(meta)?
+        clean.tile.f32_data[3] = 2.0
+        let bytes = encode_derivative(clean)
+        let d = soret.catalog.Denoise { ai_strength: 25.0 }
+        blend_cached(mut src,bytes,d,true)
+        assert src.tile.f32_data[3] == 0.5
+        bytes[20] = 123
+        blend_cached(mut src,bytes,d,true)
+        blend_cached(mut src,[],d,true)
+        assert src.tile.f32_data[3] == 0.5
+    }
+}
+
+// Cache sensor codes only. Always take calibration, active area, orientation
+// and lens profile from the physical original that supplied the cache key.
+pub fn encode_cfa(frame: heme.raw.Frame) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16+2*frame.cfa.len())
+    out.push_u32_le(0x31414643)
+    out.push_u32_le(frame.probe.width)
+    out.push_u32_le(frame.probe.height)
+    for v in frame.cfa.view_of() { out.push_u16_le(v) }
+    let crc = std.hash.crc32(out.view_of())
+    out.push_u32_le(crc)
+    move out
+}
+
+pub fn decode_cfa(bytes: [u8],probe: heme.raw.Probe) -> Option<heme.raw.Frame> {
+    let n = probe.width.to_u64()*probe.height.to_u64()
+    if n == 0 || n > MAX_EXPORT_PIXELS || bytes.len() != 16+2*n || bytes.load_u32_le(0) != 0x31414643
+        || bytes.load_u32_le(4) != probe.width || bytes.load_u32_le(8) != probe.height
+        || bytes.load_u32_le(bytes.len()-4) != std.hash.crc32(bytes[..bytes.len()-4]) { return .None }
+    let cfa = [bytes.load_u16_le(12+2*i) for i in 0..n]
+    .Some(heme.raw.Frame { probe: probe.clone(),cfa: move cfa })
+}
+
+priv fn export_sensor(frame: heme.raw.Frame,recipe: soret.catalog.Recipe,bytes: [u8]) -> heme.core.RasterImage
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let lens = raw_lens_options(recipe)
+    let a = recipe.denoise.ai_strength/100.0
+    if a > 0.0 && decode_cfa(bytes,frame.probe) is .Some(clean) {
+        let image = sensor(clean,false,lens)?
+        if a == 1.0 { return move image }
+        let src = sensor(frame,false,lens)?
+        for i in 0..image.tile.f32_data.len() {
+            let v = src.tile.f32_data[i]
+            image.tile.f32_data[i] = v+(image.tile.f32_data[i]-v)*a
+        }
+        return move image
+    }
+    let image = sensor(frame,false,lens)?
+    // An explicitly selected RGB model on a native RAW has default optics
+    // baked in. Only use that raster when the original has the same optics.
+    if (recipe.optics == soret.catalog.Optics {}) { blend_cached(mut image,bytes,recipe.denoise,true) }
+    move image
+}

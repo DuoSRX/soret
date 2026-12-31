@@ -1,0 +1,84 @@
+namespace soret.desktop
+
+// One outstanding request. Keep its cancellation flag, progress and reply
+// entirely separate from the foreground worker's busy and retry state.
+priv struct AiView { id: str, epoch: str, mode: Mode, mask: bool }
+priv struct AiJob { id: str, base: soret.catalog.Recipe, request: soret.ai.Request }
+priv struct AiReply { job: AiJob, result: std.Result<soret.ai.Prediction,soret.catalog.Error> }
+
+priv fn ai_worker(jobs: std.sync.Channel<AiJob>, replies: std.sync.Channel<AiReply>,
+    cancel: std.sync.Atomic<bool>, percent: std.sync.Atomic<u64>) needs { Catalog } {
+    loop {
+        let job = jobs.recv() ?? break
+        let result: std.Result<soret.ai.Prediction,soret.catalog.Error> = try {
+            if cancel.load(.Acquire) { fail bad("AI operation cancelled") }
+            std.Result.Ok(Catalog.predict(job.id,job.request,cancel,percent)?)
+        } catch {
+            Transient { detail } => .Err(bad(move detail)),
+            err => .Err(err),
+        }
+        let _ = replies.try_send(AiReply { job: move job,result: move result })
+    }
+}
+
+pub fn State.take_ai(mut s: State) -> Option<AiJob> {
+    if s.ai_view is .Some { return .None }
+    let (id,q) = std.mem.replace(mut s.ai_queue,.None) ?? return .None
+    let mask = q.kind != "denoise"
+    if s.ai_cancel || s.navigating || s.mode == .Grid || s.pair.active || s.proof.active || s.cropping || id != s.id() || id != s.record.meta.id
+        || mask && s.panel != MASKS { return .None }
+    s.ai_view = .Some(AiView { id: id.clone(),epoch: s.cursor.epoch.clone(),mode: s.mode,mask })
+    s.ai_percent = 0
+    .Some(AiJob { id: move id,base: s.record.state.recipe.clone(),request: move q })
+}
+
+pub fn State.ai_current(s: State) -> bool {
+    let .Some(view) = s.ai_view else { return false }
+    !s.ai_cancel && !s.navigating && !s.pair.active && !s.proof.active && !s.cropping && view.mode == s.mode && view.epoch == s.cursor.epoch
+        && view.id == s.id() && view.id == s.record.meta.id && (!view.mask || s.panel == MASKS)
+}
+
+pub fn State.finish_ai(mut s: State, move reply: AiReply) {
+    let current = s.ai_current()
+    s.ai_view = .None
+    if !current {
+        if s.notice == "Cancelling…" || s.notice == "Running AI Denoise…" || s.notice.starts_with("Detecting ") { s.notice = "" }
+        return
+    }
+    let p = match move reply.result {
+        .Ok(prediction) => move prediction,
+        .Err(.InvalidParameter { detail }) => { s.notice = move detail; return },
+        .Err(_) => { s.notice = "Cannot run AI on this photo"; return },
+    }
+    let AiJob { id,base,request: q } = move reply.job
+    if id != s.id() || s.record.state.recipe != base || s.dragging {
+        s.notice = "Photo changed during detection. Try again."
+        return
+    }
+    let r = soret.ai.apply(base,q,p) ?? { s.notice = "Cannot add AI edit. Check mask limits."; return }
+    s.notice = ""
+    if q.kind != "denoise" {
+        s.local.mask = q.mask_index ?? r.masks.len()-1
+        s.local.component = r.masks[s.local.mask].components.len()-1
+        s.local.cover = .Ruby
+        s.local.overlay_for = .None
+        s.local.mattes_for = .None
+    }
+    s.edit(.SetRecipe(move r))
+}
+
+pub fn State.tick_ai(mut s: State,jobs: std.sync.Channel<AiJob>,replies: std.sync.Channel<AiReply>,
+    cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> bool {
+    if s.ai_view is .Some {
+        if !s.ai_current() { s.ai_cancel = true; cancel.store(true,.Release) }
+        if replies.try_recv() is .Ok(reply) { s.finish_ai(move reply); return true }
+        let n = percent.load(.Acquire)
+        if n != s.ai_percent { s.ai_percent = n; return true }
+    } else if s.take_ai() is .Some(job) {
+        cancel.store(false,.Release)
+        percent.store(0,.Release)
+        if jobs.try_send(move job) is .Err { s.ai_view = .None; s.notice = "AI worker unavailable" }
+        return true
+    }
+    false
+}

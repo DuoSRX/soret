@@ -936,3 +936,18 @@ test "CAS retries compare the original photo, kind and full recipe even after re
         assert again.seq() == log.seq()
     }
 }
+
+test "legacy denoise defaults and bounded Raster validation" {
+    let r = std.json.decode<Recipe>("{\"denoise\":{\"luma\":5}}")?
+    assert r.denoise.ai_strength == 0.0 && r.denoise.ai_model == ""
+    r.denoise.ai_strength = 101.0
+    assert (try r.validate()) is .Err
+    r.denoise.ai_strength = 0.0
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+    assert matte_alpha(1,1,png)? == [255u8].to_vec()
+    for w in [0u32,2u32,2049u32] { assert (try matte_alpha(w,1,png)) is .Err }
+    assert (try matte_alpha(1,1,"invalid")) is .Err
+    assert (try matte_alpha(1,1,std.text.repeat("A",700001))) is .Err
+    r.masks.push(Mask { components: [MaskComponent { shape: .Raster { width: 1,height: 1,matte_png_b64: png.clone(),refine: -1.0 } }] })
+    assert (try r.validate()) is .Err
+}

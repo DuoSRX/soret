@@ -122,7 +122,7 @@ pub fn Param.label(p: Param) -> str {
     match p {
         .Temp => "Temp", .Tint => "Tint", .Exposure => "Exposure", .Contrast => "Contrast", .Highlights => "Highlights",
         .Shadows => "Shadows", .Whites => "Whites", .Blacks => "Blacks", .Vibrance => "Vibrance", .Saturation => "Saturation",
-        .Texture => "Texture", .Clarity => "Clarity", .Dehaze => "Dehaze", .Luma => "Luma Denoise", .LumaDetail => "Luma Detail",
+        .Texture => "Texture", .Clarity => "Clarity", .Dehaze => "Dehaze", .Neural => "AI Denoise", .Luma => "Luma Denoise", .LumaDetail => "Luma Detail",
         .Chroma => "Chroma Denoise", .Sharpen => "Sharpen", .Radius => "Sharpen Radius", .Masking => "Sharpen Masking",
         .Vignette => "Vignette", .Grain => "Film Grain", .Size => "Grain Size", .Roughness => "Grain Roughness",
         .Purple => "Purple Defringe", .Green => "Green Defringe",
@@ -300,7 +300,12 @@ priv fn card_body(mut v: ui.View<Msg>, s: State, i: u64, t: Theme) {
             }
             for band in 0..8u64 { param_row(mut v,s,mixer_param(s.mixer,band),r,t) }
         },
-        DETAIL => for p in card_params(DETAIL) { param_row(mut v,s,p,r,t) },
+        DETAIL => {
+            let running = s.ai_view is .Some || s.ai_queue is .Some
+            let title = if running { "Cancel   ·   ${s.ai_percent}%" } else { "Run AI Denoise" }
+            v.button_box("denoise",title,ui.Sizing.Fill,fixed(27.0),t.button,.Local(.Neural))
+            for p in card_params(DETAIL) { param_row(mut v,s,p,r,t) }
+        },
         OPTICS => {
             if !audit || !r.optics.lens_correction || !r.optics.remove_ca {
                 v.row("correction",row_box(s)) { mut v =>

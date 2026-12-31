@@ -1,0 +1,56 @@
+namespace soret.ai
+
+pub shareable extern service Native {
+    fn directory(mut buf: [u8]) -> u64 = "soret_ai_directory"
+    fn open(data: [u8],bayer: i32) -> u64 = "soret_ai_open"
+    fn close(id: u64) = "soret_ai_close"
+    fn run(id: u64,mut input: [f32],mut output: [f32],edge: u32,channels: u32) -> i32 = "soret_ai_run"
+    fn enabled() -> i32 = "soret_ai_enabled"
+    fn available() -> i32 = "soret_ai_platform_available"
+    fn mask(rgb: [u8],w: u32,h: u32,x: f32,y: f32,mut alpha: [u8]) -> i32 = "soret_ai_platform_mask"
+    fn version(mut out: [u8]) -> u64 = "soret_ai_version"
+    fn segment(model: [u8],rgb: [u8],w: u32,h: u32,mut alpha: [u8]) -> i32 = "soret_ai_segment"
+}
+
+pub fn select(src: heme.core.RasterImage, kind: str, x: f32 = -1.0, y: f32 = -1.0,
+    refine: f32 = 50.0, feather: f32 = 0.0) -> soret.catalog.MaskShape
+    needs { Native,Progress,std.tasks.Tasks,std.sys.Fs } fails { soret.catalog.Error } {
+    let label = match kind {
+        "subject" => "Subject", "background" => "Background", "sky" => "Sky", "object" => "Object",
+        _ => fail bad("Unknown AI selection"),
+    }
+    if kind == "object" && !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) { fail bad("Object requires source x,y in [0,1]") }
+    if !(refine >= 0.0 && refine <= 100.0 && feather >= 0.0 && feather <= 100.0) { fail bad("Invalid refinement or feather") }
+    if Progress.cancelled() { fail bad("AI selection cancelled") }
+    let image = heme.develop.process_parallel(src,heme.develop.Recipe {},heme.develop.RenderOptions {
+        max_edge: 1024,output_space: .Srgb,output_format: .U8,compute_histogram: false,
+    }) ?? fail bad("Cannot prepare selection")
+    let w = image.image.meta.width
+    let h = image.image.meta.height
+    let rgb = image.image.tile.u8_data
+    let alpha = Vec.filled<u8>(w.to_u64()*h.to_u64(),0)
+    if Native.enabled() == 0 { fail bad("Local AI disabled by SORET_AI") }
+    if Progress.cancelled() { fail bad("AI selection cancelled") }
+    let status = if kind != "sky" && Native.available() == 1 {
+        Native.mask(rgb,w,h,if kind == "object" { x } else { -1.0 },y,mut alpha)
+    } else { -1i32 }
+    if Progress.cancelled() { fail bad("AI selection cancelled") }
+    if status == -2 { fail bad("No foreground object found") }
+    if status != 0 {
+        if kind == "object" { fail bad("Object requires macOS 14.4 or later") }
+        if !ai_capabilities().ort_available { fail bad("Install ONNX Runtime to use this selection") }
+        let data = weights(if kind == "sky" { "sky-skyseg" } else { "subject-u2netp" })?
+        if Progress.cancelled() { fail bad("AI selection cancelled") }
+        if Native.segment(data,rgb,w,h,mut alpha) != 0 { fail bad("ONNX selection failed") }
+    }
+    if Progress.cancelled() { fail bad("AI selection cancelled") }
+    if kind == "background" { for i in 0..alpha.len() { alpha[i] = 255-alpha[i] } }
+    let meta = heme.core.ImageMeta.new(w,h,.U8,.GraySrgb,.Gray) ?? fail bad("Invalid matte dimensions")
+    let gray = heme.core.RasterImage.from_u8(meta,move alpha) ?? fail bad("Invalid matte")
+    let png = heme.codecs.encode_png(gray,heme.codecs.ImageMetadata.empty(),heme.codecs.EncodeOptions {
+        strip_metadata: true,lossless: true,
+    }) ?? fail bad("Cannot compress matte")
+    let b64 = heme.ops.encode_base64(png)
+    if b64.len() > 700000 { fail bad("Selection exceeds matte size limit") }
+    .Raster { label: move label,width: w,height: h,matte_png_b64: move b64,refine,feather }
+}

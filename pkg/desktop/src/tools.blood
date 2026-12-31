@@ -6,10 +6,11 @@ priv const SHAPE_WORDS: [str; 5] = ["Linear","Radial","Brush","Luma","Color"]
 
 pub fn State.tools_shown(s: State) -> bool { s.local_mode() && s.darkroom() && !s.cropping }
 
-priv fn shape_kind(shape: soret.catalog.MaskShape) -> ShapeKind {
+priv fn shape_kind(shape: soret.catalog.MaskShape) -> Option<ShapeKind> {
     match shape {
-        .Linear { .. } => .Linear, .Radial { .. } => .Radial, .Brush { .. } => .Brush,
-        .LumaRange { .. } => .Luma, .ColorRange { .. } => .Color,
+        .Raster { .. } => .None,
+        .Linear { .. } => .Some(.Linear), .Radial { .. } => .Some(.Radial), .Brush { .. } => .Some(.Brush),
+        .LumaRange { .. } => .Some(.Luma), .ColorRange { .. } => .Some(.Color),
     }
 }
 
@@ -19,7 +20,7 @@ pub fn State.held_shape(s: State) -> Option<ShapeKind> {
     if s.local.armed is .Some { return .Some(.Brush) }
     let masks = s.record.state.recipe.masks
     if s.local.mask >= masks.len() || s.local.component >= masks[s.local.mask].components.len() { return .None }
-    .Some(shape_kind(masks[s.local.mask].components[s.local.component].shape))
+    shape_kind(masks[s.local.mask].components[s.local.component].shape)
 }
 
 // Each shape starts a mask. An empty one left by an unused brush is reused.
@@ -116,4 +117,29 @@ priv fn local_strip(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
         } else { strip_toggle(mut v,"pins",if s.local.hide_pins { "Show pins" } else { "Hide pins" },"H",88.0,false,.Local(.Pins),t) }
         v.button_box("done","Done",fixed(58.0),fixed(24.0),t.primary,.Local(.Done))
     }
+}
+
+priv const SEMANTIC: [str; 4] = ["Subject","Sky","Background","Object"]
+
+pub fn State.semantic(mut s: State,i: u64,new_mask: bool) {
+    if s.panel != MASKS { s.enter_local(MASKS) }
+    if s.panel != MASKS || s.record.meta.id == "" || s.ai_view is .Some { return }
+    s.commit_name()
+    s.cancel_pointer()
+    s.local.armed = .None
+    s.local.picking = false
+    s.local.object = .None
+    if i == 3 {
+        s.local.object = .Some(new_mask)
+        s.notice = "Click an object in the photo"
+    } else { s.queue_selection(i,new_mask,-1.0,-1.0) }
+}
+
+pub fn State.queue_selection(mut s: State,i: u64,new_mask: bool,x: f32,y: f32) {
+    let kind = SEMANTIC[i].lower()
+    let op = if new_mask { "add" } else { match s.local.op { .Add => "add", .Subtract => "subtract", .Intersect => "intersect" } }
+    s.ai_queue = .Some((s.id(),soret.ai.Request { kind: kind.clone(),x,y,op: move op,
+        mask_index: if new_mask { .None } else { .Some(s.local.mask) } }))
+    s.ai_cancel = false
+    s.notice = "Detecting $kind…"
 }

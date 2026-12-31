@@ -45,7 +45,7 @@ export function defaultRecipe() {
       hsl: Object.fromEntries(bands.map(b => [b, { hue: 0, saturation: 0, luminance: 0 }])),
       grade: { shadows: wheel(), midtones: wheel(), highlights: wheel(), balance: 0, blending: 50 },
     },
-    denoise: { luma: 0, chroma: 0, luma_detail: 50 },
+    denoise: { ai_strength: 0, ai_model: '', luma: 0, chroma: 0, luma_detail: 50 },
     detail: { clarity: 0, dehaze: 0, sharpen_amount: 0, sharpen_radius: 1, sharpen_masking: 0, vignette: 0,
       texture: 0, grain_amount: 0, grain_size: 25, grain_roughness: 50 },
     optics: { lens_correction: true, remove_ca: true },
@@ -76,6 +76,7 @@ export function transformCrop(c, tool) {
 // entries before they can replace a validated recipe or reach the renderer.
 function validPreset(r) {
   function matches(value, shape) {
+    if (typeof shape === 'string') return typeof value === 'string' && value.length <= 128;
     if (typeof shape === 'number') return Number.isFinite(value);
     if (typeof shape === 'boolean') return typeof value === 'boolean';
     if (Array.isArray(shape)) return Array.isArray(value) && value.length !== 1 && value.every((p, i) =>
@@ -85,7 +86,10 @@ function validPreset(r) {
       Object.keys(value).length === Object.keys(shape).length &&
       Object.keys(shape).every(key => matches(value[key], shape[key]));
   }
-  if (r?.version !== 1 || !matches({ spots: [], masks: [], ...r }, defaults)) return false;
+  if (!r?.denoise || typeof r.denoise !== 'object' || Array.isArray(r.denoise)) return false;
+  r.denoise = { ai_strength: 0, ai_model: '', ...r.denoise };
+  if (r.denoise.ai_strength < 0 || r.denoise.ai_strength > 100) return false;
+  if (r.version !== 1 || !matches({ spots: [], masks: [], ...r }, defaults)) return false;
   for (const [section, , specs] of groups) {
     for (const [key, , min = -100, max = 100] of specs) {
       if (r[section][key] < min || r[section][key] > max) return false;

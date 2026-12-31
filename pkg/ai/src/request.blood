@@ -1,0 +1,55 @@
+namespace soret.ai
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Request {
+    pub kind: str, pub x: f32 = -1.0, pub y: f32 = -1.0, pub refine: f32 = 50.0, pub feather: f32 = 0.0,
+    pub mask_index: Option<u64> = .None, pub op: str = "add", pub strength: f32 = 100.0, pub model: str = "",
+}
+
+@derive(std.Json)
+pub struct Prediction {
+    pub shape: Option<soret.catalog.MaskShape> = .None, pub model: str = "",
+}
+
+pub fn predict(meta: soret.catalog.PhotoMeta,q: Request) -> Prediction
+    needs { Native,Progress,std.sys.Fs,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
+    fails { soret.catalog.Error } {
+    if Native.enabled() == 0 { fail bad("Local AI disabled by SORET_AI") }
+    if q.kind == "denoise" {
+        if !(q.strength >= 0.0 && q.strength <= 100.0) { fail bad("Invalid AI strength") }
+        let id = try { denoise(meta,q.model)? } catch {
+            heme.core.HemeError.InvalidParameter { detail } => fail bad(move detail),
+            soret.catalog.Error.InvalidParameter { detail } => fail bad(move detail),
+            _ => fail bad("Cannot develop AI derivative"),
+        }
+        return Prediction { model: move id }
+    }
+    let smart = if meta.smart_preview_key is .Some(key) { soret.catalog.BlobStore.get(key) ?? [] } else { [] }
+    let src = heme.develop.decode_smart_preview_with_limit(smart,soret.ingest.MAX_PREVIEW_PIXELS) ?? {
+        let jpeg = soret.catalog.BlobStore.get(meta.preview_key) ?? fail bad("Cannot read preview")
+        let dec = heme.codecs.decode_jpeg(jpeg,heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS }) ?? fail bad("Invalid preview")
+        move dec.image
+    }
+    Prediction { shape: .Some(select(src,q.kind,q.x,q.y,q.refine,q.feather)?) }
+}
+
+pub fn apply(base: soret.catalog.Recipe,q: Request,p: Prediction) -> soret.catalog.Recipe fails { soret.catalog.Error } {
+    let r = base.clone()
+    if q.kind == "denoise" {
+        r.denoise.ai_model = p.model.clone()
+        r.denoise.ai_strength = q.strength
+    } else {
+        let shape = p.shape ?? fail bad("Missing AI matte")
+        let .Raster { label,.. } = shape else { fail bad("Invalid AI matte") }
+        let index = q.mask_index ?? r.masks.len()
+        if q.mask_index is .None { r.masks.push(soret.catalog.Mask { name: label.clone() }) }
+        if index >= r.masks.len() { fail bad("Mask index out of range") }
+        let op: soret.catalog.MaskOp = match q.op.lower() {
+            "add" => .Add,"subtract" => .Subtract,"intersect" => .Intersect,_ => fail bad("Invalid mask operation"),
+        }
+        r.masks[index].components.push(soret.catalog.MaskComponent { op,shape: shape.clone() })
+    }
+    r.validate()?
+    move r
+}

@@ -53,7 +53,7 @@ priv fn card_params(card: u64) -> Vec<Param> {
             for i in 0..24u64 { list.push(mixer_param(i/8,i%8)) }
             move list
         },
-        DETAIL => [Param.Texture,.Clarity,.Dehaze,.Luma,.LumaDetail,.Chroma,.Sharpen,.Radius,.Masking,.Vignette,.Grain,.Size,.Roughness],
+        DETAIL => [Param.Neural,.Texture,.Clarity,.Dehaze,.Luma,.LumaDetail,.Chroma,.Sharpen,.Radius,.Masking,.Vignette,.Grain,.Size,.Roughness],
         OPTICS => [Param.Purple,.Green],
         FRAME => [Param.Angle,.Vertical,.Horizontal,.Distortion],
         _ => [],
@@ -130,7 +130,7 @@ priv fn clear_card(mut r: soret.catalog.Recipe, card: u64) {
         CURVE => r.curves = move d.curves,
         GRADING => r.color.grade = d.color.grade,
         MIXER => r.color.hsl = d.color.hsl,
-        DETAIL => { r.detail = d.detail; r.denoise = d.denoise },
+        DETAIL => { r.detail = d.detail; r.denoise = move d.denoise },
         OPTICS => { r.optics = d.optics; r.color.defringe_purple = 0.0; r.color.defringe_green = 0.0 },
         _ => r.crop = d.crop,
     }

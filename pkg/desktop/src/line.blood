@@ -127,6 +127,10 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "flag",title: "Pick",words: "flag keep",hint: "P",msg: .Flag(.Pick) },
         Verb { icon: "xmark",title: "Reject",words: "flag drop",hint: "X",msg: .Flag(.Reject) },
     ]
+    for i in 0..SEMANTIC.len() {
+        list.push(Verb { icon: "circle.dashed",title: "Select ${SEMANTIC[i]}",words: "ai mask",msg: .Local(.Semantic(i,true)) })
+    }
+    list.push(Verb { icon: "wand.and.stars",title: "AI Denoise",words: "neural raw detail",msg: .Local(.Neural) })
     for i in 0..s.look_count() {
         if s.look_at(i) is .Some(p) { list.push(Verb { icon: "camera.filters",title: "Preset: ${p.name}",words: "look apply",on: s.marked_look() == .Some(i),msg: .Preset(i) }) }
     }

@@ -86,7 +86,7 @@ priv fn can_overscan(area: Region, r: soret.catalog.Recipe) -> bool {
     // Heme centers these effects on its input raster. Changing the margin
     // would shift the grain pattern and the vignette on press and release.
     let c = r.crop
-    r.detail.vignette == 0.0 && r.detail.grain_amount <= 0.0 && area.warp_window is .None
+    r.denoise.ai_strength == 0.0 && r.detail.vignette == 0.0 && r.detail.grain_amount <= 0.0 && area.warp_window is .None
         && c.vertical == 0.0 && c.horizontal == 0.0 && c.distortion == 0.0 && c.angle_deg == 0.0
         && area.omitted_spots == 0 && area.source.area() <= 16000000
 }

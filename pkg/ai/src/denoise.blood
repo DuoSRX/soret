@@ -1,0 +1,275 @@
+namespace soret.ai
+
+priv const SIDE: u64 = 512
+priv const BORDER: u64 = 64
+priv const STEP: u64 = SIDE-2*BORDER
+priv const BAYER: str = "denoise-rawnind-bayer"
+priv const RGB: str = "denoise-rgb"
+
+priv fn mirror(i: i64,n: u64) -> u64 {
+    if n == 1 { return 0 }
+    let period = 2*(n.to_i64()-1)
+    let p = ((i%period)+period)%period
+    std.num.min(p,period-p).to_u64()
+}
+
+// Real context surrounds each output core. Discard the outer 32 samples,
+// then crossfade adjacent predictions over 64 samples in both axes.
+priv fn window(i: u64) -> f32 {
+    let d = std.num.min(i,SIDE-1-i)
+    let t = std.f32.clamp((d.to_f32()+0.5-32.0)/64.0,0.0,1.0)
+    0.5-0.5*std.f32.cos(std.f32.PI*t)
+}
+
+priv fn tiled(src: [f32],w: u64,h: u64,c: u64,session: u64) -> Vec<f32>
+    needs { Native,Progress } fails { soret.catalog.Error } {
+    let dst = Vec.filled<f32>(src.len(),0.0)
+    let weight = Vec.filled<f32>(w*h,0.0)
+    let plane = SIDE*SIDE
+    let input = Vec.filled<f32>(plane*c,0.0)
+    let output = Vec.filled<f32>(plane*(if c == 4 { 12 } else { 3 }),0.0)
+    let nx = (w+STEP-1)/STEP
+    let ny = (h+STEP-1)/STEP
+    let ramp = [window(i) for i in 0..SIDE]
+    for tile in 0..nx*ny {
+        if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+        let left = (tile%nx*STEP).to_i64()-BORDER.to_i64()
+        let top = (tile/nx*STEP).to_i64()-BORDER.to_i64()
+        for y in 0..SIDE {
+            let row = mirror(top+y.to_i64(),h)*w
+            for x in 0..SIDE {
+                let pos = (row+mirror(left+x.to_i64(),w))*c
+                for k in 0..c { input[k*plane+y*SIDE+x] = src[pos+k] }
+            }
+        }
+        // Session zero is reserved for the identity fixture.
+        if session == 0 {
+            if c == 3 { output = input.clone() }
+            else {
+                for y in 0..SIDE {
+                    for x in 0..SIDE {
+                        let i = y*SIDE+x
+                        let j = y*4*SIDE+2*x
+                        output[j] = input[i]
+                        output[4*plane+j+1] = input[plane+i]
+                        output[4*plane+j+2*SIDE] = input[2*plane+i]
+                        output[8*plane+j+2*SIDE+1] = input[3*plane+i]
+                    }
+                }
+            }
+        } else if Native.run(session,mut input,mut output,SIDE.to_u32(),c.to_u32()) != 0 {
+            fail bad("ONNX denoise failed. Check the model tensor dimensions.")
+        }
+        for y in 0..SIDE {
+            let j = top+y.to_i64()
+            if j < 0 || j >= h.to_i64() || ramp[y] == 0.0 { continue }
+            for x in 0..SIDE {
+                let i = left+x.to_i64()
+                if i < 0 || i >= w.to_i64() || ramp[x] == 0.0 { continue }
+                let pos = j.to_u64()*w+i.to_u64()
+                let a = ramp[x]*ramp[y]
+                weight[pos] += a
+                for k in 0..c {
+                    // RawNIND emits camera RGB at twice the packed resolution.
+                    // Sample the original RGGB sites, retaining Heme calibration.
+                    let index = if c == 4 {
+                        let color = if k == 0 { 0u64 } else if k == 3 { 2u64 } else { 1u64 }
+                        color*4*plane+(2*y+k/2)*2*SIDE+2*x+k%2
+                    } else { k*plane+y*SIDE+x }
+                    let value = output[index]
+                    if !std.f32.is_finite(value) { fail bad("Non-finite AI prediction") }
+                    // Accumulate residuals so identity is bit-exact even on overlaps.
+                    dst[pos*c+k] += (value-src[pos*c+k])*a
+                }
+            }
+        }
+        Progress.advance(tile+1,nx*ny)
+    }
+    if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+    let before = 0.0f64
+    let after = 0.0f64
+    for i in 0..src.len() {
+        dst[i] = src[i]+dst[i]/weight[i/c]
+        before += src[i].to_f64()
+        after += dst[i].to_f64()
+    }
+    // UtNet2 was trained with arbitrary gain. Match once across the image,
+    // never independently per tile (which causes visible brightness steps).
+    if c == 4 && after > 0.0 && before > 0.0 {
+        let gain = (before/after).to_f32()
+        for i in 0..dst.len() { dst[i] *= gain }
+    }
+    move dst
+}
+
+// Extend left/up by one sensor site when necessary. Reflect in sensor
+// coordinates (before halving), preserving colour parity at every edge.
+@derive(Copy)
+priv struct Grid {
+    dx: u64, dy: u64, w: u64, h: u64,
+}
+
+priv fn grid(p: heme.raw.BayerPlanes) -> Grid {
+    let dx = if p.pattern == .Grbg || p.pattern == .Bggr { 1u64 } else { 0u64 }
+    let dy = if p.pattern == .Gbrg || p.pattern == .Bggr { 1u64 } else { 0u64 }
+    Grid { dx,dy,w: (p.active_rect.w.to_u64()+dx+1)/2,h: (p.active_rect.h.to_u64()+dy+1)/2 }
+}
+
+priv fn pack(p: heme.raw.BayerPlanes,g: Grid) -> Vec<f32> {
+    let xs = [mirror(x.to_i64()-g.dx.to_i64(),p.active_rect.w.to_u64())/2 for x in 0..2*g.w]
+    let data = Vec.with_capacity<f32>(4*g.w*g.h)
+    for y in 0..g.h {
+        let top = mirror((2*y).to_i64()-g.dy.to_i64(),p.active_rect.h.to_u64())/2*p.width.to_u64()
+        let bottom = mirror((2*y+1).to_i64()-g.dy.to_i64(),p.active_rect.h.to_u64())/2*p.width.to_u64()
+        for x in 0..g.w {
+            data.push(p.r[top+xs[2*x]])
+            data.push(p.g1[top+xs[2*x+1]])
+            data.push(p.g2[bottom+xs[2*x]])
+            data.push(p.b[bottom+xs[2*x+1]])
+        }
+    }
+    move data
+}
+
+priv fn unpack(mut p: heme.raw.BayerPlanes,g: Grid,data: [f32]) {
+    for y in 0..p.height.to_u64() {
+        let top = std.num.min(y+g.dy,g.h-1)*g.w
+        for x in 0..p.width.to_u64() {
+            let left = std.num.min(x+g.dx,g.w-1)
+            let i = y*p.width.to_u64()+x
+            p.r[i] = data[4*(top+left)]
+            p.g1[i] = data[4*(top+x)+1]
+            p.g2[i] = data[4*(y*g.w+left)+2]
+            p.b[i] = data[4*(y*g.w+x)+3]
+        }
+    }
+}
+
+priv fn bayer(frame: heme.raw.Frame,session: u64) -> heme.raw.Frame
+    needs { Native,Progress } fails { soret.catalog.Error,heme.core.HemeError } {
+    if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+    let p = heme.raw.extract_bayer_planes(frame)?
+    let g = grid(p)
+    let out = tiled(pack(p,g),g.w,g.h,4,session)?
+    if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+    unpack(mut p,g,out)
+    heme.raw.apply_bayer_planes(frame,p)?
+}
+
+pub fn derivative_key(id: str,model_id: str,full: bool) -> str {
+    let digest = if model_id == BAYER { (model(BAYER) ?? return "").sha256.clone() }
+        else { model_id.strip_prefix("denoise-rgb-") ?? return "" }
+    if !soret.catalog.valid_id(digest) || !soret.catalog.valid_id(id) { return "" }
+    let version = if model_id == BAYER { "v2" } else { "v1" }
+    let hash = std.enc.hex_32(std.hash.blake3("$version/$id/$model_id/$digest"))
+    soret.catalog.blob_key("ai-denoise",hash,if !full { "hsp1" } else if model_id == BAYER { "cfa" } else { "f32" }) ?? ""
+}
+
+priv fn physical(meta: soret.catalog.PhotoMeta) -> str { meta.source_id.clone() ?? meta.id.clone() }
+
+pub fn cached(meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,full: bool) -> Vec<u8> needs { soret.catalog.BlobStore } {
+    if d.ai_strength <= 0.0 { return [] }
+    let key = derivative_key(physical(meta),d.ai_model,full)
+    if key == "" { return [] }
+    soret.catalog.BlobStore.get(key) ?? []
+}
+
+priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
+    needs { Native,Progress,std.sys.Fs,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
+    fails { soret.catalog.Error,heme.core.HemeError } {
+    if Native.enabled() == 0 { fail bad("Local AI disabled by SORET_AI") }
+    let force_rgb = requested == RGB || soret.catalog.valid_id(requested.strip_prefix("denoise-rgb-") ?? "")
+    if requested != "" && requested != BAYER && !force_rgb { fail bad("Unknown denoise model") }
+    if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+    let raw = soret.catalog.BlobStore.get(meta.original_key) ?? fail bad("Cannot read original")
+    let sensor: Option<heme.raw.Frame> = .None
+    if !force_rgb && heme.raw.sniff_brand(raw) is .Some {
+        sensor = try heme.raw.decode_frame_parallel(raw,heme.raw.DecodeOptions { max_pixels: soret.ingest.MAX_EXPORT_PIXELS })
+    }
+    let mosaic = sensor is .Some
+    if !mosaic && requested == BAYER { fail bad("A Bayer RAW is required") }
+    let id = BAYER.clone()
+    let data: Vec<u8> = []
+    if !mosaic {
+        let dir = directory()
+        if dir == "" { fail bad("Set SORET_MODELS_DIR to a model directory") }
+        let path = soret.catalog.join_path(dir,"model_rgb.onnx")
+        data = std.sys.Fs.read(path) ?? fail bad("Install ONNX Runtime and model_rgb.onnx in the models directory")
+        id = "denoise-rgb-${std.enc.hex_32(std.crypto.sha256(data))}"
+        if force_rgb && requested != RGB && requested != id { fail bad("Configured RGB model does not match the requested SHA-256") }
+    }
+    let source = physical(meta)
+    let full = derivative_key(source,id,true)
+    let preview = derivative_key(source,id,false)
+    if (soret.catalog.BlobStore.exists(full) ?? false) && (soret.catalog.BlobStore.exists(preview) ?? false) { return move id }
+    if !ai_capabilities().ort_available { fail bad("Install ONNX Runtime, then run soret-cli ai download denoise-rawnind-bayer for RAW") }
+    if mosaic { data = weights(BAYER)? }
+    if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+    let session = Native.open(data,if mosaic { 1 } else { 0 })
+    if session == 0 { fail bad("Cannot open ONNX denoise model") }
+    defer Native.close(session)
+    let (bytes,smart) = if sensor is .Some(frame) {
+        let clean = bayer(frame,session)?
+        if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+        (soret.ingest.encode_cfa(clean),soret.ingest.sensor_preview(clean)?)
+    } else {
+        let src = soret.ingest.decode_original_raster(raw)?
+        let rgb = soret.ingest.linear_proxy(src,src.meta.color_space == .LinearDisplayP3,0)?
+        rgb.tile.f32_data = tiled(rgb.tile.f32_data,rgb.meta.width.to_u64(),rgb.meta.height.to_u64(),3,session)?
+        if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+        let preview_bytes = heme.develop.encode_smart_preview_parallel(rgb,heme.develop.SmartPreviewOptions { max_edge: 2048,quality: 100 })?
+        (soret.ingest.encode_derivative(rgb),move preview_bytes)
+    }
+    if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+    soret.catalog.BlobStore.put(full,bytes) ?? fail bad("Cannot cache full AI derivative")
+    soret.catalog.BlobStore.put(preview,smart) ?? fail bad("Cannot cache AI preview")
+    move id
+}
+
+test "identity Bayer and RGB preserve all samples through tile corners and edges" {
+    provide { Native,Quiet } {
+        for c in [3u64,4u64] {
+            let data = [(i%251).to_f32()/251.0 for i in 0..789u64*413*c]
+            assert tiled(data,789,413,c,0)? == data
+        }
+    }
+}
+
+test "RawNIND cell kernel reads physical neighbours in all four Bayer phases" {
+    for pattern in [heme.raw.BayerPattern.Rggb,.Grbg,.Gbrg,.Bggr] {
+        for w in [8u32,9u32] {
+            let h = w-2
+            let n = ((w+1)/2).to_u64()*((h+1)/2).to_u64()
+            let p = heme.raw.BayerPlanes { width: (w+1)/2,height: (h+1)/2,pattern,
+                active_rect: heme.core.TileRect.from_size(w,h),black: [0.0;4],white: [1.0;4],
+                r: [],g1: [],g2: [],b: [] }
+            let red = match pattern { .Rggb => 0u64,.Grbg => 1,.Gbrg => 2,.Bggr => 3 }
+            // Linear ramp in physical sensor coordinates, including odd edges.
+            for i in 0..n {
+                let x = i%p.width.to_u64()*2
+                let y = i/p.width.to_u64()*2
+                for k in 0..4u64 {
+                    let sx = mirror((x+(red^k)%2).to_i64(),w.to_u64())
+                    let sy = mirror((y+(red^k)/2).to_i64(),h.to_u64())
+                    let v = (sx+16*sy).to_f32()
+                    match k { 0 => p.r.push(v),1 => p.g1.push(v),2 => p.g2.push(v),_ => p.b.push(v) }
+                }
+            }
+            let g = grid(p)
+            let data = pack(p,g)
+            // Each site takes the opposite diagonal in its RGGB cell.
+            let filtered = [data[i^3] for i in 0..data.len()]
+            unpack(mut p,g,filtered)
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let i = y/2*p.width.to_u64()+x/2
+                    let k = red^((x%2)+2*(y%2))
+                    let sx = mirror(x.to_i64()+if k%2 == 0 { 1 } else { -1 },w.to_u64())
+                    let sy = mirror(y.to_i64()+if k/2 == 0 { 1 } else { -1 },h.to_u64())
+                    let got = match k { 0 => p.r[i],1 => p.g1[i],2 => p.g2[i],_ => p.b[i] }
+                    assert got == (sx+16*sy).to_f32()
+                }
+            }
+        }
+    }
+}

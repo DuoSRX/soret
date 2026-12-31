@@ -38,6 +38,8 @@ priv fn spots(src: [soret.catalog.Spot]) -> Vec<heme.develop.Spot> {
 
 priv fn shape(src: soret.catalog.MaskShape) -> heme.develop.MaskShape {
     match src {
+        .Raster { width,height,matte_png_b64,refine,feather,.. } => .Raster { width,height,refine,feather,
+            alpha: soret.catalog.matte_alpha(width,height,matte_png_b64) ?? [] },
         .Linear { x0, y0, x1, y1 } => .Linear { x0, y0, x1, y1 },
         .Radial { cx, cy, rx, ry, angle_deg, feather } => .Radial { cx, cy, rx, ry, angle_deg, feather },
         .Brush { points, radius, feather, flow } => {
@@ -315,7 +317,7 @@ pub fn check_webp_dimensions(width: u32, height: u32, c: soret.catalog.Crop, max
 }
 
 priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max_edge: u32, preserve_exif: bool,
-    allow_embedded_dng: bool)
+    allow_embedded_dng: bool, derivative_bytes: [u8] = [])
     -> (heme.core.RasterImage, heme.codecs.ImageMetadata)
     needs { LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let brand = heme.raw.sniff_brand(bytes)
@@ -334,7 +336,7 @@ priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max
         }
         match try heme.raw.decode_frame_parallel(bytes, options) {
             .Ok(frame) => {
-                let image = sensor(frame, false, raw_lens_options(recipe))?
+                let image = export_sensor(frame,recipe,derivative_bytes)?
                 let metadata = heme.codecs.ImageMetadata.empty()
                 metadata.exif = move frame.probe.info.raw_exif
                 return (move image, move metadata)
@@ -354,6 +356,7 @@ priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max
                     .Ok(raw) => {
                         let metadata = heme.codecs.ImageMetadata.empty()
                         if preserve_exif { metadata.exif = fallback_exif(bytes, mut raw)? }
+                        blend_cached(mut raw.image,derivative_bytes,recipe.denoise,true)
                         return (move raw.image, move metadata)
                     },
                     .Err(err) => if !preview || err is .LimitExceeded { fail err },
@@ -386,7 +389,9 @@ priv fn export_source(bytes: [u8], webp: bool, recipe: soret.catalog.Recipe, max
     // The output is sRGB. Never label it with the source ICC profile.
     convert_profile(mut decoded)?
     decoded.metadata.icc.clear()
-    (oriented_rgb(move decoded.image)?, move decoded.metadata)
+    let image = oriented_rgb(move decoded.image)?
+    blend_cached(mut image,derivative_bytes,recipe.denoise,true)
+    (move image, move decoded.metadata)
 }
 
 /// Full-size, oriented RGB with the same profile handling and DNG fallback as export.
@@ -397,6 +402,7 @@ pub fn decode_original_raster(bytes: [u8], allow_embedded_dng: bool = true) -> h
 }
 
 pub struct ExportOptions {
+    pub derivative: Vec<u8> = [],
     pub format: str = "jpeg",
     pub quality: u8 = 92,
     pub max_edge: u32 = 0,
@@ -429,7 +435,7 @@ pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, o
         _ => fail soret.catalog.Error.InvalidParameter { detail: "unsupported export format" },
     }
     if quality < 1 || quality > 100 { fail soret.catalog.Error.InvalidParameter { detail: "quality outside [1,100]" } }
-    let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe, max_edge, !strip_metadata, allow_embedded_dng)?
+    let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe, max_edge, !strip_metadata, allow_embedded_dng,options.derivative)?
     let image = develop(src, recipe, max_edge, codec == .Tiff)?
     if strip_metadata { metadata = heme.codecs.ImageMetadata.empty() }
     else { metadata.exif = export_exif(metadata.exif, options.strip_gps)? }

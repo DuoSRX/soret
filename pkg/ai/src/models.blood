@@ -1,0 +1,116 @@
+namespace soret.ai
+
+@derive(std.Json)
+pub struct Model {
+    pub id: str, pub file: str, pub url: str, pub license: str, pub bytes: u64, pub sha256: str,
+}
+
+pub fn list_models() -> Vec<Model> {
+    [
+        Model { id: "subject-u2netp",file: "u2netp.onnx",license: "U-2-Net, Apache-2.0 (rembg export)",
+            url: "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
+            bytes: 4574861,sha256: "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8" },
+        Model { id: "sky-skyseg",file: "skyseg.onnx",license: "JianyuanWang/skyseg, MIT",
+            url: "https://huggingface.co/JianyuanWang/skyseg/resolve/3ba8c6df1d9ba9ff26f637c7ba9568ac11a9aa7f/skyseg.onnx",
+            bytes: 175997079,sha256: "ab9c34c64c3d821220a2886a4a06da4642ffa14d5b30e8d5339056a089aa1d39" },
+        Model { id: "denoise-rawnind-bayer",file: "model_bayer.onnx",license: "Benoit Brummer, RawNIND UtNet2, GPL-3.0, separate optional weights",
+            url: "https://huggingface.co/AyedaOk/rawlab-models/resolve/ffc92aa9edd581e2228cc2cbfeb3f1f05e50d92c/models/rawdenoise-nind/1.0/model_bayer.onnx",
+            bytes: 31056425,sha256: "da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901" },
+    ].to_vec()
+}
+
+priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
+
+priv fn model(id: str) -> Model fails { soret.catalog.Error } {
+    for m in list_models() { if id == m.id { return m.clone() } }
+    fail bad("Unknown AI model")
+}
+
+priv fn directory() -> str needs { Native } {
+    let buf = Vec.filled<u8>(32768,0)
+    let n = Native.directory(mut buf)
+    std.text.from_utf8_slice(buf.view_of()[..n]) ?? ""
+}
+
+priv fn verified(m: Model, bytes: [u8]) -> bool {
+    bytes.len() == m.bytes && std.enc.hex_32(std.crypto.sha256(bytes)) == m.sha256
+}
+
+priv fn installed(m: Model) -> bool needs { Native,std.sys.Fs } {
+    let dir = directory()
+    if dir == "" { return false }
+    let path = soret.catalog.join_path(dir,m.file)
+    (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File && st.len == m.bytes
+}
+
+priv fn weights(id: str) -> Vec<u8> needs { Native,std.sys.Fs } fails { soret.catalog.Error } {
+    let m = model(id)?
+    if !installed(m) { fail bad("Run soret-cli ai download $id") }
+    let bytes = std.sys.Fs.read(soret.catalog.join_path(directory(),m.file)) ?? fail bad("Cannot read $id")
+    if !verified(m,bytes) { fail bad("AI model SHA-256 mismatch") }
+    move bytes
+}
+
+@derive(std.Json)
+pub struct Capabilities {
+    pub vision_available: bool = false, pub ort_available: bool = false,
+    pub ort_version: str = "", pub models_installed: Vec<str> = [],
+}
+
+pub fn ai_capabilities() -> Capabilities needs { Native,std.sys.Fs } {
+    let buf = Vec.filled<u8>(128,0)
+    let n = Native.version(mut buf)
+    let caps = Capabilities { vision_available: Native.available() == 1,ort_available: n > 0,
+        ort_version: std.text.from_utf8_slice(buf.view_of()[..n]) ?? "" }
+    for m in list_models() { if installed(m) { caps.models_installed.push(m.id.clone()) } }
+    let dir = directory()
+    if dir != "" && (try std.sys.Fs.stat(soret.catalog.join_path(dir,"model_rgb.onnx"))) is .Ok(st)
+        && st.kind == .File && st.len > 0 { caps.models_installed.push(RGB.clone()) }
+    move caps
+}
+
+pub shareable service Progress default Quiet {
+    fn cancelled() -> bool
+    fn advance(done: u64,total: u64)
+}
+pub layer Quiet: Progress {
+    fn cancelled() -> bool { false }
+    fn advance(_done: u64,_total: u64) {}
+}
+
+pub fn download_model(id: str) needs { Native,std.sys.Fs,std.sys.Process,Progress } fails { soret.catalog.Error } {
+    let m = model(id)?
+    let dir = directory()
+    if dir == "" { fail bad("Set SORET_MODELS_DIR to a model directory") }
+    let cmd = std.sys.command(if std.os.windows() { "curl.exe" } else { "/usr/bin/curl" })
+    cmd.args = ["-q","--proto","=https","--proto-redir","=https","-fsSL","--connect-timeout","15",
+        "--max-time","900","--max-filesize","${m.bytes}",m.url.clone()]
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin: .Null,stdout: .Capture,stderr: .Null,own_group: true,reset_sigpipe: true,
+    }) ?? fail bad("Cannot start curl")
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        if Progress.cancelled() { child.abort(); fail bad("Download cancelled") }
+        let n = child.read_stdout_some(mut bytes) ?? { child.abort(); fail bad("Download failed") }
+        if n == 0 { break }
+        if bytes.len() > m.bytes { child.abort(); fail bad("Oversized model") }
+        Progress.advance(bytes.len(),m.bytes)
+    }
+    let status = child.wait() ?? fail bad("Download failed")
+    if status != (std.sys.Exit.Code { code: 0 }) || !verified(m,bytes.view_of()) { fail bad("Download failed or SHA-256 mismatch") }
+    if Progress.cancelled() { fail bad("Download cancelled") }
+    std.sys.Fs.make_dir_all(dir) ?? fail bad("Cannot create models directory")
+    std.sys.Fs.write_atomic(soret.catalog.join_path(dir,m.file),bytes.view_of()) ?? fail bad("Cannot install model")
+}
+
+pub fn delete_model(id: str) needs { Native,std.sys.Fs } fails { soret.catalog.Error } {
+    let m = model(id)?
+    let dir = directory()
+    if dir == "" { fail bad("Set SORET_MODELS_DIR to a model directory") }
+    std.sys.Fs.remove(soret.catalog.join_path(dir,m.file)) ?? fail bad("Cannot delete model")
+}
+
+test "model verification rejects same-length substitutions and truncation" {
+    let m = Model { id: "",file: "",license: "",url: "",bytes: 3,sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+    assert verified(m,b"abc") && !verified(m,b"abC") && !verified(m,b"ab")
+}

@@ -58,6 +58,18 @@ priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, 
     let base = r.state.recipe
     let apply = true
     let next = match name {
+        "select_mask" | "ai_denoise" => {
+            let kind = if name == "select_mask" { arg<str>(a,"kind")? } else { "denoise" }
+            if name == "select_mask" && !["subject","sky","background","object"].to_vec().contains(kind) {
+                fail bad("Invalid selection kind")
+            }
+            let q = soret.ai.Request { kind: move kind,x: optional<f32>(a,"x")? ?? -1.0,y: optional<f32>(a,"y")? ?? -1.0,
+                refine: optional<f32>(a,"refine")? ?? 50.0,feather: optional<f32>(a,"feather")? ?? 0.0,
+                mask_index: optional<u64>(a,"mask_index")?,op: optional<str>(a,"op")? ?? "add",
+                strength: optional<f32>(a,"strength")? ?? 100.0,model: optional<str>(a,"model")? ?? "" }
+            if q.strength < 0.0 || q.strength > 100.0 { fail bad("Invalid strength") }
+            soret.ai.apply(base,q,Backend.predict(r,q)?)?
+        },
         "patch_recipe" => {
             apply = !(optional<bool>(a,"dry_run")? ?? false)
             patch_recipe(base,field(a,"patch")?)?

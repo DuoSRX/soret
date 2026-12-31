@@ -92,6 +92,7 @@ pub fn render_preview_diagnostics(record: soret.catalog.PhotoRecord, input: Rend
     recipe.validate()?
     if input.mask_overlay_index is .Some(index) && index >= recipe.masks.len() { fail bad("mask index out of range") }
     let (src, hdr) = source(record.meta)?
+    soret.ingest.blend_cached(mut src,soret.ai.cached(record.meta,recipe.denoise,false),recipe.denoise,false)
     let developed = heme.develop.process_parallel(src, soret.ingest.edits(recipe), heme.develop.RenderOptions {
         max_edge: input.max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: false,
     })?

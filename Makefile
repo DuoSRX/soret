@@ -15,7 +15,7 @@ PORT ?= 8090
 DATA ?= ./soret-data
 SERVER_URL ?= http://$(HOST):$(PORT)
 
-.PHONY: all build mcp cli test-mcp server wasm desktop app stress check lint test test-release test-web test-libraw-shim test-all run-server run-desktop clean help
+.PHONY: all build mcp cli test-mcp server wasm desktop app stress check lint test test-release test-web test-libraw-shim test-ai-shim test-all run-server run-desktop clean help
 
 all: build
 
@@ -76,6 +76,10 @@ test-web: server wasm
 	node web/tests/firefox_test.mjs
 	python3 pkg/server/tests/http_burst.py
 
+## Verify offline runtime discovery and the disabled AI path
+test-ai-shim:
+	sh pkg/ai/tests/shim_test.sh
+
 ## Test runtime discovery and RAW sensor bounds without installing LibRaw
 test-libraw-shim:
 	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
@@ -83,7 +87,7 @@ test-libraw-shim:
 	"$$dir/shim-test"
 
 ## Run full verification suite (check, lint, test, build, web tests)
-test-all: check test test-libraw-shim build test-web test-mcp
+test-all: check test test-libraw-shim test-ai-shim build test-web test-mcp
 
 ## Build and start ./soret-server (override HOST, PORT, DATA)
 run-server: server wasm

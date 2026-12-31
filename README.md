@@ -32,7 +32,7 @@ Soret is a fast, local alternative to Lightroom built around a single catalog fo
 
 - **Desktop app:** GPU-rendered interface for culling, RAW development, local masking, and retouching.
 - **Self-hosted web editor:** A lightweight server and 1.6 MB WebAssembly client for editing the same library in a browser, with live sync across machines.
-- **CLI and MCP server:** Terminal commands and 28 MCP tools that work against a catalog on disk, a remote server, or an open desktop window.
+- **CLI and MCP server:** Terminal commands and up to 31 MCP tools that work against a catalog on disk, a remote server, or an open desktop window.
 
 Soret leaves your source files untouched, recording edits in an append-only log (`sync.ndjson`) shared by the desktop app, server exports, and browser client.
 
@@ -85,6 +85,27 @@ On macOS, Soret uses Metal for desktop development and native exports. The rende
 Set `SORET_GPU=0` before starting the app or server to use CPU development and export. Soret also uses the CPU on other platforms and retries failed GPU work on the CPU. The browser editor always uses WebAssembly.
 
 ## Features
+
+### Local AI tools
+
+In **Masks**, choose **Subject**, **Background**, **Sky**, or **Object**. For Object, click the photo to pick one instance. On macOS 14.4 or later, Apple Vision handles Subject, Background, and Object without a download. Each selection saves a grayscale PNG in the recipe. Refine Edges, Feather, and mask combinations work across Desktop, server, and the WebAssembly editor without running inference again.
+
+Install ONNX Runtime separately for Sky, cross-platform Subject and Background, or **Detail → Run AI Denoise**. Set `SORET_ORT_PATH` to an absolute library path if needed. Downloads are explicit and verified against pinned SHA-256 hashes. Use `SORET_MODELS_DIR` to override the default `soret-desktop/models` cache directory. Set `SORET_AI=0` to disable inference.
+
+```sh
+./soret-cli ai status
+./soret-cli ai download subject-u2netp
+./soret-cli ai download sky-skyseg
+./soret-cli ai download denoise-rawnind-bayer
+./soret-cli --data DIR ai mask ID object --x 0.5 --y 0.5 --refine 50
+./soret-cli --data DIR ai denoise ID --strength 70
+```
+
+RawNIND Bayer weights are an optional, separately licensed GPL-3.0 download. For RGB or other sensors, supply a trusted `model_rgb.onnx` in the models directory with linear RGB float32 input and output shaped `[1,3,512,512]`. Denoise stores a preview and a full-resolution derivative in the catalog. Bayer derivatives retain sensor samples so exports and 1:1 views can apply the current lens and chromatic aberration settings. Virtual copies share these files. Adjusting strength blends from the original without inference. If the derivative is missing, Soret uses the original. MCP exposes `ai_status`, `select_mask`, and `ai_denoise`.
+
+Run AI Denoise again to replace an older Bayer cache that stored rendered RGB. If you explicitly choose an RGB model for a Bayer RAW, disabling either optics correction makes 1:1 and export fall back to the original. Choose the Bayer model to retain denoising with either correction disabled.
+
+Desktop previews and full-resolution exports on Desktop and Server apply AI Denoise when its cached derivative is available. The browser’s WebAssembly editor shows the standard smart preview. Export through the server to see the denoised result.
 
 ### Workspace and controls
 
@@ -176,7 +197,7 @@ Soret loads LibRaw dynamically at runtime with no compile-time dependency or lin
 
 ## Agent and CLI automation
 
-`soret-mcp` exposes 28 Model Context Protocol tools for searching, culling, developing, masking, and exporting, while `soret-cli` provides scriptable commands for terminal workflows. Both can attach directly to a running Soret Desktop session: changes render live in the open window and push onto the native <kbd>⌘</kbd><kbd>Z</kbd> Undo stack.
+`soret-mcp` exposes 24 Model Context Protocol tools plus 7 desktop controls for searching, culling, developing, masking, and exporting, while `soret-cli` provides scriptable commands for terminal workflows. Both can attach directly to a running Soret Desktop session: changes render live in the open window and push onto the native <kbd>⌘</kbd><kbd>Z</kbd> Undo stack.
 
 Start Soret Desktop with live control:
 
@@ -266,9 +287,12 @@ make check                                      # blood check + blood lint
 BLOOD_TEST_TIMEOUT_MS=120000 blood test --release
 make test-mcp                                   # MCP stdio, resources, CLI, live Desktop
 make test-web                                   # Node 22.7+, headless Firefox, HTTP burst
+make test-ai-shim                               # offline loader and disabled AI checks
 make test-libraw-shim                           # macOS/Linux LibRaw loader & bounds checks
 SORET_RAWS_DIR=/path/to/raws make stress        # 1,000-photo import, search, HTTP & GPU render
 ```
+
+Set `SORET_TEST_ORT_PATH` to an installed ONNX Runtime library when running `make test-mcp` to exercise remote denoise with a synthetic model. With `DSC07311.ARW` and `DSC05610.ARW` available, run `SORET_AI_FIXTURES=/path/to/raws BLOOD_NO_VERDICT_CACHE=1 blood test pkg/ai --release --show-output` to check Vision selections and the full Bayer identity round trip.
 
 On a Mac with Metal, run the display stress test and compare warm slider timings and full-resolution export with a local Sony RAW file.
 

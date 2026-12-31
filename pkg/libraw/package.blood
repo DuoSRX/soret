@@ -9,14 +9,14 @@ Package {
     caps: [.Fs, .Clock, .Random, .Scheduler]
     test_caps: [.Env, .Stdio, .Fs, .Clock, .Random, .Scheduler]
     deps: [
-        Dep { name: "heme.develop.gpu", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/develop_gpu" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.gpu.metal", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/gpu_metal" }, allow_ffi: true, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop.gpu", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/develop_gpu" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.gpu.metal", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/gpu_metal" }, allow_ffi: true, caps: [.Fs, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
-        Dep { name: "heme.raw", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "dd192e1500e90c1ae247da19dec08aa4bbd751e5", path: "pkg/raw" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.core", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/core" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.codecs", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/codecs" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.develop", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/develop" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.raw", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/raw" }, caps: [.Fs, .Scheduler] }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

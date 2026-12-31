@@ -65,6 +65,10 @@ priv fn State.paint(mut s: State, at: ui.canvas.Pt, start: bool, subtract: bool)
 }
 
 priv fn State.mask_down(mut s: State, at: ui.canvas.Pt, src: ui.canvas.Pt, size: ui.Size, subtract: bool) {
+    if std.mem.replace(mut s.local.object,.None) is .Some(new_mask) {
+        s.queue_selection(3,new_mask,src.x,src.y)
+        return
+    }
     let m = s.local.mask
     let i = s.local.component
     if m >= s.record.state.recipe.masks.len() { return }

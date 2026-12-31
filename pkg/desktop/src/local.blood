@@ -7,7 +7,7 @@ priv const MASKS: u64 = 10
 priv enum ShapeKind { Linear, Radial, Brush, Luma, Color }
 
 priv enum LocalAction {
-    Spots, Masks, Group(u64), Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
+    Semantic(u64,bool), Neural, Spots, Masks, Group(u64), Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
     Cover(Cover), Tool(ShapeKind), Retouch(soret.catalog.SpotMode), Done,
     Mode(soret.catalog.SpotMode), AutoSource, DeleteSpot, ClearSpots,
     Create(ShapeKind), Choose(u64), Enable(u64), Name(str), CommitName, Invert, Duplicate, DeleteMask,
@@ -41,6 +41,7 @@ priv struct LocalTools {
     // Empty paths are invalid in the catalog. Arm a tool until the first dab.
     armed: Option<soret.catalog.MaskOp> = .None,
     brush: Brush = Brush {},
+    object: Option<bool> = .None,
     picking: bool = false,
     cover: Cover = .Ruby,
     // What the overlay shortcut returns to.
@@ -162,6 +163,7 @@ priv fn State.select_component(mut s: State, index: u64) {
     s.local.awaiting_pick = .None
     s.local.component = index
     s.local.armed = .None
+    s.local.object = .None
     s.local.picking = false
     let m = s.local.mask
     if m >= s.record.state.recipe.masks.len() { return }
@@ -181,6 +183,7 @@ priv fn State.choose_mask(mut s: State, index: u64) {
 }
 
 pub fn State.create_shape(mut s: State, kind: ShapeKind, new_mask: bool) {
+    s.local.object = .None
     let r = s.record.state.recipe.clone()
     if new_mask {
         if r.masks.len() >= 16 { s.notice = "Limit of 16 masks reached"; return }
@@ -232,6 +235,24 @@ pub fn State.queue_pick(mut s: State, pick: Pick) {
 pub fn State.local_action(mut s: State, move action: LocalAction) {
     if s.pair.active || s.navigating { return }
     match action {
+        .Semantic(i,new_mask) => { s.semantic(i,new_mask); return },
+        .Neural => {
+            if s.ai_view is .Some || s.ai_queue is .Some {
+                s.ai_cancel = true
+                s.ai_queue = .None
+                s.notice = "Cancelling…"
+            } else if s.record.meta.id != "" {
+                s.leave_local()
+                if s.mode == .Grid { s.apply(.Mode(.Loupe)) }
+                s.show_inspector()
+                s.show_card(DETAIL)
+                s.ai_cancel = false
+                s.ai_percent = 0
+                s.ai_queue = .Some((s.id(),soret.ai.Request { kind: "denoise" }))
+                s.notice = "Running AI Denoise…"
+            }
+            return
+        },
         .Spots => { s.enter_local(SPOTS); return },
         .Masks => { s.enter_local(MASKS); return },
         .Tool(kind) => { s.take_shape(kind); return },

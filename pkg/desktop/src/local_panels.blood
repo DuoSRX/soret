@@ -26,6 +26,7 @@ priv const SHAPE_NAMES: [str; 5] = ["Linear","Radial","Brush","Luma Range","Colo
 
 priv fn shape_name(shape: soret.catalog.MaskShape) -> str {
     match shape {
+        .Raster { label,.. } => if label == "" { "Raster" } else { label.clone() },
         .Linear { .. } => "Linear", .Radial { .. } => "Radial", .Brush { .. } => "Brush",
         .LumaRange { .. } => "Luma Range", .ColorRange { .. } => "Color Range",
     }
@@ -42,6 +43,10 @@ priv fn shape_panel(mut v: ui.View<Msg>, s: State, mask: soret.catalog.Mask, t: 
     }
     if s.local.component >= mask.components.len() { return }
     match mask.components[s.local.component].shape {
+        .Raster { refine,feather,.. } => {
+            local_slider(mut v,s,.Refine,"Refine Edges",refine,50.0,t)
+            local_slider(mut v,s,.Feather,"Feather",feather,0.0,t)
+        },
         .Linear { .. } => v.text("linear","Drag either endpoint or the middle pin.",t.note),
         .Radial { angle_deg,feather,.. } => {
             local_slider(mut v,s,.Angle,"Rotation",angle_deg,0.0,t)
@@ -70,6 +75,7 @@ priv fn shape_panel(mut v: ui.View<Msg>, s: State, mask: soret.catalog.Mask, t: 
 
 priv fn shape_detail(part: soret.catalog.MaskComponent) -> str {
     let text = match part.shape {
+        .Raster { width,height,.. } => "$width × $height",
         .Linear { .. } => "",
         .Radial { feather,.. } => "Feather ${std.f32.round(feather).to_i64()}",
         .Brush { points,.. } => if points.len() == 1 { "1 dab" } else { "${points.len()} dabs" },
@@ -161,6 +167,13 @@ priv fn mask_eye(mut v: ui.View<Msg>, i: u64, enabled: bool, t: Theme) {
 priv fn mask_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     let masks = s.record.state.recipe.masks
     let index = s.local.mask
+    v.row("semantic",ui.Box { gap: 4.0,h: fixed(26.0) }) { mut v =>
+        for i in 0..SEMANTIC.len() {
+            let width = if i == 2 { fixed(87.0) } else if i == 1 { fixed(42.0) } else { ui.Sizing.Fill }
+            v.button_box(SEMANTIC[i],SEMANTIC[i],width,fixed(26.0),if i == 3 && s.local.object is .Some { t.on } else { t.button },.Local(.Semantic(i,true)))
+        }
+    }
+    if s.local.object is .Some { v.text("aim","Click the object in the photo.",t.note) }
     if index >= masks.len() {
         v.text("hint","Choose a shape on the left to start.",t.body)
         v.text("more","A mask limits its sliders to one part of the photo.",t.note)

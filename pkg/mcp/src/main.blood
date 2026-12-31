@@ -30,7 +30,7 @@ priv fn invoke(c: soret.automation.Config, epoch: str, call: mcp.Tool.Call) -> s
 }
 
 priv layer Local(c: soret.automation.Config, epoch: str): Execute needs {
-    soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks,
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks,
 } {
     fn run(job: Job, bus: std.sync.Channel<Signal>) -> soret.automation.Output fails { soret.catalog.Error } {
         provide { Reporting(job.call.id,job.cancel,bus), soret.automation.Offline, soret.automation.LocalBackend } {
@@ -212,7 +212,7 @@ priv fn serve(live: bool = false) needs { Execute, std.sys.Stdio, std.tasks.Task
 }
 
 pub fn main() -> u8 {
-    provide { heme.gpu.metal.Native, soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { heme.gpu.metal.Native, soret.ai.Native, soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
         provide { soret.libraw.NativeExport(enabled) } {
             let args = std.os.args()

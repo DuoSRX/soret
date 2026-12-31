@@ -46,7 +46,7 @@ The request gate responds with HTTP 403 if these checks fail. The maximum body s
 
 Fetch metadata and state from `GET /api/photos/{id}`. Append `/thumb`, `/preview`, `/original` or `/sidecar?format=xmp`. JSON sidecars use `format=json`. Responses omit local source paths. XMP includes the flag, albums, tags, rating, label and recipe.
 
-For the grid, request `/thumb?rev=<recipe_rev>` so each edit gets a fresh URL. A base thumbnail at revision zero is immutable. Edited photos use a developed JPEG with a 400-pixel maximum edge. Thumbnails, previews and originals support `If-None-Match`. Thumbnail and preview validators include the recipe revision and renderer version. The server renders the current recipe even if the requested revision is stale.
+For the grid, request `/thumb?rev=<recipe_rev>` so each edit gets a fresh URL. A base thumbnail at revision zero is immutable. Edited photos use a developed JPEG with a 400-pixel maximum edge. Thumbnails, previews and originals support `If-None-Match`. Thumbnail and preview validators include the recipe revision, renderer version and any active AI Denoise preview derivative. The server renders the current recipe even if the requested revision is stale.
 
 ## Import and edit
 
@@ -59,7 +59,15 @@ curl -H 'Content-Type: application/json' -d '{"path":"/photos","recursive":true}
 
 The server generates a content ID, blob keys and an initial `UpsertPhoto`. Reimport checks blob sizes, repairs missing or damaged copies and restores deleted records. Folder reports count new and restored photos in `added`, existing photos in `skipped`, non-images and oversized files in `ignored`, and errors in `failed`. Storage failures also increment `storage_errors` and return HTTP 500. The default file cap is 256 MiB. Sony ARW and supported Bayer DNG use Heme. Other cameras and DNG variants can use the [optional LibRaw runtime](../../README.md#optional-camera-raw-support). For Sony RAW files with missing, corrupt or tiny previews, the server renders from the sensor. If the sensor cannot be decoded, a valid embedded JPEG still allows import and viewing. Full-resolution Sony export requires decodable sensor data.
 
+### AI inference and cancellation
+
+`POST /api/photos/{id}/ai` accepts mask and denoise requests. Send a unique `X-Soret-Job-Id` header to allow targeted cancellation. The server admits one inference at a time and returns `503` with `Retry-After` while it is busy.
+
+Send `{"job_id":"..."}` to `POST /api/ai/cancel` over a separate connection. A matching request returns `200` and signals the worker to stop at the next cancellation check, typically between tiles. A stale ID or idle server returns `404`. An empty ID or `{}` cancels whichever job is active, including requests without the header.
+
 ### Smart previews and development
+
+Desktop previews and full-resolution exports on Desktop and Server apply AI Denoise when its cached derivative is available. The browser’s WebAssembly editor shows the standard smart preview. Export through the server to see the denoised result.
 
 When sensor decoding succeeds, RAW ingest durably writes `smart/<aa>/<bb>/<id>.hsp1`. This 16-bit preview holds up to four stops above white in linear Display P3 at a maximum edge of 2048 pixels. The JPEG preview and thumbnail remain separate. Summaries expose `has_smart_preview`. Old catalogs still open without migration. Reimport an older ARW to add the missing preview while retaining its original filename, date and edits. A restored photo counts as added, and an upgrade of an existing live photo counts as skipped.
 

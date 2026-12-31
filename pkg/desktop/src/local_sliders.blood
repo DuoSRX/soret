@@ -2,7 +2,7 @@ namespace soret.desktop
 
 @derive(Copy, Eq)
 priv enum LocalParam {
-    Size, Feather, Opacity, Flow, Angle, Low, High, Range,
+    Size, Refine, Feather, Opacity, Flow, Angle, Low, High, Range,
     Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Saturation, Hue,
     Clarity, Texture, Dehaze, Sharpen, Denoise,
 }
@@ -22,7 +22,7 @@ priv fn LocalParam.bounds(p: LocalParam) -> (f32,f32) {
         .Angle | .Hue => (-180.0,180.0),
         .Low | .High => (0.0,1.0),
         .Exposure => (-4.0,4.0),
-        .Feather | .Opacity | .Flow | .Range | .Sharpen | .Denoise => (0.0,100.0),
+        .Refine | .Feather | .Opacity | .Flow | .Range | .Sharpen | .Denoise => (0.0,100.0),
         _ => (-100.0,100.0),
     }
 }
@@ -58,6 +58,9 @@ pub fn State.painting(s: State) -> bool {
 
 priv fn adjust_shape(shape: soret.catalog.MaskShape, p: LocalParam, value: f32) -> soret.catalog.MaskShape {
     match shape {
+        .Raster { label,width,height,matte_png_b64,refine,feather } =>
+            .Raster { label: label.clone(),width,height,matte_png_b64: matte_png_b64.clone(),
+                refine: if p == .Refine { value } else { refine }, feather: if p == .Feather { value } else { feather } },
         .Radial { cx,cy,rx,ry,angle_deg,feather } =>
             .Radial { cx,cy,rx,ry, angle_deg: if p == .Angle { value } else { angle_deg },
                 feather: if p == .Feather { value } else { feather } },
@@ -101,7 +104,7 @@ pub fn State.adjust_local(mut s: State, p: LocalParam, raw: f32) {
             if s.local.armed is .Some { return }
             let .Brush { points, .. } = r.masks[m].components[i].shape else { return }
             r.masks[m].components[i].shape = .Brush { points: points.clone(), radius: b.radius, feather: b.feather, flow: b.flow }
-        } else if p is .Angle | .Low | .High | .Range | .Feather {
+        } else if p is .Refine | .Angle | .Low | .High | .Range | .Feather {
             if i >= r.masks[m].components.len() { return }
             r.masks[m].components[i].shape = adjust_shape(r.masks[m].components[i].shape,p,value)
         } else {
