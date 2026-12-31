@@ -1,0 +1,103 @@
+namespace soret.desktop
+
+priv fn folder_basename(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(),path) ?? path.clone()
+}
+
+priv fn storage_label(mut v: ui.View<Msg>,meta: soret.catalog.PhotoMeta,limit: f32) -> str {
+    let path = meta.linked_path ?? return if meta.original_key == "" { "In place" } else { "Managed library" }
+    let font = ui.Font.sized(12.0,ui.FACE_REGULAR)
+    let full = "In place · $path"
+    if v.measure_text(full,font) <= limit { return move full }
+    // Reserve space for the filename before shortening the parent path.
+    let name = folder_basename(path)
+    if name.len() >= path.len() { return short_text(mut v,full,font,limit) }
+    let tail = path.get_view(path.len()-name.len()-1,path.len()) ?? return name.clone()
+    let room = limit-v.measure_text(tail.to_owned(),font)-2.0
+    if room >= 72.0 {
+        let parent = full.get_view(0,full.len()-tail.len()) ?? return name.clone()
+        return "${short_text(mut v,parent.to_owned(),font,room)}$tail"
+    }
+    if v.measure_text("…$tail",font) <= limit { return "…$tail" }
+    let ext = if (try name.rsplit_once(".")) is .Ok(split) && split.after.len() <= 10 { ".${split.after}" } else { "" }
+    "${short_text(mut v,name,font,limit-v.measure_text(ext,font)-2.0)}$ext"
+}
+
+priv fn storage_line(mut v: ui.View<Msg>,meta: soret.catalog.PhotoMeta,limit: f32,height: f32,style: ui.StyleId) {
+    v.text_box("storage",storage_label(mut v,meta,limit),.Fill,fixed(height),style)
+    if meta.linked_path is .Some(path) {
+        v.on_input { move _ev => .Pass }
+        v.describe(0,path)
+    }
+}
+
+priv fn original_root(s: State) -> str {
+    let path = s.record.meta.linked_path ?? return ""
+    for node in s.facets.folders {
+        if node.root && soret.catalog.inside_folder(path,node.path) { return node.path.clone() }
+    }
+    ""
+}
+
+@derive(Copy)
+priv struct Branch { index: u64, depth: u64, children: bool = false }
+
+// Parents precede children. Resolve visibility once per node even when a
+// collapsed directory has thousands of descendants.
+priv fn branches(nodes: [soret.catalog.FolderFacet], expanded: Set<str>) -> Vec<Branch> {
+    let rows: Vec<Branch> = []
+    let visible = Map.new<str,u64>()
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let depth = 0u64
+        if !node.root {
+            let parent = std.path.parent_in(std.path.host_flavor(),node.path) ?? continue
+            let n = visible.lookup(parent) ?? continue
+            rows[n].children = true
+            if !expanded.contains(parent) { continue }
+            depth = rows[n].depth+1
+        }
+        visible.insert(node.path.clone(),rows.len())
+        rows.push(Branch { index: i,depth })
+    }
+    move rows
+}
+
+priv fn folder_rail(mut v: ui.View<Msg>,s: State,t: Theme) {
+    v.col("folders",ui.Box { gap: 2.0 }) { mut v =>
+        v.row("heading",ui.Box { h: fixed(30.0),align: .Center,pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+            v.text("title","FOLDERS",t.caption)
+            v.space()
+            v.button_box("add","+",fixed(22.0),fixed(22.0),t.button,.Library(.Choose(.Add)))
+            v.describe(0,"Add Folder (In Place)…")
+        }
+        if s.facets.folders.is_empty() { v.text("empty","    No folders added",t.note) }
+        for row in branches(s.facets.folders,s.expanded_folders) {
+            let node = s.facets.folders[row.index]
+            let q = "folder:${std.json.encode(node.path)}"
+            let open = s.expanded_folders.contains(node.path)
+            let active = s.query == q
+            let style = v.style(ui.Style { radius: 5.0,clip_children: true,
+                bg: .Some(hex(if active { t.p.on } else { t.p.chrome })),hover_bg: .Some(hex(t.p.raise)) })
+            v.row(node.path,ui.Box { style,h: fixed(28.0),align: .Center,gap: 3.0 }) { mut v =>
+                v.spacer("indent",fixed(2.0+std.num.min(row.depth,6u64).to_f32()*12.0),fixed(1.0))
+                if row.children {
+                    v.row("expand",ui.Box.fixed(19.0,24.0).with_align(.Center).with_justify(.Center)) { mut v =>
+                        symbol(mut v,"chevron",if open { "chevron.down" } else { "chevron.right" },9.0,ink(mut v,t.p.soft,9.0))
+                    }
+                    v.on_click(.Library(.Folder(node.path.clone())))
+                    v.describe(0,if open { "Collapse folder" } else { "Expand folder" })
+                } else { v.spacer("leaf",fixed(19.0),fixed(1.0)) }
+                v.row("name",ui.Box { w: .Fill,h: .Fill,align: .Center,gap: 5.0 }) { mut v =>
+                    v.text_box("text",folder_basename(node.path),.Fill,fixed(16.0),if active { t.title } else { t.body })
+                    if node.offline { v.text("status","Offline",ink(mut v,t.p.warn,11.0)) }
+                    v.text("count","${node.count}",t.note)
+                }
+                v.on_click(.Search(if active { "" } else { q.clone() }))
+                v.describe(0,node.path)
+                if node.root { menu_button(mut v,"manage","",fixed(24.0),.Folder(row.index),t,22.0) }
+                else { v.spacer("end",fixed(24.0),fixed(1.0)) }
+            }
+        }
+    }
+}

@@ -1088,3 +1088,44 @@ test "a pasted AI recipe revalidates warm thumbnails and previews when its deriv
         }
     }
 }
+
+test "HTTP sync cannot register, move, remove or inject linked originals" {
+    let drive = if std.path.host_flavor() == .Windows { "C:" } else { "" }
+    provide { soret.ingest.CpuExport,soret.ai.Native,soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Fixed,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { http.SseHub.None,Broadcast,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),
+            CachedPreviews,Handlers("",[],true,std.tasks.CancelSource.new()),Workers,Routes(http.LOOPBACK,8090) } {
+            std.sys.Fs.make_dir_all("$drive/private/photos")?
+            std.sys.Fs.write("$drive/private/photos/test.jpg",sample()?)?
+            let id = soret.ingest.add_folder("$drive/private/photos").photo_ids[0]
+            let meta = soret.catalog.Library.photo(id)?.meta
+            let head = soret.catalog.Library.stats()
+            let kinds: Vec<soret.catalog.SyncOpKind> = [.AddFolder("/"),.RemoveFolder("$drive/private/photos"),
+                .RelocateFolder { old_root: "$drive/private/photos",new_root: "/" },.UpsertPhoto(meta.clone())]
+            for endpoint in ["/api/ops","/api/sync"] {
+                for kind in kinds {
+                    let payload = Batch { ops: [edit_op(id,"stars",5,.SetRating(3)),edit_op(id,"unsafe",6,kind.clone())] }
+                    assert post(endpoint,std.json.encode(payload)).status == 403
+                    assert soret.catalog.Library.stats() == head
+                }
+            }
+            assert get("/api/photos/$id/original").status == 200
+            assert post("/api/photos/$id/export","{\"format\":\"jpeg\"}").status == 200
+            for path in ["/api/photos/$id","/api/sync","/api/photos/$id/sidecar"] {
+                assert !get(path).body_text()?.contains("$drive/private/photos")
+            }
+            let denoise = std.json.encode(soret.ai.Request { kind: "denoise",model: "denoise-rawnind-bayer" })
+            if soret.ai.Native.enabled() != 0 {
+                assert post("/api/photos/$id/ai",denoise).body_text()?.contains("Bayer RAW")
+            }
+            std.sys.Fs.remove("$drive/private/photos/test.jpg")?
+            assert get("/api/photos/$id/smart-preview").status == 200
+            let offline = get("/api/photos/$id/original")
+            assert offline.status == 400 && offline.body_text()?.contains("Original offline: test.jpg")
+            assert !offline.body_text()?.contains("$drive/private/photos")
+            if soret.ai.Native.enabled() != 0 {
+                assert post("/api/photos/$id/ai",denoise).body_text()?.contains("Original offline")
+            }
+        }
+    }
+}

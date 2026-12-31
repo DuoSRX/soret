@@ -1,0 +1,47 @@
+namespace soret.cli
+
+priv fn registered(path: str) -> str needs { std.sys.Fs,soret.catalog.Library } fails { soret.catalog.Error } {
+    let flavor = std.path.host_flavor()
+    let name = std.sys.Fs.resolve(path) ?? std.path.normalize_in(flavor,path)
+    // After a move the leaf is gone, but its parent may still have a
+    // canonical spelling (for example /private/tmp on macOS).
+    if (try std.path.parent_in(flavor,name)) is .Ok(parent) && (try std.sys.Fs.resolve(parent)) is .Ok(dir)
+        && (try std.path.file_name_in(flavor,name)) is .Ok(leaf) {
+        name = soret.catalog.join_path(dir,leaf)
+    }
+    for root in soret.catalog.Library.folders() {
+        if soret.ingest.same_folder(root,name) { return root.clone() }
+    }
+    fail bad("Not a registered folder: $path")
+}
+
+priv fn folder_command(args: [str]) -> u8
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,soret.ingest.LibRaw,soret.catalog.Library,soret.catalog.BlobStore }
+    fails { soret.catalog.Error } {
+    let report = soret.catalog.IngestReport {}
+    if args[0] == "add-folder" && args.len() == 2 {
+        report = soret.ingest.add_folder(args[1])
+    } else if args[0] == "rescan" && args.len() <= 2 {
+        let roots = if args.len() == 2 { [registered(args[1])?].to_vec() } else { soret.catalog.Library.folders() }
+        for root in roots {
+            let one = soret.ingest.rescan_folder(root)
+            report.added += one.added
+            report.updated += one.updated
+            report.skipped += one.skipped
+            report.ignored += one.ignored
+            report.offline += one.offline
+            report.failed += one.failed
+            for err in move one.errors { report.errors.push(move err) }
+        }
+    } else if (args[0] == "relocate" && args.len() == 3)
+        || (args[0] == "remove-folder" && args.len() == 2) || (args[0] == "folders" && args.len() == 1) {
+        if args[0] == "remove-folder" { soret.ingest.change_folder(.RemoveFolder(registered(args[1])?))? }
+        if args[0] == "relocate" { soret.ingest.relocate_folder(registered(args[1])?,args[2])? }
+        let roots = soret.catalog.Library.folder_tree()
+        roots.retain { node => node.root }
+        std.sys.Stdio.write_out("${std.json.encode(roots)}\n") ?? fail bad("Cannot write stdout")
+        return 0
+    } else { fail bad(USAGE.clone()) }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail bad("Cannot write stdout")
+    if report.failed > 0 { 1u8 } else { 0u8 }
+}

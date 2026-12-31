@@ -302,6 +302,12 @@ priv fn metadata_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     let order = [root.child("field6"),root.child("field7"),shift.child("field8"),shift.child("field9"),
         v.id_at("membership",0).child("name").child("field0"),v.id_at("membership",1).child("name").child("field1")]
     v.text("head","Metadata",t.title)
+    v.text("storage-label","Storage",t.caption)
+    storage_line(mut v,s.record.meta,256.0,18.0,t.body)
+    if s.offline && s.server == "" {
+        v.text("offline","Offline · Reconnect the drive",ink(mut v,t.p.warn,12.0))
+        v.button_box("relocate","Relocate Folder…",.Fill,fixed(28.0),t.button,.Library(.Relocate(original_root(s))))
+    }
     field(mut v,s,6,"Title",.Library(.Metadata),t,order)
     field(mut v,s,7,"Caption",.Library(.Metadata),t,order)
     select_button(mut v,"Save Title & Caption",false,.Library(.Metadata),t)

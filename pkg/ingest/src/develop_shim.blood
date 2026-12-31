@@ -418,7 +418,8 @@ pub fn export_full_resolution(original_bytes: [u8], recipe: soret.catalog.Recipe
 /// A catalog export may fall back only when import recorded a JPEG-only DNG.
 pub fn export_catalog_photo(original_bytes: [u8], meta: soret.catalog.PhotoMeta, recipe: soret.catalog.Recipe, options: ExportOptions)
     -> (Vec<u8>, str) needs { ExportEngine, LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    let preview_only = meta.smart_preview_key is .None && meta.smart_preview_size == .Some(0)
+    let preview_only = (meta.smart_preview_key is .None && meta.smart_preview_size == .Some(0))
+        || (meta.linked_hash is .Some && meta.is_raw && meta.neutral_preview != .Some(true))
     export_with_options(original_bytes, recipe, options, preview_only)?
 }
 

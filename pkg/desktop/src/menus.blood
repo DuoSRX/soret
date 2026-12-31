@@ -1,7 +1,10 @@
 namespace soret.desktop
 
 @derive(Copy, Eq)
-priv enum Menu { Zoom, Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp), Display }
+priv enum Menu { Import, Folder(u64), Zoom, Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp), Display }
+
+priv const IMPORT_ITEMS: [str; 4] = ["Add Folder (In Place)…","Copy Folder to Library…","Copy File to Library…","Enter Path…"]
+priv const FOLDER_ITEMS: [str; 3] = ["Rescan","Relocate…","Remove · Keep files on disk"]
 
 priv const DISPLAY_ITEMS: [str; 4] = ["Histogram","Render time (ms)","Blood accent","Settings…"]
 
@@ -13,7 +16,7 @@ priv struct Popup {
 }
 
 priv fn menu_count(menu: Menu) -> u64 {
-    match menu { .Zoom => ZOOM_STEPS.len(), .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), .Display => DISPLAY_ITEMS.len(), _ => SHAPES.len()+SEMANTIC.len() }
+    match menu { .Import => IMPORT_ITEMS.len(), .Folder(_) => FOLDER_ITEMS.len(), .Zoom => ZOOM_STEPS.len(), .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), .Display => DISPLAY_ITEMS.len(), _ => SHAPES.len()+SEMANTIC.len() }
 }
 
 pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
@@ -23,6 +26,19 @@ pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
         return
     }
     match menu {
+        .Import => match i {
+            0 => s.apply(.Library(.Choose(.Add))),
+            1 => s.apply(.Library(.Choose(.Folder))),
+            2 => s.apply(.Library(.Choose(.File))),
+            _ => s.apply(.Library(.ImportBar)),
+        },
+        .Folder(n) => {
+            if n >= s.facets.folders.len() || !s.facets.folders[n].root { return }
+            let path = s.facets.folders[n].path.clone()
+            s.apply(.Library(match i {
+                0 => .Rescan(move path), 1 => .Relocate(move path), _ => .Unregister(move path),
+            }))
+        },
         .Zoom => s.apply(.Zoom(.Set(ZOOM_STEPS[i]))),
         .Sort => s.apply(.Sort(i)),
         .Balance => s.apply(.Develop(.Wb(i))),
@@ -54,6 +70,9 @@ priv fn menu_button(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing,
         }
         v.on_click(.Popup(menu,ui.Rect.zero()))
         v.describe(0,label)
+    } else if menu is .Folder {
+        v.button_box(key,"…",width,fixed(height),t.button,.Popup(menu,ui.Rect.zero()))
+        v.describe(0,"Rescan, relocate or remove folder")
     } else { v.button_box(key,"$label  ▾",width,fixed(height),t.button,.Popup(menu,ui.Rect.zero())) }
     v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
         if ev.kind is .Down { button: .Left,.. } { return .Send(Msg.Popup(menu,ev.rect)) }
@@ -63,7 +82,7 @@ priv fn menu_button(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing,
 
 // The overlay belongs to the window, outside the inspector scroll clip.
 priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
-    let width = if p.menu == .Zoom { 118.0f32 } else { 172.0 }
+    let width = if p.menu == .Zoom { 118.0f32 } else if p.menu is .Import | .Folder { 224.0 } else { 172.0 }
     let height = 10.0+28.0*menu_count(p.menu).to_f32()
     let vp = v.vp()
     let anchor = p.rect
@@ -86,6 +105,7 @@ priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
             v.col("list",ui.Box { w: fixed(width),pad: ui.Insets.all(5.0),style }) { mut v =>
                 for i in 0..menu_count(p.menu) {
                     let label = match p.menu {
+                        .Import => IMPORT_ITEMS[i].clone(), .Folder(_) => FOLDER_ITEMS[i].clone(),
                         .Zoom => ZOOM_LABELS[i].clone(),
                         .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), .Aspect => ASPECTS[i].clone(),
                         .Display => DISPLAY_ITEMS[i].clone(), _ => if i < SHAPES.len() { SHAPE_NAMES[i].clone() } else { SEMANTIC[i-SHAPES.len()].clone() },

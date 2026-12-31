@@ -1035,3 +1035,295 @@ test "import read and directory errors never expose the absolute host path" {
         }
     }
 }
+
+priv layer NoOriginalOpen: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str,how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with(".jpg") { fail std.sys.io(.Denied,path) }
+        std.sys.Fs.open(path,how)?
+    }
+    ..
+}
+
+priv fn link_edit(id: str,op_id: str,move kind: soret.catalog.SyncOpKind) -> soret.catalog.SyncOp {
+    soret.catalog.SyncOp { photo_id: id.clone(),op_id: op_id.clone(),client_id: "test",timestamp_ms: 20,kind: move kind }
+}
+
+test "in-place rescan, replacement, copies, confinement, removal and durable relocation" {
+    let drive = if std.path.host_flavor() == .Windows { "C:" } else { "" }
+    provide { CpuExport,WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let bytes = jpeg_bytes(pattern()?,90)?
+        let id = std.enc.hex_32(std.hash.blake3(bytes))
+        let copy = std.enc.hex_32(std.hash.blake3("copy"))
+        std.sys.Fs.make_dir_all("$drive/photos/Day 1")?
+        std.sys.Fs.write("$drive/photos/Day 1/a.jpg",bytes)?
+        std.sys.Fs.write("$drive/photos/.hidden.jpg",bytes)?
+        std.sys.Fs.write("/outside.jpg",bytes)?
+        std.sys.Fs.symlink("/outside.jpg","$drive/photos/link.jpg")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            let report = add_folder("$drive/photos")
+            assert report.added == 1 && report.failed == 0 && report.ignored == 1
+            let m = soret.catalog.Library.photo(id)?.meta
+            assert m.original_key == "" && m.linked_mtime_ns is .Some
+            assert !std.sys.Fs.exists("db/originals")? && soret.catalog.original_bytes(m)? == bytes
+            assert soret.catalog.BlobStore.exists(m.thumb_key)? && soret.catalog.BlobStore.exists(m.preview_key)?
+            assert soret.catalog.BlobStore.get(m.smart_preview_key ?? "")?.view_of().starts_with(b"HSP1")
+            provide { NoOriginalOpen } {
+                let unchanged = rescan_folder("$drive/photos")
+                assert unchanged.skipped == 1 && unchanged.failed == 0
+            }
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 0.75
+            let _ = soret.catalog.Library.apply([
+                link_edit(id,"stars",.SetRating(5)),link_edit(id,"tag",.AddTag("sky")),
+                link_edit(id,"album",.AddToAlbum("trip")),link_edit(id,"edit",.SetRecipe(recipe.clone())),
+                link_edit(copy,"copy",.CreateVirtualCopy { source_id: id.clone(),copy_label: "B" }),
+            ])?
+            assert soret.catalog.Library.folder_tree()[0].count == 2
+            std.sys.Fs.write("$drive/photos/dup.jpg",bytes)?
+            assert rescan_folder("$drive/photos").skipped == 2
+            std.sys.Fs.remove("$drive/photos/dup.jpg")?
+            let replacement = jpeg_bytes(pattern()?,60)?
+            std.sys.Fs.write("$drive/photos/Day 1/a.jpg",replacement)?
+            std.sys.Fs.write("$drive/photos/new.jpg",jpeg_bytes(pattern()?,40)?)?
+            let changed = rescan_folder("$drive/photos")
+            assert changed.added == 1 && changed.updated == 1
+            std.sys.Fs.write("$drive/photos/repeated.jpg",replacement)?
+            assert rescan_folder("$drive/photos").skipped == 3
+            std.sys.Fs.remove("$drive/photos/repeated.jpg")?
+            let master = soret.catalog.Library.photo(id)?
+            assert master.state.rating == 5 && master.state.tags == ["sky"] && master.state.albums == ["trip"]
+            assert master.state.recipe == recipe && master.meta.thumb_size != 0 && master.meta.thumb_key != m.thumb_key
+            let before = soret.catalog.Library.photo(copy)?
+            assert soret.catalog.original_bytes(before.meta)? == replacement
+            std.sys.Fs.rename("$drive/photos/Day 1/a.jpg","/saved.jpg")?
+            std.sys.Fs.symlink("/outside.jpg","$drive/photos/Day 1/a.jpg")?
+            assert (try soret.catalog.original_bytes(master.meta)) is .Err
+            assert rescan_folder("$drive/photos").offline == 1
+            std.sys.Fs.remove("$drive/photos/Day 1/a.jpg")?
+            std.sys.Fs.rename("/saved.jpg","$drive/photos/Day 1/a.jpg")?
+            std.sys.Fs.rename("$drive/photos","$drive/moved")?
+            assert rescan_folder("$drive/photos").offline == 2
+            assert (try soret.catalog.original_bytes(master.meta)) is .Err(.InvalidParameter { detail }) && detail.contains("Original offline")
+            relocate_folder("$drive/photos","$drive/moved")?
+            let after = soret.catalog.Library.photo(copy)?
+            assert after.state == before.state && soret.catalog.Library.photo(id)?.state == master.state
+            assert soret.catalog.original_bytes(after.meta)? == replacement
+            let (jpg,_) = export_catalog_photo(soret.catalog.original_bytes(after.meta)?,after.meta,after.state.recipe,ExportOptions {})?
+            assert !jpg.is_empty()
+            let _ = soret.catalog.Library.apply([link_edit(id,"trash",.SetDeleted(true))])?
+            assert std.sys.Fs.read("$drive/moved/Day 1/a.jpg")? == replacement
+            assert rescan_folder("$drive/moved").added == 0 && soret.catalog.Library.photo(id)?.state.deleted
+            change_folder(.RemoveFolder("$drive/moved"))?
+            assert soret.catalog.Library.search("","",0,10)?.total == 0
+            assert (try soret.catalog.original_bytes(after.meta)) is .Err
+            assert std.sys.Fs.read("$drive/moved/Day 1/a.jpg")? == replacement && !std.sys.Fs.exists("db/originals")?
+        }
+        let replay = soret.catalog.SyncLog.open("db")?
+        assert replay.folders().is_empty() && replay.photo(copy)?.state.deleted && replay.photo(id)?.state.rating == 5
+    }
+}
+
+test "in-place file entry registers its parent and rescans skip the catalog cache" {
+    let drive = if std.path.host_flavor() == .Windows { "C:" } else { "" }
+    provide { WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("$drive/Pictures/Library")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("$drive/Pictures/Library"),soret.catalog.Database(move log) } {
+            let bytes = jpeg_bytes(pattern()?,92)?
+            std.sys.Fs.write("$drive/Pictures/one.jpg",bytes)?
+            let report = ingest_file("$drive/Pictures/one.jpg",Options { mode: .InPlace })
+            assert report.added == 1 && soret.catalog.Library.folders() == ["$drive/Pictures"]
+            let scan = rescan_folder("$drive/Pictures")
+            assert scan.skipped == 1 && scan.added == 0 && scan.ignored == 0
+            std.sys.Fs.make_dir_all("/external")?
+            std.sys.Fs.write("/external/other.jpg",jpeg_bytes(pattern()?,71)?)?
+            std.sys.Fs.symlink("/external","$drive/Pictures/escape")?
+            assert ingest_file_in_place("$drive/Pictures/escape/other.jpg").failed == 1
+            assert soret.catalog.Library.folders() == ["$drive/Pictures"]
+            std.sys.Fs.make_dir_all("$drive/duplicate")?
+            std.sys.Fs.write("$drive/duplicate/also.jpg",bytes)?
+            assert add_folder("$drive/duplicate").skipped == 1 && soret.catalog.Library.stats().0 == 1
+            assert !std.sys.Fs.exists("$drive/Pictures/Library/originals")?
+        }
+    }
+}
+
+test "a moved or renamed linked RAW keeps edits, copies, folder search and export" {
+    let drive = if std.path.host_flavor() == .Windows { "C:" } else { "" }
+    let root = "$drive/shoot"
+    provide { CpuExport,WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.make_dir_all("$root/selects")?
+        let bytes = raw_fixture(jpeg_bytes(pattern()?,90)?,false)
+        std.sys.Fs.write("$root/sub/raw.ARW",bytes)?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            let id = add_folder(root).photo_ids[0]
+            let copy = std.enc.hex_32(std.hash.blake3("edit"))
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 0.75
+            let _ = soret.catalog.Library.apply([
+                link_edit(id,"edit",.SetRecipe(recipe.clone())),link_edit(id,"pick",.SetFlag(.Pick)),
+                link_edit(id,"stars",.SetRating(4)),link_edit(id,"album",.AddToAlbum("trip")),
+                link_edit(id,"tag",.AddTag("sky")),link_edit(id,"stack",.SetStack(.Some("burst"))),
+                link_edit(copy,"copy",.CreateVirtualCopy { source_id: id.clone(),copy_label: "B" }),
+            ])?
+            std.sys.Fs.rename("$root/sub/raw.ARW","$root/selects/raw.ARW")?
+            let scan = rescan_folder(root)
+            assert scan.updated == 1 && scan.offline == 0 && scan.added == 0 && scan.failed == 0
+            assert soret.catalog.Library.search("folder:$root/selects","",0,10)?.total == 2
+            let master = soret.catalog.Library.photo(id)?
+            assert master.state.recipe == recipe && master.state.rating == 4 && master.state.flag == .Pick
+            assert master.state.stack_id == .Some("burst") && master.state.tags == ["sky"] && master.state.albums == ["trip"]
+            let vc = soret.catalog.Library.photo(copy)?
+            assert vc.meta.linked_path == master.meta.linked_path && vc.state.recipe == recipe
+            let (jpg,_) = export_catalog_photo(soret.catalog.original_bytes(vc.meta)?,vc.meta,vc.state.recipe,ExportOptions {})?
+            assert !jpg.is_empty()
+            std.sys.Fs.rename("$root/selects/raw.ARW","$root/selects/new.ARW")?
+            let again = add_folder(root)
+            assert again.updated == 1 && again.offline == 0 && soret.catalog.Library.photo(copy)?.meta.filename == "new.ARW"
+            assert rescan_folder(root).skipped == 1
+        }
+        let replay = soret.catalog.SyncLog.open("db")?
+        assert replay.search("folder:$root/selects","",0,10)?.total == 2
+    }
+}
+
+test "routine scans leave both linked photos in Trash" {
+    let root = if std.path.host_flavor() == .Windows { "C:/shoot" } else { "/shoot" }
+    provide { WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$root/a.jpg",jpeg_bytes(pattern()?,81)?)?
+        std.sys.Fs.write("$root/b.jpg",jpeg_bytes(pattern()?,91)?)?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            let ids = add_folder(root).photo_ids
+            let _ = soret.catalog.Library.apply([
+                link_edit(ids[0],"one",.SetDeleted(true)),link_edit(ids[1],"two",.SetDeleted(true)),
+            ])?
+            let scan = rescan_folder(root)
+            assert scan.added == 0 && scan.skipped == 2 && scan.offline == 0
+            let (single,moved) = ingest_scanned_file("$root/a.jpg",true)
+            assert !moved && single.skipped == 1 && single.added == 0
+            assert soret.catalog.Library.search("deleted:true","",0,10)?.total == 2
+            assert soret.catalog.Library.search("","",0,10)?.total == 0
+        }
+    }
+}
+
+test "re-adding a removed folder restores its virtual copies except those already trashed" {
+    let root = if std.path.host_flavor() == .Windows { "C:/shoot" } else { "/shoot" }
+    provide { WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$root/a.jpg",jpeg_bytes(pattern()?,81)?)?
+        let first = std.enc.hex_32(std.hash.blake3("first"))
+        let second = std.enc.hex_32(std.hash.blake3("second"))
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            let id = add_folder(root).photo_ids[0]
+            let _ = soret.catalog.Library.apply([
+                link_edit(first,"a",.CreateVirtualCopy { source_id: id.clone(),copy_label: "A" }),
+                link_edit(second,"b",.CreateVirtualCopy { source_id: id.clone(),copy_label: "B" }),
+                link_edit(first,"stars",.SetRating(5)),link_edit(second,"trash",.SetDeleted(true)),
+                link_edit(id,"trash-master",.SetDeleted(true)),
+            ])?
+            change_folder(.RemoveFolder(root.clone()))?
+            assert soret.catalog.Library.search("deleted:true","",0,10)?.total == 3
+        }
+        let reopened = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move reopened) } {
+            assert add_folder(root).added == 1
+            assert soret.catalog.Library.search("","",0,10)?.total == 2
+            assert !soret.catalog.Library.photo(first)?.state.deleted && soret.catalog.Library.photo(first)?.state.rating == 5
+            assert soret.catalog.Library.photo(second)?.state.deleted
+        }
+    }
+}
+
+test "Copy promotes the linked original and its virtual copy and survives source removal" {
+    let root = if std.path.host_flavor() == .Windows { "C:/shoot" } else { "/shoot" }
+    provide { CpuExport,WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all(root)?
+        let bytes = jpeg_bytes(pattern()?,85)?
+        std.sys.Fs.write("$root/a.jpg",bytes)?
+        let copy = std.enc.hex_32(std.hash.blake3("copy"))
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            let id = add_folder(root).photo_ids[0]
+            assert !std.sys.Fs.exists("db/originals")?
+            let _ = soret.catalog.Library.apply([
+                link_edit(id,"stars",.SetRating(5)),link_edit(id,"album",.AddToAlbum("trip")),
+                link_edit(id,"tag",.AddTag("sky")),link_edit(copy,"B",.CreateVirtualCopy { source_id: id.clone(),copy_label: "B" }),
+            ])?
+            let result = ingest_folder(root,true,Options { mode: .Copy })
+            assert result.updated == 1 && result.skipped == 0 && result.failed == 0
+            let master = soret.catalog.Library.photo(id)?
+            assert master.meta.original_key.starts_with("originals/") && master.meta.linked_path is .None && master.meta.linked_mtime_ns is .None
+            assert master.state.rating == 5 && master.state.tags == ["sky"] && master.state.albums == ["trip"]
+            assert soret.catalog.BlobStore.get(master.meta.original_key)? == bytes && ingest_folder(root,true).skipped == 1
+            assert soret.catalog.Library.linked_paths(root).is_empty()
+            std.sys.Fs.remove("$root/a.jpg")?
+            change_folder(.RemoveFolder(root.clone()))?
+            let vc = soret.catalog.Library.photo(copy)?
+            assert vc.meta.original_key == master.meta.original_key && vc.meta.linked_path is .None && !vc.state.deleted
+            let (jpg,_) = export_catalog_photo(soret.catalog.original_bytes(vc.meta)?,vc.meta,vc.state.recipe,ExportOptions {})?
+            assert !jpg.is_empty()
+        }
+        let replay = soret.catalog.SyncLog.open("db")?
+        assert replay.photo(copy)?.meta.original_key.starts_with("originals/") && replay.photo(copy)?.meta.linked_path is .None
+    }
+}
+
+// Model a filesystem that accepts either case but returns the spelling
+// supplied by the caller. Both names still stat as the same directory.
+priv layer CaseAlias: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat(path.replace("SHOOT","shoot"))?
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path.contains("SHOOT") { return path.clone() }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+test "case aliases of a registered root and of its ancestors cannot register twice" {
+    let drive = if std.path.host_flavor() == .Windows { "C:" } else { "" }
+    provide { WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all("$drive/shoot/sub")?
+        provide { CaseAlias,soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            assert add_folder("$drive/shoot").failed == 0
+            assert add_folder("$drive/SHOOT").failed == 0
+            assert soret.catalog.Library.folders() == ["$drive/shoot"]
+            assert add_folder("$drive/SHOOT/sub").failed == 1
+            change_folder(.RemoveFolder("$drive/shoot"))?
+            assert add_folder("$drive/shoot/sub").failed == 0
+            assert add_folder("$drive/SHOOT").failed == 1
+            assert soret.catalog.Library.folders() == ["$drive/shoot/sub"]
+        }
+    }
+}
+
+test "folder scans skip other Soret catalogs but keep ordinary preview directories" {
+    let root = if std.path.host_flavor() == .Windows { "C:/shoot" } else { "/shoot" }
+    provide { WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let bytes = jpeg_bytes(pattern()?,91)?
+        for marker in ["sync.ndjson","catalog.jsonl","sync.jsonl","soret.lock"] {
+            let dir = "$root/library-$marker"
+            std.sys.Fs.make_dir_all("$dir/previews")?
+            std.sys.Fs.write("$dir/$marker",b"")?
+            std.sys.Fs.write("$dir/previews/cache.jpg",bytes)?
+        }
+        std.sys.Fs.make_dir_all("$root/thumbs")?
+        std.sys.Fs.write("$root/thumbs/real.jpg",jpeg_bytes(pattern()?,80)?)?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            let scan = add_folder(root)
+            assert scan.added == 1 && scan.skipped == 0 && scan.ignored == 0 && scan.failed == 0
+            assert soret.catalog.Library.photo(scan.photo_ids[0])?.meta.filename == "real.jpg"
+            let copied = ingest_folder(root,true)
+            assert copied.updated == 1 && copied.added == 0 && copied.skipped == 0
+        }
+    }
+}

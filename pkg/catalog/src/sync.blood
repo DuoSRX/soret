@@ -26,6 +26,9 @@ pub enum SyncOpKind {
     SetCapturedAt(Option<str>),
     SaveSmartAlbum { name: str, query: str },
     DeleteSmartAlbum(str),
+    AddFolder(str),
+    RemoveFolder(str),
+    RelocateFolder { old_root: str, new_root: str },
 }
 
 @derive(Eq, Show, std.Json)
@@ -55,6 +58,9 @@ pub struct SyncLog {
     records: Vec<PhotoRecord> = [],
     index: SearchIndex,
     albums: Map<str, str>,
+    roots: Vec<str> = [],
+    linked: Map<str, u64>,
+    replacements: Map<str, str>,
 }
 
 pub fn SyncLog.seq(log: SyncLog) -> u64 { log.ops.len() }
@@ -118,7 +124,7 @@ priv fn valid_stack(id: str) -> bool {
     true
 }
 
-priv fn catalog_op(kind: SyncOpKind) -> bool { kind is .SaveSmartAlbum | .DeleteSmartAlbum }
+priv fn catalog_op(kind: SyncOpKind) -> bool { folder_op(kind) || kind is .SaveSmartAlbum | .DeleteSmartAlbum }
 
 // Normalize before validating, choosing an LWW key and publishing the op.
 // Apply this on replay too, for previously stored names with padding.
@@ -169,11 +175,11 @@ priv fn validate_op(op: SyncOp) fails { Error } {
             check_text(copy_label, 100)?
         },
         .UpsertPhoto(m) => {
-            if m.smart_preview_key is .Some(key) && key != blob_key("smart", m.id, "hsp1")? {
+            if m.smart_preview_key is .Some(key) && key != blob_key("smart", m.linked_hash ?? m.id.clone(), "hsp1")? {
                 fail .InvalidParameter { detail: "invalid smart preview key" }
             }
             if m.source_id is .Some || m.copy_label != "" || m.id != op.photo_id || m.width == 0 || m.height == 0 || m.orientation < 1 || m.orientation > 8
-                || !valid_key(m.thumb_key) || !valid_key(m.preview_key) || !valid_key(m.original_key) {
+                || !valid_key(m.thumb_key) || !valid_key(m.preview_key) || !valid_storage(m) {
                 fail .InvalidParameter { detail: "invalid photo metadata" }
             }
         },
@@ -188,6 +194,7 @@ priv fn validate_op(op: SyncOp) fails { Error } {
 
 priv fn group(kind: SyncOpKind) -> str {
     match kind {
+        .AddFolder(_) | .RemoveFolder(_) | .RelocateFolder { .. } => "folders",
         .UpsertPhoto(_) | .CreateVirtualCopy { .. } => "meta",
         .SaveSmartAlbum { name, .. } | .DeleteSmartAlbum(name) => "smart/$name",
         .SetTitle(_) => "title",
@@ -250,7 +257,7 @@ priv fn assign(mut r: PhotoRecord, kind: SyncOpKind) {
         .SetTitle(v) => r.state.title = v.clone(),
         .SetCaption(v) => r.state.caption = v.clone(),
         .SetCapturedAt(v) => r.state.captured_at = v.clone(),
-        .CreateVirtualCopy { .. } | .SaveSmartAlbum { .. } | .DeleteSmartAlbum(_) => {},
+        .AddFolder(_) | .RemoveFolder(_) | .RelocateFolder { .. } | .CreateVirtualCopy { .. } | .SaveSmartAlbum { .. } | .DeleteSmartAlbum(_) => {},
     }
 }
 
@@ -290,6 +297,9 @@ priv fn current_cover(log: SyncLog, i: u64) -> Option<CoverStamp> {
 }
 
 priv fn refresh_row(mut log: SyncLog, i: u64) {
+    if log.records[i].meta.source_id is .None && log.records[i].meta.linked_path is .Some(path) {
+        log.linked.insert(resolved_path_key(path,std.path.host_flavor()),i)
+    }
     let cover = current_cover(log, i)
     log.records[i].state.stack_cover = cover is .Some
     update_row(mut log.index, i, log.records[i], move cover)
@@ -325,6 +335,13 @@ priv fn apply_photo(mut log: SyncLog, op: SyncOp, winner: bool) -> Option<u64> {
                 }
             }
         }
+        if op.kind is .UpsertPhoto && log.records[i].meta.linked_path is .Some(old) {
+            let _ = log.linked.remove(resolved_path_key(old,std.path.host_flavor()))
+            if log.records[i].meta.linked_hash is .Some(hash) { let _ = log.replacements.remove(hash) }
+        }
+        if op.kind is .UpsertPhoto(m) && m.linked_hash is .Some(hash) && hash != m.id {
+            log.replacements.insert(hash.clone(),m.id.clone())
+        }
         assign(mut log.records[i], op.kind)
         return .Some(i)
     }
@@ -332,9 +349,10 @@ priv fn apply_photo(mut log: SyncLog, op: SyncOp, winner: bool) -> Option<u64> {
 }
 
 priv fn apply_logged(mut log: SyncLog, move op: SyncOp) -> bool {
-    let winner = wins(mut log, op, group(op.kind))
+    let winner = folder_op(op.kind) || wins(mut log, op, group(op.kind))
     let changed: Option<u64> = .None
     match op.kind {
+        .AddFolder(_) | .RemoveFolder(_) | .RelocateFolder { .. } => apply_folder(mut log,op),
         .SaveSmartAlbum { name, query } => if winner { log.albums.insert(name.clone(), query.clone()) },
         .DeleteSmartAlbum(name) => if winner { let _ = log.albums.remove(name) },
         _ => changed = apply_photo(mut log, op, winner),
@@ -368,7 +386,7 @@ pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fa
     let path = join_path(dir, "sync.ndjson")
     let log = SyncLog {
         path: path.clone(), epoch: epoch_for(dir, path)?, seen: Map.new<str, u64>(), slots: Map.new<str, u64>(),
-        winners: Map.new<str, u64>(), index: SearchIndex.new(), albums: Map.new<str, str>(),
+        winners: Map.new<str, u64>(), index: SearchIndex.new(), replacements: Map.new<str,str>(), linked: Map.new<str, u64>(), albums: Map.new<str, str>(),
     }
     let data = std.sys.Fs.read(path)?
     let created = Map.new<str, str>()
@@ -416,7 +434,10 @@ priv fn persist(mut log: SyncLog, bytes: [u8]) needs { std.sys.Fs } fails { std.
 priv fn validate_new(log: SyncLog, op: SyncOp, created: Map<str, str>, client: bool, ceiling: u64) fails { Error } {
     if op.timestamp_ms > ceiling { fail .InvalidParameter { detail: "timestamp more than five minutes ahead" } }
     validate_op(op)?
-    if op.kind is .SaveSmartAlbum { query, .. } {
+    if folder_op(op.kind) {
+        if client { fail .InvalidParameter { detail: "local folder operation required" } }
+        validate_folder(log,op.kind)?
+    } else if op.kind is .SaveSmartAlbum { query, .. } {
         check_text(query, 8192)?
         let _ = parse_query(log.index, query)?
     } else if op.kind is .CreateVirtualCopy { source_id, .. } {
@@ -425,6 +446,9 @@ priv fn validate_new(log: SyncLog, op: SyncOp, created: Map<str, str>, client: b
         }
         if !log.contains(source_id) && !created.contains(source_id) { fail .MissingPhoto }
     } else if op.kind is .UpsertPhoto(m) {
+        if m.linked_path is .Some(path) && (client || folder_for(log.roots,path) is .None) {
+            fail .InvalidParameter { detail: "unregistered original path" }
+        }
         if (log.slots.lookup(op.photo_id) is .Some(i) && log.records[i].meta.source_id is .Some)
             || (created.lookup(op.photo_id) is .Some(root) && root != op.photo_id) {
             fail .InvalidParameter { detail: "virtual copy cannot become a master" }
@@ -504,6 +528,9 @@ priv fn commit(mut log: SyncLog, ops: [SyncOp], client: bool, ceiling: u64) -> A
         if !log.seen.contains(op.op_id) && !pending.contains(op.op_id) {
             try {
                 let entry = op.clone()
+                if folder_op(entry.kind) && ops.len() != 1 {
+                    fail Error.InvalidParameter { detail: "folder changes require a separate transaction" }
+                }
                 normalize_album(mut entry)
                 validate_new(log, entry, created, client, ceiling)?
                 prepare_entry(log, accepted, mut created, mut edits, mut entry, client)?
@@ -555,19 +582,37 @@ priv fn next_stamp(log: SyncLog, field: str) -> u64 needs { std.sys.Clock } fail
 
 priv fn restore_op(log: SyncLog, id: str) -> SyncOp needs { std.sys.Clock } fails { Error } {
     SyncOp {
-        op_id: "restore-${log.epoch}-${log.seq()}", client_id: "soret", timestamp_ms: next_stamp(log, "$id/deleted")?,
+        op_id: "restore-${log.epoch}-${log.seq()}-$id", client_id: "soret", timestamp_ms: next_stamp(log, "$id/deleted")?,
         photo_id: id.clone(), kind: .SetDeleted(false),
     }
+}
+
+// Restore only copies deleted by the same folder removal. A separate
+// Trash action has a different winner, even after replay.
+priv fn commit_restore(mut log: SyncLog, id: str, mut ops: Vec<SyncOp>, ms: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let removal = log.winners.lookup("$id/deleted") ?? fail .MissingPhoto
+    let master = restore_op(log,id)?
+    let ceiling = std.num.max(ms,master.timestamp_ms)
+    ops.push(move master)
+    if log.ops[removal].kind is .RemoveFolder {
+        for r in log.records {
+            if r.meta.source_id is .Some(source) && source == id && r.state.deleted
+                && log.winners.lookup("${r.meta.id}/deleted") == .Some(removal) {
+                ops.push(restore_op(log,r.meta.id)?)
+                ceiling = std.num.max(ceiling,ops[ops.len()-1].timestamp_ms)
+            }
+        }
+    }
+    let _ = commit(mut log,ops,false,ceiling)?
 }
 
 priv fn restore_deleted(mut log: SyncLog, id: str) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     let i = log.slots.lookup(id) ?? fail .MissingPhoto
     if !log.records[i].state.deleted { return false }
-    let op = restore_op(log, id)?
-    // At the exact clock-skew ceiling the server needs one more tick.
-    let ms = op.timestamp_ms
-    let _ = commit(mut log, [move op], false, ms)?
+    let ops: Vec<SyncOp> = []
+    commit_restore(mut log,id,mut ops,0)?
     true
 }
 
@@ -581,6 +626,11 @@ priv fn record_ingest(mut log: SyncLog, meta: PhotoMeta) -> bool
         // Keep the original import identity, date and edits. A repair can also
         // return to an earlier size, so its op ID must be unique per transition.
         let prior = log.records[i].meta.clone()
+        if prior.linked_path is .Some {
+            let imported = prior.ingested_at_ms
+            prior = meta.clone()
+            prior.ingested_at_ms = imported
+        }
         if meta.neutral_preview == .Some(true) && prior.neutral_preview != .Some(true) {
             prior.neutral_preview = .Some(true)
             prior.phash = meta.phash
@@ -598,11 +648,8 @@ priv fn record_ingest(mut log: SyncLog, meta: PhotoMeta) -> bool
             photo_id: meta.id.clone(), kind: .UpsertPhoto(move prior),
         }]
         if log.records[i].state.deleted {
-            let restore = restore_op(log, meta.id)?
-            ms = std.num.max(ms, restore.timestamp_ms)
-            ops.push(move restore)
-        }
-        let _ = commit(mut log, ops, false, ms)?
+            commit_restore(mut log,meta.id,mut ops,ms)?
+        } else { let _ = commit(mut log, ops, false, ms)? }
         return true
     }
     let op = SyncOp {

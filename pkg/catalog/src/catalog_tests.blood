@@ -951,3 +951,47 @@ test "legacy denoise defaults and bounded Raster validation" {
     r.masks.push(Mask { components: [MaskComponent { shape: .Raster { width: 1,height: 1,matte_png_b64: png.clone(),refine: -1.0 } }] })
     assert (try r.validate()) is .Err
 }
+
+test "folder scope respects separators, quotes, case and Windows drive paths" {
+    let idx = SearchIndex.new()
+    for i in 1..4u64 {
+        let r = example(i)
+        r.meta.linked_path = .Some(match i {
+            1 => "/photos/2025/Day 1/a.arw", 2 => "/photos/2025/b.arw", _ => "/photos/20250/c.arw",
+        })
+        r.meta.original_key = ""
+        idx.upsert(r)?
+    }
+    assert idx.search("folder:/photos/2025")?.total == 2
+    assert idx.search("folder:\"/photos/2025/Day 1\" flag:pick")?.total == 1
+    assert idx.search("folder:/photos/2025/")?.total == 2
+    assert !inside_folder("/photos/Day/one","/photos/day",.Posix)
+    assert inside_folder("C:\\Photos\\Day 1\\x.arw","c:/photos",.Windows)
+    assert !inside_folder("C:\\Photos2\\x.arw","c:/photos",.Windows)
+    assert inside_folder("\\\\?\\D:\\Root\\a.jpg","D:\\root",.Windows)
+}
+
+test "empty original keys require an absolute link under a registered root" {
+    provide { std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let m = example(1).meta
+        m.original_key = ""
+        assert (log.append([operation("invalid",1,.UpsertPhoto(m.clone()))]) ?? []).is_empty()
+        let root = if std.path.host_flavor() == .Windows { "C:\\photos" } else { "/photos" }
+        m.linked_path = .Some(join_path(root,"one.jpg"))
+        assert (log.append([operation("invalid",1,.UpsertPhoto(m.clone()))]) ?? []).is_empty()
+        let op = operation("root",1,.AddFolder(root.clone()))
+        op.photo_id = CATALOG_OP_ID.clone()
+        let _ = log.append([move op])?
+        for p in ["relative","$root-other/file",join_path(root,"../bad"),join_path(root,"bad\x00name")] {
+            m.linked_path = .Some(p.clone())
+            assert (log.append([operation("invalid",1,.UpsertPhoto(m.clone()))]) ?? []).is_empty()
+        }
+    }
+}
+
+test "Windows relocation strips a case-insensitive root and preserves the suffix spelling" {
+    assert relocated_path("C:\\Photos\\Day\\a.jpg","C:\\photos","E:\\Library",.Windows) == "E:\\Library\\Day\\a.jpg"
+    assert relocated_path("\\\\?\\C:\\PHOTOS\\Day\\a.jpg","c:/photos","D:\\Moved",.Windows) == "D:\\Moved\\Day\\a.jpg"
+    assert relocated_path("C:\\Day\\a.jpg","c:\\","D:\\Moved",.Windows) == "D:\\Moved\\Day\\a.jpg"
+}

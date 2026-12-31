@@ -49,6 +49,10 @@ priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
                     filter(mut v, "q$i", FILTER_NAMES[i], icons[i], s.query == FILTERS[i], FILTERS[i], count, t)
                 }
             }
+            if s.server == "" {
+                rule(mut v,"folder-line",t)
+                folder_rail(mut v,s,t)
+            }
             rule(mut v, "smart-line", t)
             smart_dates(mut v,s,t)
             rule(mut v, "album-line", t)
@@ -257,6 +261,7 @@ priv fn cancel_button(mut v: ui.View<Msg>, s: State, t: Theme) {
 
 priv fn import_progress(q: ImportQueue) -> str {
     if q.cancelling { "Cancelling import…" } else if q.scanning { "Looking for photos…" }
+    else if q.rescan { "Rescanning ${q.done+1} / ${q.total}…" }
     else if q.total == 0 { "Importing…" } else { "Importing ${q.done+1} / ${q.total}…" }
 }
 

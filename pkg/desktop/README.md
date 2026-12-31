@@ -2,7 +2,7 @@
 
 See the [platform build instructions](../../README.md#build-from-source) for Blood 0.0.28 and the native dependencies. From the workspace root, use `make desktop` on macOS or Linux and `.\scripts\build.ps1` on Windows. On macOS, `make app` also creates the ad-hoc signed `dist/Soret.app`.
 
-Launch **Soret.app**, **soret-desktop.exe** or **soret-desktop** without arguments to create or reopen the local catalog at `Pictures/Soret Library` under your home folder. Choose **Import a folder…** to start. You can also run the desktop from a shell.
+Launch **Soret.app**, **soret-desktop.exe** or **soret-desktop** without arguments to create or reopen the local catalog at `Pictures/Soret Library` under your home folder. Choose **Add Folder (In Place)…** or **Copy Photos to Library…** to start. You can also run the desktop from a shell.
 
 ```sh
 ./soret-desktop
@@ -52,11 +52,21 @@ The seven live tools work alongside the [catalog tools](../../README.md#catalog-
 ./soret-desktop /path/to/image.ARW --view loupe1to1
 ```
 
-An explicit data directory holds the log, originals and derivatives. The desktop takes the same exclusive catalog lock as the server. Use server mode to share an open catalog. Explicit imports restore previously trashed photos.
+An explicit data directory holds the log, managed originals and previews. `--import` copies photos into the library. The desktop takes the same exclusive catalog lock as the server. Use server mode to share an open catalog. Explicit imports restore previously trashed photos.
 
-A positional file or directory gets a separate catalog under `catalogs` in the cache directory, keyed by its resolved path. Reopening scans for new files and preserves Trash. These catalogs contain original copies and the edit history, so the download limits do not apply to them. Use `--data` for a permanent library and back it up.
+A positional file or directory gets a separate catalog under `catalogs` in the cache directory, keyed by its resolved path. Reopening scans for new files and preserves Trash. Positional folders link originals in place. A positional file is copied. The catalog and edits stay in the cache, outside the download limits. Use `--data` for a permanent library and back it up.
 
-**Import…** opens a folder picker for a local catalog. Use the arrow beside it to choose a single file or enter a path. On macOS and Windows the picker uses the native dialog. Linux uses Zenity when available. Local imports include subdirectories. Photos appear in Grid as they import. An empty library shows import progress until the first photos arrive. The status strip then shows progress and **Cancel** stops after the current file. Already imported photos stay in the catalog.
+### Folders
+
+Use **+** beside **Folders** or **Import… → Add Folder (In Place)…** to register a folder. Choose **Copy Folder to Library…** or **Copy File to Library…** for managed storage. **Enter Path…** lets you switch modes. Register separate, non-overlapping roots. Identical files share a catalog entry.
+
+Expand a folder and select a row to see its photos and all descendants. The equivalent search is `folder:"/Volumes/Photos/Day 1"`. The menu on each root offers **Rescan**, **Relocate…**, and **Remove**. Rescan skips unchanged files by size and modification time, adds new files and refreshes changed photos. Rescan follows moves within the folder and leaves trashed photos in Trash. Copy Photos to Library converts linked photos to managed originals while preserving edits and virtual copies. Removing a folder sends its entries to Trash and leaves the files alone. Both **Add Folder (In Place)…** and **Rescan Folders** are available in the command bar (⌘K or Ctrl+K).
+
+Grid and Fit use cached previews while a drive is disconnected. The Info panel shows storage and offline status. Reconnect the drive or choose **Relocate Folder…** and select the moved root to restore 1:1, Optical Loupe, AI Denoise, external editing and export. Keep a separate backup of linked originals. To render the expanded tree for inspection, pass `--view folders --headless-render folders.png`.
+
+### Import progress
+
+On macOS and Windows the picker uses the native dialog. Linux uses Zenity when available. Local imports include subdirectories. Photos appear in Grid as they import. An empty library shows import progress until the first photos arrive. The status strip then shows progress and **Cancel** stops after the current file. Already imported photos stay in the catalog.
 
 With a shared catalog, **Import…** chooses a single local file to upload. **Server Folder** submits one request for a path on the server. The server handles this request without per-file cancellation or progress.
 

@@ -1,7 +1,7 @@
 namespace soret.desktop
 
 @derive(Copy, Eq)
-priv enum Picker { Folder, File, Destination }
+priv enum Picker { Add, Relocate, Folder, File, Destination }
 
 priv extern service WinPicker {
     @target(os: "windows")
@@ -51,7 +51,7 @@ priv layer SystemPicker: FilePicker needs { std.sys.Process, WinPicker } {
 
 priv fn choose_path(picker: Picker) -> Option<str> needs { FilePicker } fails { soret.catalog.Error } {
     let folder = picker != .File
-    let title = match picker { .Folder => "Import a folder", .File => "Import a photo", .Destination => "Choose export folder" }
+    let title = match picker { .Add => "Add Folder (In Place)", .Relocate => "Relocate Folder", .Folder => "Copy Folder to Library", .File => "Copy File to Library", .Destination => "Choose export folder" }
     FilePicker.pick(title, folder)?
 }
 
@@ -63,6 +63,11 @@ pub fn State.pick_path(mut s: State) needs { FilePicker } {
     }
     let selected = path ?? { if picker != .Destination { s.import_bar = false }; return }
     if picker == .Destination { s.fields[5] = move selected; return }
+    if picker == .Relocate {
+        s.folder_change = .Some(.RelocateFolder { old_root: std.mem.replace(mut s.relocating,""),new_root: move selected })
+        return
+    }
+    s.in_place = picker == .Add
     s.fields[11] = selected.clone()
     s.import_request = .Some((move selected,s.server != ""))
     s.import_bar = false
@@ -75,6 +80,10 @@ priv struct ImportQueue {
     scanning: bool = false,
     running: bool = false,
     cancelling: bool = false,
+    linked: bool = false,
+    rescan: bool = false,
+    updated: u64 = 0,
+    offline: u64 = 0,
     added: u64 = 0,
     skipped: u64 = 0,
     failed: u64 = 0,
@@ -95,6 +104,7 @@ priv fn scan_import(path: str, stop: std.tasks.CancelToken) -> ImportQueue
             q.issue = "Cannot read $dir"
             continue
         }
+        if soret.ingest.catalog_directory(entries) { continue }
         for entry in entries {
             if stop.is_cancelled() { break }
             if entry.name.starts_with(".") { continue }
@@ -117,7 +127,9 @@ pub fn State.finish_import(mut s: State) {
     s.import_request = .None
     let detail = if q.issue == "" { "" } else { " · ${q.issue}" }
     let prefix = if q.cancelling { "Import cancelled · " } else { "" }
-    let message = "${prefix}Imported ${q.added}, skipped ${q.skipped}, failed ${q.failed}$detail"
+    if q.linked || q.updated > 0 { s.pages.clear() }
+    let message = if q.linked { "${prefix}Added ${q.added} · Updated ${q.updated} · Skipped ${q.skipped} · Offline ${q.offline} · Failed ${q.failed}$detail" }
+        else { "${prefix}Imported ${q.added+q.updated}, skipped ${q.skipped}, failed ${q.failed}$detail" }
     if q.failed == 0 { s.toast = Toast { text: move message } } else { s.notice = move message }
     s.sync = true
     s.reload = true
@@ -133,20 +145,66 @@ pub fn State.next_import(mut s: State) -> Option<Job> {
             return .Some(.Import(move path,upload))
         }
         s.imports.scanning = true
+        if s.in_place {
+            s.in_place = false
+            s.imports.linked = true
+            return .Some(.Folder(.Scan(move path,s.imports.rescan)))
+        }
         return .Some(.Scan(move path))
     }
     let file = s.imports.files.pop() ?? return .None
     s.imports.running = true
+    if s.imports.linked { return .Some(.Folder(.File(move file,s.imports.rescan))) }
     .Some(.Import(move file,s.server != ""))
 }
 
 pub fn State.imported(mut s: State, report: soret.catalog.IngestReport) {
     s.imports.running = false
+    s.imports.scanning = false
     s.imports.done += 1
+    s.imports.updated += report.updated
     s.imports.added += report.added
     s.imports.skipped += report.skipped+report.ignored
     s.imports.failed += report.failed
     if !report.errors.is_empty() { s.imports.issue = report.errors[0].clone() }
     if s.imports.cancelling || s.imports.files.is_empty() { s.finish_import() }
     else if s.imports.added > 0 && (s.imports.added == report.added || s.imports.done%8 == 0) { s.sync = true }
+}
+
+priv enum FolderJob {
+    Scan(str,bool),
+    File(str,bool),
+    Change(soret.catalog.SyncOpKind),
+}
+
+priv fn local_folder(job: FolderJob,stop: std.tasks.CancelToken,cancel: std.sync.Atomic<bool>) -> Done
+    needs { soret.ingest.LibRaw,soret.catalog.Library,soret.catalog.BlobStore,std.sys.Fs,std.sys.Clock,std.tasks.Tasks }
+    fails { soret.catalog.Error } {
+    match job {
+        .Scan(dir,rescan) => {
+            if !rescan && (try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind == .File {
+                return .Imported(soret.ingest.ingest_file_in_place(dir))
+            }
+            let queue = ImportQueue { linked: true,rescan }
+            let roots = if rescan && dir == "" { soret.catalog.Library.folders() } else { [dir.clone()].to_vec() }
+            for root in roots {
+                let scan = soret.ingest.scan_folder(root,rescan,.Some(stop),cancel)?
+                queue.offline += scan.report.offline
+                queue.failed += scan.report.failed
+                if !scan.report.errors.is_empty() { queue.issue = scan.report.errors[0].clone() }
+                for file in move scan.files { queue.files.push(move file) }
+            }
+            queue.total = queue.files.len()
+            .Scanned(move queue)
+        },
+        .File(path,rescan) => {
+            let (report,moved) = soret.ingest.ingest_scanned_file(path,rescan)
+            if moved { .Relinked(move report) } else { .Imported(move report) }
+        },
+        .Change(kind) => {
+            if kind is .RelocateFolder { old_root,new_root } { soret.ingest.relocate_folder(old_root,new_root)? }
+            else { soret.ingest.change_folder(kind)? }
+            .FolderChanged
+        },
+    }
 }

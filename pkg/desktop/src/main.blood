@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|optical|optical-split|zoom400|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip|settings|display|integrations] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT] [--headless-focus U,V]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|folders|film|optical|optical-split|zoom400|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip|settings|display|integrations] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT] [--headless-focus U,V]]"
 
 priv struct Config {
     server: str = "",
@@ -81,7 +81,7 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 c.split = value == "split"
                 c.grade = value == "grade"
                 c.mode = match value {
-                    "grid" | "settings" | "display" | "integrations" => .Grid, "optical" | "optical-split" | "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
+                    "grid" | "folders" | "settings" | "display" | "integrations" => .Grid, "optical" | "optical-split" | "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
                     "spots" | "masks" | "matte" | "linear" | "radial" => .Loupe,
                     "zoom400" | "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
@@ -209,7 +209,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                     }
                     let tick = std.sys.Clock.now()/1000000
                     if s.expire_toast(tick) { changed = true }
-                    if s.exports.cancelling { cancel_export.store(true,.Release) }
+                    if s.exports.cancelling || s.imports.scanning && s.imports.cancelling { cancel_export.store(true,.Release) }
                     if s.reveal != "" {
                         let path = std.mem.replace(mut s.reveal,"")
                         if !reveal_export(path) { s.notice = "Could not reveal $path" }
@@ -269,7 +269,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                     if s.tick_models(model_jobs,model_replies,model_cancel,model_percent) { changed = true }
                     if s.tick_ai(ai_jobs,ai_replies,cancel_ai,ai_percent) { changed = true }
                     if s.take_work(ms) is .Some(work) {
-                        if work.job is .Export { cancel_export.store(false,.Release) }
+                        if work.job is .Export | .Folder { cancel_export.store(false,.Release) }
                         if !(work.job is .WarmPan) { changed = true }
                         let _ = jobs.try_send(move work)
                     }
@@ -382,6 +382,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs { CatalogApi, h
     if c.view == "console" { s.console = true }
     if c.view == "command" { s.line.open = true }
     if c.view == "sentence" { s.line = Line { open: true,export: true,text: "export" } }
+    if c.view == "folders" { s.rail = true; s.drawer = false }
     s.film = c.view == "film"
     s.info = c.view == "info"
     s.clipping = c.view == "clipping"
@@ -455,10 +456,11 @@ priv fn launch(move c: Config) -> u8 needs { heme.gpu.metal.Native, ui.MacUnsafe
     } {
         if c.input != "" {
             let opts = soret.ingest.Options { restore_deleted: !c.positional }
-            let report = if dir { import_folder(c.input, stop.token(), opts) } else { soret.ingest.ingest_file(c.input, opts) }
-            std.sys.Stdio.eprintln("Imported ${report.added}, skipped ${report.skipped}, failed ${report.failed}")
+            let report = if dir && c.positional { soret.ingest.add_folder(c.input,opts,.Some(stop.token())) }
+                else if dir { import_folder(c.input, stop.token(), opts) } else { soret.ingest.ingest_file(c.input, opts) }
+            std.sys.Stdio.eprintln("Imported ${report.added+report.updated}, skipped ${report.skipped}, failed ${report.failed}")
             for issue in report.errors { std.sys.Stdio.eprintln(issue) }
-            if report.storage_errors > 0 || (!dir && report.added + report.skipped == 0) { fail bad("Import failed") }
+            if report.storage_errors > 0 || (!dir && report.added + report.updated + report.skipped == 0) { fail bad("Import failed") }
         }
         run(c,stop)?
     }

@@ -140,6 +140,10 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "flag",title: "Pick",words: "flag keep",hint: "P",msg: .Flag(.Pick) },
         Verb { icon: "xmark",title: "Reject",words: "flag drop",hint: "X",msg: .Flag(.Reject) },
     ]
+    if s.server == "" {
+        list.push(Verb { icon: "plus",title: "Add Folder (In Place)…",words: "import link",msg: .Library(.Choose(.Add)) })
+        list.push(Verb { icon: "arrow.counterclockwise",title: "Rescan Folders",words: "refresh import",msg: .Library(.Rescan("")) })
+    }
     for i in 0..SEMANTIC.len() {
         list.push(Verb { icon: "circle.dashed",title: "Select ${SEMANTIC[i]}",words: "ai mask",msg: .Local(.Semantic(i,true)) })
     }

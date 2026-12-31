@@ -1070,6 +1070,60 @@ def denoise_checks(work):
     print("PASS remote ONNX denoise and cached export with model removed")
 
 
+def linked_folder_checks(work, fixture):
+    data, root, moved = work/"linked-db", work/"Iceland", work/"Moved"
+    sub, out = root/"Day 1", work/"exports"/"linked"
+    sub.mkdir(parents=True)
+    out.mkdir(parents=True)
+    shutil.copyfile(fixture, sub/fixture.name)
+    args = ["--data", data]
+    report = cli(args, "add-folder", root)
+    assert report["added"] == 1 and not (data/"originals").exists()
+    photo = report["photo_ids"][0]
+    alias = work/"ICELAND"
+    if alias.exists() and alias.samefile(root):
+        assert cli(args, "add-folder", alias)["skipped"] == 1
+        nested = subprocess.run([CLI, *args, "add-folder", alias/sub.name], capture_output=True, timeout=30)
+        assert nested.returncode == 1 and json.loads(nested.stdout)["failed"] == 1
+        assert len(cli(args, "folders")) == 1
+    assert cli(args, "rescan")["skipped"] == 1
+    with Session(*args) as s:
+        facets = s.call("catalog_info")["facets"]
+        assert facets["linked"] == 1 and facets["managed"] == 0
+        assert len(facets["folders"]) == 2 and str(work) not in json.dumps(facets)
+        assert s.call("query_photos", query=f"folder:{json.dumps(str(sub))}")["total"] == 1
+        record = s.call("get_photo", photo_id=photo)
+        assert record["storage"] == "linked" and "linked_path" not in record["meta"]
+        copy = s.call("create_virtual_copy", source_photo_id=photo)["photo_id"]
+        s.call("batch_cull", photo_ids=[copy], rating=5, flag="Pick")
+        s.call("manage_stacks", action="stack", photo_ids=[copy, photo], stack_id="linked")
+    root.rename(moved)
+    assert cli(args, "rescan", root)["offline"] == 1
+    assert cli(args, "folders")[0]["offline"]
+    export = dict(photo_ids=[copy], out_dir=str(out), format="jpeg", max_edge=128)
+    with Session(*args, "--allow-export", out.parent) as s:
+        assert s.call("catalog_info")["facets"]["folders"][0]["offline"]
+        s.call("render_preview", photo_id=copy, image=True, max_edge=128)
+        result = s.call("export_photos", tool_error=True, **export)["results"][0]
+        assert result["error"] == f"Original offline: {fixture.name}"
+    failure = subprocess.run([CLI, *args, "--allow-export", out.parent, "--json", "export",
+                              "--ids", copy, "--out", out], capture_output=True, timeout=30)
+    assert failure.returncode == 1
+    assert json.loads(failure.stdout)["results"][0]["error"] == f"Original offline: {fixture.name}"
+    assert not cli(args, "relocate", root, moved)[0]["offline"]
+    with Session(*args, "--allow-export", out.parent) as s:
+        state = s.call("get_photo", photo_id=copy)["state"]
+        assert state["rating"] == 5 and state["flag"] == "Pick" and state["stack_id"] == "linked"
+        assert s.call("export_photos", **export)["results"][0]["bytes"] > 0
+    assert not (data/"originals").exists()
+    assert cli(args, "remove-folder", moved) == []
+    assert (moved/sub.name/fixture.name).is_file()
+    assert cli(args, "query", "deleted:true")["total"] == 2
+    assert cli(args, "add-folder", moved)["added"] == 1
+    assert cli(args, "get", copy)["state"]["deleted"] is False
+    print("PASS linked folders, offline virtual copy, relocation, removal and MCP export")
+
+
 def run(work):
     remote_ai_cancellation(work)
     denoise_checks(work)
@@ -1081,6 +1135,7 @@ def run(work):
     out.mkdir()
     fixture = next(iter(sorted(RAW.glob("*.ARW"))), ROOT/"scripts/ci_fixture.png")
     shutil.copyfile(fixture, folder/fixture.name)
+    linked_folder_checks(work, fixture)
     with Session("--data", data) as s:
         schema_checks(s)
         s.call("query_photos", invalid=True, unexpected="f"*75000)

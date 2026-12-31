@@ -21,6 +21,23 @@ pub layer LocalBackend: Backend needs {
         let delta = soret.catalog.Library.since(0,1,.None)
         let (total, seq) = soret.catalog.Library.stats()
         let facets = soret.catalog.Library.facets("")?
+        // Local automation can display the tree without exposing the host
+        // directory above each registered root.
+        let nodes = soret.catalog.Library.folder_tree()
+        let base = ""
+        let name = ""
+        let flavor = std.path.host_flavor()
+        for i in 0..nodes.len() {
+            if nodes[i].root {
+                base = nodes[i].path.clone()
+                name = std.path.file_name_in(flavor,base) ?? "Root"
+                nodes[i].path = name.clone()
+            } else {
+                let relative = std.path.relative_in(flavor,base,nodes[i].path)
+                nodes[i].path = std.path.join_in(flavor,name,relative)
+            }
+        }
+        facets.folders = move nodes
         let version = soret.ingest.LibRaw.version()
         Info { epoch: move delta.epoch, seq, total, mode: "local", smart_albums: facets.smart_albums.clone(),
             facets: move facets, capabilities: Capabilities { ai: soret.ai.ai_capabilities(), libraw_available: version != "",
@@ -66,7 +83,7 @@ pub layer LocalBackend: Backend needs {
 
     fn export_one(r: soret.catalog.PhotoRecord, input: Export) -> Vec<u8> fails { soret.catalog.Error, RuntimeFailure } {
         if r.state.deleted { fail bad("cannot export deleted photo") }
-        let bytes = soret.catalog.BlobStore.get(r.meta.original_key) ?? fail runtime("cannot read original")
+        let bytes = soret.catalog.original_bytes(r.meta)?
         let (data, _) = try {
             soret.ingest.export_catalog_photo(bytes, r.meta, r.state.recipe, soret.ingest.ExportOptions {
                 derivative: soret.ai.cached(r.meta,r.state.recipe.denoise,true),format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,

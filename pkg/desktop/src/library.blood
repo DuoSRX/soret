@@ -2,6 +2,7 @@ namespace soret.desktop
 
 priv enum LibraryAction {
     Collapse, Expand(str), Copies(str), Fold, Stack, Unstack, Cover, AutoStack, Year(str),
+    Folder(str), Rescan(str), Relocate(str), Unregister(str), ImportMode,
     SaveBar, Save, Remove(str), Virtual, Metadata, Shift, ImportBar, Import(bool), Choose(Picker), CancelImport,
 }
 
@@ -143,6 +144,25 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
         },
         .Copies(id) => s.unfold(copies_query(id),id),
         .Fold => s.fold(),
+        .Folder(path) => {
+            if s.expanded_folders.contains(path) { let _ = s.expanded_folders.remove(path) }
+            else { let _ = s.expanded_folders.insert(move path) }
+        },
+        .ImportMode => s.in_place = !s.in_place,
+        .Rescan(path) => {
+            if s.server != "" || s.importing() { return }
+            s.in_place = true
+            s.imports.rescan = true
+            s.import_request = .Some((move path,false))
+        },
+        .Relocate(path) => {
+            if s.server != "" || s.importing() { return }
+            s.relocating = move path
+            s.picker = .Some(.Relocate)
+        },
+        .Unregister(path) => {
+            if s.server == "" && !s.importing() { s.folder_change = .Some(.RemoveFolder(move path)) }
+        },
         .Year(y) => s.year = if s.year == y { "" } else { move y },
         .Stack => {
             if s.marked.len() < 2 { s.notice = "Select at least two photos to stack"; return }
@@ -208,6 +228,7 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
         .Choose(picker) => {
             if picker != .Destination {
                 if s.importing() { return }
+                s.in_place = picker == .Add
                 s.import_bar = true
                 s.save_bar = false
             }

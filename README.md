@@ -155,7 +155,9 @@ Download the release archive for your platform from [GitHub Releases](https://gi
 - **Windows:** run `soret-desktop.exe`.
 - **Linux:** run `./soret-desktop` (keep the bundled `lib/` directory beside the executable).
 
-On first launch, click **Import a folder…** or pass a folder on the command line:
+Choose **Add Folder (In Place)…** to leave originals on disk or **Copy Photos to Library…** to store them in the library. In-place photos keep local previews for browsing and Fit edits when a drive is offline. Reconnect it for full-resolution work and export. Use the **Folders** menu to rescan, relocate, or remove a root. Removing a root leaves its files untouched.
+
+Opening a folder directly creates a separate in-place catalog in the desktop cache.
 
 ```sh
 ./soret-desktop ~/Pictures/Trip
@@ -227,7 +229,19 @@ Then connect an MCP client (Claude Code, Claude Desktop, Codex, Cursor) to `sore
 }
 ```
 
-Or drive the same catalog from the terminal with `soret-cli`:
+With Desktop and the server closed, manage a local library from the terminal. Use the registered path shown by `folders` as the old path after moving a folder.
+
+```sh
+./soret-cli --data "$HOME/Pictures/Soret Library" add-folder "/Volumes/Photos/Iceland"
+./soret-cli --data "$HOME/Pictures/Soret Library" folders
+./soret-cli --data "$HOME/Pictures/Soret Library" rescan
+./soret-cli --data "$HOME/Pictures/Soret Library" relocate "/Volumes/Photos/Iceland" "/Volumes/Archive/Iceland"
+./soret-cli --data "$HOME/Pictures/Soret Library" query 'folder:"/Volumes/Archive/Iceland/Day 1"'
+```
+
+Pass a registered path to `rescan` to limit it to one folder. Rescan leaves trashed photos in Trash. Use `remove-folder PATH` to unregister a folder and send its linked entries to Trash while leaving the files on disk. MCP `query_photos` accepts the same recursive `folder:` filter. `get_photo` reports `linked` or `managed` storage and omits local file paths.
+
+With Desktop running, use `soret-cli` to control the window.
 
 ```sh
 ./soret-cli --control auto ui inspect

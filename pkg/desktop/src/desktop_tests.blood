@@ -1069,3 +1069,77 @@ test "optional LibRaw camera sample uses linear RGB for 1:1, pan, masks, spots a
         }
     }
 }
+
+test "linked tree, zoom, optical, offline Fit, relocation and cancellable scan" {
+    let drive = if std.path.host_flavor() == .Windows { "C:" } else { "" }
+    provide { ui.MacUnsafeHost,ui.WindowHost,NoSurfaces,heme.develop.gpu.ComputeSim,soret.ingest.CpuExport,
+        soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("$drive/photos/Trip/Day 1")?
+        std.sys.Fs.write("$drive/photos/Trip/Day 1/one.jpg",example()?)?
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let slot = Slot {}
+            defer slot.close()
+            let report = soret.ingest.add_folder("$drive/photos")
+            assert report.added == 1
+            let id = report.photo_ids[0]
+            let r = Catalog.photo(id)?
+            let item = soret.catalog.summary(r)
+            let s = State { reload: false,sync: false }
+            s.facets.folders = Catalog.tree()
+            assert s.facets.folders.len() == 3 && branches(s.facets.folders,s.expanded_folders).len() == 1
+            s.apply(.Library(.Folder("$drive/photos")))
+            s.apply(.Library(.Folder(soret.catalog.join_path("$drive/photos","Trip"))))
+            let rows = branches(s.facets.folders,s.expanded_folders)
+            assert rows.len() == 3 && rows[2].depth == 2 && rows[1].children
+            s.apply(.Library(.Folder("$drive/photos")))
+            assert branches(s.facets.folders,s.expanded_folders).len() == 1
+            s.apply(.Search("folder:\"$drive/photos/Trip/Day 1\""))
+            assert scope_title(s) == "Folder: Day 1" && Catalog.page(Query { text: s.query.clone() })?.total == 1
+            slot.load(item,.Pixels,"")?
+            assert slot.source is .Some
+            let work = Work { generation: 0,epoch: "",job: .Lens(r.clone(),Viewport { w: 32,h: 24 },false) }
+            assert perform(mut slot,work,stop.token())? is .Lens
+            slot.select("")
+            std.sys.Fs.rename("$drive/photos","$drive/archive")?
+            assert Catalog.tree()[0].offline && Catalog.offline(r.meta)
+            slot.load(item,.Loupe,"")?
+            assert slot.preview is .Some && slot.hdr
+            let offline: Option<str> = try export_image(r,"",Output { dir: "exports" })
+            assert offline is .None
+            let _ = Catalog.folder(.Change(.RelocateFolder { old_root: "$drive/photos",new_root: "$drive/archive" }),stop.token(),std.sync.Atomic.new(false))?
+            let moved = Catalog.photo(id)?
+            assert !Catalog.offline(moved.meta)
+            slot.load(item,.Pixels,"")?
+            assert std.sys.Fs.exists(export_image(moved,"",Output { dir: "exports" })?)?
+            s.apply(.Library(.Rescan("$drive/archive")))
+            let job = s.next_import() ?? fail bad("Expected rescan")
+            assert job is .Folder(.Scan(_,true)) && s.imports.scanning
+            s.apply(.Library(.CancelImport))
+            let scan = Work { generation: 0,epoch: "",job: move job }
+            s.settle(mut win,run_job(mut slot,scan,stop.token()),1)
+            assert !s.importing() && s.toast.text.contains("cancelled")
+        }
+    }
+}
+
+test "Info shortens long Unicode paths in the middle and retains the leaf name" {
+    let meta = fixture("a").meta
+    meta.linked_path = .Some("/Volumes/Photos/${std.text.repeat("Montréal/",16)}Day 2/DSC04821.ARW")
+    let scene = ui.Scene.open<Msg>(128,640.0,200.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(meta,mut shell,ui.OutlineText {}) { m,mut v =>
+        for limit in [256.0f32,426.0] {
+            let label = storage_label(mut v,m,limit)
+            assert label.starts_with("In place") && label.ends_with("…/DSC04821.ARW")
+            assert v.measure_text(label,ui.Font.sized(12.0,ui.FACE_REGULAR)) <= limit
+        }
+        v.col("panel",ui.Box {}) { mut v => storage_line(mut v,m,426.0,16.0,ink(mut v,0xffffff,12.0)) }
+    }
+    let id = ui.Id.root().child("panel").child("storage")
+    assert hover_info(scene,id,0,meta).title == (meta.linked_path ?? "")
+}

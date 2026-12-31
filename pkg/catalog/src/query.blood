@@ -14,7 +14,7 @@ priv struct Numeric {
 
 priv enum Term {
     Text(str), Camera(str), Make(str), Model(str), Lens(str), Tag(str), Album(str), Date(str, str),
-    Title(str), Caption(str), Stack(str), Source(str),
+    Title(str), Caption(str), Stack(str), Source(str), Folder(str),
 }
 
 priv struct Query {
@@ -118,6 +118,7 @@ priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
         match pair[0] {
             "title" => q.terms.push(.Title(v.clone())),
             "caption" => q.terms.push(.Caption(v.clone())),
+            "folder" => q.terms.push(.Folder(folder_prefix(raw.splitn(":", 2)[1]))),
             "stack" => q.terms.push(.Stack(raw.splitn(":", 2)[1].clone())),
             // One photo and its virtual copies, by the photo's ID.
             "source" => q.terms.push(.Source(raw.splitn(":", 2)[1].clone())),

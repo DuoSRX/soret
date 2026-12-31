@@ -36,7 +36,10 @@ priv struct Tile {
     texture: Texture,
 }
 
-priv fn tile_key(p: soret.catalog.PhotoSummary) -> str { "${p.id}/${p.recipe_rev}/${p.has_smart_preview}" }
+priv fn tile_key(p: soret.catalog.PhotoSummary) -> str {
+    let key = "${p.id}/${p.recipe_rev}/${p.has_smart_preview}"
+    if p.linked_hash is .Some(hash) { "$key/$hash" } else { move key }
+}
 
 priv fn pin(items: [soret.catalog.PhotoSummary], id: str, fallback: u64) -> u64 {
     for i in 0..items.len() { if items[i].id == id { return i } }
@@ -91,6 +94,11 @@ pub struct State {
     proof: Proof = Proof {},
     collapse: bool = false,
     year: str = "",
+    expanded_folders: Set<str> = Set.new<str>(),
+    folder_change: Option<soret.catalog.SyncOpKind> = .None,
+    relocating: str = "",
+    in_place: bool = false,
+    offline: bool = false,
     import_bar: bool = false,
     picker: Option<Picker> = .None,
     imports: ImportQueue = ImportQueue {},
@@ -877,7 +885,10 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Deliver(action) => s.deliver(action),
         .Advance => s.advance = !s.advance,
         .FieldShortcut | .FieldTab => {},
-        .Info => s.info = !s.info,
+        .Info => {
+            s.info = !s.info
+            if s.info && s.record.meta.linked_path is .Some { s.open = true }
+        },
         .Clipping => s.clipping = !s.clipping,
         .Eye => {
             s.optical.grab = .None
@@ -1169,6 +1180,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.panes(s.rail,true)
             s.leave_local()
             s.panel = i
+            if i == 5 && s.record.meta.linked_path is .Some { s.open = true }
             // The color panel used to swap its mixer for the B&W mix.
             if i == 2 && s.record.state.recipe.color.bw { s.show_card(COLOR) }
             else if i > 0 && panel_card(i) is .Some(card) { s.show_card(card) }

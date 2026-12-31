@@ -60,11 +60,12 @@ priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
     if s.import_bar {
         v.row("import",ui.Box { w: fixed(470.0),gap: 5.0, align: .Center }) { mut v =>
             field(mut v,s,11,if s.server == "" { "File or folder path" } else { "Server folder or local file path" },.Library(.Import(false)),t)
-            v.button_box("go",if s.server == "" { "Import" } else { "Server Folder" },fixed(94.0),fixed(28.0),t.primary,.Library(.Import(false)))
             if s.server == "" {
-                v.button_box("file","File…",fixed(52.0),fixed(28.0),t.button,.Library(.Choose(.File)))
-                v.button_box("folder","Folder…",fixed(66.0),fixed(28.0),t.button,.Library(.Choose(.Folder)))
-            } else {
+                v.button_box("mode",if s.in_place { "Add in Place" } else { "Copy" },fixed(99.0),fixed(28.0),t.button,.Library(.ImportMode))
+                v.describe(0,"Switch between Add in Place and Copy")
+            }
+            v.button_box("go",if s.server == "" { if s.in_place { "Add" } else { "Copy" } } else { "Server Folder" },fixed(94.0),fixed(28.0),t.primary,.Library(.Import(false)))
+            if s.server != "" {
                 v.button_box("upload","Upload File",fixed(86.0),fixed(28.0),t.button,.Library(.Import(true)))
             }
         }
@@ -131,6 +132,7 @@ priv fn scope_title(s: State) -> str {
             let value = pair.after.strip_prefix("\"") ?? pair.after.clone()
             let text = value.strip_suffix("\"") ?? value.clone()
             match pair.before {
+                "folder" => name = "Folder: ${folder_basename(text)}",
                 "tag" => name = "Tag: $text",
                 "album" => name = "Album: $text",
                 "source" => name = "Virtual copies",
@@ -173,7 +175,7 @@ priv fn info_overlay(mut v: ui.View<Msg>, s: State, l: Layout) {
     let note_ink = ink(mut v,0xaeb3bd,11.5)
     let size = fit(s.developed,l.w-36.0,l.h-36.0,if s.mode == .Pixels { l.scale } else { 0.0 })
     let x = std.f32.min((l.w-size.w)/2.0+12.0,l.w-470.0)
-    let y = std.f32.max(16.0,(l.h+size.h)/2.0-140.0)
+    let y = std.f32.max(16.0,(l.h+size.h)/2.0-192.0)
     v.col("info",at(std.f32.max(16.0,x),y)) { mut v =>
         v.col("panel",ui.Box { w: fixed(std.f32.min(454.0,l.w-32.0)), gap: 5.0, pad: ui.Insets.xy(14.0,10.0), style }) { mut v =>
             v.text_box("file",m.filename,.Fill,fixed(17.0),title_ink)
@@ -181,6 +183,13 @@ priv fn info_overlay(mut v: ui.View<Msg>, s: State, l: Layout) {
             v.text_box("camera","${m.make} ${m.model}     ${m.lens}",.Fill,fixed(16.0),body_ink)
             v.text_box("exposure",exif(m,true),.Fill,fixed(16.0),body_ink)
             v.text_box("date",date,.Fill,fixed(16.0),note_ink)
+            storage_line(mut v,m,std.f32.min(426.0,l.w-60.0),16.0,body_ink)
+            if s.offline && s.server == "" {
+                let warning = v.style(ui.Style { radius: 13.0,border_w: 1.0,border: .Some(hex(0x967343)),
+                    bg: .Some(hex(0x392d1e)),hover_bg: .Some(hex(0x51402a)),color: .Some(hex(0xffda96)),
+                    font: ui.Font.aligned(12.0,ui.FACE_SEMIBOLD,.Center) })
+                v.button_box("relocate","Offline · Relocate Folder…",fixed(190.0),fixed(26.0),warning,.Library(.Relocate(original_root(s))))
+            }
         }
     }
 }

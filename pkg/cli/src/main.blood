@@ -1,6 +1,6 @@
 namespace soret.cli
 
-priv const USAGE: str = "soret-cli (--server URL | --data DIR [--init] | --control auto|PATH [--cache DIR] [--when-closed error | --when-closed headless --data DIR]) [--client-id ID] [--json] [--allow-export ROOT]...\n  ai status | ai download MODEL | ai mask ID subject|sky|background|object [--x F --y F --refine N --feather N] | ai denoise ID [--strength N --model ID]\n  info | query [Q] [--limit N --offset N --sort SORT] | get ID | controls [SECTION]\n  render ID -o OUT.jpg [--max-edge N --quality N] [--set path=JSON]...\n  contact --ids ID,ID... -o OUT.jpg [--cols N --tile-px N]\n  develop ID --set path=JSON... [--dry-run] | auto ID --mode wb|tone|both [--apply]\n  copy ID [--label TEXT] | export --ids ID,ID... --out DIR [--format jpeg|png|webp|avif|jxl|tiff]\n  cull --ids ID,... [--rating N --flag Pick|Reject|None --color-label COLOR --add-tags TAG,...]\n  trash|restore --ids ID,... | stack [stack|unstack|auto_stack|set_cover] [--ids ID,... --stack-id ID --cover-id ID]\n  ui inspect | ui navigate [--mode grid|loupe|pixels|compare --photo-id ID --panel NAME --tool NAME]\n  ui undo|redo [--steps N] | ui trigger ACTION | ui screenshot -o OUT.png [--format png|jpeg --max-edge N]"
+priv const USAGE: str = "soret-cli (--server URL | --data DIR [--init] | --control auto|PATH [--cache DIR] [--when-closed error | --when-closed headless --data DIR]) [--client-id ID] [--json] [--allow-export ROOT]...\n  ai status | ai download MODEL | ai mask ID subject|sky|background|object [--x F --y F --refine N --feather N] | ai denoise ID [--strength N --model ID]\n  add-folder PATH | folders | rescan [PATH] | relocate OLD NEW | remove-folder PATH (local only)\n  info | query [Q] [--limit N --offset N --sort SORT] | get ID | controls [SECTION]\n  render ID -o OUT.jpg [--max-edge N --quality N] [--set path=JSON]...\n  contact --ids ID,ID... -o OUT.jpg [--cols N --tile-px N]\n  develop ID --set path=JSON... [--dry-run] | auto ID --mode wb|tone|both [--apply]\n  copy ID [--label TEXT] | export --ids ID,ID... --out DIR [--format jpeg|png|webp|avif|jxl|tiff]\n  cull --ids ID,... [--rating N --flag Pick|Reject|None --color-label COLOR --add-tags TAG,...]\n  trash|restore --ids ID,... | stack [stack|unstack|auto_stack|set_cover] [--ids ID,... --stack-id ID --cover-id ID]\n  ui inspect | ui navigate [--mode grid|loupe|pixels|compare --photo-id ID --panel NAME --tool NAME]\n  ui undo|redo [--steps N] | ui trigger ACTION | ui screenshot -o OUT.png [--format png|jpeg --max-edge N]"
 
 priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
 
@@ -204,6 +204,17 @@ pub fn main() -> u8 {
                 let rest: Vec<str> = []
                 let c = soret.automation.options(args,mut rest)?
                 if c.headless_fallback { std.sys.Stdio.eprintln("Desktop is closed. Opening headless catalog ${c.data}") }
+                let start = if !rest.is_empty() && rest[0] == "--json" { 1u64 } else { 0u64 }
+                if rest.len() > start && ["add-folder","folders","rescan","relocate","remove-folder"].to_vec().contains(rest[start]) {
+                    rest.retain { arg => arg != "--json" }
+                    if c.server != "" || c.desktop is .Some { fail bad("Folder commands require local --data DIR") }
+                    let lock = soret.automation.lock_catalog(c.data,c.init || rest[0] == "add-folder")?
+                    defer std.sys.Fs.Lock.release(move lock)
+                    let log = soret.catalog.SyncLog.open(c.data) ?? fail bad("cannot open catalog")
+                    provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore(c.data.clone()),soret.catalog.Database(move log) } {
+                        return folder_command(rest)?
+                    }
+                }
                 let cmd = parse(rest)?
                 if c.server != "" {
                     let stop = std.tasks.CancelSource.new()

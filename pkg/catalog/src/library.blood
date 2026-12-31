@@ -39,11 +39,19 @@ pub shareable service Library {
     fn search_page(q: str, sort: str, offset: u64, limit: u64, collapse_stacks: bool) -> Page fails { Error }
     fn facets(q: str) -> Facets fails { Error }
     fn smart_albums() -> Vec<SmartAlbum>
+    fn folders() -> Vec<str>
+    fn data_dir() -> str
+    fn folder_tree() -> Vec<FolderFacet>
+    fn linked_paths(root: str) -> Vec<str>
+    fn content_id(hash: str) -> str
+    fn linked_photo(path: str) -> Option<PhotoRecord>
+    fn change_folder(kind: SyncOpKind) fails { Error, std.sys.IoError }
     fn auto_stack(threshold_secs: u64, client_id: str) -> StackResult fails { Error, std.sys.IoError }
     fn since(seq: u64, limit: u64, epoch: Option<str>) -> Delta
     fn apply(ops: [SyncOp]) -> Applied fails { Error, std.sys.IoError }
     fn apply_recipe_if_rev(photo_id: str, epoch: str, expected_recipe_rev: u64, recipe: Recipe, op_id: str, client_id: str) -> RecipeCommit fails { Error, std.sys.IoError }
     fn restore(id: str) -> bool fails { Error, std.sys.IoError }
+    fn update_link(prior: PhotoMeta, meta: PhotoMeta, original: [u8], restore: bool) -> bool fails { Error, std.sys.IoError }
     fn ingest_checked(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8], restore_deleted: bool) -> bool fails { Error, std.sys.IoError }
 }
 
@@ -92,6 +100,61 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
             facets.smart_albums = log.smart_albums()
             move facets
         })
+    }
+
+    fn data_dir() -> str {
+        db.with { mut log => std.path.parent_in(std.path.host_flavor(),log.path) ?? "." }
+    }
+    fn folders() -> Vec<str> { db.with { mut log => log.folders() } }
+    fn folder_tree() -> Vec<FolderFacet> {
+        let nodes = db.with { mut log => log.folder_tree() }
+        // A disconnected volume can take time to respond. Probe outside the lock.
+        for i in 0..nodes.len() {
+            if nodes[i].root { nodes[i].offline = !folder_online(nodes[i].path) }
+        }
+        move nodes
+    }
+    // Original content IDs remain stable after a linked file is replaced.
+    // Map the new hash to its existing record, and reuse the original hash
+    // for deduplication only while it still identifies that content.
+    fn content_id(hash: str) -> str {
+        db.with { mut log =>
+            if log.replacements.lookup(hash) is .Some(id) { return id.clone() }
+            if log.slots.lookup(hash) is .Some(i) && log.records[i].meta.linked_hash is .Some(current) && current != hash {
+                return std.enc.hex_32(std.hash.blake3("original-$hash"))
+            }
+            hash.clone()
+        }
+    }
+    fn linked_paths(root: str) -> Vec<str> {
+        db.with { mut log =>
+            let paths: Vec<str> = []
+            for r in log.records {
+                if !r.state.deleted && r.meta.source_id is .None && r.meta.linked_path is .Some(p) && inside_folder(p,root) {
+                    paths.push(p.clone())
+                }
+            }
+            move paths
+        }
+    }
+    fn linked_photo(path: str) -> Option<PhotoRecord> {
+        db.with { mut log =>
+            let i = log.linked.lookup(resolved_path_key(path,std.path.host_flavor())) ?? return .None
+            .Some(log.records[i].clone())
+        }
+    }
+    fn change_folder(kind: SyncOpKind) fails { Error, std.sys.IoError } {
+        if !folder_op(kind) { fail .InvalidParameter { detail: "expected folder change" } }
+        let seq = publishing.with({ mut _gate =>
+            db.with({ mut log =>
+                let op = SyncOp { op_id: "folder-${log.epoch}-${log.seq()}", client_id: "soret", timestamp_ms: now_ms(),
+                    photo_id: CATALOG_OP_ID.clone(), kind: kind.clone() }
+                let _ = log.append([move op])?
+                head_seq.store(log.seq(),.Release)
+                log.seq()
+            })
+        })
+        Changes.notify(seq)
     }
 
     fn smart_albums() -> Vec<SmartAlbum> { db.with { mut log => log.smart_albums() } }
@@ -147,8 +210,43 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
         true
     }
 
+    // A move or a Copy import changes storage only. Keep the cached
+    // previews, original import date and all photo state. Publish the blob
+    // before the log entry, using the same gate as regular ingestion.
+    fn update_link(prior: PhotoMeta, meta: PhotoMeta, original: [u8], restore: bool) -> bool fails { Error, std.sys.IoError } {
+        if prior.linked_path is .None || prior.id != meta.id || prior.source_id is .Some {
+            fail .InvalidParameter { detail: "expected a linked master" }
+        }
+        let seq = publishing.with({ mut _gate =>
+            let created = meta.original_key != "" && !BlobStore.exists(meta.original_key)?
+            let published = false
+            defer {
+                if created && !published && !db.with({ mut log => log.is_poisoned() }) {
+                    BlobStore.delete(meta.original_key) ?? ()
+                }
+            }
+            if meta.original_key != "" {
+                if original.len() != prior.byte_size { fail Error.InvalidParameter { detail: "original size changed" } }
+                BlobStore.put_durable(meta.original_key,original)?
+            }
+            let head = db.with({ mut log =>
+                let current = log.photo(meta.id)?
+                if current.meta != prior { fail Error.InvalidParameter { detail: "original changed during import" } }
+                if current.state.deleted && !restore { return 0u64 }
+                if !record_ingest(mut log,meta)? { return 0u64 }
+                head_seq.store(log.seq(),.Release)
+                log.seq()
+            })
+            published = head != 0
+            head
+        })
+        if seq == 0 { return false }
+        Changes.notify(seq)
+        true
+    }
+
     fn ingest_checked(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8], restore_deleted: bool) -> bool fails { Error, std.sys.IoError } {
-        if meta.smart_preview_key is .Some(key) && key != blob_key("smart", meta.id, "hsp1")? {
+        if meta.smart_preview_key is .Some(key) && key != blob_key("smart", meta.linked_hash ?? meta.id.clone(), "hsp1")? {
             fail .InvalidParameter { detail: "invalid smart preview key" }
         }
         if (meta.smart_preview_key is .Some) != !smart_preview.is_empty()
@@ -160,20 +258,23 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
                 if log.slots.lookup(meta.id) is .Some(i) && log.records[i].meta.source_id is .Some {
                     fail Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
                 }
+                if !valid_storage(meta) || (meta.linked_path is .Some(p) && folder_for(log.roots,p) is .None) {
+                    fail Error.InvalidParameter { detail: "invalid original storage" }
+                }
                 !log.contains(meta.id)
             })
             // Cleanup is safe only for blobs created by this publication.
             let created: Vec<str> = []
             if fresh {
                 for key in [meta.original_key.clone(), meta.preview_key.clone(), meta.thumb_key.clone()] {
-                    if !BlobStore.exists(key)? { created.push(key.clone()) }
+                    if key != "" && !BlobStore.exists(key)? { created.push(key.clone()) }
                 }
             }
             if meta.smart_preview_key is .Some(key) {
                 if !BlobStore.exists(key)? { created.push(key.clone()) }
             }
             try {
-                BlobStore.put_durable(meta.original_key, original)?
+                if meta.original_key != "" { BlobStore.put_durable(meta.original_key, original)? }
                 BlobStore.put(meta.preview_key, preview)?
                 BlobStore.put(meta.thumb_key, thumb)?
                 if meta.smart_preview_key is .Some(key) { BlobStore.put_durable(key, smart_preview)? }

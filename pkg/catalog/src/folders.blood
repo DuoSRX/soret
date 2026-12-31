@@ -1,0 +1,172 @@
+namespace soret.catalog
+
+@derive(std.Json)
+pub struct FolderFacet {
+    pub path: str,
+    pub count: u64 = 0,
+    pub root: bool = false,
+    pub offline: bool = false,
+}
+
+pub fn SyncLog.folders(log: SyncLog) -> Vec<str> { log.roots.clone() }
+
+priv fn folder_prefix(path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    let base = resolved_path_key(path,flavor)
+    if base.ends_with("/") { move base } else { "$base/" }
+}
+
+pub fn inside_folder(path: str, root: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> bool {
+    resolved_path_key(path,flavor).starts_with(folder_prefix(root,flavor))
+}
+
+pub fn folder_for(roots: [str], path: str) -> Option<str> {
+    for root in roots {
+        if inside_folder(path,root) { return .Some(root.clone()) }
+    }
+    .None
+}
+
+priv fn valid_absolute(path: str) -> bool {
+    let flavor = std.path.host_flavor()
+    if path.contains("\x00") || !std.path.is_abs_in(flavor,path) { return false }
+    if flavor == .Windows && !std.path.is_fully_qualified_win(path) { return false }
+    for part in resolved_path_key(path,flavor).split("/") {
+        if part == ".." || part == "." { return false }
+    }
+    true
+}
+
+priv fn valid_storage(meta: PhotoMeta) -> bool {
+    if meta.linked_path is .Some(path) {
+        return meta.original_key == "" && valid_absolute(path)
+    }
+    // A promoted original may have replaced the content that gave the
+    // master its ID. Keep that hash for deduplication and derivative keys.
+    valid_key(meta.original_key) && meta.linked_mtime_ns is .None
+        && (meta.linked_hash is .None || (meta.linked_hash is .Some(hash) && valid_id(hash)))
+}
+
+pub fn folder_op(kind: SyncOpKind) -> bool { kind is .AddFolder | .RemoveFolder | .RelocateFolder }
+
+priv fn validate_folder(log: SyncLog, kind: SyncOpKind) fails { Error } {
+    let old = match kind {
+        .RemoveFolder(path) | .RelocateFolder { old_root: path, .. } => path.clone(),
+        _ => "",
+    }
+    if !(kind is .AddFolder) && !log.roots.contains(old) {
+        fail .InvalidParameter { detail: "folder is not registered" }
+    }
+    if kind is .AddFolder(path) | .RelocateFolder { new_root: path, .. } {
+        if !valid_absolute(path) { fail .InvalidParameter { detail: "expected absolute folder path" } }
+        // Give each original one owner so removing a root is unambiguous.
+        for root in log.roots {
+            if root == old || (kind is .AddFolder && path == root) { continue }
+            if same_resolved_path(root,path) || inside_folder(root,path) || inside_folder(path,root) {
+                fail .InvalidParameter { detail: "folder overlaps registered root $root" }
+            }
+        }
+    }
+}
+
+// Strip the matched prefix by length, preserving case and separators in
+// the suffix. Windows path keys may also have dropped a device prefix.
+priv fn relocated_path(path: str, old: str, root: str, flavor: std.path.PathFlavor) -> str {
+    let length = resolved_path_key(path,flavor).len() - folder_prefix(old,flavor).len()
+    let suffix = path.get_view(path.len()-length,path.len()) ?? return path.clone()
+    std.path.join_in(flavor,root,suffix.to_owned())
+}
+
+// A single durable log entry updates every master and virtual copy, including
+// trashed rows. Replay does not require the source or destination to be mounted.
+priv fn apply_folder(mut log: SyncLog, op: SyncOp) {
+    if op.kind is .AddFolder(root) { membership(mut log.roots,root,true); return }
+    let old = match op.kind {
+        .RemoveFolder(path) | .RelocateFolder { old_root: path, .. } => path.clone(),
+        _ => return,
+    }
+    membership(mut log.roots,old,false)
+    if op.kind is .RelocateFolder { new_root, .. } { membership(mut log.roots,new_root,true) }
+    for i in 0..log.records.len() {
+        let path = log.records[i].meta.linked_path.clone() ?? continue
+        if !inside_folder(path,old) { continue }
+        if op.kind is .RelocateFolder { new_root, .. } {
+            let _ = log.linked.remove(resolved_path_key(path,std.path.host_flavor()))
+            log.records[i].meta.linked_path = .Some(relocated_path(path,old,new_root,std.path.host_flavor()))
+        } else {
+            // Keep the deletion winner for individually trashed copies.
+            // A restored master needs the removal ID to find its copies.
+            if log.records[i].state.deleted && log.records[i].meta.source_id is .Some { continue }
+            log.records[i].state.deleted = true
+            log.winners.insert("${log.records[i].meta.id}/deleted",log.seq())
+        }
+        refresh_row(mut log,i)
+    }
+}
+
+priv fn tree_key(path: str) -> str {
+    resolved_path_key(path,std.path.host_flavor()).replace("/","\x00")
+}
+
+pub fn SyncLog.folder_tree(log: SyncLog) -> Vec<FolderFacet> {
+    if log.roots.is_empty() { return [] }
+    let counts = Map.new<str,u64>()
+    for root in log.roots { counts.insert(root.clone(),0) }
+    for r in log.records {
+        if r.state.deleted { continue }
+        let path = r.meta.linked_path.clone() ?? continue
+        let root = folder_for(log.roots,path) ?? continue
+        while !same_resolved_path(path,root) {
+            let parent = std.path.parent_in(std.path.host_flavor(),path) ?? break
+            if parent == path { break }
+            path = move parent
+            let count = counts.lookup(path) ?? 0
+            counts.insert(path.clone(),count+1)
+        }
+    }
+    let out: Vec<FolderFacet> = []
+    for path in counts.keys_view() {
+        out.push(FolderFacet { path: path.clone(), count: counts.lookup(path) ?? 0, root: log.roots.contains(path) })
+    }
+    // Sort the separator before all filename bytes. "Trip 2" must come
+    // after the entire "Trip" subtree, including "Trip/Day 1".
+    out.sort_by { a,b => std.text.cmp(tree_key(a.path),tree_key(b.path)) }
+    move out
+}
+
+pub fn folder_online(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)) is .Ok(info) && info.kind == .Dir
+        && same_resolved_path(std.sys.Fs.resolve(path) ?? return false,path)
+}
+
+pub fn linked_online(path: str) -> bool needs { std.sys.Fs, Library } {
+    valid_absolute(path) && folder_for(Library.folders(),path) is .Some
+        && (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File
+        && same_resolved_path(std.sys.Fs.resolve(path) ?? return false,path)
+}
+
+priv fn read_link(path: str) -> Vec<u8> needs { std.sys.Fs, Library } fails { std.sys.IoError } {
+    if !linked_online(path) { fail std.sys.io(.Denied,path) }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || !same_resolved_path(std.sys.Fs.resolve(path)?,path) || !matches_file(path,info.file_id())? {
+        fail std.sys.io(.Denied,path)
+    }
+    std.sys.Fs.read_regular_bounded_fd(fd,268435456)?.into_vec()
+}
+
+pub fn read_original(meta: PhotoMeta) -> Vec<u8> needs { std.sys.Fs, Library, BlobStore } fails { Error,std.sys.IoError } {
+    if meta.original_key != "" { return BlobStore.get(meta.original_key)? }
+    let path = meta.linked_path ?? fail .InvalidParameter { detail: "Missing original path" }
+    let name = std.path.file_name_in(std.path.host_flavor(),path) ?? "photo"
+    read_link(path) ?? fail .InvalidParameter { detail: "Original offline: $name" }
+}
+
+// Native UI and automation present a message. HTTP retains managed blob I/O
+// errors so its existing 404, 403 and storage error mappings remain intact.
+pub fn original_bytes(meta: PhotoMeta) -> Vec<u8> needs { std.sys.Fs,Library,BlobStore } fails { Error } {
+    try { read_original(meta)? } catch {
+        std.sys.IoError { .. } => fail .InvalidParameter { detail: "Cannot read ${meta.filename}" },
+        err => fail err,
+    }
+}

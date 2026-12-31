@@ -39,7 +39,7 @@ priv enum Job {
     Pick(soret.catalog.PhotoSummary,Mode,Region,soret.catalog.Recipe,Pick),
     Sample(str, Mode, Region, soret.catalog.Recipe, f32, f32),
     Export(str, Option<soret.catalog.PhotoRecord>, Output),
-    Scan(str), Import(str, bool), AutoStack(str), Unstack(Vec<str>), Shift(Vec<str>, i64),
+    Folder(FolderJob), Scan(str), Import(str, bool), AutoStack(str), Unstack(Vec<str>), Shift(Vec<str>, i64),
     PreparePaste(PasteRequest), Batch(BatchRequest),
 }
 
@@ -56,7 +56,7 @@ priv enum Done {
     Control(ControlDone),
     Page(Cursor, Option<soret.catalog.Page>),
     Window(u64,soret.catalog.Page), Selected(u64,soret.catalog.Page), Meter(str,heme.develop.Histogram),
-    Record(soret.catalog.PhotoRecord),
+    Record(soret.catalog.PhotoRecord), Offline(soret.catalog.PhotoRecord), FolderChanged,
     Committed(str),
     Picked(str,soret.catalog.Recipe,Pick,f32,f32),
     Adjusted(str, bool, soret.catalog.Recipe, soret.catalog.Recipe),
@@ -70,7 +70,7 @@ priv enum Done {
     Lens(str,Pixels,Option<Pixels>),
     Saved(str),
     Peer(soret.catalog.PhotoRecord, Mode, Picture,u64,Option<u64>),
-    Scanned(ImportQueue), Imported(soret.catalog.IngestReport),
+    Scanned(ImportQueue), Imported(soret.catalog.IngestReport), Relinked(soret.catalog.IngestReport),
     Stacked(Action), Shifted(Vec<Change>, u64), Batch(Vec<Change>), Members(Vec<Change>),
     Prepared(PasteRequest, Vec<Snapshot>),
 }
@@ -154,6 +154,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
                 && page.total > page.items.len() && locate(q,work.history_focus,"",stop)? is .Located(found,_,_) {
                 page = move found
             }
+            page.facets.folders = Catalog.tree()
             if page.items.is_empty() { slot.select("") }
             .Page(move at, .Some(move page))
         },
@@ -168,7 +169,8 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
         },
         .Open(id) => {
             slot.select(id)
-            .Record(Catalog.photo(id)?)
+            let r = Catalog.photo(id)?
+            if Catalog.offline(r.meta) { .Offline(move r) } else { .Record(move r) }
         },
         .Push(ops) => {
             if work.epoch != "" {
@@ -300,6 +302,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             if stop.is_cancelled() || cancel_export.load(.Acquire) { fail bad("Export cancelled") }
             .Saved(export_image(r, work.epoch, opts,cancel_export)?)
         },
+        .Folder(job) => Catalog.folder(job,stop,cancel_export)?,
         .Scan(path) => .Scanned(scan_import(path,stop)?),
         .Import(path,upload) => .Imported(Catalog.import_path(path,upload,stop)?),
         .AutoStack(client) => {
@@ -727,6 +730,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         if s.thumb_job(prefetch) is .Some(job) { return .Some(move job) }
     }
     if exporting { return .Some(next_export(mut s.exports)) }
+    if std.mem.replace(mut s.folder_change,.None) is .Some(kind) { return .Some(.Folder(.Change(move kind))) }
     if s.importing() { return s.next_import() }
     if s.warm_at is .Some((generation,after)) {
         if s.mode != .Pixels || generation != s.generation || s.panning || s.pan_drag {
@@ -814,6 +818,14 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 .MissingPhoto => "Photo not found",
                 _ => "Catalog error",
             }
+            if detail.starts_with("Original offline") {
+                if !s.exports.in_flight {
+                    s.offline = true
+                    if s.optical.open { s.close_optical() }
+                    if s.mode == .Pixels { s.switch_mode(.Loupe) }
+                }
+                detail = "Original offline — reconnect the drive or relocate the folder"
+            }
             if s.imports.running || s.imports.scanning {
                 s.imports.scanning = false
                 s.imported(soret.catalog.IngestReport { failed: 1,errors: [move detail] })
@@ -869,6 +881,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         },
         .Ok(done) => move done,
     }
+    let offline = value is .Offline
     match move value {
         .Control(done) => {
             s.control_running = false
@@ -916,14 +929,22 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             s.cursor = move at
             if page is .Some(p) { s.browse(move p) }
         },
-        .Record(r) => {
+        .FolderChanged => {
+            s.pages.clear()
+            if s.query.starts_with("folder:") { s.search("",s.collapse) }
+            else { s.refresh(true,s.selected) }
+            s.open = true
+            s.toast = Toast { text: "Folder updated · Original files unchanged" }
+        },
+        .Record(r) | .Offline(r) => {
             if r.meta.id != s.id() || s.navigating { return }
             if s.slider_press is .Some { s.open = true; return }
+            s.offline = offline
             s.open_retry.clear(mut s.notice)
             for op in s.edits {
                 if op.photo_id == r.meta.id { overlay_op(mut r.state, op.kind) }
             }
-            if s.record.state.recipe != r.state.recipe || s.record.meta.smart_preview_key != r.meta.smart_preview_key || s.shown != r.meta.id {
+            if s.record.meta.linked_hash != r.meta.linked_hash || s.record.state.recipe != r.state.recipe || s.record.meta.smart_preview_key != r.meta.smart_preview_key || s.shown != r.meta.id {
                 s.stale()
             }
             s.receive_record(move r)
@@ -1068,6 +1089,10 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             s.imports = move q
             s.imports.cancelling = cancelled
             if cancelled || s.imports.files.is_empty() { s.finish_import() }
+        },
+        .Relinked(report) => {
+            if s.imports.offline > 0 { s.imports.offline -= 1 }
+            s.imported(report)
         },
         .Imported(report) => s.imported(report),
         .Stacked(action) => {

@@ -428,6 +428,7 @@ pub struct Slot {
     // The catalog may advertise HSP1 while the server supplies a fallback
     // JPEG. Remember both facts to avoid refetching it on every slider change.
     advertised_hdr: bool = false,
+    linked_hash: Option<str> = .None,
     hdr: bool = false,
     source: Option<std.sync.Shared<Original>> = .None,
     warm: Option<PanPlan> = .None,
@@ -486,7 +487,9 @@ pub fn Slot.release_pixels(mut s: Slot) needs { heme.develop.gpu.ComputeBackend 
 
 pub fn Slot.load_preview(mut s: Slot, item: soret.catalog.PhotoSummary, epoch: str)
     needs { heme.develop.gpu.ComputeBackend, Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    if s.linked_hash != item.linked_hash { s.select("") }
     s.select(item.id)
+    s.linked_hash = item.linked_hash.clone()
     if s.preview is .Some && s.advertised_hdr == item.has_smart_preview { return }
     let bytes = Catalog.asset(item, .Smart, epoch)?
     let hdr = bytes.view_of().starts_with(b"HSP1")
@@ -510,7 +513,9 @@ pub fn Slot.load_preview(mut s: Slot, item: soret.catalog.PhotoSummary, epoch: s
 
 pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoch: str)
     needs { heme.develop.gpu.ComputeBackend, soret.ingest.LibRaw, Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    if s.linked_hash != item.linked_hash { s.select("") }
     s.select(item.id)
+    s.linked_hash = item.linked_hash.clone()
     if mode == .Loupe {
         s.release_pixels()
         s.load_preview(item, epoch)?

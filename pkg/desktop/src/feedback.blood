@@ -89,6 +89,8 @@ priv fn hover_info(scene: ui.Scene<Msg>, id: ui.Id, now: u64, meta: soret.catalo
         }
     } else if id == window_root().child("root").child("body").child("center").child("strip").child("info") {
         h.title = full_metadata(meta)
+    } else if scope.child("storage") == id && meta.linked_path is .Some(path) {
+        h.title = path.clone()
     } else if scope.child("drag") != id {
         h.cursor = .Pointer
         h.title = tooltip_text(id)
@@ -113,6 +115,11 @@ pub fn State.hover_tick(mut s: State, scene: ui.Scene<Msg>, mut win: ui.Window, 
         let redraw = s.hover.visible
         let was_hand = s.hover.lens is .Grab | .Drag
         s.hover = hover_info(scene,id,now,s.record.meta)
+        let rail = window_root().child("root").child("body").child("library").child("filters").child("folders")
+        if id == rail.child("heading").child("add") { s.hover.title = "Add Folder (In Place)…" }
+        for node in s.facets.folders {
+            if id == rail.child(node.path).child("name") { s.hover.title = node.path.clone(); break }
+        }
         s.hover.lens = lens
         s.hover.cursor = match lens {
             .Outside => s.hover.cursor,
@@ -158,7 +165,7 @@ priv fn feedback(mut v: ui.View<Msg>, s: State, t: Theme) {
                         v.text("label","Assistant",ink(mut v,t.p.agent_text,12.0,ui.FACE_SEMIBOLD))
                     }
                 }
-                v.text_box("message",s.toast.text,if s.toast.text.len() > 50 { fixed(330.0) } else { .Hug },fixed(18.0),t.body)
+                v.text_box("message",s.toast.text,if s.toast.text.len() > 50 { fixed(if s.toast.text.starts_with("Added ") { 460.0 } else { 330.0 }) } else { .Hug },fixed(18.0),t.body)
                 if s.toast.reveal != "" {
                     let label = match std.os.target() {
                         .MacOs => "Reveal in Finder", .Windows => "Show in Explorer", _ => "Open Folder",
@@ -195,13 +202,20 @@ priv fn welcome(mut v: ui.View<Msg>, s: State, t: Theme) {
         v.text("headline","Your Soret library is empty",ink(mut v,t.p.text,24.0,ui.FACE_SEMIBOLD))
         let style = v.style(ui.Style { bg: .Some(hex(t.p.cta)),hover_bg: .Some(hex(t.p.cta_hover)),pressed_bg: .Some(hex(t.p.cta_press)),radius: 8.0 })
         let file = s.server != ""
-        let label = if file { "Import a file…" } else { "Import a folder…" }
-        v.row("import-folder",ui.Box.fixed(176.0,40.0).with_style(style).with_align(.Center).with_justify(.Center)) { mut v =>
+        let label = if file { "Import a file…" } else { "Add Folder (In Place)…" }
+        v.row("import-folder",ui.Box.fixed(212.0,40.0).with_style(style).with_align(.Center).with_justify(.Center)) { mut v =>
             let title = v.style(ui.Style { text_trim: .Cap,color: .Some(hex(t.p.cta_text)),font: ui.Font.aligned(14.0,ui.FACE_SEMIBOLD,.Center) })
             v.text_box("label",label,.Fill,.Fill,title)
         }
-        v.on_click(.Library(.Choose(if file { .File } else { .Folder })))
+        v.on_click(.Library(.Choose(if file { .File } else { .Add })))
         v.describe(0,label)
+        if !file {
+            v.text("in-place","Keep originals where they are. Soret saves previews and edits.",t.note)
+            let secondary = v.style(ui.Style { radius: 8.0,border_w: 1.0,border: .Some(hex(t.p.edge)),
+                bg: .Some(hex(if t.p.dark { t.p.raise } else { t.p.card })),hover_bg: .Some(hex(t.p.hover)),
+                color: .Some(hex(t.p.text)),font: ui.Font.aligned(13.0,ui.FACE_MEDIUM,.Center) })
+            v.button_box("copy","Copy Photos to Library…",fixed(212.0),fixed(36.0),secondary,.Library(.Choose(.Folder)))
+        }
         v.text("formats","Sony ARW, Bayer DNG, JPEG, PNG, AVIF, JXL, TIFF — plus Canon, Nikon & Fuji RAWs with LibRaw",t.note)
     }
 }

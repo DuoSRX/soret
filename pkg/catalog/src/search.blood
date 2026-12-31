@@ -24,6 +24,10 @@ pub struct Facets {
     pub tags: Vec<Facet> = [],
     pub smart_albums: Vec<SmartAlbum> = [],
     pub dates: Vec<Facet> = [],
+    pub linked: u64 = 0,
+    pub managed: u64 = 0,
+    @std.Json(omit_empty)
+    pub folders: Vec<FolderFacet> = [],
 }
 
 @derive(std.Json)
@@ -60,6 +64,7 @@ priv struct TextRow {
     title: str,
     caption: str,
     stack: str,
+    path: str,
     // The original's ID, for an original and all of its virtual copies.
     source: str,
     cover: Option<CoverStamp>,
@@ -129,6 +134,7 @@ priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord, move cover: Opt
         if (try std.time.parse_date("$prefix-01")).is_ok() { prefix.clone() } else { "" }
     } else { "" }
     let text = TextRow {
+        path: if r.meta.linked_path is .Some(p) { resolved_path_key(p,std.path.host_flavor()) } else { "" },
         name: r.meta.filename.lower(), make: r.meta.make.lower(), model: r.meta.model.lower(),
         date: move date, month: intern(mut idx.names, month),
         title: r.state.title.lower(), caption: r.state.caption.lower(),
@@ -164,6 +170,7 @@ priv fn matches_text(names: Names, row: Row, text: TextRow, term: Term) -> bool 
             || has(names, text.albums, v, false) || text.title.contains(v) || text.caption.contains(v),
         .Title(v) => text.title.contains(v),
         .Caption(v) => text.caption.contains(v),
+        .Folder(v) => text.path.starts_with(v),
         .Stack(v) => text.stack == v,
         .Source(v) => text.source == v,
         .Camera(v) => names.folded[row.camera.to_u64()].contains(v),
@@ -302,6 +309,7 @@ priv fn search_page(idx: SearchIndex, q: str, sort: str, offset: u64, limit: u64
             2 => facets.flags.reject += 1,
             _ => facets.flags.none += 1,
         }
+        if idx.text[i].path == "" { facets.managed += 1 } else { facets.linked += 1 }
         facets.ratings[row.rating.to_u64()] += 1
         dates[idx.text[i].month.to_u64()] += 1
         cameras[row.camera.to_u64()] += 1

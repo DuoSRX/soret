@@ -1,7 +1,11 @@
 namespace soret.ingest
 
+@derive(Copy, Eq)
+pub enum ImportMode { Copy, InPlace }
+
 @derive(Copy)
 pub struct Options {
+    pub mode: ImportMode = .Copy,
     pub max_bytes: u64 = 268435456,
     // Opening a watched folder again must preserve the user's trash.
     pub restore_deleted: bool = true,
@@ -238,20 +242,22 @@ priv fn intact_smart(meta: soret.catalog.PhotoMeta) -> bool
         && data.load_u32_le(12) == std.hash.crc32_from(std.hash.crc32(data[..12]), data[16..])
 }
 
-priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, restore_deleted: bool) -> bool
+priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, restore_deleted: bool, link: Option<Link> = .None) -> bool
     needs { LibRaw, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+    let repair: Option<soret.catalog.PhotoMeta> = .None
     if soret.catalog.Library.contains(id) {
         let old = soret.catalog.Library.photo(id)?
         if old.meta.source_id is .Some {
             fail soret.catalog.Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
         }
         if old.state.deleted && !restore_deleted { return false }
-        if intact_smart(old.meta)? && old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
+        if link is .None && intact_smart(old.meta)? && old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
             && intact(old.meta.thumb_key, old.meta.thumb_size)? && intact(old.meta.preview_key, old.meta.preview_size)? {
             if !old.state.deleted { return false }
             return soret.catalog.Library.restore(id)?
         }
+        if link is .None { repair = .Some(move old.meta) }
     }
     let meta = soret.catalog.PhotoMeta {
         id: id.clone(), filename: filename.clone(), source_path: path.clone(), width: 0, height: 0,
@@ -266,6 +272,33 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
     if !smart.is_empty() { meta.neutral_preview = .Some(true) }
     let preview = if meta.neutral_preview == .Some(true) { provide { CpuExport } { develop(image, soret.catalog.Recipe {}, 2048)? } }
         else { scaled(move image, 2048)? }
+    if link is .Some(file) {
+        meta.original_key = ""
+        meta.linked_path = .Some(file.path.clone())
+        meta.linked_mtime_ns = .Some(file.mtime)
+        meta.linked_hash = .Some(file.hash.clone())
+        // Publish replacements to new keys before changing the log. A failed
+        // write cannot leave the prior record pointing at half-new previews.
+        meta.thumb_key = soret.catalog.blob_key("thumbs",file.hash,"jpg")?
+        meta.preview_key = soret.catalog.blob_key("previews",file.hash,"jpg")?
+        if smart.is_empty() {
+            smart = encode_smart(linear_proxy(preview,true,2048)?)?
+            meta.smart_preview_size = .Some(smart.len())
+            if !meta.is_raw { meta.neutral_preview = .Some(true) }
+        }
+        meta.smart_preview_key = .Some(soret.catalog.blob_key("smart",file.hash,"hsp1")?)
+    }
+    if repair is .Some(old) {
+        // Promoted replacements keep their original catalog ID. Repair the
+        // actual published blobs, which may be keyed by a different hash.
+        meta.original_key = old.original_key.clone()
+        meta.preview_key = old.preview_key.clone()
+        meta.thumb_key = old.thumb_key.clone()
+        meta.linked_hash = old.linked_hash.clone()
+        if meta.smart_preview_key is .Some && old.linked_hash is .Some(hash) {
+            meta.smart_preview_key = .Some(soret.catalog.blob_key("smart",hash,"hsp1")?)
+        }
+    }
     let encoded = jpeg_bytes(preview, 88)?
     let thumb = scaled(move preview, 400)?
     meta.phash = heme.ops.compute_phash(thumb)?
@@ -277,10 +310,41 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
     soret.catalog.Library.ingest(meta, bytes, encoded, small, smart, restore_deleted)?
 }
 
+// A linked photo already has valid derivatives. Copy the verified bytes
+// without requiring the original decoder (which may no longer be installed).
+priv fn promote(old: soret.catalog.PhotoMeta, bytes: [u8], hash: str, restore: bool) -> bool
+    needs { soret.catalog.Library } fails { soret.catalog.Error,std.sys.IoError } {
+    let ext = if old.mime == "image/x-sony-arw" { "arw" }
+        else if old.mime == "image/x-adobe-dng" { "dng" }
+        else if old.is_raw { fallback_format(bytes,old.filename) ?? "raw" }
+        else if heme.codecs.sniff_format(bytes) is .Some(fmt) { fmt.extension() }
+        else { "bin" }
+    let meta = old.clone()
+    meta.original_key = soret.catalog.blob_key("originals",hash,ext)?
+    meta.linked_path = .None
+    meta.linked_mtime_ns = .None
+    // JPEG-only RAW links use the content hash to identify their proxy
+    // smart preview, distinct from a successfully decoded sensor preview.
+    if hash == meta.id && (!meta.is_raw || meta.neutral_preview == .Some(true)) { meta.linked_hash = .None }
+    soret.catalog.Library.update_link(old,meta,bytes,restore)?
+}
+
 priv fn add_bytes(mut report: soret.catalog.IngestReport, bytes: [u8], filename: str, path: Option<str>, restore_deleted: bool = true)
     needs { LibRaw, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
-    let id = std.enc.hex_32(std.hash.blake3(bytes))
+    let hash = std.enc.hex_32(std.hash.blake3(bytes))
+    let id = soret.catalog.Library.content_id(hash)
     try {
+        if soret.catalog.Library.contains(id) {
+            let old = soret.catalog.Library.photo(id)?
+            if old.meta.linked_path is .Some {
+                if old.state.deleted && !restore_deleted { report.skipped += 1 }
+                else if promote(old.meta,bytes,hash,restore_deleted)? {
+                    if old.state.deleted { report.added += 1 } else { report.updated += 1 }
+                } else { report.skipped += 1 }
+                report.photo_ids.push(move id)
+                return
+            }
+        }
         if store_photo(bytes, filename, path, id, restore_deleted)? { report.added += 1 } else { report.skipped += 1 }
         report.photo_ids.push(move id)
     } catch {
@@ -354,6 +418,7 @@ priv fn add_file(mut report: soret.catalog.IngestReport, path: str, options: Opt
 
 pub fn ingest_file(path: str, options: Options = Options {}) -> soret.catalog.IngestReport
     needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    if options.mode == .InPlace { return ingest_file_in_place(path,options) }
     let report = soret.catalog.IngestReport {}
     add_file(mut report, path, options)
     move report
@@ -361,13 +426,16 @@ pub fn ingest_file(path: str, options: Options = Options {}) -> soret.catalog.In
 
 pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}, stop: Option<std.tasks.CancelToken> = .None) -> soret.catalog.IngestReport
     needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    if options.mode == .InPlace { return add_folder(dir,options,stop) }
     let report = soret.catalog.IngestReport {}
     let dirs: Vec<str> = [dir.clone()]
     while !dirs.is_empty() {
         if stop is .Some(token) && token.is_cancelled() { break }
         let path = dirs.pop() ?? break
         try {
-            for entry in std.sys.Fs.list(path)? {
+            let entries = std.sys.Fs.list(path)?
+            if catalog_directory(entries) { continue }
+            for entry in entries {
                 if stop is .Some(token) && token.is_cancelled() { return move report }
                 if entry.name.starts_with(".") { continue }
                 let file = soret.catalog.join_path(path, entry.name)

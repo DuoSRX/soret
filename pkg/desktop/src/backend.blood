@@ -27,6 +27,9 @@ priv layer AiProgress(cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64
 }
 
 priv shareable service Catalog {
+    fn folder(job: FolderJob,stop: std.tasks.CancelToken,cancel: std.sync.Atomic<bool>) -> Done fails { soret.catalog.Error }
+    fn offline(meta: soret.catalog.PhotoMeta) -> bool
+    fn tree() -> Vec<soret.catalog.FolderFacet>
     fn predict(id: str,q: soret.ai.Request,cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> soret.ai.Prediction fails { soret.catalog.Error,Transient }
     fn derivative(meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,full: bool) -> Vec<u8>
     fn commit(id: str, input: soret.automation.ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, Transient }
@@ -68,6 +71,7 @@ priv fn import_folder(dir: str, stop: std.tasks.CancelToken, options: soret.inge
             report.errors.push("Cannot read $path")
             continue
         }
+        if soret.ingest.catalog_directory(entries) { continue }
         for entry in entries {
             if stop.is_cancelled() { return move report }
             if entry.name.starts_with(".") { continue }
@@ -76,6 +80,7 @@ priv fn import_folder(dir: str, stop: std.tasks.CancelToken, options: soret.inge
             if entry.kind != .File { report.ignored += 1; continue }
             let one = soret.ingest.ingest_file(file,options)
             report.added += one.added
+            report.updated += one.updated
             report.skipped += one.skipped
             report.ignored += one.ignored
             report.failed += one.failed
@@ -88,6 +93,13 @@ priv fn import_folder(dir: str, stop: std.tasks.CancelToken, options: soret.inge
 }
 
 priv layer Local: Catalog needs { soret.ai.Native,soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    fn folder(job: FolderJob,stop: std.tasks.CancelToken,cancel: std.sync.Atomic<bool>) -> Done fails { soret.catalog.Error } {
+        local_folder(job,stop,cancel)?
+    }
+    fn offline(meta: soret.catalog.PhotoMeta) -> bool {
+        meta.linked_path is .Some(path) && !soret.catalog.linked_online(path)
+    }
+    fn tree() -> Vec<soret.catalog.FolderFacet> { soret.catalog.Library.folder_tree() }
     fn predict(id: str,q: soret.ai.Request,cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> soret.ai.Prediction fails { soret.catalog.Error } {
         let r = soret.catalog.Library.photo(id)?
         provide { AiProgress(cancel,percent) } { soret.ai.predict(r.meta,q)? }
@@ -132,7 +144,7 @@ priv layer Local: Catalog needs { soret.ai.Native,soret.ingest.LibRaw, soret.cat
         let r = soret.catalog.Library.photo(item.id)?
         match kind {
             .Smart => local_smart(r.meta)?,
-            .Original => soret.catalog.BlobStore.get(r.meta.original_key) ?? fail bad("Cannot read ${item.filename}"),
+            .Original => soret.catalog.original_bytes(r.meta)?,
             .Thumb => {
                 if r.state.recipe.is_default() && (!item.has_smart_preview || r.meta.neutral_preview == .Some(true)) {
                     return soret.catalog.BlobStore.get(r.meta.thumb_key) ?? fail bad("Missing thumbnail")
@@ -236,7 +248,8 @@ priv fn trim(dir: str, budget: u64, count: u64, keep_tiff: str = "") needs { std
 }
 
 priv fn cache_key(base: str, item: soret.catalog.PhotoSummary, kind: Asset, epoch: str) -> str {
-    let id = if kind == .Original { item.source_id.clone() ?? item.id.clone() } else { item.id.clone() }
+    let id = if kind == .Original { item.linked_hash.clone() ?? item.source_id.clone() ?? item.id.clone() }
+        else if item.linked_hash is .Some(hash) { "${item.id}/$hash" } else { item.id.clone() }
     let key = match kind {
         .Original => id.clone(),
         .Smart => "$base/$epoch/$id/smart-v1/${item.has_smart_preview}",
@@ -254,7 +267,7 @@ priv fn store_download(dir: str, path: str, data: [u8], budget: u64, count: u64)
 
 priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.catalog.PhotoSummary, kind: Asset, epoch: str) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
-    let content = item.source_id.clone() ?? item.id.clone()
+    let content = item.linked_hash.clone() ?? item.source_id.clone() ?? item.id.clone()
     if !soret.catalog.valid_id(item.id) || !soret.catalog.valid_id(content) { fail bad("Invalid content ID") }
     let (bucket, route, limit, budget, count) = match kind {
         .Original => ("originals", "original", 268435456u64, 2147483648u64, 32u64),
@@ -289,6 +302,9 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
 
 priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource): Catalog
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+    fn folder(_job: FolderJob,_stop: std.tasks.CancelToken,_cancel: std.sync.Atomic<bool>) -> Done fails { soret.catalog.Error } { fail bad("Local catalog required") }
+    fn offline(_meta: soret.catalog.PhotoMeta) -> bool { false }
+    fn tree() -> Vec<soret.catalog.FolderFacet> { [] }
     fn predict(id: str,q: soret.ai.Request,cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> soret.ai.Prediction fails { soret.catalog.Error,Transient } {
         let job_id = soret.automation.ai_job_id()?
         let req = soret.automation.request("$base/api/photos/$id/ai",std.json.encode(q),job_id)?

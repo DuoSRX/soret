@@ -1,0 +1,234 @@
+namespace soret.ingest
+
+priv struct Link { path: str, mtime: u64, hash: str }
+
+pub struct FolderScan {
+    pub files: Vec<str> = [],
+    pub report: soret.catalog.IngestReport = soret.catalog.IngestReport {},
+}
+
+priv fn folder_error(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
+
+pub fn change_folder(kind: soret.catalog.SyncOpKind) needs { soret.catalog.Library } fails { soret.catalog.Error } {
+    try { soret.catalog.Library.change_folder(kind)? } catch {
+        std.sys.IoError { .. } => fail folder_error("Cannot save folder change"),
+        err => fail err,
+    }
+}
+
+// Compare directory identities on the mounted volume. A case-sensitive
+// volume can legitimately contain both "shoot" and "SHOOT".
+pub fn same_folder(a: str,b: str) -> bool needs { std.sys.Fs } {
+    if soret.catalog.same_resolved_path(a,b) { return true }
+    let first = std.sys.Fs.stat(a) ?? return false
+    let id = first.file_id() ?? return false
+    let second = std.sys.Fs.stat(b) ?? return false
+    first.kind == .Dir && second.kind == .Dir && second.file_id() == .Some(id)
+}
+
+priv fn nested(path: str,root: str) -> bool needs { std.sys.Fs } {
+    if soret.catalog.inside_folder(path,root) { return true }
+    let child = path.clone()
+    while true {
+        let parent = std.path.parent_in(std.path.host_flavor(),child) ?? break
+        if parent == child { break }
+        if same_folder(parent,root) { return true }
+        child = move parent
+    }
+    false
+}
+
+priv fn existing_root(path: str,except: str = "") -> Option<str>
+    needs { std.sys.Fs,soret.catalog.Library } fails { soret.catalog.Error } {
+    for prior in soret.catalog.Library.folders() {
+        if prior == except { continue }
+        if same_folder(prior,path) { return .Some(prior.clone()) }
+        if nested(path,prior) || nested(prior,path) { fail folder_error("Folder overlaps a registered root") }
+    }
+    .None
+}
+
+pub fn relocate_folder(old: str, path: str) needs { soret.catalog.Library,std.sys.Fs } fails { soret.catalog.Error } {
+    let root = std.sys.Fs.resolve(path) ?? fail folder_error("Cannot resolve $path")
+    if !soret.catalog.folder_online(root) { fail folder_error("Choose an existing folder") }
+    if existing_root(root,old)? is .Some { fail folder_error("Folder already registered") }
+    change_folder(.RelocateFolder { old_root: old.clone(), new_root: move root })?
+}
+
+priv fn register(path: str) -> str needs { soret.catalog.Library,std.sys.Fs } fails { soret.catalog.Error } {
+    let root = std.sys.Fs.resolve(path) ?? fail folder_error("Cannot resolve $path")
+    if !soret.catalog.folder_online(root) { fail folder_error("Choose an existing folder") }
+    if existing_root(root)? is .Some(prior) { return move prior }
+    change_folder(.AddFolder(root.clone()))?
+    move root
+}
+
+// A library may be nested under a user's Pictures directory. Recognize
+// other catalogs too, before descending into any of their cache folders.
+pub fn catalog_directory(entries: [std.sys.DirEntry]) -> bool {
+    let lock = false
+    let cache = false
+    for entry in entries {
+        if entry.kind == .File {
+            if entry.name == "sync.ndjson" || entry.name == "sync.jsonl" || entry.name == "catalog.jsonl" { return true }
+            if entry.name == "soret.lock" { lock = true }
+        }
+        if entry.kind == .Dir && (entry.name == "thumbs" || entry.name == "previews") { cache = true }
+    }
+    lock && cache
+}
+
+// Discovery is separate from decoding so Desktop can schedule one file per
+// worker turn. An absent volume never causes a delete or a new registration.
+pub fn scan_folder(path: str, rescan: bool, stop: Option<std.tasks.CancelToken> = .None,
+    cancel: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> FolderScan
+    needs { std.sys.Fs, soret.catalog.Library, std.tasks.Tasks } fails { soret.catalog.Error } {
+    let scan = FolderScan {}
+    if cancel.load(.Acquire) || (stop is .Some(token) && token.is_cancelled()) { return move scan }
+    let root = if rescan { path.clone() } else { register(path)? }
+    if !soret.catalog.Library.folders().contains(root) { fail folder_error("Unregistered folder: $root") }
+    let pending = Set.new<str>()
+    for p in soret.catalog.Library.linked_paths(root) {
+        pending.insert(soret.catalog.resolved_path_key(p,std.path.host_flavor()))
+    }
+    if !soret.catalog.folder_online(root) {
+        scan.report.offline = std.num.max(1u64,pending.len())
+        return move scan
+    }
+    // The default library can itself be a child of a linked Pictures folder.
+    // Never recursively import our own preview and thumbnail caches.
+    let library = std.sys.Fs.resolve(soret.catalog.Library.data_dir()) ?? ""
+    let dirs: Vec<str> = [root.clone()]
+    while !dirs.is_empty() {
+        if cancel.load(.Acquire) || (stop is .Some(token) && token.is_cancelled()) { return move scan }
+        let dir = dirs.pop() ?? break
+        if soret.catalog.same_resolved_path(dir,library) || !soret.catalog.folder_online(dir) { continue }
+        let entries = std.sys.Fs.list(dir) ?? { rejected(mut scan.report,dir,"Cannot list folder"); continue }
+        if catalog_directory(entries) { continue }
+        for entry in entries {
+            if cancel.load(.Acquire) || (stop is .Some(token) && token.is_cancelled()) { return move scan }
+            if entry.name.starts_with(".") { continue }
+            let file = soret.catalog.join_path(dir,entry.name)
+            if entry.kind == .Dir { dirs.push(move file) }
+            else if entry.kind == .File {
+                let _ = pending.remove(soret.catalog.resolved_path_key(file,std.path.host_flavor()))
+                scan.files.push(move file)
+            } else { scan.report.ignored += 1 }
+        }
+    }
+    scan.report.offline = pending.len()
+    move scan
+}
+
+// Return true when a missing entry counted during discovery was relinked.
+priv fn link_file(mut report: soret.catalog.IngestReport,path: str,options: Options) -> bool
+    needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
+    let name = std.path.file_name_in(std.path.host_flavor(),path) ?? return false
+    try {
+        let root = soret.catalog.folder_for(soret.catalog.Library.folders(),path)
+            ?? fail folder_error("Choose a file inside a registered folder")
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind != .File || !soret.catalog.same_resolved_path(std.sys.Fs.resolve(path)?,path) {
+            fail folder_error("Original is not a regular file inside the folder")
+        }
+        let mtime = info.modified.ns.to_u64()
+        let prior = soret.catalog.Library.linked_photo(path)
+        if prior is .Some(r) && ((r.state.deleted && !options.restore_deleted)
+            || (!r.state.deleted && r.meta.byte_size == info.len && r.meta.linked_mtime_ns == .Some(mtime))) {
+            report.skipped += 1
+            report.photo_ids.push(r.meta.id.clone())
+            return false
+        }
+        let opts = options
+        opts.require_canonical = true
+        let bytes = read_candidate(path,opts)? ?? { report.ignored += 1; return false }
+        let hash = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+        let id = if prior is .Some(r) { r.meta.id.clone() } else { soret.catalog.Library.content_id(hash) }
+        if prior is .None && soret.catalog.Library.contains(id) {
+            let old = soret.catalog.Library.photo(id)?
+            // An online duplicate stays a duplicate. Only a missing original
+            // in this tree can be claimed by a matching file at another path.
+            if !old.state.deleted && old.meta.linked_path is .Some(previous)
+                && soret.catalog.inside_folder(previous,root) && old.meta.linked_hash == .Some(hash.clone())
+                && (try std.sys.Fs.lstat(previous)) is .Err(err) && err.kind == .NotFound {
+                let meta = old.meta.clone()
+                meta.linked_path = .Some(path.clone())
+                meta.filename = name.clone()
+                meta.linked_mtime_ns = .Some(mtime)
+                let moved = soret.catalog.Library.update_link(old.meta,meta,[],false)?
+                if moved { report.updated += 1 } else { report.skipped += 1 }
+                report.photo_ids.push(move id)
+                return moved
+            }
+            if !old.state.deleted || old.meta.linked_path is .None || !options.restore_deleted {
+                report.skipped += 1
+                report.photo_ids.push(move id)
+                return false
+            }
+        }
+        let file = Link { path: path.clone(),mtime,hash: move hash }
+        let added = store_photo(bytes.view_of(),name,.None,id,options.restore_deleted,.Some(move file))?
+        if added { report.added += 1 } else { report.updated += 1 }
+        report.photo_ids.push(move id)
+    } catch {
+        soret.catalog.Error.InvalidParameter { detail } => rejected(mut report,name,detail),
+        std.sys.IoError { kind,.. } => rejected(mut report,name,std.text.show(kind)),
+        soret.catalog.Error.MissingPhoto | soret.catalog.Error.CorruptLog { .. } => rejected(mut report,name,"Catalog error"),
+        err => rejected(mut report,name,std.text.show(err)),
+    }
+    false
+}
+
+pub fn ingest_scanned_file(path: str,rescan: bool) -> (soret.catalog.IngestReport,bool)
+    needs { LibRaw,std.sys.Fs,std.tasks.Tasks,std.sys.Clock,soret.catalog.Library,soret.catalog.BlobStore } {
+    let report = soret.catalog.IngestReport {}
+    let moved = link_file(mut report,path,Options { restore_deleted: !rescan })
+    (move report,moved)
+}
+
+pub fn ingest_file_in_place(path: str,options: Options = Options {}) -> soret.catalog.IngestReport
+    needs { LibRaw,std.sys.Fs,std.tasks.Tasks,std.sys.Clock,soret.catalog.Library,soret.catalog.BlobStore } {
+    let report = soret.catalog.IngestReport {}
+    let resolved = std.sys.Fs.resolve(path) ?? {
+        rejected(mut report,path,"Cannot resolve original")
+        return move report
+    }
+    if !((try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File) {
+        rejected(mut report,path,"Choose a regular file")
+        return move report
+    }
+    let roots = soret.catalog.Library.folders()
+    if soret.catalog.folder_for(roots,path) is .Some(root) && !soret.catalog.inside_folder(resolved,root) {
+        rejected(mut report,path,"File resolves outside the registered folder")
+        return move report
+    }
+    if soret.catalog.folder_for(roots,resolved) is .None {
+        let dir = std.path.parent_in(std.path.host_flavor(),resolved) ?? ""
+        let _ = register(dir) ?? { rejected(mut report,path,"Cannot register parent folder"); return move report }
+    }
+    let _ = link_file(mut report,resolved,options)
+    move report
+}
+
+priv fn import_tree(dir: str,rescan: bool,options: Options,stop: Option<std.tasks.CancelToken>) -> soret.catalog.IngestReport
+    needs { LibRaw,std.sys.Fs,std.tasks.Tasks,std.sys.Clock,soret.catalog.Library,soret.catalog.BlobStore } {
+    let scan = try { scan_folder(dir,rescan,stop)? } catch {
+        soret.catalog.Error.InvalidParameter { detail } => return soret.catalog.IngestReport { failed: 1,errors: [move detail] },
+        soret.catalog.Error.CorruptLog { .. } | soret.catalog.Error.MissingPhoto => return soret.catalog.IngestReport { failed: 1,errors: ["Cannot open folder"] },
+    }
+    for file in scan.files {
+        if stop is .Some(token) && token.is_cancelled() { break }
+        if link_file(mut scan.report,file,options) && scan.report.offline > 0 { scan.report.offline -= 1 }
+    }
+    move scan.report
+}
+
+pub fn add_folder(dir: str,options: Options = Options {},stop: Option<std.tasks.CancelToken> = .None) -> soret.catalog.IngestReport
+    needs { LibRaw,std.sys.Fs,std.tasks.Tasks,std.sys.Clock,soret.catalog.Library,soret.catalog.BlobStore } {
+    import_tree(dir,false,options,stop)
+}
+
+pub fn rescan_folder(root: str,stop: Option<std.tasks.CancelToken> = .None) -> soret.catalog.IngestReport
+    needs { LibRaw,std.sys.Fs,std.tasks.Tasks,std.sys.Clock,soret.catalog.Library,soret.catalog.BlobStore } {
+    import_tree(root,true,Options { restore_deleted: false },stop)
+}

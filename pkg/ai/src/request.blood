@@ -13,7 +13,7 @@ pub struct Prediction {
 }
 
 pub fn predict(meta: soret.catalog.PhotoMeta,q: Request) -> Prediction
-    needs { Native,Progress,std.sys.Fs,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
+    needs { Native,Progress,std.sys.Fs,soret.catalog.Library,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
     fails { soret.catalog.Error } {
     if Native.enabled() == 0 { fail bad("Local AI disabled by SORET_AI") }
     if q.kind == "denoise" {

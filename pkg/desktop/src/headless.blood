@@ -144,6 +144,9 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
         if s.developed.handle.is_none() { fail bad("No loupe texture") }
         std.sys.Stdio.eprintln("${s.record.meta.filename} ${s.engine} ${s.developed.w} × ${s.developed.h}, ${ms(s.elapsed)} ms")
     }
+    if view == "folders" {
+        for node in s.facets.folders { s.expanded_folders.insert(node.path.clone()) }
+    }
     s.live = s.server != ""
     let scene = ui.Scene.open<Msg>(4096, size_pt.w, size_pt.h)
     let kind = scene.step_host_with(s, mut win) { s, mut v => draw(s, mut v) }

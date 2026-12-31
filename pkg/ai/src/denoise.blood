@@ -165,7 +165,7 @@ pub fn derivative_key(id: str,model_id: str,full: bool) -> str {
     soret.catalog.blob_key("ai-denoise",hash,if !full { "hsp1" } else if model_id == BAYER { "cfa" } else { "f32" }) ?? ""
 }
 
-priv fn physical(meta: soret.catalog.PhotoMeta) -> str { meta.source_id.clone() ?? meta.id.clone() }
+priv fn physical(meta: soret.catalog.PhotoMeta) -> str { meta.linked_hash.clone() ?? meta.source_id.clone() ?? meta.id.clone() }
 
 pub fn cached(meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,full: bool) -> Vec<u8> needs { soret.catalog.BlobStore } {
     if d.ai_strength <= 0.0 { return [] }
@@ -181,15 +181,15 @@ priv fn has_derivatives(source: str,id: str) -> bool needs { soret.catalog.BlobS
 }
 
 priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
-    needs { Native,Progress,std.sys.Fs,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
+    needs { Native,Progress,std.sys.Fs,soret.catalog.Library,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
     fails { soret.catalog.Error,heme.core.HemeError } {
     if Native.enabled() == 0 { fail bad("Local AI disabled by SORET_AI") }
     let force_rgb = requested == RGB || soret.catalog.valid_id(requested.strip_prefix("denoise-rgb-") ?? "")
     if requested != "" && requested != BAYER && !force_rgb { fail bad("Unknown denoise model") }
     if Progress.cancelled() { fail bad("AI Denoise cancelled") }
     let source = physical(meta)
-    if requested == BAYER && has_derivatives(source,requested) { return requested.clone() }
-    let raw = soret.catalog.BlobStore.get(meta.original_key) ?? fail bad("Cannot read original")
+    if meta.linked_path is .None && requested == BAYER && has_derivatives(source,requested) { return requested.clone() }
+    let raw = soret.catalog.original_bytes(meta)?
     let sensor: Option<heme.raw.Frame> = .None
     if !force_rgb && heme.raw.sniff_brand(raw) is .Some {
         sensor = try heme.raw.decode_frame_parallel(raw,heme.raw.DecodeOptions { max_pixels: soret.ingest.MAX_EXPORT_PIXELS })

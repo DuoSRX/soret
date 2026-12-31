@@ -353,7 +353,9 @@ priv fn library_tools(mut v: ui.View<Msg>, s: State, t: Theme, wide: bool) {
     if !s.import_bar && !s.save_bar {
         menu_button(mut v,"sort",SORT_NAMES[s.sort],fixed(74.0),.Sort,t)
     }
-    if !s.save_bar {
+    if !s.save_bar && !s.import_bar && s.server == "" {
+        menu_button(mut v,"import-toggle","Import…",fixed(91.0),.Import,t,28.0)
+    } else if !s.save_bar {
         v.button_box("import-toggle",if s.import_bar { "Cancel" } else { "Import…" },fixed(68.0),fixed(28.0),t.button,
             if s.import_bar { Msg.Library(.ImportBar) } else { Msg.Library(.Choose(if s.server == "" { .Folder } else { .File })) })
         if !s.import_bar {
