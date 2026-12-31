@@ -175,7 +175,10 @@ def schema_checks(s):
     assert not tools["restore_photos"]["annotations"]["destructiveHint"]
     assert "optics" in tools["patch_recipe"]["inputSchema"]["properties"]["patch"]["properties"]
     modules = {m["name"]: m["fields"] for m in s.call("list_controls")["modules"]}
-    assert len(modules) == 17 and set(modules["detail"]) == {
+    film = {spec["path"]: spec for spec in s.call("list_controls", section="film")["controls"]}
+    assert set(modules["color"]) == {"color.vibrance", "color.saturation", "color.lut_strength"}
+    assert modules["film"] == ["film"] and "Halation800T" in film["film.stock"]["enum_values"]
+    assert len(modules) == 18 and set(modules["detail"]) == {
         "detail.clarity", "detail.dehaze", "detail.texture", "detail.sharpen_amount",
         "detail.sharpen_masking", "detail.sharpen_radius", "detail.vignette"}
     for tool in ("reset_recipe", "copy_paste_recipe"):
@@ -226,6 +229,28 @@ def cli(args, *command):
     return json.loads(subprocess.check_output([CLI, *args, "--json", *command], timeout=120))
 
 
+def missing_lut_checks(port, data, photo, work):
+    args = ["--server", f"http://127.0.0.1:{port}"]
+    cli(args, "render", photo, "-o", work/"clean.jpg", "--max-edge", "128")
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as conn:
+        conn.request("POST", "/api/luts", b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n", {"X-Soret-Client": "1"})
+        reply = conn.getresponse()
+        assert reply.status == 200
+        key = json.loads(reply.read())
+    assert re.fullmatch(r"luts/[0-9a-f]{64}\.cube", key)
+    record = cli(args, "get", photo)
+    recipe = record["state"]["recipe"]
+    recipe["color"].update(lut_key=key, lut_name="red.cube")
+    api(port, f"/api/photos/{photo}/recipe",
+        dict(client_id="test", op_id="with-lut", epoch=cli(args, "info")["epoch"],
+             expected_recipe_rev=record["state"]["recipe_rev"], recipe=recipe))
+    cli(args, "render", photo, "-o", work/"red.jpg", "--max-edge", "128")
+    assert (work/"red.jpg").read_bytes() != (work/"clean.jpg").read_bytes()
+    (data/key).unlink()
+    cli(args, "render", photo, "-o", work/"fallback.jpg", "--max-edge", "128")
+    assert (work/"fallback.jpg").read_bytes() == (work/"clean.jpg").read_bytes()
+
+
 def cancellation(s, photo, copy):
     token = s.send("tools/call", {"name": "render_contact_grid",
                    "arguments": {"photo_ids": [photo, copy], "tile_px": 448},
@@ -258,7 +283,8 @@ def exercise(s, photo, root, out):
     auto = s.call("auto_develop", photo_id=copy, mode="both")
     assert auto["status"] == "preview"
     s.call("auto_develop", photo_id=copy, mode="both", apply=True)
-    edit = dict(optics=dict(remove_ca=False), tone=dict(exposure_ev=.75))
+    edit = dict(optics=dict(remove_ca=False), tone=dict(exposure_ev=.75),
+                film=dict(enabled=True, stock="Halation800T", process="Theater23", grain=40, halation=65))
     rev = s.call("patch_recipe", photo_id=copy, patch=edit)["recipe_rev"]
     conflict = s.call("patch_recipe", photo_id=copy, patch=edit, expected_recipe_rev=rev-1, tool_error=True)
     assert conflict["error"] == "CONFLICT" and conflict["current_recipe_rev"] == rev
@@ -296,6 +322,7 @@ def exercise(s, photo, root, out):
     result = s.call("copy_paste_recipe", source_photo_id=photo, target_photo_ids=[copy], modules={"wb": True})
     assert result["results"][0]["status"] == "applied"
     saved = s.call("get_photo", photo_id=copy)["state"]["recipe"]
+    assert edit["film"].items() <= saved["film"].items()
     assert len(saved["spots"]) == len(saved["masks"]) == 1 and not saved["optics"]["remove_ca"]
     batch = s.call("batch_cull", photo_ids=[copy, "1"*64, copy, "1"*64], rating=5, flag="Pick")["results"]
     assert [b["status"] for b in batch] == ["applied", "applied", "rejected", "rejected"]
@@ -1197,6 +1224,9 @@ def run(work):
             assert (work/"preview.jpg").read_bytes()[:2] == b"\xff\xd8"
         lost_control_reply(args[1])
         live_control(work,args[1])
+        missing_lut_checks(port, data, c["photo_id"], work)
+    cli(["--data", data], "render", c["photo_id"], "-o", work/"local-fallback.jpg", "--max-edge", "128")
+    assert (work/"local-fallback.jpg").read_bytes() == (work/"clean.jpg").read_bytes()
     with Session("--data",data,"--allow-import",root,"--allow-export",root) as s:
         resources(s,photo)
         r = s.call("get_photo",photo_id=photo)

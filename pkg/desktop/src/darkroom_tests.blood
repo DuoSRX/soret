@@ -297,7 +297,7 @@ test "native scene routes curve, wheel, crop, wipe, filmstrip and modified short
     s.shown = "a"
     let slot = ui.ExternalSlot.new(1) ?? fail bad("Expected an external slot")
     s.developed = Texture { handle: ui.ImageId.external(slot), w: 640, h: 480 }
-    s.opened = [false,false,true,true,false,false,false,false]
+    s.opened = [false,false,true,true,false,false,false,false,false]
     let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
     let plot = panel_rect(scene, ["root","body","rack","controls","curve","body","curve"])
     assert plot.w == SLIDER_W-12.0 && plot.h == 118.0

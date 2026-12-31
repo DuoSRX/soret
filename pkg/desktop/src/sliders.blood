@@ -121,7 +121,7 @@ priv fn slider_control(mut v: ui.View<Msg>, s: State, p: Slider, label: str, val
         v.on_key(.Right, ui.Mods {}, p.message(value + step))
         v.on_key(.Left,ui.Mods { shift: true },p.message(value-step*10.0))
         v.on_key(.Right,ui.Mods { shift: true },p.message(value+step*10.0))
-        v.on_key(.Backspace, ui.Mods {}, p.message(neutral))
+        v.on_key(.Backspace, ui.Mods {}, Msg.SliderReset(p,neutral))
         v.stack("track", ui.Box.fill()) { mut v =>
             v.decorative()
             let c = t.p
@@ -156,7 +156,7 @@ priv fn slider_control(mut v: ui.View<Msg>, s: State, p: Slider, label: str, val
 priv fn slider_label(mut v: ui.View<Msg>, label: str, p: Slider, neutral: f32, w: ui.Sizing, h: f32, style: ui.StyleId) {
     v.text_box("label", label, w, fixed(h), style)
     v.on_input { move ev =>
-        if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 { return .Send(p.message(neutral)) }
+        if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 { return .Send(Msg.SliderReset(p,neutral)) }
         .Pass
     }
 }

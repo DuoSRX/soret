@@ -300,7 +300,17 @@ priv fn develop_window(mut stages: TileStages, key: str, img: heme.core.RasterIm
         denoise: std.mem.replace(mut r.denoise, heme.develop.Denoise {}),
         spots: std.mem.replace(mut r.spots, []), masks: std.mem.replace(mut r.masks, []),
     }
-    let histogram = options.compute_histogram
+    // Only the final pass applies the LUT and film. Rebase its UVs on the
+    // inner window, since local edits may have expanded the source tile.
+    let du = (options.tile_u1-options.tile_u0)/img.meta.width.to_f32()
+    let dv = (options.tile_v1-options.tile_v0)/img.meta.height.to_f32()
+    let final = heme.develop.RenderOptions {
+        output_space: .Srgb, compute_histogram: options.compute_histogram,
+        lut: std.mem.replace(mut options.lut,.None), film_proxy: std.mem.replace(mut options.film_proxy,.None),
+        tile_u0: options.tile_u0+window.x.to_f32()*du, tile_u1: options.tile_u0+window.right().to_f32()*du,
+        tile_v0: options.tile_v0+window.y.to_f32()*dv, tile_v1: options.tile_v0+window.bottom().to_f32()*dv,
+        full_aspect: options.full_aspect,
+    }
     options.output_space = img.meta.color_space.to_linear()
     options.output_format = .F32
     options.compute_histogram = false
@@ -312,7 +322,7 @@ priv fn develop_window(mut stages: TileStages, key: str, img: heme.core.RasterIm
     if !(stages.local.cache is .Some(c) && c.stats().c2_hits > hits) { stages.local_gen += 1 }
     let input = raster_tile(output.image,window)?
     let second = "$key/$window/${stages.local_gen}"
-    let developed = lane_pixels(mut stages.warped,second,input,r,heme.develop.RenderOptions { output_space: .Srgb, compute_histogram: histogram },external)?
+    let developed = lane_pixels(mut stages.warped,second,input,r,final,external)?
     // The subsequent ruby pass needs the same edits, including any spots
     // retained by the tile planner. Restore them without cloning brush paths.
     r.denoise = move local.denoise
@@ -348,9 +358,9 @@ priv fn pixels(img: heme.core.RasterImage, measure: bool) -> Pixels
     Pixels { w, h, rgba: move rgba, histogram: move histogram }
 }
 
-priv fn develop(img: heme.core.RasterImage, r: soret.catalog.Recipe, edge: u32) -> Pixels
+priv fn develop(img: heme.core.RasterImage, r: soret.catalog.Recipe, edge: u32, lut: Option<heme.ops.CubeLut> = .None) -> Pixels
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    develop_pixels(img, soret.ingest.edits(r), heme.develop.RenderOptions { max_edge: edge, output_space: .Srgb })?
+    develop_pixels(img, soret.ingest.edits(r), heme.develop.RenderOptions { lut: lut.clone(), max_edge: edge, output_space: .Srgb })?
 }
 
 priv fn develop_pixels(img: heme.core.RasterImage, r: heme.develop.Recipe, options: heme.develop.RenderOptions) -> Pixels
@@ -539,7 +549,19 @@ pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoc
     s.set_source(rgb_source(move full))
 }
 
+pub fn Slot.load_render(mut s: Slot, r: soret.catalog.PhotoRecord, mode: Mode, epoch: str)
+    needs { heme.develop.gpu.ComputeBackend, soret.ingest.LibRaw, Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    let item = soret.catalog.summary(r)
+    s.load(item,mode,epoch)?
+    let film = r.state.recipe.film
+    if mode == .Pixels && film.enabled && (film.halation > 0.0 || film.bloom > 0.0) {
+        s.load_preview(item,epoch)?
+    }
+    s.load_derivative(r.meta,r.state.recipe.denoise,mode)
+}
+
 priv struct Picture {
+    missing_lut: bool = false,
     warm: bool = false,
     overlay: Option<(u64,Pixels)> = .None,
     matte: bool = false,
@@ -562,9 +584,11 @@ priv struct RenderFlags {
 }
 
 pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.Recipe,
-    flags: RenderFlags = RenderFlags {}, ruby: Option<u64> = .None) -> Picture
+    flags: RenderFlags = RenderFlags {}, ruby: Option<u64> = .None,
+    lut: Option<heme.ops.CubeLut> = .None) -> Picture
     needs { heme.develop.gpu.ComputeBackend, Surfaces, std.tasks.Tasks, std.sys.Clock } fails { heme.core.HemeError } {
     let start = std.sys.Clock.now()
+    let missing_lut = recipe.color.lut_key is .Some && lut is .None
     let d = recipe.denoise
     let mix = d.ai_strength > 0.0 && s.ai_model != "" && s.ai_model == d.ai_model
     let RenderFlags { external, split, need_before, interactive, matte } = flags
@@ -572,7 +596,7 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
         let edge = std.num.max(v.w, v.h)
         let kind = if s.hdr { "HSP1" } else { "JPEG" }
         let key = source_key(s.id,mode,kind,s.preview_gen,img.meta.bounds(),recipe.optics)
-        let opts = heme.develop.RenderOptions { max_edge: edge,output_space: .Srgb }
+        let opts = heme.develop.RenderOptions { lut: lut.clone(),max_edge: edge,output_space: .Srgb }
         let developed = if mix && s.ai_image is .Some(clean) {
             let input = s.blend.mix(key,img,clean,img.meta.bounds(),d)?
             lane_pixels(mut s.fit,"$key/${d.ai_model}/${d.ai_strength}",input,soret.ingest.edits(recipe),opts,external)?
@@ -590,7 +614,7 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
         }
         let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) { .Some((i,fit_overlay(img,recipe,i,edge,matte)?)) } else { .None }
         let area = Region { full: img.meta.bounds(),crop: recipe.crop,optics: recipe.optics }
-        return Picture { split, matte, overlay: move overlay, developed: move developed, original: move original, area,
+        return Picture { missing_lut, split, matte, overlay: move overlay, developed: move developed, original: move original, area,
             engine: move kind, elapsed }
     }
 
@@ -607,7 +631,7 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
         w: if odd { area.source.h } else { area.source.w }, h: if odd { area.source.w } else { area.source.h } }
     let r = soret.ingest.edits(recipe)
     expand_region(mut area,mut r)
-    let simple = !v.lens && v.zoom_scale == 1.0 && can_overscan(area,recipe)
+    let simple = !recipe.film.enabled && lut is .None && !v.lens && v.zoom_scale == 1.0 && can_overscan(area,recipe)
     // A warm full-quality tile can serve a draft. The reverse is forbidden,
     // even when just the lens interpolation (not demosaicing) differs.
     let method: heme.raw.DemosaicMethod = if interactive && raw { .Bilinear } else { .Rcd }
@@ -620,11 +644,18 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     // one content ID, source rectangle, optics configuration and quality).
     let cached = interactive && simple && hit && s.pan_cache is .Some(cache) && cache.recipe == recipe
         && cache.window.contains_rect(visible)
-    // Only a moving draft may expand on the presentation path. Settles and
-    // edits always develop the exact viewport, even inside a warmed tile.
-    let (plan,window) = if interactive && simple && !cached && !hit {
+    // The full-frame proxy carries broad scatter. The short orange core
+    // and acutance still sample native pixels, even for a settled lens.
+    let margin = if r.film.scatter() { 36u32 } else if r.film.acutance > 0.0 { 12u32 } else { 0u32 }
+    let (plan,window) = if r.film.enabled && margin > 0 && can_overscan(area,recipe) {
+        plan_pan(area,visible,recipe,margin)
+    } else if interactive && simple && !cached && !hit {
         plan_pan(area,visible,recipe,48)
     } else { (area.clone(),visible) }
+    if window != visible {
+        external = false
+        hit = hit && s.tile is .Some(old) && old.rect.contains_rect(plan.source)
+    }
     if !hit {
         let image = match source.with({ src => try original_tile(src,plan.source,recipe,method,s.tile,lens) }) {
             .Ok(img) => move img,
@@ -650,21 +681,34 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
             let clean = sensor_tile(frame,plan.source,recipe,tile.method,tile.lens_resample)?
             s.ai_tile = .Some((s.tile_gen,plan.source,move clean))
         }
+        // The original tile and the optical lens share the oriented sensor
+        // gate. Keep bright sources outside the viewport in the scatter pass.
+        let opts = tile_options(plan)
+        opts.lut = lut.clone()
+        if r.film.enabled && r.film.scatter() && s.preview is .Some(proxy) {
+            opts.film_proxy = if proxy.meta.format == .F32 && proxy.meta.color_space.is_linear() { .Some(proxy.clone()) }
+                else {
+                    let linear = heme.develop.process_parallel(proxy,heme.develop.Recipe {},heme.develop.RenderOptions {
+                        output_space: proxy.meta.color_space.to_linear(),output_format: .F32,max_edge: 1024,compute_histogram: false,
+                    })?
+                    .Some(move linear.image)
+                }
+        }
         let px = if mix && s.ai_tile is .Some((_,_,clean)) {
             let rect = plan.source
             let input = if tile.rect == rect { s.blend.mix(key,tile.image,clean,clean.meta.bounds(),d)? }
                 else { s.blend.mix(key,raster_tile(tile.image,source_rect(tile,rect))?,clean,clean.meta.bounds(),d)? }
-            render_region(mut s.stages,"$key/${d.ai_model}/${d.ai_strength}",input,mut r,plan,!interactive,external)?
+            render_region(mut s.stages,"$key/${d.ai_model}/${d.ai_strength}",input,mut r,plan,!interactive,external,move opts)?
         } else if mix && s.ai_image is .Some(clean) && clean.meta.bounds() == area.full && (!raw || recipe.optics == soret.catalog.Optics {}) {
             let rect = plan.source
             let input = if tile.rect == rect { s.blend.mix(key,tile.image,clean,rect,d,true)? }
                 else { s.blend.mix(key,raster_tile(tile.image,source_rect(tile,rect))?,clean,rect,d,true)? }
-            render_region(mut s.stages,"$key/${d.ai_model}/${d.ai_strength}",input,mut r,plan,!interactive,external)?
+            render_region(mut s.stages,"$key/${d.ai_model}/${d.ai_strength}",input,mut r,plan,!interactive,external,move opts)?
         } else if tile.rect == plan.source {
-            render_region(mut s.stages,key,tile.image,mut r,plan,!interactive,external)?
+            render_region(mut s.stages,key,tile.image,mut r,plan,!interactive,external,move opts)?
         } else {
             let input = raster_tile(tile.image,source_rect(tile,plan.source))?
-            render_region(mut s.stages,key,input,mut r,plan,!interactive,external)?
+            render_region(mut s.stages,key,input,mut r,plan,!interactive,external,move opts)?
         }
         s.pan_cache = .None
         if !interactive && simple && pan_window(visible,area,384) != visible {
@@ -672,9 +716,10 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
         }
         if window != visible {
             if px.w != window.w || px.h != window.h { fail .InvalidParameter { detail: "Unexpected pan dimensions" } }
-            s.pan_cache = .Some(PanCache { recipe: recipe.clone(), window, pixels: move px })
-            let .Some(cache) = s.pan_cache else { fail .InvalidParameter { detail: "Missing pan cache" } }
-            visible_pixels(cache,visible,interactive)
+            let cache = PanCache { recipe: recipe.clone(), window, pixels: move px }
+            let clipped = visible_pixels(cache,visible,interactive)
+            if simple { s.pan_cache = .Some(move cache) }
+            move clipped
         } else { move px }
     }
     r.crop = soret.ingest.develop_crop(area.crop)
@@ -686,7 +731,7 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     let original: Option<Pixels> = .None
     if need_before || split {
         let neutral = heme.develop.Recipe { crop: r.crop }
-        if mix || r != neutral || (recipe.optics != soret.catalog.Optics {}) {
+        if mix || lut is .Some || r != neutral || (recipe.optics != soret.catalog.Optics {}) {
             let rect = source_rect(tile,area.source)
             if area.warp_window is .Some(w) { rect = heme.core.TileRect { x: rect.x+w.x,y: rect.y+w.y,..w } }
             if s.before is .Some(before) && before.rect == rect && before.crop == neutral.crop {
@@ -714,6 +759,6 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     let engine = if !raw { "1:1 RGB" } else if tile.method == .Bilinear { "1:1 RAW draft" }
         else if hit { "1:1 RAW cached" } else { "1:1 RAW" }
     if developed.metal { engine = "$engine · Metal" }
-    Picture { split, interactive, matte, warm: s.warm is .Some, overlay: move overlay, developed: move developed, original: move original, area,
+    Picture { missing_lut, split, interactive, matte, warm: s.warm is .Some, overlay: move overlay, developed: move developed, original: move original, area,
         engine: move engine, elapsed: std.sys.Clock.now()-start }
 }

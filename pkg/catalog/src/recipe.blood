@@ -95,6 +95,10 @@ pub struct Color {
     pub saturation: f32 = 0.0f32,
     pub hsl: Hsl = Hsl {},
     pub grade: ColorGrade = ColorGrade {},
+    @std.Json(omit_empty)
+    pub lut_key: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub lut_name: str = "",
     pub lut_strength: f32 = 1.0f32,
     pub bw: bool = false,
     pub bw_mix: BwMix = BwMix {},
@@ -231,9 +235,46 @@ pub struct Mask {
     pub adjustments: MaskAdjustments = MaskAdjustments {},
 }
 
-/// All edits are relative to the source. The external Cube is a render resource.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilmStock { Portrait400, Daylight200, Cinema500T, Halation800T, VividSlide50, NeutralSlide100, ClassicMono400, FineMono100 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilmProcess { LabScanWarm, LabScanNeutral, PrintWarm, PrintCool, Theater23, SilverGelatin, DirectSlide }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FilmFormat { Cine16, Mm35, Medium120, Large4x5 }
+
+/// Scene-linear emulsion and positive output medium. Stock starter settings
+/// are a desktop choice. Catalog and automation values stay explicit.
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields)
+pub struct Film {
+    pub enabled: bool = false,
+    pub stock: FilmStock = .Portrait400,
+    pub process: FilmProcess = .LabScanWarm,
+    pub format: FilmFormat = .Mm35,
+    pub push_ev: f32 = 0.0f32,
+    pub print_exposure: f32 = 0.0f32,
+    pub printer_c: f32 = 0.0f32,
+    pub printer_m: f32 = 0.0f32,
+    pub printer_y: f32 = 0.0f32,
+    pub halation: f32 = 0.0f32,
+    pub halation_radius: f32 = 1.5f32,
+    pub halation_threshold: f32 = 0.8f32,
+    pub bloom: f32 = 0.0f32,
+    pub grain: f32 = 0.0f32,
+    pub grain_size: f32 = 50.0f32,
+    pub grain_color: f32 = 50.0f32,
+    pub paper_grade: f32 = 2.0f32,
+    pub preflash: f32 = 0.0f32,
+    pub dir_strength: f32 = 50.0f32,
+    pub glare: f32 = 15.0f32,
+    pub acutance: f32 = 0.0f32,
+    pub tone_warmth: f32 = 0.0f32,
+}
+
+/// All edits are relative to the source. The external Cube is a render resource.
+@derive(Eq, Show)
 pub struct Recipe {
     pub version: u32 = 1u32,
     pub wb: WhiteBalance = WhiteBalance {},
@@ -241,11 +282,62 @@ pub struct Recipe {
     pub curves: Curves = Curves {},
     pub color: Color = Color {},
     pub denoise: Denoise = Denoise {},
+    pub film: Film = Film {},
     pub detail: Detail = Detail {},
     pub crop: Crop = Crop {},
     pub optics: Optics = Optics {},
     pub spots: Vec<Spot> = [],
     pub masks: Vec<Mask> = [],
+}
+
+// Blood only allows omit_empty on optional or variable-length fields. Keep
+// the in-memory Film concrete and the wire representation sparse so v1
+// recipes keep the same canonical bytes, including existing sync hashes.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireRecipe {
+    pub version: u32 = 1u32,
+    pub wb: WhiteBalance = WhiteBalance {},
+    pub tone: Tone = Tone {},
+    pub curves: Curves = Curves {},
+    pub color: Color = Color {},
+    pub denoise: Denoise = Denoise {},
+    @std.Json(omit_empty)
+    pub film: Option<Film> = .None,
+    pub detail: Detail = Detail {},
+    pub crop: Crop = Crop {},
+    pub optics: Optics = Optics {},
+    pub spots: Vec<Spot> = [],
+    pub masks: Vec<Mask> = [],
+}
+
+impl std.Json for Recipe {
+    fn to_json(r: Self, mut out: [u8], mut at: u64) {
+        let wire = WireRecipe {
+            version: r.version, wb: r.wb, tone: r.tone, curves: r.curves.clone(), color: r.color.clone(),
+            denoise: r.denoise.clone(), detail: r.detail, crop: r.crop, optics: r.optics,
+            film: if (r.film == Film {}) { .None } else { .Some(r.film.clone()) },
+            spots: r.spots.clone(), masks: r.masks.clone(),
+        }
+        std.Json.to_json(wire,mut out,mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes,mut at,0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let r: WireRecipe = std.Json.from_json_at(bytes,mut at,depth)?
+        Recipe {
+            version: r.version, wb: r.wb, tone: r.tone, curves: move r.curves, color: move r.color,
+            denoise: move r.denoise, detail: r.detail, crop: r.crop, optics: r.optics,
+            film: move r.film ?? Film {}, spots: move r.spots, masks: move r.masks,
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "Recipe", found: .Missing }
+    }
 }
 
 priv fn within(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
@@ -361,7 +453,30 @@ priv fn validate_local(r: Recipe) fails { Error } {
     }
 }
 
+pub fn valid_lut_key(key: str) -> bool {
+    key.len() == 74 && key.starts_with("luts/") && key.ends_with(".cube") && valid_key(key)
+        && valid_id(key.get_view(5,69) ?? "")
+}
+
 pub fn Recipe.validate(r: Recipe) fails { Error } {
+    if r.color.lut_key is .Some(key) && !valid_lut_key(key) {
+        fail .InvalidParameter { detail: "invalid LUT key" }
+    }
+    let name = r.color.lut_name
+    if name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains(":") || name.contains("\x00")
+        || name != "" && r.color.lut_key is .None {
+        fail .InvalidParameter { detail: "invalid LUT filename" }
+    }
+    let f = r.film
+    if !within(f.push_ev,-2.0,3.0) || !within(f.print_exposure,-2.0,2.0)
+        || !within(f.printer_c,-1.0,1.0) || !within(f.printer_m,-1.0,1.0) || !within(f.printer_y,-1.0,1.0)
+        || !within(f.halation_radius,0.5,4.0) || !within(f.halation_threshold,0.0,4.0)
+        || !within(f.paper_grade,0.0,5.0) || !within(f.tone_warmth,-100.0,100.0) {
+        fail .InvalidParameter { detail: "invalid film settings" }
+    }
+    for value in [f.halation,f.bloom,f.grain,f.grain_size,f.grain_color,f.preflash,f.dir_strength,f.glare,f.acutance] {
+        if !percent(value) { fail .InvalidParameter { detail: "film strength outside [0,100]" } }
+    }
     if r.version != 1u32 { fail .InvalidParameter { detail: "unsupported recipe version" } }
     let c = r.crop
     if !(c.left >= 0.0f32 && c.left < c.right && c.right <= 1.0f32
@@ -414,6 +529,7 @@ pub struct RecipeMask {
     pub defringe: bool = true,
     pub denoise: bool = true,
     pub detail: bool = true,
+    pub film: bool = true,
     pub grain: bool = true,
     pub optics: bool = true,
     pub crop: bool = true,
@@ -430,9 +546,12 @@ pub fn Recipe.apply_masked(dst: Recipe, src: Recipe, mask: RecipeMask) -> Recipe
     if mask.wb { out.wb = src.wb }
     if mask.tone { out.tone = src.tone }
     if mask.curves { out.curves = src.curves.clone() }
+    if mask.film { out.film = src.film.clone() }
     if mask.color {
         out.color.vibrance = src.color.vibrance
         out.color.saturation = src.color.saturation
+        out.color.lut_key = src.color.lut_key.clone()
+        out.color.lut_name = src.color.lut_name.clone()
         out.color.lut_strength = src.color.lut_strength
     }
     if mask.bw {

@@ -55,7 +55,7 @@ test "stale zero revision paste reads real crops and preserves undo across selec
 test "an empty selective mask queues no reads, edits or history" {
     let s = sample_state()
     s.clipboard = .Some(look(2))
-    s.modules = [false; 15]
+    s.modules = [false; 16]
     for batch in [false,true] {
         if batch { s.apply(.MarkAll) }
         s.apply(.Selective)
@@ -72,7 +72,7 @@ test "batch export yields to sync and thumbnails and cancels before starting mor
         s.apply(.Export)
         assert s.take_work(1) is .Some(w) && w.job is .Export("a",_,_)
         s.sync = true
-        s.settle(mut win,Result { generation: 0,value: .Ok(.Saved("a.jpg")) },2)
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Saved(Exported { path: "a.jpg" })) },2)
         assert s.take_work(3) is .Some(w) && w.job is .Browse(_,_,false)
         s.settle(mut win,Result { generation: 0,value: .Ok(.Page(Cursor {},.None)) },4)
         assert s.take_work(5) is .Some(w) && w.job is .Thumbs
@@ -90,7 +90,7 @@ test "batch export yields to sync and thumbnails and cancels before starting mor
         route(mut scene,mut s,mut shell,.Up { x: cancel.x+8.0,y: cancel.y+8.0 })
         assert s.exports.cancelling
         s.apply(.Export)
-        s.settle(mut win,Result { generation: 0,value: .Ok(.Saved("b.jpg")) },8)
+        s.settle(mut win,Result { generation: 0,value: .Ok(.Saved(Exported { path: "b.jpg" })) },8)
         assert s.take_work(9) is .None && s.exports.ids.is_empty() && s.toast.text.contains("cancelled")
         s.apply(.Export)
         s.apply(.Deliver(.Cancel))
@@ -561,11 +561,11 @@ test "desktop export removes a partial file without disturbing earlier exports" 
             let existing = soret.catalog.join_path("out","big.png")
             std.sys.Fs.write_atomic(existing,b"previous")?
             provide { PartialExport } {
-                let result: Option<str> = try export_image(photo,"",opts)
+                let result: Option<Exported> = try export_image(photo,"",opts)
                 assert result is .None
             }
             assert std.sys.Fs.read(existing)? == b"previous" && std.sys.Fs.list("out")?.len() == 1
-            assert export_image(photo,"",opts)? == soret.catalog.join_path("out","big (2).png")
+            assert export_image(photo,"",opts)?.path == soret.catalog.join_path("out","big (2).png")
         }
     }
 }

@@ -147,7 +147,7 @@ test "two to four rapid slider clicks leave one reset or preserve a neutral Undo
 test "slider labels reset while numeric readouts edit the value and the tool stack retains selective paste" {
     for target in ["label","readout"] {
         let s = local_state()
-        s.opened = [false,false,false,true,false,false,false,false]
+        s.opened = [false,false,false,true,false,false,false,false,false]
         s.record.state.recipe.color.grade.blending = 13.0
         let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
         defer scene.close()

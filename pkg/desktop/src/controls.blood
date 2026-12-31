@@ -37,6 +37,7 @@ priv fn transform(c: soret.catalog.Crop, tool: Transform) -> soret.catalog.Crop 
 
 @derive(Copy, Eq)
 pub enum Param {
+    FilmValue(FilmParam), LutStrength,
     Temp, Tint, Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance, Saturation,
     Clarity, Dehaze, Sharpen, Neural, Luma, Chroma, Vignette, Radius, Masking, LumaDetail,
     Texture, Grain, Size, Roughness, Purple, Green, Distortion, Vertical, Horizontal, Mix(u64),
@@ -50,6 +51,13 @@ priv const PARAMS: [Param; 19] = [
 
 pub fn Param.bounds(p: Param) -> (f32, f32) {
     match p {
+        .FilmValue(key) => match key {
+            .PushEv => (-2.0,3.0), .PrintExposure => (-2.0,2.0),
+            .PrinterC | .PrinterM | .PrinterY => (-1.0,1.0),
+            .HalationRadius => (0.5,4.0), .HalationThreshold => (0.0,4.0),
+            .PaperGrade => (0.0,5.0), .ToneWarmth => (-100.0,100.0), _ => (0.0,100.0),
+        },
+        .LutStrength => (0.0,1.0),
         .Exposure => (-5.0, 5.0),
         .Sharpen => (0.0, 150.0),
         .Radius => (0.5, 3.0),
@@ -61,6 +69,27 @@ pub fn Param.bounds(p: Param) -> (f32, f32) {
 
 pub fn Param.value(p: Param, r: soret.catalog.Recipe) -> f32 {
     match p {
+        .LutStrength => r.color.lut_strength,
+        .FilmValue(key) => match key {
+            .PushEv => r.film.push_ev,
+            .PrintExposure => r.film.print_exposure,
+            .Halation => r.film.halation,
+            .Bloom => r.film.bloom,
+            .Grain => r.film.grain,
+            .GrainSize => r.film.grain_size,
+            .PrinterC => r.film.printer_c,
+            .PrinterM => r.film.printer_m,
+            .PrinterY => r.film.printer_y,
+            .PaperGrade => r.film.paper_grade,
+            .Preflash => r.film.preflash,
+            .DirStrength => r.film.dir_strength,
+            .Glare => r.film.glare,
+            .Acutance => r.film.acutance,
+            .HalationRadius => r.film.halation_radius,
+            .HalationThreshold => r.film.halation_threshold,
+            .GrainColor => r.film.grain_color,
+            .ToneWarmth => r.film.tone_warmth,
+        },
         .Texture => r.detail.texture, .Grain => r.detail.grain_amount, .Size => r.detail.grain_size,
         .Roughness => r.detail.grain_roughness, .Purple => r.color.defringe_purple, .Green => r.color.defringe_green,
         .Distortion => r.crop.distortion, .Vertical => r.crop.vertical, .Horizontal => r.crop.horizontal,
@@ -86,15 +115,41 @@ pub fn Param.value(p: Param, r: soret.catalog.Recipe) -> f32 {
 }
 
 pub fn Param.step(p: Param) -> f32 {
-    match p { .Exposure => 0.05, .Angle | .Radius => 0.1, _ => 1.0 }
+    match p {
+        .FilmValue(.PushEv | .PrintExposure) | .Exposure => 0.05,
+        .FilmValue(.PrinterC | .PrinterM | .PrinterY | .HalationThreshold | .HalationRadius) | .LutStrength => 0.01,
+        .FilmValue(.PaperGrade) | .Angle | .Radius => 0.1, _ => 1.0,
+    }
 }
 
 priv fn set_param(p: Param, mut r: soret.catalog.Recipe, raw: f32) {
     if !std.f32.is_finite(raw) { return }
     let (lo, hi) = p.bounds()
     let clamped = std.f32.clamp(raw, lo, hi)
-    let v = std.f32.round(clamped / p.step()) * p.step()
+    let v = if p.step() == 0.01 { std.f32.round(clamped * 100.0) / 100.0 }
+        else { std.f32.round(clamped / p.step()) * p.step() }
     match p {
+        .LutStrength => r.color.lut_strength = v,
+        .FilmValue(key) => match key {
+            .PushEv => r.film.push_ev = v,
+            .PrintExposure => r.film.print_exposure = v,
+            .Halation => r.film.halation = v,
+            .Bloom => r.film.bloom = v,
+            .Grain => r.film.grain = v,
+            .GrainSize => r.film.grain_size = v,
+            .PrinterC => r.film.printer_c = v,
+            .PrinterM => r.film.printer_m = v,
+            .PrinterY => r.film.printer_y = v,
+            .PaperGrade => r.film.paper_grade = v,
+            .Preflash => r.film.preflash = v,
+            .DirStrength => r.film.dir_strength = v,
+            .Glare => r.film.glare = v,
+            .Acutance => r.film.acutance = v,
+            .HalationRadius => r.film.halation_radius = v,
+            .HalationThreshold => r.film.halation_threshold = v,
+            .GrainColor => r.film.grain_color = v,
+            .ToneWarmth => r.film.tone_warmth = v,
+        },
         .Texture => r.detail.texture = v, .Grain => r.detail.grain_amount = v, .Size => r.detail.grain_size = v,
         .Roughness => r.detail.grain_roughness = v, .Purple => r.color.defringe_purple = v, .Green => r.color.defringe_green = v,
         .Distortion => r.crop.distortion = v, .Vertical => r.crop.vertical = v, .Horizontal => r.crop.horizontal = v,
@@ -134,7 +189,7 @@ priv const FILTERS: [str; 6] = ["", "flag:pick", "flag:reject", "raw:true", "sta
 priv const FILTER_NAMES: [str; 6] = ["All Photos", "Picks", "Rejects", "RAW Only", "4★ +", "Trash"]
 
 priv enum Msg {
-    Settings(SettingsAction), Local(LocalAction), Theme(ThemeAction), Cards(CardAction), Drawer(DrawerAction),
+    Emulsion(FilmAction), Settings(SettingsAction), Local(LocalAction), Theme(ThemeAction), Cards(CardAction), Drawer(DrawerAction),
     Library(LibraryAction), Time(TimeAction), Line(LineAction), Pair(PairAction), Proof(ProofAction), Develop(Adjustment), Deliver(Delivery),
     FieldShortcut, FieldTab(ui.Id), Info, Clipping, Advance, Eye, Sample(f32, f32), Module(u64), Selective,
     Typing(bool), MetadataBlur, DiscardMetadata(u64), Find, NumberFocus(Slider), NumberText(Slider,str), NumberDone(bool), NumberBlur(Slider),

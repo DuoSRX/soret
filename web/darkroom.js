@@ -193,7 +193,7 @@ export const modules = {
   wb: 'White Balance', tone: 'Tone', curves: 'Curves', color: 'Color', bw: 'B&W Mix',
   hsl: 'HSL', grade: 'Color Grading', defringe: 'Defringe', denoise: 'Denoise',
   detail: 'Detail & Texture', grain: 'Grain', optics: 'Optics', crop: 'Crop & Transform',
-  spots: 'Spots', masks: 'Masks',
+  spots: 'Spots', masks: 'Masks', film: 'Film',
 };
 
 // Mirror catalog.Recipe.apply_masked. Color and Detail each contain several
@@ -209,6 +209,16 @@ export function applySettings(destination, source, mask) {
   };
   for (const [module, keys] of Object.entries(color)) {
     if (mask[module]) for (const key of keys) out.color[key] = structuredClone(source.color[key]);
+  }
+  if (mask.film) {
+    if (source.film) out.film = structuredClone(source.film);
+    else delete out.film;
+  }
+  if (mask.color) {
+    for (const key of ['lut_key', 'lut_name']) {
+      if (source.color[key]) out.color[key] = source.color[key];
+      else delete out.color[key];
+    }
   }
   for (const [key, value] of Object.entries(source.detail)) {
     if (key.startsWith('grain_') ? mask.grain : mask.detail) out.detail[key] = value;

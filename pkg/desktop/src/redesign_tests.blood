@@ -145,7 +145,7 @@ test "dragging a grip reorders the tools for every photo and the order persists"
     provide { std.sys.MemFs() } {
         let s = local_state()
         s.cache = "prefs"
-        s.opened = [false; 8]
+        s.opened = [false; 9]
         let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
         defer scene.close()
         let shell = ui.FakeShell {}
@@ -160,7 +160,7 @@ test "dragging a grip reorders the tools for every photo and the order persists"
         assert card_rect(scene,COLOR).y == target.y
         assert panel_rect(scene,["root","body","rack","controls","gap-color","marker"]).w > 200.0
         route(mut scene,mut s,mut shell,.Up { x: grip.x+8.0,y: target.y+4.0 })
-        assert s.card_drag is .None && s.card_order == [LIGHT,DETAIL,COLOR,CURVE,GRADING,MIXER,OPTICS,FRAME]
+        assert s.card_drag is .None && s.card_order == [LIGHT,DETAIL,COLOR,CURVE,GRADING,MIXER,OPTICS,FRAME,FILM]
         assert card_rect(scene,DETAIL).y == target.y && !s.opened[DETAIL] && s.past.is_empty()
         s.apply(.Move(1))
         assert s.id() == "b" && s.card_order[1] == DETAIL
@@ -195,9 +195,9 @@ test "reordering within Edited keeps hidden cards in place" {
     s.apply(.Cards(.Edited(true)))
     assert s.visible_cards() == [LIGHT,DETAIL,FRAME].to_vec()
     s.move_card(FRAME,0)
-    assert s.card_order == [FRAME,LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS]
+    assert s.card_order == [FRAME,LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS,FILM]
     s.move_card(LIGHT,2)
-    assert s.card_order == [FRAME,COLOR,CURVE,GRADING,MIXER,DETAIL,LIGHT,OPTICS]
+    assert s.card_order == [FRAME,COLOR,CURVE,GRADING,MIXER,DETAIL,LIGHT,OPTICS,FILM]
 }
 
 test "switching a card off changes the picture but not the recipe, and its sliders switch it back on" {
@@ -278,11 +278,11 @@ test "Edited lists only changed cards and rows and keeps the slider in use" {
     defer scene.close()
     let shell = ui.FakeShell {}
     frame(mut scene,s,mut shell)
-    for i in 0..8u64 { assert card_rect(scene,i).h > 0.0 }
+    for i in CARD_ORDER { assert card_rect(scene,i).h > 0.0 }
     assert row_height(scene,LIGHT,"Exposure") > 0.0 && card_rect(scene,MIXER,["body"]).h == 0.0
     clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","rack","filter","group","edited","tab"]),1)
     assert s.edited_only
-    for i in 0..8u64 { assert (card_rect(scene,i).h > 0.0) == (i == LIGHT || i == COLOR || i == GRADING || i == MIXER) }
+    for i in CARD_ORDER { assert (card_rect(scene,i).h > 0.0) == (i == LIGHT || i == COLOR || i == GRADING || i == MIXER) }
     assert row_height(scene,LIGHT,"Highlights") > 0.0 && row_height(scene,LIGHT,"Exposure") == 0.0
     assert row_height(scene,COLOR,"Temp") > 0.0 && row_height(scene,COLOR,"Vibrance") == 0.0 && row_height(scene,COLOR,"wb") == 0.0
     assert row_height(scene,MIXER,"Blue Saturation") > 0.0 && row_height(scene,MIXER,"Red Hue") == 0.0
@@ -304,14 +304,15 @@ test "Edited lists only changed cards and rows and keeps the slider in use" {
     s.apply(.Cards(.Fold(LIGHT)))
     assert !s.card_open(LIGHT) && s.opened == opened
     s.apply(.Cards(.Edited(false)))
-    assert s.card_open(LIGHT) && s.visible_cards().len() == 8
+    assert s.card_open(LIGHT) && s.visible_cards().len() == 9
 }
 
 test "resetting one card is a single Undo step and leaves the others" {
-    for card in 0..8u64 {
+    for card in CARD_ORDER {
         let s = local_state()
         s.record.state.recipe = look(2)
         let r = s.record.state.recipe.clone()
+        r.film = stock_recipe(.Portrait400)
         r.color.hsl.red.hue = 9.0
         r.color.defringe_green = 20.0
         r.optics.remove_ca = false
@@ -319,8 +320,8 @@ test "resetting one card is a single Undo step and leaves the others" {
         r.crop = soret.catalog.Crop { left: 0.1,turns: 1,angle_deg: 2.0 }
         r.spots = [soret.catalog.Spot { x: 0.4,y: 0.4,src_x: 0.5,src_y: 0.4,radius: 0.02 }]
         s.record.state.recipe = r.clone()
-        for i in 0..8u64 { assert card_edits(r,i) > 0 }
-        s.opened = [false; 8]
+        for i in CARD_ORDER { assert card_edits(r,i) > 0 }
+        s.opened = [false; 9]
         let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
         defer scene.close()
         let shell = ui.FakeShell {}
@@ -328,7 +329,7 @@ test "resetting one card is a single Undo step and leaves the others" {
         assert card_rect(scene,card,["head","name","dot"]).w > 0.0
         tap(mut scene,mut s,mut shell,card_rect(scene,card,["head","reset"]))
         let now = s.record.state.recipe
-        for i in 0..8u64 { assert (card_edits(now,i) == 0) == (i == card) && same_card(now,r,i) == (i != card) }
+        for i in CARD_ORDER { assert (card_edits(now,i) == 0) == (i == card) && same_card(now,r,i) == (i != card) }
         assert now.spots == r.spots && s.past.len() == 1 && s.edits.len() == 1 && s.toast.undo
         frame(mut scene,s,mut shell)
         assert card_rect(scene,card,["head","reset"]).w == 0.0 && card_rect(scene,card,["head","name","dot"]).w == 0.0
@@ -341,7 +342,7 @@ test "Tab opens every tool in two columns and side panels keep their own shortcu
     for (w,h) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
         let s = local_state()
         s.rail = false
-        s.card_order = [FRAME,LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS]
+        s.card_order = [FRAME,LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS,FILM]
         s.resize(ui.WindowInfo { w,h,scale: 2.0 })
         let scene = ui.Scene.open<Msg>(4096,w,h)
         defer scene.close()
@@ -351,8 +352,8 @@ test "Tab opens every tool in two columns and side panels keep their own shortcu
         assert s.console_open() && s.inspector && s.bounds.w == w-CONSOLE_W && s.viewport.w == ((w-CONSOLE_W)*2.0).to_u32()
         assert panel_rect(scene,["root","body","rack"]).w >= CONSOLE_W-1.0
         let (left,right) = console_columns(s.card_order)
-        assert left.len()+right.len() == 8 && left[0] == FRAME && right[0] == LIGHT
-        for i in 0..8u64 {
+        assert left.len()+right.len() == 9 && left[0] == FRAME && right[0] == LIGHT
+        for i in CARD_ORDER {
             let card = scene.rect_of(s.card_id(i)) ?? fail bad("Missing card")
             assert card.w > 270.0 && card.h > 100.0
         }
@@ -391,7 +392,7 @@ test "Tab opens every tool in two columns and side panels keep their own shortcu
 test "panel names used by automation open and reveal the matching card" {
     for (name,card) in [("basic",LIGHT),("curves",CURVE),("color",MIXER),("grade",GRADING),("optics",OPTICS)] {
         let s = local_state()
-        s.opened = [false; 8]
+        s.opened = [false; 9]
         s.edited_only = true
         s.record.state.recipe.detail.clarity = 4.0
         s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
@@ -402,7 +403,7 @@ test "panel names used by automation open and reveal the matching card" {
         navigate_view(mut s,UiArgs { panel: name.clone() })
         assert PANEL_NAMES[s.panel] == name && s.opened[card] && !s.edited_only && s.editing()
         // Fill the stack so the card starts below the fold.
-        s.opened = [true; 8]
+        s.opened = [true; 9]
         frame(mut scene,s,mut shell)
         settle_rack(mut scene,mut s,mut shell)
         let view = panel_rect(scene,["root","body","rack","controls"])
@@ -619,7 +620,7 @@ test "preset thumbnails render on the worker, follow the crop and are released w
 test "grading wheels are hollow rings and a double click clears only the hue" {
     provide { ui.WindowHost } {
         let s = local_state()
-        s.opened = [false,false,false,true,false,false,false,false]
+        s.opened = [false,false,false,true,false,false,false,false,false]
         let win = ui.Window.headless(.Dark)
         s.prepare_wheel(mut win)
         assert s.disk_px == (WHEEL*2.0).to_u64()
@@ -658,7 +659,7 @@ test "the redesigned views keep their layout at every supported size" {
             s.resize(ui.WindowInfo { w,h,scale: 2.0 })
             s.record.state.recipe = look(7)
             s.record.state.recipe.crop.left = 0.1
-            s.opened = [true; 8]
+            s.opened = [true; 9]
             s.dark = view%2 == 0
             s.presets = [Preset { name: "A long name for a saved preset that cannot fit",recipe: look(1) }]
             match view {

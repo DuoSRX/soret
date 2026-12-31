@@ -164,6 +164,9 @@ priv fn render(mut cache: heme.develop.DevelopCache, src: heme.core.RasterImage,
     mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
     let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
     recipe.validate() ?? return -1
+    // Both entry points use the shared Film conversion. A catalog LUT
+    // requires the server's BlobStore and must never silently disappear.
+    if recipe.color.lut_key is .Some { return -1 }
     let result = heme.develop.process_cached(mut cache, "SPRX", src, soret.ingest.edits(recipe), heme.develop.RenderOptions {
         max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: true,
     }) ?? return -1

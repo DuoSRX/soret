@@ -55,7 +55,7 @@ priv fn source_version(smart: Option<SmartPreview>, derivative: [u8]) -> str {
     "$version-ai-${std.enc.hex_32(std.hash.blake3(derivative))}"
 }
 
-priv fn render_source(meta: soret.catalog.PhotoMeta, smart: Option<SmartPreview>, recipe: soret.catalog.Recipe, edge: u32, derivative: [u8])
+priv fn render_source(meta: soret.catalog.PhotoMeta, smart: Option<SmartPreview>, recipe: soret.catalog.Recipe, edge: u32, derivative: [u8], lut: Option<heme.ops.CubeLut>)
     -> Vec<u8> needs { soret.catalog.BlobStore, std.tasks.Tasks }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     if !derivative.is_empty() {
@@ -65,15 +65,15 @@ priv fn render_source(meta: soret.catalog.PhotoMeta, smart: Option<SmartPreview>
                 move dec.image
             }
         soret.ingest.blend_cached(mut image,derivative,recipe.denoise,false)
-        return soret.ingest.render_preview_raster(image,recipe,edge)?
+        return soret.ingest.render_preview_raster(image,recipe,edge,lut)?
     }
     if smart is .Some(source) {
-        if source.decoded is .Some(image) { return soret.ingest.render_preview_raster(image, recipe, edge)? }
-        return soret.ingest.render_developed_preview(source.bytes, recipe, edge)?
+        if source.decoded is .Some(image) { return soret.ingest.render_preview_raster(image, recipe, edge,lut)? }
+        return soret.ingest.render_developed_preview(source.bytes, recipe, edge,lut)?
     }
     let base = soret.catalog.BlobStore.get(meta.preview_key)?
     if recipe.is_default() && edge >= 2048 { return move base }
-    soret.ingest.render_developed_preview(base, recipe, edge)?
+    soret.ingest.render_developed_preview(base, recipe, edge,lut)?
 }
 
 // Reserve two independent 160 MiB shares (including checked-out entries) so
@@ -110,7 +110,8 @@ priv fn checkin(mut pool: PreviewPool, move lease: Option<Lease>) {
 
 priv fn close_pool(move pool: std.sync.Mutex<PreviewPool>) { let _ = std.sync.Mutex.into_inner(move pool) }
 
-priv fn leased_preview(pool: std.sync.Mutex<PreviewPool>, move source: SmartPreview, recipe: soret.catalog.Recipe, edge: u32)
+priv fn leased_preview(pool: std.sync.Mutex<PreviewPool>, move source: SmartPreview, recipe: soret.catalog.Recipe, edge: u32,
+    lut: Option<heme.ops.CubeLut> = .None)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
     let (reserved,slot) = pool.with { mut p => checkout(mut p,source.digest) }
     defer {
@@ -119,20 +120,20 @@ priv fn leased_preview(pool: std.sync.Mutex<PreviewPool>, move source: SmartPrev
     if slot is .None {
         let image = move source.decoded ?? heme.develop.decode_smart_preview_with_limit(source.bytes,soret.ingest.MAX_PREVIEW_PIXELS)?
         let bytes = image.tile.f32_data.len()*4 + source.digest.len()
-        if !reserved || bytes >= LEASE_BYTES { return soret.ingest.render_preview_raster(image,recipe,edge)? }
+        if !reserved || bytes >= LEASE_BYTES { return soret.ingest.render_preview_raster(image,recipe,edge,lut)? }
         slot = .Some(Lease { digest: move source.digest, image: move image,
             stages: heme.develop.DevelopCache.new(LEASE_BYTES-bytes) })
     }
     let entry = std.mem.replace(mut slot,.None) ?? fail heme.core.HemeError.InvalidParameter { detail: "Missing preview lease" }
     defer { slot = .Some(move entry) }
-    soret.ingest.render_preview_cached(mut entry.stages,entry.digest,entry.image,recipe,edge)?
+    soret.ingest.render_preview_cached(mut entry.stages,entry.digest,entry.image,recipe,edge,lut)?
 }
 
 priv shareable service Previews {
     fn smart(meta: soret.catalog.PhotoMeta) -> Option<SmartPreview> fails { soret.catalog.Error, std.sys.IoError }
     fn develop(meta: soret.catalog.PhotoMeta, move smart: Option<SmartPreview>, recipe: soret.catalog.Recipe, edge: u32) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError }
-    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str) -> Vec<u8>
+    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str, lut: Option<heme.ops.CubeLut>) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError }
 }
 
@@ -144,11 +145,12 @@ priv layer CachedPreviews: Previews needs { soret.catalog.BlobStore, std.tasks.T
 
     fn develop(meta: soret.catalog.PhotoMeta, move smart: Option<SmartPreview>, recipe: soret.catalog.Recipe, edge: u32) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+        let lut = soret.catalog.BlobStore.lut(recipe.color.lut_key)?
         if recipe.denoise.ai_strength > 0.0 {
-            return render_source(meta,smart,recipe,edge,soret.ai.cached(meta,recipe.denoise,false))?
+            return render_source(meta,smart,recipe,edge,soret.ai.cached(meta,recipe.denoise,false),lut)?
         }
-        if move smart is .Some(source) { return leased_preview(pool,move source,recipe,edge)? }
-        render_source(meta,.None,recipe,edge,[])?
+        if move smart is .Some(source) { return leased_preview(pool,move source,recipe,edge,lut)? }
+        render_source(meta,.None,recipe,edge,[],lut)?
     }
 
     // Resolve the actual source before checking any validator or render cache.
@@ -173,12 +175,12 @@ priv layer CachedPreviews: Previews needs { soret.catalog.BlobStore, std.tasks.T
         .Some(SmartPreview { bytes: move bytes, crc, digest: move digest, decoded: move image })
     }
 
-    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str) -> Vec<u8>
+    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str, lut: Option<heme.ops.CubeLut>) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
         let key = "${record.meta.id}-${record.state.recipe_rev}-$edge-$version"
         let hit = cache.with { mut c => cache_get(mut c, key) }
         if hit is .Some { return hit.unwrap_or([]) }
-        let bytes = render_source(record.meta, smart, record.state.recipe, edge, derivative)?
+        let bytes = render_source(record.meta, smart, record.state.recipe, edge, derivative, lut)?
         cache.with { mut c => cache_put(mut c, key, bytes) }
         move bytes
     }

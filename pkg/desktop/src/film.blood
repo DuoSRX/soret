@@ -1,0 +1,156 @@
+namespace soret.desktop
+
+@derive(Copy, Eq)
+pub enum FilmParam {
+    PushEv, PrintExposure, Halation, Bloom, Grain, GrainSize,
+    PrinterC, PrinterM, PrinterY, PaperGrade, Preflash, DirStrength, Glare, Acutance,
+    HalationRadius, HalationThreshold, GrainColor, ToneWarmth,
+}
+
+priv const EVERYDAY: [FilmParam; 6] = [.PushEv,.PrintExposure,.Halation,.Bloom,.Grain,.GrainSize]
+priv const LAB: [FilmParam; 12] = [
+    .PrinterC,.PrinterM,.PrinterY,.PaperGrade,.Preflash,.DirStrength,.Glare,.Acutance,
+    .HalationRadius,.HalationThreshold,.GrainColor,.ToneWarmth,
+]
+
+priv fn film_params() -> Vec<Param> {
+    let list: Vec<Param> = []
+    for k in EVERYDAY { list.push(.FilmValue(k)) }
+    for k in LAB { list.push(.FilmValue(k)) }
+    move list
+}
+
+priv const STOCKS: [soret.catalog.FilmStock; 8] = [
+    .Portrait400,.Daylight200,.Cinema500T,.Halation800T,.VividSlide50,.NeutralSlide100,.ClassicMono400,.FineMono100,
+]
+priv const STOCK_NAMES: [str; 9] = ["Off","Portrait 400","Daylight 200","Cinema 500T","Halation 800T",
+    "Vivid Slide 50","Neutral Slide 100","Classic Mono 400","Fine Mono 100"]
+priv const PROCESSES: [soret.catalog.FilmProcess; 7] = [
+    .LabScanWarm,.LabScanNeutral,.PrintWarm,.PrintCool,.Theater23,.SilverGelatin,.DirectSlide,
+]
+priv const PROCESS_NAMES: [str; 7] = ["Lab Scan Warm","Lab Scan Neutral","Print Warm","Print Cool","Theater 23","Silver Gelatin","Direct Slide"]
+priv const GATES: [soret.catalog.FilmFormat; 4] = [.Cine16,.Mm35,.Medium120,.Large4x5]
+
+priv fn stock_index(f: soret.catalog.Film) -> u64 {
+    if f.enabled { for i in 0..STOCKS.len() { if STOCKS[i] == f.stock { return i+1 } } }
+    0
+}
+
+priv fn process_index(f: soret.catalog.Film) -> u64 {
+    for i in 0..PROCESSES.len() { if PROCESSES[i] == f.process { return i } }
+    0
+}
+
+priv fn stock_recipe(stock: soret.catalog.FilmStock) -> soret.catalog.Film {
+    let f = soret.catalog.Film { enabled: true,stock }
+    match stock {
+        .Portrait400 => { f.grain = 30.0; f.halation = 10.0 },
+        .Daylight200 => { f.process = .LabScanNeutral; f.grain = 24.0; f.halation = 8.0 },
+        .Cinema500T => { f.process = .Theater23; f.grain = 32.0; f.halation = 24.0; f.bloom = 10.0 },
+        .Halation800T => { f.process = .Theater23; f.grain = 40.0; f.halation = 65.0; f.bloom = 20.0 },
+        .VividSlide50 => { f.process = .DirectSlide; f.grain = 20.0 },
+        .NeutralSlide100 => { f.process = .DirectSlide; f.grain = 22.0 },
+        .ClassicMono400 => { f.process = .SilverGelatin; f.grain = 45.0 },
+        .FineMono100 => { f.process = .SilverGelatin; f.grain = 22.0; f.acutance = 12.0 },
+    }
+    move f
+}
+
+priv fn clear_lut(mut color: soret.catalog.Color) {
+    color.lut_key = .None
+    color.lut_name = ""
+    color.lut_strength = 1.0
+}
+
+@derive(Copy)
+priv enum FilmAction { Stock(u64), Process(u64), Gate(u64), Compare, Toggle, Lab, Import, Clear }
+
+pub fn State.film_action(mut s: State, action: FilmAction) {
+    if action is .Lab { s.film_lab = !s.film_lab; return }
+    if s.navigating || s.record.meta.id == "" { return }
+    let r = s.record.state.recipe.clone()
+    match action {
+        .Compare => {
+            s.enter_proof(true)
+            return
+        },
+        .Toggle => {
+            if (r.film == soret.catalog.Film {}) { r.film = stock_recipe(.Portrait400) }
+            else { r.film.enabled = !r.film.enabled }
+        },
+        .Stock(i) => {
+            if i == stock_index(r.film) { return }
+            r.film = if i == 0 { soret.catalog.Film {} } else { stock_recipe(STOCKS[i-1]) }
+        },
+        .Process(i) => {
+            let process = PROCESSES[i]
+            if !r.film.enabled {
+                r.film = stock_recipe(match process {
+                    .SilverGelatin => .ClassicMono400, .DirectSlide => .VividSlide50, _ => .Portrait400,
+                })
+            }
+            r.film.process = process
+        },
+        .Gate(i) => {
+            if !r.film.enabled { r.film = stock_recipe(.Portrait400) }
+            r.film.format = GATES[i]
+        },
+        .Import => { s.picker = .Some(.Cube); return },
+        .Clear => clear_lut(mut r.color),
+        .Lab => return,
+    }
+    if s.mode == .Grid { s.switch_mode(.Loupe) }
+    if !s.editing() { s.apply(.Panel(0)) }
+    if r != s.record.state.recipe { s.edit(.SetRecipe(move r)) }
+    if action is .Stock | .Toggle { s.show_inspector(); s.show_card(FILM) }
+}
+
+priv fn film_body(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let r = s.record.state.recipe
+    let f = r.film
+    let audit = s.edited_only && !s.console_open()
+    v.row("stock",row_box(s)) { mut v =>
+        v.text_box("label","Stock",fixed(64.0),fixed(16.0),t.body)
+        menu_button(mut v,"choose",STOCK_NAMES[stock_index(f)],.Fill,.Stock,t,24.0)
+    }
+    if !audit || f.enabled {
+        v.row("process",row_box(s)) { mut v =>
+            v.text_box("label","Process",fixed(64.0),fixed(16.0),t.body)
+            menu_button(mut v,"choose",PROCESS_NAMES[process_index(f)],.Fill,.Process,t,24.0)
+        }
+        v.row("format",row_box(s)) { mut v =>
+            let names = ["16mm","35mm","120","4×5"]
+            for i in 0..GATES.len() {
+                small_button(mut v,names[i],names[i],.Fill,f.format == GATES[i],.Emulsion(.Gate(i)),t)
+            }
+        }
+    }
+    for key in EVERYDAY { param_row(mut v,s,.FilmValue(key),r,t) }
+    if !audit {
+        v.row("actions",row_box(s)) { mut v =>
+            small_button(mut v,"compare","Compare Stocks",.Fill,false,.Emulsion(.Compare),t)
+            small_button(mut v,"lab",if s.film_lab { "Lab  ▴" } else { "Lab  ▾" },fixed(74.0),s.film_lab,.Emulsion(.Lab),t)
+        }
+    }
+    if s.film_lab || audit {
+        if !audit { v.text("lights","Printer Lights",t.note) }
+        for key in LAB {
+            if key == .ToneWarmth && !audit { v.text("tones","Selenium  ↔  Sepia",t.note) }
+            param_row(mut v,s,.FilmValue(key),r,t)
+        }
+    }
+    if r.color.lut_key is .Some {
+        v.row("lut",row_box(s)) { mut v =>
+            let name = if r.color.lut_name == "" { "Custom .cube" } else { r.color.lut_name.clone() }
+            small_button(mut v,"replace",short_text(mut v,name,ui.Font.sized(11.5,ui.FACE_MEDIUM),192.0),.Fill,false,.Emulsion(.Import),t)
+            small_button(mut v,"clear","×",fixed(26.0),false,.Emulsion(.Clear),t)
+            v.describe(0,"Clear LUT")
+        }
+        param_row(mut v,s,.LutStrength,r,t)
+    } else if !audit {
+        v.row("lut",row_box(s)) { mut v =>
+            v.text_box("label","LUT",fixed(64.0),fixed(16.0),t.body)
+            small_button(mut v,"import","Import .cube…",.Fill,false,.Emulsion(.Import),t)
+        }
+    }
+}

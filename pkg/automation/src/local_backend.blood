@@ -86,6 +86,7 @@ pub layer LocalBackend: Backend needs {
         let bytes = soret.catalog.original_bytes(r.meta)?
         let (data, _) = try {
             soret.ingest.export_catalog_photo(bytes, r.meta, r.state.recipe, soret.ingest.ExportOptions {
+            lut: soret.catalog.BlobStore.lut(r.state.recipe.color.lut_key)?,
                 derivative: soret.ai.cached(r.meta,r.state.recipe.denoise,true),format: input.format.clone(), quality: input.quality, max_edge: input.max_edge,
                 strip_gps: input.strip_gps, strip_metadata: input.strip_metadata,
             })?

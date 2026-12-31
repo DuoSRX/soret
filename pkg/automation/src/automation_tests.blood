@@ -63,7 +63,7 @@ test "mask and spot ops validate each intermediate state and replace variants" {
 }
 
 test "global control fields and defaults roundtrip through Recipe" {
-    let r = encoded(soret.catalog.Recipe {})?
+    let r = patch_base(soret.catalog.Recipe {})?
     let paths = Set.new<str>()
     for spec in controls() {
         assert paths.insert(spec.path.clone())
@@ -228,5 +228,31 @@ test "missing path IDs use no-follow handle identity for validation and cleanup"
         assert std.sys.Fs.list(dir)?.is_empty()
         let path = write_exclusive(dir,"photo.raw","jpeg",b"data")?
         assert std.sys.Fs.read(path)? == b"data"
+    }
+}
+
+test "film controls patch a sparse recipe, preserve partial edits and validate enums" {
+    let specs = controls("film")
+    assert specs.len() == 22 && modules().any({ m => m.name == "film" })
+    let patch = std.json.Value.parse("{\"film\":{\"enabled\":true,\"stock\":\"Cinema500T\",\"process\":\"Theater23\",\"grain\":34}}")?
+    let r = patch_recipe(soret.catalog.Recipe {},patch)?
+    let next = patch_recipe(r,std.json.Value.parse("{\"film\":{\"format\":\"Cine16\"}}")?)?
+    assert next.film.enabled && next.film.grain == 34.0 && next.film.stock == .Cinema500T
+    assert next.film.process == .Theater23 && next.film.format == .Cine16
+    assert masked(r,next,.Some(PatchMask { film: true }))? == next
+    assert (try patch_recipe(r,std.json.Value.parse("{\"film\":{\"stock\":\"NoFilm\"}}")?)) is .Err
+}
+
+test "LUT strength is editable while catalog blob identity stays read-only" {
+    let r = soret.catalog.Recipe {}
+    r.color.lut_key = .Some(soret.catalog.lut_key(b"cube"))
+    r.color.lut_name = "test.cube"
+    let fields = std.json.encode(modules())
+    assert fields.contains("color.lut_strength") && !fields.contains("lut_key") && !fields.contains("lut_name")
+    let next = patch_recipe(r,std.json.Value.parse("{\"color\":{\"lut_strength\":0.5}}")?)?
+    assert next.color.lut_strength == 0.5 && next.color.lut_key == r.color.lut_key && next.color.lut_name == r.color.lut_name
+    for key in ["lut_key","lut_name"] {
+        let v = std.json.Value.parse("{\"color\":{\"$key\":\"test.cube\"}}")?
+        assert (try patch_recipe(r,v)) is .Err
     }
 }

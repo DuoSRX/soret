@@ -1,0 +1,258 @@
+namespace soret.desktop
+
+test "film migrates the eight-card layout and survives a reordered restart" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("prefs")?
+        std.sys.Fs.write_atomic("prefs/preferences.json",b"{\"card_order\":[7,3,5,0,1,2,6,4],\"cards_open\":[false,true,false,true,false,true,true,false]}")?
+        let s = State { cache: "prefs" }
+        s.restore_preferences()
+        assert s.card_order == [7,3,5,0,1,2,6,4,FILM] && s.opened == [false,true,false,true,false,true,true,false,false]
+        s.move_card(FILM,1)
+        s.show_card(FILM)
+        s.save_preferences()?
+        let restored = State { cache: "prefs" }
+        restored.restore_preferences()
+        assert restored.card_order[1] == FILM && restored.opened[FILM]
+    }
+}
+
+test "film stocks, Lab, live bypass, reset, undo and redo" {
+    let s = local_state()
+    s.menu_item(.Stock,1)
+    assert s.record.state.recipe.film == soret.catalog.Film { enabled: true,grain: 30.0,halation: 10.0 }
+    s.menu_item(.Stock,4)
+    let f = s.record.state.recipe.film.clone()
+    assert f.stock == .Halation800T && f.process == .Theater23 && f.grain == 40.0 && f.bloom == 20.0 && f.halation == 65.0
+    s.apply(.Emulsion(.Toggle))
+    assert !s.record.state.recipe.film.enabled
+    s.apply(.Emulsion(.Toggle))
+    assert s.record.state.recipe.film == f
+    s.card_action(.Bypass(FILM))
+    assert !s.render_record().state.recipe.film.enabled && s.record.state.recipe.film == f
+    s.apply(.Set(.FilmValue(.Grain),46.0))
+    assert !s.card_off(FILM) && s.render_record().state.recipe.film.grain == 46.0
+    assert !s.film_lab
+    s.apply(.Emulsion(.Lab))
+    assert s.film_lab
+    s.apply(.Emulsion(.Lab))
+    assert !s.film_lab
+    s.card_action(.Reset(FILM))
+    assert s.record.state.recipe.is_default()
+    s.apply(.Undo(false))
+    assert s.record.state.recipe.film.grain == 46.0
+    s.apply(.Undo(true))
+    assert s.record.state.recipe.is_default()
+}
+
+test "film test strip keeps current settings and makes one undoable stock change" {
+    let s = local_state()
+    s.record.state.recipe.tone.contrast = 17.0
+    let current = s.record.state.recipe.clone()
+    s.apply(.Emulsion(.Compare))
+    assert s.proof.active && s.proof.stocks && s.strips().len() == 4
+    let list = s.strips()
+    assert list[0].recipe.film.stock == .Portrait400 && list[1].recipe.film.stock == .Halation800T
+    assert list[2].recipe.film.process == .DirectSlide && list[2].recipe.film.grain == 20.0
+    assert list[3].recipe.film.process == .SilverGelatin && list[3].recipe.film.grain == 45.0
+    s.proof_action(.Choose(1))
+    s.proof_action(.Amount(80.0,false))
+    s.proof_action(.Fork)
+    assert s.copy_source is .Some(copy) && copy.recipe is .Some(r) && r.film.grain == 32.0
+    s.proof_action(.Keep)
+    assert s.record.state.recipe.tone.contrast == 17.0 && s.record.state.recipe.film.grain == 32.0
+    s.apply(.Undo(false))
+    assert s.record.state.recipe == current
+}
+
+test "film zoom and optical split use off-tile halation and the full-frame grain gate" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let m = heme.core.ImageMeta.new(512,32,.F32,.LinearDisplayP3,.Rgb)?
+        let img = heme.core.RasterImage.from_f32(m,Vec.filled<f32>(m.total_samples(),0.05))?
+        for y in 0..32u64 {
+            for x in 0..256u64 { for k in 0..3u64 { img.tile.f32_data[(y*512+x)*3+k] = 8.0 } }
+        }
+        let r = soret.catalog.Recipe { film: stock_recipe(.Halation800T) }
+        // At x=296 the light lies beyond even the 36-pixel native margin.
+        r.film.halation_radius = 4.0
+        let full = develop(img,r,512)?
+        let slot = Slot { id: "a",source: rgb_source(img.clone()),preview: .Some(move img) }
+        defer slot.close()
+        for lens in [false,true] {
+            let far = slot.render(.Pixels,Viewport { lens,w: 128,h: 32,x: 296,y: 0 },r)?
+            assert far.developed.rgba[0] == full.rgba[296*4]
+            assert far.developed.rgba[0] > far.developed.rgba[1]
+            for scale in [1.0f32,4.0,8.0] {
+                let v = Viewport { lens,w: 128,h: 32,x: 256,y: 0,zoom_scale: scale }
+                let pic = slot.render(.Pixels,v,r,RenderFlags { need_before: true })?
+                let neutral = pic.original ?? fail bad("Missing split")
+                assert pic.area.source.x == 256 && pic.developed.rgba[0] > neutral.rgba[0]
+                assert pic.developed.rgba[0] > pic.developed.rgba[1]
+                for x in 0..128u64 {
+                    let j = (256+x/scale.to_u64())*4
+                    for k in 0..3u64 { assert pic.developed.rgba[x*4+k] == full.rgba[j+k] }
+                }
+            }
+        }
+    }
+}
+
+test "film Lab and imported LUT controls fit the inspector and console" {
+    let s = local_state()
+    s.move_card(FILM,0)
+    s.show_card(FILM)
+    s.menu_item(.Stock,4)
+    s.menu_item(.Process,1)
+    s.apply(.Emulsion(.Gate(2)))
+    assert s.record.state.recipe.film.process == .LabScanNeutral && s.record.state.recipe.film.format == .Medium120
+    s.record.state.recipe.color.lut_key = .Some(soret.catalog.lut_key(b"cube"))
+    s.record.state.recipe.color.lut_name = "A very long look name that extends beyond the available width.cube"
+    let preset = s.record.state.recipe.clone()
+    assert apply_look(soret.catalog.Recipe {},preset,0.0).is_default()
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
+    frame(mut scene,s,mut shell)
+    assert row_height(scene,FILM,"Strength") > 0.0 && row_height(scene,FILM,"Cyan") == 0.0
+    s.apply(.Emulsion(.Lab))
+    frame(mut scene,s,mut shell)
+    for p in LAB { assert row_height(scene,FILM,Param.FilmValue(p).label()) > 0.0 }
+    for console in [false,true] {
+        s.console = console
+        s.reflow()
+        frame(mut scene,s,mut shell)
+        for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
+            assert !(f.rule is .CanvasOverflow | .ClipSlice | .SiblingOverlap | .ContentOverflow | .DuplicateSiblingKey)
+        }
+    }
+    s.apply(.Emulsion(.Clear))
+    assert s.record.state.recipe.color.lut_key is .None
+    s.apply(.Undo(false))
+    assert s.record.state.recipe == preset
+}
+
+test "Film resets preserve the pre-click switch and leave neutral history alone" {
+    let slider = Slider.Global(.FilmValue(.Grain))
+    let s = local_state()
+    s.apply(.SliderReset(slider,0.0))
+    s.apply(.Set(.FilmValue(.Grain),0.1))
+    assert s.record.state.recipe.is_default() && s.past.is_empty() && s.edits.is_empty()
+    for committed in [false,true] {
+        let a = local_state()
+        a.apply(.SliderSample(slider,48.0))
+        a.apply(.SliderEnd)
+        assert a.record.state.recipe.film.enabled
+        if committed { a.commit_slider() }
+        a.apply(.SliderReset(slider,0.0))
+        assert a.record.state.recipe.is_default() && a.past.is_empty()
+        if !committed { assert a.edits.is_empty() }
+    }
+    s.apply(.Emulsion(.Stock(1)))
+    s.apply(.Emulsion(.Toggle))
+    let steps = s.past.len()
+    s.apply(.SliderReset(.Global(.FilmValue(.Bloom)),0.0))
+    assert !s.record.state.recipe.film.enabled && s.past.len() == steps
+    s.apply(.SliderReset(slider,0.0))
+    assert !s.record.state.recipe.film.enabled && s.record.state.recipe.film.grain == 0.0 && s.past.len() == steps+1
+    s.undo(false)
+    assert !s.record.state.recipe.film.enabled && s.record.state.recipe.film.grain == 30.0
+}
+
+test "Process and Format start with stock defaults and preserve enabled custom settings" {
+    for i in 0..PROCESSES.len() {
+        let s = local_state()
+        s.apply(.Emulsion(.Process(i)))
+        let f = s.record.state.recipe.film
+        assert f.enabled && f.process == PROCESSES[i]
+        if i == 5 { assert f == stock_recipe(.ClassicMono400) }
+        else if i == 6 { assert f == stock_recipe(.VividSlide50) }
+        else { assert f.stock == .Portrait400 && f.grain == 30.0 && f.halation == 10.0 }
+        s.undo(false)
+        assert s.record.state.recipe.is_default()
+    }
+    let s = local_state()
+    s.apply(.Emulsion(.Gate(2)))
+    let expected = stock_recipe(.Portrait400)
+    expected.format = .Medium120
+    assert s.record.state.recipe.film == expected
+    s.apply(.Set(.FilmValue(.Grain),61.0))
+    s.apply(.Emulsion(.Process(3)))
+    s.apply(.Emulsion(.Gate(0)))
+    assert s.record.state.recipe.film.grain == 61.0 && s.record.state.recipe.film.process == .PrintCool
+}
+
+test "presets shared across catalogs keep Film and leave local LUTs alone" {
+    provide { std.sys.MemFs() } {
+        let a = local_state()
+        a.restore("cache")
+        provide { soret.catalog.LocalBlobStore("catalog-a") } {
+            a.record.state.recipe.color.lut_key = .Some(soret.catalog.import_lut(b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n")?)
+        }
+        a.record.state.recipe.color.lut_name = "red.cube"
+        a.record.state.recipe.film = stock_recipe(.Halation800T)
+        a.apply(.SavePreset)
+        a.checkpoint(1)?
+        let saved = std.json.decode_bytes<Vec<Preset>>(std.sys.Fs.read("cache/presets.json")?)?
+        assert saved[0].recipe.color.lut_key is .None && saved[0].recipe.color.lut_name == "" && saved[0].recipe.color.lut_strength == 0.0
+        assert a.record.state.recipe.color.lut_key is .Some
+        provide { soret.catalog.LocalBlobStore("catalog-b") } {
+            let b = local_state()
+            b.restore("cache")
+            b.apply(.Preset(LOOKS.len()))
+            assert b.record.state.recipe.film == stock_recipe(.Halation800T) && b.record.state.recipe.color == soret.catalog.Color {}
+            assert soret.catalog.BlobStore.lut(b.record.state.recipe.color.lut_key)? is .None
+            b.record.state.recipe.color.lut_key = .Some(soret.catalog.import_lut(b"LUT_1D_SIZE 2\n0 1 0\n0 1 0\n")?)
+            b.record.state.recipe.color.lut_name = "green.cube"
+            b.record.state.recipe.color.lut_strength = 0.3
+            let legacy = a.record.state.recipe.clone()
+            for amount in [0.0f32,0.5,1.0] {
+                assert apply_look(b.record.state.recipe,legacy,amount).color == b.record.state.recipe.color
+            }
+            std.sys.Fs.write_atomic("cache/presets.json",std.json.encode([Preset { name: "legacy",recipe: move legacy }].to_vec()))?
+            b.restore("cache")
+            assert b.presets[0].recipe.color.lut_key is .None && b.presets[0].recipe.color.lut_strength == 0.0
+        }
+    }
+}
+
+priv layer OfflineLutServer: Catalog needs { Catalog } {
+    fn import_lut(_bytes: [u8]) -> str fails { Transient } { fail Transient { detail: "Cannot connect to the catalog server" } }
+    ..
+}
+
+test "desktop reports specific LUT import failures and renders missing tables without retrying" {
+    provide { ui.MacUnsafeHost, ui.WindowHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport,
+        soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let mode: ui.SurfaceMode = .Headless { scale: .Retina2x,min_w_pt: 0.0,min_h_pt: 0.0 }
+            let win = ui.Window.open(320.0,240.0,"LUT",.Dark,mode)
+            defer win.close()
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let slot = Slot { id: "a",preview: .Some(test_linear()?) }
+            defer slot.close()
+            let s = sample_state()
+            s.mode = .Loupe
+            std.sys.Fs.write("invalid.cube",b"bad")?
+            std.sys.Fs.write("huge.cube",Vec.filled<u8>(soret.catalog.MAX_LUT_BYTES+1,0))?
+            std.sys.Fs.write("valid.cube",b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n")?
+            for (path,reason) in [("missing.cube","Cannot access"),("invalid.cube","Invalid .cube"),("huge.cube","exceeds 16 MiB"),("valid.cube","Cannot connect")] {
+                let job = Work { job: .Cube("a",path.clone()),generation: s.generation,epoch: "" }
+                let result = if path == "valid.cube" {
+                    provide { OfflineLutServer } { run_job(mut slot,job,stop.token()) }
+                } else { run_job(mut slot,job,stop.token()) }
+                s.settle(mut win,move result,1)
+                assert s.toast.text.contains(reason) && s.past.is_empty() && s.record.state.recipe.is_default()
+            }
+            s.record.state.recipe.color.lut_key = .Some(soret.catalog.lut_key(b"absent"))
+            let work = Work { job: .Render(s.record.clone(),.Loupe,s.viewport,RenderFlags {}),generation: s.generation,epoch: "" }
+            let result = run_job(mut slot,work,stop.token())
+            assert result.value is .Ok(.Picture(_,_,pic)) && pic.missing_lut
+            s.settle(mut win,move result,2)
+            assert s.notice == "" && s.render_retry.after == 0 && !s.developed.handle.is_none()
+            assert s.toast.text.contains("Missing LUT")
+            assert s.record.state.recipe.color.lut_key is .Some && s.past.is_empty()
+        }
+    }
+}

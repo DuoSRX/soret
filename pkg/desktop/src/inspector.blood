@@ -120,6 +120,27 @@ priv fn culling(mut v: ui.View<Msg>, s: State, t: Theme) {
 
 pub fn Param.label(p: Param) -> str {
     match p {
+        .LutStrength => "Strength",
+        .FilmValue(key) => match key {
+            .PushEv => "Push / Pull",
+            .PrintExposure => "Print Exp",
+            .Halation => "Halation",
+            .Bloom => "Bloom",
+            .Grain => "Grain",
+            .GrainSize => "Grain Size",
+            .PrinterC => "Cyan",
+            .PrinterM => "Magenta",
+            .PrinterY => "Yellow",
+            .PaperGrade => "Paper Grade",
+            .Preflash => "Pre-flash",
+            .DirStrength => "Interlayer (DIR)",
+            .Glare => "Glare",
+            .Acutance => "Acutance",
+            .HalationRadius => "Halation Radius",
+            .HalationThreshold => "Halation Threshold",
+            .GrainColor => "Grain Color",
+            .ToneWarmth => "Toning",
+        },
         .Temp => "Temp", .Tint => "Tint", .Exposure => "Exposure", .Contrast => "Contrast", .Highlights => "Highlights",
         .Shadows => "Shadows", .Whites => "Whites", .Blacks => "Blacks", .Vibrance => "Vibrance", .Saturation => "Saturation",
         .Texture => "Texture", .Clarity => "Clarity", .Dehaze => "Dehaze", .Neural => "AI Denoise", .Luma => "Luma Denoise", .LumaDetail => "Luma Detail",
@@ -136,6 +157,8 @@ pub fn Param.label(p: Param) -> str {
 // The one-line rows have room for about twelve letters.
 pub fn Param.short_label(p: Param) -> str {
     match p {
+        .FilmValue(.HalationRadius) => "Halo Radius", .FilmValue(.HalationThreshold) => "Threshold",
+        .FilmValue(.DirStrength) => "DIR",
         .Luma => "Luma NR", .Chroma => "Chroma NR", .Radius => "Radius", .Masking => "Masking", .Roughness => "Roughness",
         .Purple => "Purple Fringe", .Green => "Green Fringe",
         .Hue(i) | .Sat(i) | .Light(i) | .Mix(i) => BANDS[i].clone(),
@@ -272,6 +295,7 @@ priv fn card_body(mut v: ui.View<Msg>, s: State, i: u64, t: Theme) {
             if !audit || mono { v.row("mono",row_box(s)) { mut v => small_button(mut v,"bw","B&W   V",.Fill,mono,.Develop(.Bw),t) } }
             if mono { for band in 0..8u64 { param_row(mut v,s,.Mix(band),r,t) } }
         },
+        FILM => film_body(mut v,s,t),
         CURVE => curve_body(mut v,s,t),
         GRADING => {
             v.row("wheels",ui.Box { h: .Hug,justify: .Center,pad: ui.Insets { top: 3.0,bottom: 3.0 } }) { mut v =>
@@ -412,7 +436,7 @@ priv fn panel_tabs(mut v: ui.View<Msg>, s: State, t: Theme) {
 
 priv fn edited_filter(mut v: ui.View<Msg>, s: State, t: Theme) {
     let n = 0u64
-    for i in 0..8u64 { if card_edits(s.record.state.recipe,i) > 0 { n += 1 } }
+    for i in CARD_ORDER { if card_edits(s.record.state.recipe,i) > 0 { n += 1 } }
     v.row("filter",ui.Box { h: fixed(39.0),align: .Center,pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
         v.row("group",ui.Box { h: fixed(26.0),gap: 2.0,pad: ui.Insets.all(2.0),style: fill(mut v,t.p.well,7.0) }) { mut v =>
             for edited in [false,true] {

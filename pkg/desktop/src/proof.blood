@@ -17,6 +17,7 @@ priv struct ProofTile { index: u64, recipe: soret.catalog.Recipe, edge: u32, sta
 priv struct Strip { title: str, note: str = "", recipe: soret.catalog.Recipe, look: Option<u64> = .None }
 
 priv struct Proof {
+    stocks: bool = false,
     active: bool = false,
     on_open: bool = false,
     from_grid: bool = false,
@@ -36,7 +37,7 @@ priv struct Proof {
 // One line of the comparison under a strip.
 priv struct Shift { label: str, text: str, from: f32 = 0.0, to: f32 = 0.0, ticks: bool = false, weight: f32 = 0.0 }
 
-pub fn State.enter_proof(mut s: State) {
+pub fn State.enter_proof(mut s: State, stocks: bool = false) {
     if s.navigating || s.id() == "" || s.proof.active { return }
     s.close_optical()
     if s.pair.active { s.leave_pair() }
@@ -52,7 +53,8 @@ pub fn State.enter_proof(mut s: State) {
     s.clear_look_hover()
     let grid = s.mode == .Grid
     if s.mode != .Loupe { s.switch_mode(.Loupe) }
-    s.proof = Proof { active: true,from_grid: grid,photo: s.id(),tiles: std.mem.replace(mut s.proof.tiles,[]) }
+    s.proof = Proof { active: true,stocks,from_grid: grid,photo: s.id(),tiles: std.mem.replace(mut s.proof.tiles,[]) }
+    if stocks { s.proof.versions = .Some([]) }
     s.reflow()
 }
 
@@ -100,6 +102,22 @@ pub fn State.strips(s: State) -> Vec<Strip> {
     let list: Vec<Strip> = []
     let .Some(versions) = s.proof.versions else { return move list }
     let now = s.record.state.recipe
+    if s.proof.stocks {
+        for i in [1u64,4,5,7] {
+            let r = now.clone()
+            r.film = stock_recipe(STOCKS[i-1])
+            let amount = s.proof.amounts[list.len()]
+            if amount != 1.0 {
+                for p in film_params() {
+                    let a = p.value(now)
+                    let b = p.value(r)
+                    if a != b { set_param(p,mut r,a+(b-a)*amount) }
+                }
+            }
+            list.push(Strip { title: STOCK_NAMES[i].clone(),note: PROCESS_NAMES[process_index(r.film)].clone(),recipe: move r })
+        }
+        return move list
+    }
     for v in versions {
         if list.len() == 4 { break }
         let amount = s.proof.amounts[list.len()]
@@ -349,6 +367,9 @@ priv fn frame_of(c: soret.catalog.Crop) -> soret.catalog.Crop {
 priv fn recipe_shifts(now: soret.catalog.Recipe, next: soret.catalog.Recipe) -> Vec<Shift> {
     let list: Vec<Shift> = []
     if now.color.bw != next.color.bw { list.push(Shift { label: "B&W",text: if next.color.bw { "On" } else { "Off" },weight: 9.0 }) }
+    if now.film != next.film {
+        list.push(Shift { label: "Process",text: if next.film.enabled { PROCESS_NAMES[process_index(next.film)].clone() } else { "Off" },weight: 1.0 })
+    }
     let params = look_params()
     for p in [Param.Angle,.Vertical,.Horizontal,.Distortion,.Luma,.LumaDetail,.Chroma,.Purple,.Green,.Blending] { params.push(p) }
     for p in params {

@@ -335,10 +335,10 @@ test "local selective paste protects spots and masks by default and accepts eith
     s.record.state.recipe.masks.push(soret.catalog.Mask { name: "Keep" })
     s.record.state.recipe.spots.push(soret.catalog.Spot { mode: .Clone,..s.local.defaults })
     let before = s.record.state.recipe.clone()
-    assert !s.modules[13] && !s.modules[14] && MODULES.len() == 15
+    assert !s.modules[13] && !s.modules[14] && s.modules[15] && MODULES.len() == 16
     s.apply(.Selective)
     assert s.record.state.recipe == before
-    s.modules = [false; 15]
+    s.modules = [false; 16]
     s.apply(.Module(13))
     s.apply(.Selective)
     assert s.record.state.recipe.spots == from.spots && s.record.state.recipe.masks == before.masks

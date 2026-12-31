@@ -1129,3 +1129,69 @@ test "HTTP sync cannot register, move, remove or inject linked originals" {
         }
     }
 }
+
+test "HTTP rejects unknown LUT writes and renders saved edits across LUT loss and repair" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", [],true,std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let id = soret.ingest.ingest_bytes(sample()?, "one.jpg").photo_ids[0]
+            let path = "/api/photos/$id"
+            let cube = b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n"
+            let key = soret.catalog.lut_key(cube)
+            let url = "/api/luts/${std.enc.hex_32(std.hash.blake3(cube))}"
+            let recipe = soret.catalog.Recipe {}
+            recipe.tone.exposure_ev = 1.0
+            let clean = post("$path/develop",std.json.encode(DevelopInput { recipe: recipe.clone(),max_edge: 2048 }))
+            assert clean.status == 200
+            recipe.color.lut_key = .Some(key.clone())
+            let batch = std.json.encode(Batch { ops: [edit_op(id,"lut",10,.SetRecipe(recipe.clone()))] })
+            for endpoint in ["/api/ops","/api/sync"] {
+                let response = post(endpoint,batch)
+                assert response.status == 400 && response.json<soret.catalog.Applied>()?.results[0].error == .Some("Unknown LUT key")
+                assert soret.catalog.Library.photo(id)?.state.recipe_rev == 0
+            }
+            assert soret.catalog.import_lut(cube)? == key && get(url).status == 200
+            assert post("/api/ops",batch).status == 200
+            let red = get("$path/preview")
+            assert red.status == 200 && red.body != clean.body
+            soret.catalog.BlobStore.delete(key)?
+            assert get(url).status == 404
+            let missing = revalidate("$path/preview",red.header("ETag") ?? "")
+            assert missing.status == 200 && missing.body == clean.body
+            assert get("$path/thumb").status == 200 && post("$path/export","{}").status == 200
+            assert soret.catalog.Library.photo(id)?.state.recipe == recipe
+            // Editing unrelated sliders on a photo whose saved LUT blob is missing
+            // still succeeds across /api/ops, /api/sync, and /recipe, while a new
+            // unknown LUT key stays rejected.
+            let edited = recipe.clone()
+            edited.tone.contrast = 12.0
+            assert post("/api/ops",std.json.encode(Batch { ops: [edit_op(id,"contrast-ops",20,.SetRecipe(edited.clone()))] })).status == 200
+            edited.tone.contrast = 18.0
+            assert post("/api/sync",std.json.encode(Batch { ops: [edit_op(id,"contrast-sync",30,.SetRecipe(edited.clone()))] })).status == 200
+            let rev = soret.catalog.Library.photo(id)?.state.recipe_rev
+            let epoch = soret.catalog.Library.since(0,1,.None).epoch
+            edited.tone.contrast = 24.0
+            let cas = post("$path/recipe",std.json.encode(soret.automation.ConditionalRecipe {
+                epoch: epoch.clone(), expected_recipe_rev: rev, recipe: edited.clone(), op_id: "contrast-cas", client_id: "test",
+            }))
+            assert cas.status == 200 && soret.catalog.Library.photo(id)?.state.recipe == edited
+            let foreign = edited.clone()
+            foreign.color.lut_key = .Some(soret.catalog.lut_key(b"LUT_1D_SIZE 2\n0 1 0\n0 1 0\n"))
+            assert post("/api/ops",std.json.encode(Batch { ops: [edit_op(id,"foreign-lut",40,.SetRecipe(foreign.clone()))] })).status == 400
+            let bad_cas = post("$path/recipe",std.json.encode(soret.automation.ConditionalRecipe {
+                epoch: epoch.clone(), expected_recipe_rev: soret.catalog.Library.photo(id)?.state.recipe_rev, recipe: foreign, op_id: "foreign-cas", client_id: "test",
+            }))
+            assert bad_cas.status == 400
+            // Restore original recipe before verifying LUT re-import parity.
+            let restored = post("$path/recipe",std.json.encode(soret.automation.ConditionalRecipe {
+                epoch, expected_recipe_rev: soret.catalog.Library.photo(id)?.state.recipe_rev, recipe: recipe.clone(), op_id: "revert-cas", client_id: "test",
+            }))
+            assert restored.status == 200
+            assert soret.catalog.import_lut(cube)? == key
+            assert revalidate("$path/preview",missing.header("ETag") ?? "").body == red.body
+        }
+    }
+}

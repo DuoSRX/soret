@@ -4,8 +4,7 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 
 ## In progress
 
-1. **Physical film simulation** — Clean-room negative → print/scanner color pipeline (RA-4, cinema print, B&W multigrade silver gelatin, virtual lab scanners, E-6 slide), scene-linear physical halation and bloom, and format/gate-anchored silver-halide and dye-cloud grain (plus `.cube` LUT import).
-2. **Persistent edit history & snapshots** — Durable per-photo edit timeline that survives app restarts, clickable history scrubbing, and named Snapshots with instant preview, apply, rename, and delete.
+1. **Persistent edit history & snapshots** — Durable per-photo edit timeline that survives app restarts, clickable history scrubbing, and named Snapshots with instant preview, apply, rename, and delete.
 
 ## Next up
 
@@ -40,6 +39,7 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 
 ## Shipped
 
+- **Physical film simulation** — Eight stocks, seven print and scan processes, scene-linear halation and bloom, format-dependent grain, a four-stock Test Strip, and catalog-backed `.cube` LUTs.
 - **In-place folder browsing** — Link existing folders, browse subfolders, and rescan or relocate roots without copying originals. Cached previews keep Grid and Fit edits available offline.
 - **Desktop darkroom & inspection (UI v3):** Dark and Light themes with Blood/Neutral accents, collapsible/reorderable adjustment cards with per-card bypass and hover reset, 100%–800% crisp pixel-peeping zoom, native macOS two-finger trackpad pinch & smart-magnify, draggable **Tethered Focus Box Optical Loupe (`L`)** with live **Before/After Split**, Compare view (`Shift+C`), Test Strip (`T`) look comparison, Presets drawer with live thumbnails, Justified Library grid with floating culling bar and date timeline, Command Bar (`⌘K`), clickable Export sentence, and native Settings (`⌘,`).
 - **Metal GPU pipeline & caching:** Metal GPU development on macOS Desktop and exports, zero-copy IOSurface presentation ring, per-stage `DevelopCache` (Desktop, Server, Wasm), Bilinear RAW pan drafts, and memory-budgeted tiled 61 MP / 102 MP exports with CPU fallback (`SORET_GPU=0`).

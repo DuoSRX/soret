@@ -102,6 +102,8 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "eyedropper",title: "Auto WB",words: "auto white balance color",msg: .Auto(true) },
         Verb { icon: "circle.lefthalf.filled",title: "B&W",words: "bw black and white mono monochrome",hint: "V",on: s.record.state.recipe.color.bw,msg: .Develop(.Bw) },
         Verb { icon: "rectangle.split.3x1",title: "Test strip",words: "compare looks versions proof",hint: "T",msg: .Line(.Go(.Proof)) },
+        Verb { icon: "rectangle.split.3x1",title: "Compare Film Stocks",words: "film test strip",msg: .Emulsion(.Compare) },
+        Verb { icon: "film",title: "Toggle Film",words: "film simulation",on: s.record.state.recipe.film.enabled,msg: .Emulsion(.Toggle) },
         Verb { icon: "rectangle.3.group",title: "Presets",words: "looks drawer",hint: "⇧P",on: s.drawer_open(),msg: .Line(.Go(.Presets)) },
         Verb { icon: "circle.dashed",title: "Masks",words: "local adjustments",hint: "M",msg: .Line(.Go(.Masks)) },
         Verb { icon: "bandage",title: "Spots",words: "heal clone retouch dust",hint: "Q",msg: .Line(.Go(.Spots)) },
@@ -143,6 +145,9 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
     if s.server == "" {
         list.push(Verb { icon: "plus",title: "Add Folder (In Place)…",words: "import link",msg: .Library(.Choose(.Add)) })
         list.push(Verb { icon: "arrow.counterclockwise",title: "Rescan Folders",words: "refresh import",msg: .Library(.Rescan("")) })
+    }
+    for i in 1..STOCK_NAMES.len() {
+        list.push(Verb { icon: "film",title: STOCK_NAMES[i].clone(),words: "film stock",msg: .Emulsion(.Stock(i)) })
     }
     for i in 0..SEMANTIC.len() {
         list.push(Verb { icon: "circle.dashed",title: "Select ${SEMANTIC[i]}",words: "ai mask",msg: .Local(.Semantic(i,true)) })

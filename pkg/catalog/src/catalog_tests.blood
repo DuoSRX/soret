@@ -995,3 +995,23 @@ test "Windows relocation strips a case-insensitive root and preserves the suffix
     assert relocated_path("\\\\?\\C:\\PHOTOS\\Day\\a.jpg","c:/photos","D:\\Moved",.Windows) == "D:\\Moved\\Day\\a.jpg"
     assert relocated_path("C:\\Day\\a.jpg","c:\\","D:\\Moved",.Windows) == "D:\\Moved\\Day\\a.jpg"
 }
+
+test "legacy film defaults, sparse wire format, LUT identity and selective film copy" {
+    let old = std.json.decode<Recipe>("{\"version\":1,\"color\":{\"lut_strength\":1}}")?
+    assert old.is_default() && !old.film.enabled && old.color.lut_key is .None
+    let wire = std.json.encode(old)
+    assert !wire.contains("\"film\"") && !wire.contains("lut_key") && !wire.contains("lut_name")
+    let r = old.clone()
+    r.film = Film { enabled: true,stock: .Halation800T,process: .Theater23,format: .Medium120,grain: 40.0 }
+    assert !r.is_default() && old.apply_masked(r,RecipeMask { film: false }) == old
+    assert old.apply_masked(r,RecipeMask.without_crop()) == r
+    r.color.lut_key = .Some(lut_key(b"test"))
+    r.color.lut_name = "Test.cube"
+    r.validate()?
+    assert std.json.decode<Recipe>(std.json.encode(r))? == r
+    r.film = Film {}
+    assert !r.is_default()
+    r.color.lut_name = "/private/Test.cube"
+    assert (try r.validate()) is .Err
+    for key in ["../test.cube","/private/test.cube","luts/abc.cube","originals/abc.png"] { assert !valid_lut_key(key) }
+}

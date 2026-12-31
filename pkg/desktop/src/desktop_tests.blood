@@ -450,18 +450,18 @@ test "local catalog, raster zoom, export and repeat folder opening preserve edit
             edited.state.recipe.crop.turns = 1
             let wide = edited.clone()
             wide.meta.width = 20000
-            let rejected = try { export_image(wide, "", Output { dir: "exports",format: 2 })? } catch {
+            let rejected = try { export_image(wide, "", Output { dir: "exports",format: 2 })?.path } catch {
                 soret.catalog.Error.InvalidParameter { detail } => move detail,
                 _ => fail bad("Expected WebP dimension error"),
             }
             assert rejected.contains("16383")
-            let file = export_image(edited, "", Output { dir: "exports" })?
+            let file = export_image(edited, "", Output { dir: "exports" })?.path
             let out = heme.codecs.decode_jpeg(std.sys.Fs.read(file)?, heme.codecs.DecodeOptions {})?
             assert file == soret.catalog.join_path("exports", "source.jpg") && out.image.meta.width == 48 && out.image.meta.height == 80
-            assert export_image(edited, "", Output { dir: "exports" })? == soret.catalog.join_path("exports", "source (2).jpg")
+            assert export_image(edited, "", Output { dir: "exports" })?.path == soret.catalog.join_path("exports", "source (2).jpg")
             for i in 1..FORMATS.len() {
                 let opts = Output { dir: "out", format: i, quality: 85, edge: 40 }
-                let saved = export_image(edited, "", opts)?
+                let saved = export_image(edited, "", opts)?.path
                 assert saved == soret.catalog.join_path("out", "source.${FORMATS[i]}")
                 let data = std.sys.Fs.read(saved)?
                 let decoded = heme.codecs.decode_image_parallel(data, heme.codecs.DecodeOptions {})?
@@ -1108,13 +1108,13 @@ test "linked tree, zoom, optical, offline Fit, relocation and cancellable scan" 
             assert Catalog.tree()[0].offline && Catalog.offline(r.meta)
             slot.load(item,.Loupe,"")?
             assert slot.preview is .Some && slot.hdr
-            let offline: Option<str> = try export_image(r,"",Output { dir: "exports" })
+            let offline: Option<Exported> = try export_image(r,"",Output { dir: "exports" })
             assert offline is .None
             let _ = Catalog.folder(.Change(.RelocateFolder { old_root: "$drive/photos",new_root: "$drive/archive" }),stop.token(),std.sync.Atomic.new(false))?
             let moved = Catalog.photo(id)?
             assert !Catalog.offline(moved.meta)
             slot.load(item,.Pixels,"")?
-            assert std.sys.Fs.exists(export_image(moved,"",Output { dir: "exports" })?)?
+            assert std.sys.Fs.exists(export_image(moved,"",Output { dir: "exports" })?.path)?
             s.apply(.Library(.Rescan("$drive/archive")))
             let job = s.next_import() ?? fail bad("Expected rescan")
             assert job is .Folder(.Scan(_,true)) && s.imports.scanning

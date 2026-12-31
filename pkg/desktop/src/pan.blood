@@ -71,7 +71,7 @@ priv fn visible_pixels(cache: PanCache, visible: heme.core.TileRect, interactive
         let _ = std.slice.copy_from(mut row,src[begin..begin+row_bytes])
     }
     let histogram = if interactive { heme.develop.Histogram {} } else { visible_histogram(rgba) }
-    Pixels { w: visible.w,h: visible.h,rgba: move rgba,histogram: move histogram }
+    Pixels { w: visible.w,h: visible.h,rgba: move rgba,histogram: move histogram,metal: cache.pixels.metal }
 }
 
 // Plan the visible area separately, even on a cache hit. Spot omission,
@@ -107,8 +107,7 @@ priv fn plan_pan(area: Region, visible: heme.core.TileRect, recipe: soret.catalo
 }
 
 priv fn render_region(mut stages: TileStages, key: str, img: heme.core.RasterImage, mut edits: heme.develop.Recipe, area: Region,
-    histogram: bool, external: bool = false) -> Pixels needs { heme.develop.gpu.ComputeBackend, Surfaces, std.tasks.Tasks } fails { heme.core.HemeError } {
-    let opts = tile_options(area)
+    histogram: bool, external: bool, move opts: heme.develop.RenderOptions) -> Pixels needs { heme.develop.gpu.ComputeBackend, Surfaces, std.tasks.Tasks } fails { heme.core.HemeError } {
     opts.compute_histogram = histogram
     if area.warp_window is .Some(window) {
         if !histogram {
@@ -199,7 +198,7 @@ priv fn warm_pan(move request: WarmRequest, active: std.sync.Atomic<u64>) -> Opt
     r.detail.dehaze = 0.0
     r.crop = soret.ingest.develop_crop(area.crop)
     let stages = TileStages {}
-    let pixels = provide { heme.develop.gpu.ComputeSim, NoSurfaces } { render_region(mut stages,"",img,mut r,area,false) ?? return .None }
+    let pixels = provide { heme.develop.gpu.ComputeSim, NoSurfaces } { render_region(mut stages,"",img,mut r,area,false,false,tile_options(area)) ?? return .None }
     if pixels.w != window.w || pixels.h != window.h || active.load(.Acquire) != ticket { return .None }
     let tile = SourceTile { optics: plan.recipe.optics,rect: area.source,image: move img }
     let cache = PanCache { recipe: move plan.recipe,window,pixels: move pixels }

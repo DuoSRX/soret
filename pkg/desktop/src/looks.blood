@@ -101,6 +101,7 @@ priv fn look_mask() -> soret.catalog.RecipeMask {
 priv fn look_params() -> Vec<Param> {
     let list: Vec<Param> = [Param.Temp,.Tint,.Exposure,.Contrast,.Highlights,.Shadows,.Whites,.Blacks,.Vibrance,.Saturation,
         .Texture,.Clarity,.Dehaze,.Sharpen,.Radius,.Masking,.Vignette,.Grain,.Size,.Roughness,.Balance]
+    for p in film_params() { list.push(p) }
     for i in 0..24u64 { list.push(mixer_param(i/8,i%8)) }
     for i in 0..8u64 { list.push(.Mix(i)) }
     for i in 0..3u64 { list.push(.GradeLight(i)) }
@@ -114,11 +115,24 @@ priv fn scale_points(p: [soret.catalog.CurvePoint], amount: f32) -> Vec<soret.ca
     move out
 }
 
+// The preset cache is shared across catalogs. Also sanitize presets written
+// by older versions before merging them back into the shared file.
+priv fn strip_preset_lut(mut recipe: soret.catalog.Recipe) {
+    if recipe.color.lut_key is .Some {
+        clear_lut(mut recipe.color)
+        recipe.color.lut_strength = 0.0
+    }
+}
+
 // 100% copies the preset exactly. Other strengths scale the distance from
 // neutral, on the same steps as the sliders.
 priv fn apply_look(base: soret.catalog.Recipe, preset: soret.catalog.Recipe, amount: f32 = 1.0) -> soret.catalog.Recipe {
     let r = base.apply_masked(preset,look_mask())
+    // LUTs always belong to the destination, including during hover and fades.
+    r.color.lut_key = base.color.lut_key.clone()
+    r.color.lut_name = base.color.lut_name.clone()
     r.color.lut_strength = base.color.lut_strength
+    if amount == 0.0 { r.film = soret.catalog.Film {} }
     if amount == 1.0 { return move r }
     let neutral = soret.catalog.Recipe {}
     for p in look_params() {
@@ -155,6 +169,8 @@ priv fn rescale_look(now: soret.catalog.Recipe, preset: soret.catalog.Recipe, ol
         w.luminance = wheel(r.color.grade,i).luminance
         set_wheel(mut r.color.grade,i,w)
     }
+    if now.film == was.film { r.film = next.film.clone() }
+    else if now.film.enabled == was.film.enabled { r.film.enabled = next.film.enabled }
     if now.color.bw == was.color.bw { r.color.bw = next.color.bw }
     move r
 }

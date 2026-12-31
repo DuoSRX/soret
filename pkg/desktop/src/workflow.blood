@@ -229,6 +229,7 @@ priv fn read_presets(path: str, mut notice: str) -> Vec<Preset> needs { std.sys.
     let presets: Vec<Preset> = []
     while (arr.next_elem() ?? fail std.sys.io(.Invalid,path)) is .Some(elem) {
         if (try elem.decode<Preset>()) is .Ok(p) && p.name.trim() != "" && (try p.recipe.validate()) is .Ok {
+            strip_preset_lut(mut p.recipe)
             presets.push(move p)
         } else { notice = "Skipped an invalid custom preset" }
     }

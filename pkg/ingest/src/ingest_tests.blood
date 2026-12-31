@@ -1327,3 +1327,26 @@ test "folder scans skip other Soret catalogs but keep ordinary preview directori
         }
     }
 }
+
+test "validated content-addressed cube changes a preview and rejects invalid or oversized data" {
+    provide { std.sys.MemFs(),std.tasks.PoolTasks,soret.catalog.LocalBlobStore("db") } {
+        let cube = b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n"
+        let key = soret.catalog.import_lut(cube)?
+        assert soret.catalog.valid_lut_key(key) && soret.catalog.BlobStore.get(key)? == cube
+        let r = soret.catalog.Recipe {}
+        let src = pattern()?
+        let normal = render_preview_raster(src,r,96)?
+        r.color.lut_key = .Some(key.clone())
+        let table = soret.catalog.BlobStore.lut(r.color.lut_key)?
+        assert render_preview_raster(src,r,96,table)? != normal
+        r.color.lut_strength = 0.0
+        assert render_preview_raster(src,r,96,soret.catalog.BlobStore.lut(r.color.lut_key)?)? == normal
+        soret.catalog.BlobStore.delete(key)?
+        r.color.lut_strength = 1.0
+        assert render_preview_raster(src,r,96,soret.catalog.BlobStore.lut(r.color.lut_key)?)? == normal
+        assert (try soret.catalog.import_lut(b"LUT_3D_SIZE 2\n1 0 0")) is .Err
+        let huge = Vec.filled<u8>(soret.catalog.MAX_LUT_BYTES+1,32)
+        assert (try soret.catalog.import_lut(huge)) is .Err
+        assert (try soret.catalog.BlobStore.lut(.Some("originals/photo.jpg"))) is .Err
+    }
+}

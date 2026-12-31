@@ -284,7 +284,7 @@ priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme, order: [ui.Id]
 
 priv fn paste_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     v.text("head","Paste Modules",t.title)
-    for row in 0..5u64 {
+    for row in 0..((MODULES.len()+2)/3) {
         v.row_at("modules",row,ui.Box { gap: 4.0 }) { mut v =>
             for i in row*3..std.num.min(MODULES.len(),row*3+3) {
                 select_button(mut v,MODULES[i],s.modules[i],.Module(i),t)

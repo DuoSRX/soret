@@ -4,6 +4,7 @@ namespace soret.automation
 @derive(Copy, Eq, std.Json)
 @std.Json(deny_unknown_fields)
 pub struct PatchMask {
+    pub film: bool = false,
     pub wb: bool = false, pub tone: bool = false, pub curves: bool = false,
     pub hsl: bool = false, pub grade: bool = false, pub color: bool = false,
     pub bw: bool = false, pub defringe: bool = false, pub optics: bool = false,
@@ -17,7 +18,7 @@ pub fn masked(dst: soret.catalog.Recipe, src: soret.catalog.Recipe, modules: Opt
     let m = modules ?? return dst.apply_masked(src, soret.catalog.RecipeMask.without_crop())
     if (m == PatchMask {}) { fail bad("select at least one module") }
     let out = dst.apply_masked(src, soret.catalog.RecipeMask {
-        wb: m.wb, tone: m.tone, curves: m.curves, hsl: m.hsl, grade: m.grade, color: m.color, bw: m.bw,
+        film: m.film, wb: m.wb, tone: m.tone, curves: m.curves, hsl: m.hsl, grade: m.grade, color: m.color, bw: m.bw,
         defringe: m.defringe, optics: m.optics, denoise: m.denoise, detail: m.detail, grain: m.grain,
         crop: m.crop, spots: m.spots, masks: m.masks,
     })
@@ -79,6 +80,17 @@ priv fn merge(base: std.json.Value, patch: std.json.Value) -> std.json.Value fai
     std.json.ObjectBuilder.finish(move result)
 }
 
+// A sparse catalog recipe still has a full set of editable film controls.
+priv fn patch_base(r: soret.catalog.Recipe) -> std.json.Value fails { soret.catalog.Error } {
+    let base = encoded(r)?
+    if base.get_view("film") is .Some { return move base }
+    let .Object { keys,values } = base else { fail bad("expected recipe") }
+    let out = object()
+    for i in 0..keys.len() { out.push(keys[i],values[i]) }
+    out.push("film",encoded(r.film)?)
+    std.json.ObjectBuilder.finish(move out)
+}
+
 pub fn patch_recipe(current: soret.catalog.Recipe, patch: std.json.Value)
     -> soret.catalog.Recipe fails { soret.catalog.Error } {
     check_values(patch)?
@@ -87,7 +99,12 @@ pub fn patch_recipe(current: soret.catalog.Recipe, patch: std.json.Value)
     for key in keys.view_of() {
         if key == "version" || key == "spots" || key == "masks" { fail bad("cannot patch $key directly") }
     }
-    let result = decode<soret.catalog.Recipe>(merge(encoded(current)?, patch)?)?
+    // Sparse serialization must not make blob identity editable only on
+    // photos that happen to have a LUT already.
+    if patch.get_view("color") is .Some(color) && (color.get_view("lut_key") is .Some || color.get_view("lut_name") is .Some) {
+        fail bad("cannot patch LUT identity directly")
+    }
+    let result = decode<soret.catalog.Recipe>(merge(patch_base(current)?, patch)?)?
     result.validate()?
     move result
 }

@@ -70,7 +70,8 @@ export class LocalDeveloper {
   }
 
   async render(recipe, signal) {
-    if (!this.#initialized || signal.aborted) return null;
+    // The server owns imported LUTs. Use /develop for these drafts.
+    if (recipe.color?.lut_key || !this.#initialized || signal.aborted) return null;
     return this.#image.send({ recipe });
   }
 

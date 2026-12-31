@@ -4,7 +4,7 @@ Package {
     entry: "soret.cli.main"
     deps: [
         Dep { name: "soret.ai", source: .Path { path: "../ai" }, allow_ffi: true, caps: [.Env, .Process, .Fs, .Clock, .Random, .Scheduler] }
-        Dep { name: "heme.gpu.metal", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "103ad653e314a1c53d753ebeaf7bed164a9f20e8", path: "pkg/gpu_metal" }, allow_ffi: true, caps: [.Fs, .Scheduler] }
+        Dep { name: "heme.gpu.metal", source: .Git { url: "https://github.com/DuoSRX/heme.git", rev: "65e29db22e08ce5fd36e251088b69e5533a39480", path: "pkg/gpu_metal" }, allow_ffi: true, caps: [.Fs, .Scheduler] }
         Dep { name: "soret.libraw", source: .Path { path: "../libraw" }, allow_ffi: true, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.ingest", source: .Path { path: "../ingest" }, caps: [.Fs, .Clock, .Random, .Scheduler] }
         Dep { name: "soret.catalog", source: .Path { path: "../catalog" }, caps: [.Fs, .Clock, .Random, .Scheduler] }

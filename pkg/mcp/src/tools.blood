@@ -84,7 +84,7 @@ priv fn schema_field(name: str, key: str, specs: [soret.automation.ControlSpec])
         "tool" => choice(["none","crop","spots","masks","wb"]),
         "compare_photo_id" | "photo_id" | "source_photo_id" | "cover_id" => ID.clone(),
         "photo_ids" | "target_photo_ids" => array(ID,1,if name == "render_contact_grid" { 16 } else { 200 }),
-        "section" => choice(["all","wb","tone","curves","color","optics","denoise","detail","crop","spots","masks"]),
+        "section" => choice(["all","wb","tone","curves","color","film","optics","denoise","detail","crop","spots","masks"]),
         "sort" => choice(["date_desc","date_asc","name_asc","rating_desc","iso_desc","ingested_desc"]),
         "limit" => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50}",
         "offset" | "mask_index" | "mask_overlay_index" | "expected_recipe_rev" => INDEX.clone(),

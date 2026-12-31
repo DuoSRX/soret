@@ -1,6 +1,8 @@
 namespace soret.catalog
 
 pub shareable service BlobStore {
+    fn lut(key: Option<str>) -> Option<heme.ops.CubeLut> fails { Error }
+    fn lut_bytes(key: str) -> Option<Vec<u8>> fails { Error }
     fn put(key: str, bytes: [u8]) fails { std.sys.IoError, Error }
     fn put_durable(key: str, bytes: [u8]) fails { std.sys.IoError, Error }
     fn size(key: str) -> Option<u64> fails { std.sys.IoError, Error }
@@ -93,6 +95,23 @@ priv fn write_path(root: str, key: str) -> str needs { std.sys.Fs } fails { std.
 }
 
 pub layer LocalBlobStore(move root: str): BlobStore needs { std.sys.Fs } {
+    let tables: std.sync.Mutex<LutCache> = std.sync.Mutex.new(LutCache {})
+    defer close_luts(move tables)
+
+    fn lut_bytes(key: str) -> Option<Vec<u8>> fails { Error } { read_lut(lut_path(root,key)?)? }
+
+    fn lut(key: Option<str>) -> Option<heme.ops.CubeLut> fails { Error } {
+        let id = key ?? return .None
+        let path = lut_path(root,id)?
+        if tables.with({ c => c.lookup(id) }) is .Some(hit) {
+            if !(std.sys.Fs.exists(path) ?? fail .InvalidParameter { detail: "Cannot check LUT" }) { return .None }
+            return .Some(move hit)
+        }
+        let bytes = read_lut(path)? ?? return .None
+        let parsed = tables.with { mut c => try c.install(id,bytes) }
+        match move parsed { .Ok(table) => .Some(move table), .Err(err) => fail err }
+    }
+
     fn put(key: str, bytes: [u8]) fails { std.sys.IoError, Error } {
         let path = write_path(root, key)?
         std.sys.Fs.write_atomic(path, bytes)?

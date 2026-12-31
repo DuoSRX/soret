@@ -28,7 +28,7 @@ Lock {
       name: "heme.codecs"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "103ad653e314a1c53d753ebeaf7bed164a9f20e8"
+      commit: "65e29db22e08ce5fd36e251088b69e5533a39480"
       hash: "blake3:591d58797bbff6c3ce13637b0df8686a40fef60bc75c3291e2ee52904002eecc"
       path: "pkg/codecs"
       deps: ["heme.core", "heme.ops"]
@@ -38,7 +38,7 @@ Lock {
       name: "heme.core"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "103ad653e314a1c53d753ebeaf7bed164a9f20e8"
+      commit: "65e29db22e08ce5fd36e251088b69e5533a39480"
       hash: "blake3:2b372bda4fc48b78d3d68c1b89655c7a5933aa41ae5d29a32b6b8fc9c015635b"
       path: "pkg/core"
       caps: [.Fs, .Scheduler]
@@ -47,8 +47,8 @@ Lock {
       name: "heme.develop"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "103ad653e314a1c53d753ebeaf7bed164a9f20e8"
-      hash: "blake3:ed5c49148911475f4da0bb4b85456a6e6d924e059d84f183e6643b8f9d93d3cb"
+      commit: "65e29db22e08ce5fd36e251088b69e5533a39480"
+      hash: "blake3:e5b173c0fc460f4a96c72f477a509ac5a5089976b64dd3e0e06c114adf946076"
       path: "pkg/develop"
       deps: ["heme.codecs", "heme.core", "heme.ops"]
       caps: [.Fs, .Scheduler]
@@ -57,8 +57,8 @@ Lock {
       name: "heme.develop.gpu"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "103ad653e314a1c53d753ebeaf7bed164a9f20e8"
-      hash: "blake3:7db474d5120cac1e37df1e892443b785a620077d81108b0a423a2ec78f053425"
+      commit: "65e29db22e08ce5fd36e251088b69e5533a39480"
+      hash: "blake3:dc12b4e1960accb0e5c7c6e6f655bfbbe192831c16f2981be9866487a3bb90c5"
       path: "pkg/develop_gpu"
       deps: ["heme.core", "heme.develop", "heme.ops"]
       caps: [.Fs, .Scheduler]
@@ -67,8 +67,8 @@ Lock {
       name: "heme.gpu.metal"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "103ad653e314a1c53d753ebeaf7bed164a9f20e8"
-      hash: "blake3:05fed1e1f52e7b79d70f32105bd06bad427a62e9e61ac65fcb4992cfa1e3a5a9"
+      commit: "65e29db22e08ce5fd36e251088b69e5533a39480"
+      hash: "blake3:201507f71ab165acc169f3ffe1d11447ca213e4ca0c92907a656aadf99761d6e"
       path: "pkg/gpu_metal"
       deps: ["heme.core", "heme.develop", "heme.develop.gpu", "heme.ops"]
       caps: [.Fs, .Scheduler]
@@ -78,7 +78,7 @@ Lock {
       name: "heme.ops"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "103ad653e314a1c53d753ebeaf7bed164a9f20e8"
+      commit: "65e29db22e08ce5fd36e251088b69e5533a39480"
       hash: "blake3:99b8df57c900aea78c59abc65fde058f3d60ea3776d4c14b0cf1016b01ea1212"
       path: "pkg/ops"
       deps: ["heme.core"]
@@ -88,7 +88,7 @@ Lock {
       name: "heme.raw"
       url: "https://github.com/DuoSRX/heme.git"
       version: "0.1.0"
-      commit: "103ad653e314a1c53d753ebeaf7bed164a9f20e8"
+      commit: "65e29db22e08ce5fd36e251088b69e5533a39480"
       hash: "blake3:84957019bc169371a38b28ad9c2c677e078741d6ad39055663a878857ac4c554"
       path: "pkg/raw"
       deps: ["heme.codecs", "heme.core"]

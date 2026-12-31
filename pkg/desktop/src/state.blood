@@ -50,7 +50,7 @@ priv fn blank() -> soret.catalog.PhotoRecord {
     soret.catalog.PhotoRecord { meta: soret.catalog.PhotoMeta { id: "", filename: "", width: 0, height: 0 } }
 }
 
-priv fn no_rects() -> [ui.Rect; 8] { [ui.Rect.zero(); 8] }
+priv fn no_rects() -> [ui.Rect; 9] { [ui.Rect.zero(); 9] }
 
 priv fn default_panes() -> (bool,bool) { (true,true) }
 
@@ -89,7 +89,7 @@ pub struct State {
     local: LocalTools = LocalTools {},
     overlay: Texture = Texture {},
     mattes: Vec<MatteTile> = [],
-    modules: [bool; 15] = [true,true,true,true,true,true,true,true,true,true,true,true,false,false,false],
+    modules: [bool; 16] = [true,true,true,true,true,true,true,true,true,true,true,true,false,false,false,true],
     pair: Pair = Pair {},
     proof: Proof = Proof {},
     collapse: bool = false,
@@ -120,11 +120,13 @@ pub struct State {
     dark_mat: bool = false,
     show_histogram: bool = true,
     show_timing: bool = false,
-    card_order: [u64; 8] = CARD_ORDER,
-    opened: [bool; 8] = [true,true,false,false,false,false,false,false],
+    film_lab: bool = false,
+    lut_request: Option<(str,str)> = .None,
+    card_order: [u64; 9] = CARD_ORDER,
+    opened: [bool; 9] = [true,true,false,false,false,false,false,false,false],
     edited_only: bool = false,
     // The Edited view starts expanded and folds independently.
-    folded: [bool; 8] = [false,false,false,false,false,false,false,false],
+    folded: [bool; 9] = [false; 9],
     console: bool = false,
     mixer: u64 = 0,
     bypass: Map<str,Bypass> = Map.new<str,Bypass>(),
@@ -132,7 +134,7 @@ pub struct State {
     held: Option<Slider> = .None,
     curving: bool = false,
     card_drag: Option<CardDrag> = .None,
-    card_rects: [ui.Rect; 8] = no_rects(),
+    card_rects: [ui.Rect; 9] = no_rects(),
     card_scroll: Option<(u64,u64)> = .None,
     drawer: bool = false,
     naming: bool = false,
@@ -519,7 +521,7 @@ pub fn State.browse(mut s: State, move page: soret.catalog.Page) {
         s.film_scroll = std.f32.min(film,s.film_limit())
     }
     if s.compare_on_open { s.compare_on_open = false; s.enter_pair() }
-    if s.proof.on_open { s.proof.on_open = false; s.enter_proof() }
+    if s.proof.on_open { s.proof.on_open = false; s.enter_proof(s.proof.stocks) }
 }
 
 pub fn State.navigate(mut s: State, delta: i64) {
@@ -725,7 +727,7 @@ pub fn State.render_record(s: State) -> soret.catalog.PhotoRecord {
     }
     // Leave switched-off cards out of the picture, never out of the recipe.
     // A preset under the pointer shows every card it would change.
-    for i in 0..8u64 {
+    for i in CARD_ORDER {
         if !s.card_off(i) || i == FRAME && s.cropping { continue }
         if hovered && !same_card(s.record.state.recipe,r.state.recipe,i) { continue }
         clear_card(mut r.state.recipe,i)
@@ -881,6 +883,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Theme(action) => s.theme_action(action),
         .Cards(action) => s.card_action(action),
         .Drawer(action) => s.drawer_action(action),
+        .Emulsion(action) => s.film_action(action),
         .Develop(action) => s.adjust(action),
         .Deliver(action) => s.deliver(action),
         .Advance => s.advance = !s.advance,
@@ -1030,7 +1033,15 @@ pub fn State.apply(mut s: State, move msg: Msg) {
                 && s.past[s.past.len()-1].changes[0].before is .SetRecipe
             s.dragging = join
             s.drag_recorded = join
-            s.apply(p.message(neutral))
+            if p is .Global(key) && key is .FilmValue {
+                let r = s.record.state.recipe.clone()
+                set_param(key,mut r,neutral)
+                // The first click may have enabled Film and already been saved.
+                if join && s.past[s.past.len()-1].changes[0].before is .SetRecipe(old) {
+                    r.film.enabled = old.film.enabled
+                }
+                s.edit(.SetRecipe(move r))
+            } else { s.apply(p.message(neutral)) }
             s.dragging = false
             s.drag_recorded = false
             if join && s.past[s.past.len()-1].changes[0].before is .SetRecipe(old) && old == s.record.state.recipe {
@@ -1078,6 +1089,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             if s.navigating { return }
             let r = s.record.state.recipe.clone()
             set_param(p, mut r, v)
+            if p is .FilmValue && r.film != s.record.state.recipe.film { r.film.enabled = true }
             if s.cropping && (p is .Vertical | .Horizontal | .Distortion) {
                 s.draft.angle_start = .None
                 r.crop = s.draft.box
@@ -1249,6 +1261,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             let name = s.fields[2].trim()
             if name == "" { name = s.next_preset_name() }
             let recipe = soret.catalog.Recipe {}.apply_masked(s.record.state.recipe,look_mask())
+            strip_preset_lut(mut recipe)
             let next = Preset { name: name.clone(),recipe: move recipe }
             s.fields[2] = ""
             s.naming = false

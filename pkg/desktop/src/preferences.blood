@@ -28,15 +28,16 @@ priv fn saved_flag(obj: std.json.Value, key: str, fallback: bool) -> bool {
 }
 
 // Every tool must appear exactly once. Anything else keeps the old order.
-priv fn saved_order(obj: std.json.Value, fallback: [u64; 8]) -> [u64; 8] {
+priv fn saved_order(obj: std.json.Value, fallback: [u64; 9]) -> [u64; 9] {
     let list = obj.get_view("card_order") ?? return fallback
     let out = fallback
-    let seen = [false; 8]
-    if list.len() != 8 { return fallback }
-    for i in 0..8u64 {
+    let seen = [false; 9]
+    if list.len() != 8 && list.len() != 9 { return fallback }
+    out[8] = FILM
+    for i in 0..list.len() {
         let item = list.at_view(i) ?? return fallback
         let n = item.as_u64() ?? return fallback
-        if n >= 8 || seen[n] { return fallback }
+        if n >= list.len() || seen[n] { return fallback }
         seen[n] = true
         out[i] = n
     }
@@ -73,8 +74,9 @@ pub fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
     s.console = saved_flag(obj,"console",s.console)
     s.drawer = saved_flag(obj,"drawer",s.drawer)
     s.card_order = saved_order(obj,s.card_order)
-    if obj.get_view("cards_open") is .Some(list) && list.len() == 8 {
-        for i in 0..8u64 { if list.at_view(i) is .Some(v) && v.as_bool() is .Some(b) { s.opened[i] = b } }
+    if obj.get_view("cards_open") is .Some(list) && (list.len() == 8 || list.len() == 9) {
+        s.opened[FILM] = false
+        for i in 0..list.len() { if list.at_view(i) is .Some(v) && v.as_bool() is .Some(b) { s.opened[i] = b } }
     }
     if obj.get_view("thumb") is .Some(v) && v.as_u64() is .Some(n) && n >= 120 && n <= 320 { s.thumb = n }
     s.bounds = s.frame(s.window.w,s.window.h,s.window.scale,s.inspector)

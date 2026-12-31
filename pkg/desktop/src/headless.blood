@@ -69,7 +69,7 @@ priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: st
     }
     s.record.state.recipe = move r
     s.local.mattes_for = .None
-    let pic = slot.render(s.mode,s.viewport,s.record.state.recipe,s.render_flags(),s.ruby_index())?
+    let pic = slot.render(s.mode,s.viewport,s.record.state.recipe,s.render_flags(),s.ruby_index(),Catalog.lut(s.record.state.recipe.color.lut_key)?)?
     s.settle(mut win,Result { generation: s.generation,value: .Ok(.Picture(s.id(),s.mode,move pic)) },now_ms())
     if s.notice != "" { fail bad(s.notice.clone()) }
     if s.ruby_index() is .Some && s.overlay.handle.is_none() { fail bad("No ruby texture") }
@@ -109,14 +109,14 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     defer slot.close()
     let peer = Slot {}
     defer peer.close()
-    let sample_edit = view == "optical-split"
+    let sample_edit = view == "optical-split" || view == "film"
     while s.take_work(now_ms()) is .Some(work) {
         let result = dispatch(mut slot, mut peer, work, stop)
         s.settle(mut win, move result, now_ms())
         if sample_edit && s.record.meta.id != "" {
             // Headless example only. Never enqueue or persist a catalog edit.
             sample_edit = false
-            s.record.state.recipe.tone.exposure_ev = 1.25
+            s.record.state.recipe.film = stock_recipe(.Halation800T)
             s.stale()
         }
         s.resize(ui.WindowInfo { w: size_pt.w, h: size_pt.h, scale: 2.0 })
@@ -125,7 +125,7 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     }
     if s.items.is_empty() && s.mode != .Grid { fail bad("No photos in the catalog") }
     if (view == "compare" || view == "compare1to1") && !s.pair.active { fail bad("Compare did not open") }
-    if view == "strip" && !s.proof_ready() { fail bad("Test strip did not open") }
+    if (view == "strip" || view == "film-strip") && !s.proof_ready() { fail bad("Test strip did not open") }
     if s.local_mode() {
         preview_local(mut s,mut slot,mut win,view)?
         // The mattes follow the sample mask.

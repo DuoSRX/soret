@@ -29,6 +29,7 @@ priv struct ExportQueue {
     current: Option<soret.catalog.PhotoRecord> = .None,
     index: u64 = 0,
     failed: u64 = 0,
+    missing_luts: u64 = 0,
     in_flight: bool = false,
     cancelling: bool = false,
     last_error: str = "",
@@ -182,6 +183,9 @@ pub fn State.complete_export(mut s: State, path: str, error: str) {
         let count = n-s.exports.failed
         let text = if n == 1 { "Exported 1 photo" } else { "Exported $count of $n photos" }
         s.toast = Toast { text: move text,reveal: s.exports.saved.clone() }
+    }
+    if s.exports.missing_luts > 0 {
+        s.notice = "Missing LUT skipped on ${s.exports.missing_luts} export(s). ${s.notice}".trim()
     }
     s.exports = ExportQueue {}
 }

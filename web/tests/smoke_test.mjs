@@ -154,7 +154,8 @@ async function verifyAuto(page) {
     assert.deepEqual(bytes(rgba), expected);
     e.blood_free(...selection);
     for (const contrast of [15, 21]) {
-      const data = new TextEncoder().encode(JSON.stringify({ tone: { exposure_ev: .25, contrast } }));
+      const data = new TextEncoder().encode(JSON.stringify({ tone: { exposure_ev: .25, contrast },
+        film: { enabled: contrast === 21, stock: 'Halation800T', process: 'Theater23', halation: 65, grain: 40 } }));
       const json = alloc(data.length);
       bytes(json).set(data);
       assert.equal(e.session_develop(stale, ...json, ...rgba, ...out), -3);
@@ -322,6 +323,9 @@ async function everyday(id) {
 
 function everydayMath() {
   const from = defaultRecipe(), to = defaultRecipe();
+  from.film = { enabled: true, stock: 'Portrait400', grain: 30 };
+  from.color.lut_key = 'luts/' + 'a'.repeat(64) + '.cube';
+  from.color.lut_name = 'portrait.cube';
   from.tone.contrast = 50;
   from.crop.left = .23;
   from.detail.texture = 30;
@@ -334,6 +338,9 @@ function everydayMath() {
   to.detail.grain_roughness = 80;
   const partial = applySettings(to, from, { tone: true, bw: true, detail: true });
   assert.deepEqual(partial.crop, to.crop);
+  assert.equal(partial.film, undefined);
+  assert.equal(partial.color.lut_key, undefined);
+  assert.deepEqual(applySettings(from, to, { film: true, color: true }).film, undefined);
   assert.equal(partial.tone.contrast, 50);
   assert.equal(partial.detail.texture, 30);
   assert.equal(partial.detail.grain_amount, 0);
@@ -450,6 +457,20 @@ async function exercise() {
   const original = await fetch(api.photoPath(upload.meta.id) + '/original');
   assert.deepEqual(Buffer.from(await original.arrayBuffer()), png(184));
   console.log('PASS binary upload, filename encoding and original download');
+
+  const cube = 'LUT_1D_SIZE 2\n1 0 0\n1 0 0\n';
+  const post = { method: 'POST', headers: { 'X-Soret-Client': '1' } };
+  const invalid = await nativeFetch(new URL('/api/luts', base), { ...post, body: 'invalid' });
+  assert.equal(invalid.status, 400);
+  const key = await (await fetch('/api/luts', { ...post, body: cube })).json();
+  assert.match(key, /^luts\/[0-9a-f]{64}\.cube$/);
+  assert.equal(await (await fetch('/api/' + key.slice(0, -5))).text(), cube);
+  const lut = defaultRecipe();
+  Object.assign(lut.color, { lut_key: key, lut_name: 'red.cube', lut_strength: 1 });
+  const red = await jpeg(await api.renderDevelop(upload.meta.id, lut));
+  lut.color.lut_strength = 0;
+  assert.notDeepEqual(red, await jpeg(await api.renderDevelop(upload.meta.id, lut)));
+  console.log('PASS .cube validation, content-addressed download and development strength');
 
   await localEdits(upload.meta.id);
   const wb = await api.pickWB(upload.meta.id, defaultRecipe(), .5, .5);

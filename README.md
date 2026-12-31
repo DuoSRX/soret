@@ -131,6 +131,7 @@ On Windows and Linux, use <kbd>Ctrl</kbd> in place of <kbd>⌘</kbd>.
 
 - Floating-point linear Display P3 pipeline with four stops of highlight headroom in smart previews and full-sensor RCD demosaicing at 1:1 zoom.
 - White balance with neutral eyedropper, Auto WB, tone sliders, and Auto Tone, paired with master/RGB curves, an 8-band HSL mixer, 3-way color grading wheels, and an 8-channel B&W mix.
+- The **Film** card offers eight negative, slide and monochrome stocks, seven processes, and formats from 16mm to 4×5. Compare four stocks against your edit, adjust halation, bloom and grain, or import a `.cube` LUT up to 16 MiB.
 - Texture, Clarity, Dehaze, luminance and chroma denoise, edge-masked sharpening, vignette, and film grain.
 - Crop, straighten, flip, and keystone geometry controls, plus lens distortion, chromatic aberration, and fringe correction.
 - Eight built-in looks and custom presets with a 0–200% Amount slider, plus a Test Strip view (<kbd>T</kbd>) that previews four candidates beside your current edit.

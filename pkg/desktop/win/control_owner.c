@@ -66,7 +66,7 @@ int32_t soret_pick_path(const uint8_t *title, size_t title_len, int32_t folder, 
         DWORD options = 0;
         if (SUCCEEDED(IFileOpenDialog_GetOptions(dialog, &options))) {
             options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-            if (folder) options |= FOS_PICKFOLDERS;
+            if (folder == 1) options |= FOS_PICKFOLDERS;
             else options |= FOS_FILEMUSTEXIST;
             IFileOpenDialog_SetOptions(dialog, options);
         }
@@ -77,6 +77,10 @@ int32_t soret_pick_path(const uint8_t *title, size_t title_len, int32_t folder, 
                 wtitle[wn] = L'\0';
                 IFileOpenDialog_SetTitle(dialog, wtitle);
             }
+        }
+        if (folder == 2) {
+            const COMDLG_FILTERSPEC cube = { L"Cube LUT", L"*.cube" };
+            IFileOpenDialog_SetFileTypes(dialog, 1, &cube);
         }
         HRESULT shown = IFileOpenDialog_Show(dialog, NULL);
         if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {

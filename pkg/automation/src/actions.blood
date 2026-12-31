@@ -129,8 +129,8 @@ priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, 
         status = move result.status
     }
     let diff = object()
-    let old = encoded(base)?
-    let value = encoded(next)?
+    let old = patch_base(base)?
+    let value = patch_base(next)?
     if value is .Object { keys, values } {
         for i in 0..keys.len() {
             let before = field(old,keys[i])?
@@ -142,7 +142,7 @@ priv fn develop(c: Config, epoch: str, name: str, r: soret.catalog.PhotoRecord, 
         }
     }
     let changes = std.json.ObjectBuilder.finish(move diff).encode()
-    Output { json: "{\"status\":\"$status\",\"recipe_rev\":$rev,\"recipe\":${value.encode()},\"diff\":$changes$presentation}" }
+    Output { json: "{\"status\":\"$status\",\"recipe_rev\":$rev,\"recipe\":${std.json.encode(next)},\"diff\":$changes$presentation}" }
 }
 
 priv fn sample(r: soret.catalog.PhotoRecord, recipe: soret.catalog.Recipe, a: std.json.Value)

@@ -1,0 +1,60 @@
+namespace soret.catalog
+
+pub const MAX_LUT_BYTES: u64 = 16777216
+
+pub fn lut_key(bytes: [u8]) -> str { "luts/${std.enc.hex_32(std.hash.blake3(bytes))}.cube" }
+
+pub fn parse_lut(bytes: [u8]) -> heme.ops.CubeLut fails { Error } {
+    if bytes.len() > MAX_LUT_BYTES { fail .InvalidParameter { detail: "LUT exceeds 16 MiB" } }
+    heme.ops.CubeLut.parse(bytes) ?? fail .InvalidParameter { detail: "Invalid .cube LUT" }
+}
+
+pub fn import_lut(bytes: [u8]) -> str needs { BlobStore } fails { Error } {
+    let _ = parse_lut(bytes)?
+    let key = lut_key(bytes)
+    BlobStore.put_durable(key,bytes) ?? fail .InvalidParameter { detail: "Cannot store LUT" }
+    move key
+}
+
+priv fn lut_path(root: str, key: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !valid_lut_key(key) { fail .InvalidParameter { detail: "Invalid LUT key" } }
+    local_path(root,key) ?? fail .InvalidParameter { detail: "Invalid LUT path" }
+}
+
+// A missing catalog asset is recoverable. Keep unsafe paths, I/O failures
+// and corrupt tables distinct from a recipe whose blob has gone missing.
+priv fn read_lut(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail .InvalidParameter { detail: "Cannot open LUT" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd,MAX_LUT_BYTES) ?? fail .InvalidParameter { detail: "Unreadable or oversized LUT" }
+    .Some(bytes.into_vec())
+}
+
+// Keep a bounded set of immutable tables per catalog so both sides of
+// Compare and recent photos reuse parsed data during slider drags.
+pub struct LutCache {
+    tables: Vec<(str,heme.ops.CubeLut)> = [],
+}
+
+pub fn LutCache.lookup(cache: LutCache,key: str) -> Option<heme.ops.CubeLut> {
+    for (id,table) in cache.tables.view_of() {
+        if id == key { return .Some(table.clone()) }
+    }
+    .None
+}
+
+pub fn LutCache.install(mut cache: LutCache,key: str,bytes: [u8]) -> heme.ops.CubeLut fails { Error } {
+    if cache.lookup(key) is .Some(hit) { return move hit }
+    if lut_key(bytes) != key { fail .InvalidParameter { detail: "LUT content mismatch" } }
+    let table = parse_lut(bytes)?
+    if cache.tables.len() == 4 { let _ = cache.tables.remove(0) ?? return move table }
+    cache.tables.push((key.clone(),table.clone()))
+    move table
+}
+
+pub fn close_luts(move cache: std.sync.Mutex<LutCache>) { let _ = std.sync.Mutex.into_inner(move cache) }

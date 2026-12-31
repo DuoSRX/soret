@@ -19,6 +19,7 @@ pub fn Backoff.clear(mut b: Backoff, mut notice: str) {
 }
 
 priv enum Job {
+    Cube(str,str),
     Control(ControlWork),
     Auto(soret.catalog.PhotoRecord, bool),
     ReleasePixels, WarmPan,
@@ -53,6 +54,7 @@ priv struct Work {
 }
 
 priv enum Done {
+    Cube(str,std.Result<(str,str),str>),
     Control(ControlDone),
     Page(Cursor, Option<soret.catalog.Page>),
     Window(u64,soret.catalog.Page), Selected(u64,soret.catalog.Page), Meter(str,heme.develop.Histogram),
@@ -68,7 +70,7 @@ priv enum Done {
     Versions(str,Vec<Version>), Proof(str,soret.catalog.Recipe,u64,u32,Option<Pixels>),
     Picture(str, Mode, Picture),
     Lens(str,Pixels,Option<Pixels>),
-    Saved(str),
+    Saved(Exported),
     Peer(soret.catalog.PhotoRecord, Mode, Picture,u64,Option<u64>),
     Scanned(ImportQueue), Imported(soret.catalog.IngestReport), Relinked(soret.catalog.IngestReport),
     Stacked(Action), Shifted(Vec<Change>, u64), Batch(Vec<Change>), Members(Vec<Change>),
@@ -84,16 +86,21 @@ priv struct Result {
     linked: Option<(Retry, std.Result<Done, soret.catalog.Error>)> = .None,
 }
 
+priv struct Exported { path: str, missing_lut: bool = false }
+
 priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output,
-    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> str
+    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Exported
     needs { soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.tasks.Tasks, std.sys.Fs } fails { soret.catalog.Error, Transient } {
     if FORMATS[opts.format] == "webp" {
         soret.ingest.check_webp_dimensions(r.meta.width,r.meta.height,r.state.recipe.crop,opts.edge)?
     }
     let bytes = Catalog.asset(soret.catalog.summary(r), .Original, epoch)?
     if cancel_export.load(.Acquire) { fail bad("Export cancelled") }
+    let lut = Catalog.lut(r.state.recipe.color.lut_key)?
+    let missing_lut = r.state.recipe.color.lut_key is .Some && lut is .None
     let (data, _) = try {
         soret.ingest.export_catalog_photo(bytes,r.meta,r.state.recipe,soret.ingest.ExportOptions {
+            lut: move lut,
             derivative: Catalog.derivative(r.meta,r.state.recipe.denoise,true),format: FORMATS[opts.format].clone(), quality: opts.quality, max_edge: opts.edge,
             strip_gps: opts.strip_gps, strip_metadata: opts.strip_metadata,
         })?
@@ -113,7 +120,7 @@ priv fn export_image(r: soret.catalog.PhotoRecord, epoch: str, opts: Output,
     let leaf = std.path.file_name_in(std.path.host_flavor(),saved) ?? fail bad("Invalid export path")
     let path = soret.catalog.join_path(opts.dir,leaf)
     if opts.edit_in { trim(opts.dir,2147483648,7,path) ?? () }
-    move path
+    Exported { path: move path,missing_lut }
 }
 
 priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applied) -> str fails { soret.catalog.Error } {
@@ -138,6 +145,15 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
     cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Done
     needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
     match work.job {
+        .Cube(id,path) => {
+            let loaded: std.Result<(str,str),str> = try {
+                std.Result.Ok(load_cube(path)?)
+            } catch {
+                Transient { detail } => .Err(move detail),
+                err => .Err(soret.automation.error_message(err)),
+            }
+            .Cube(id.clone(),move loaded)
+        },
         .Control(job) => .Control(perform_control(job,stop)),
         .WarmPan => .Released,
         .ReleasePixels => {
@@ -164,7 +180,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             slot.load_preview(soret.catalog.summary(r),work.epoch)?
             let .Some(img) = slot.preview else { fail bad("No RAW preview") }
             let result = heme.develop.process_parallel(img,soret.ingest.edits(r.state.recipe),
-                heme.develop.RenderOptions { max_edge: edge,output_space: .Srgb,compute_histogram: false }) ?? fail bad("Cannot measure RAW preview")
+                heme.develop.RenderOptions { lut: Catalog.lut(r.state.recipe.color.lut_key)?,max_edge: edge,output_space: .Srgb,compute_histogram: false }) ?? fail bad("Cannot measure RAW preview")
             .Meter(key.clone(),visible_histogram(result.image.tile.u8_data,3))
         },
         .Open(id) => {
@@ -212,7 +228,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             let px = try {
                 slot.load_preview(item,work.epoch)?
                 let .Some(img) = slot.preview else { fail bad("No preview") }
-                Option.Some(develop(img,recipe,300) ?? fail bad("Cannot develop preview"))
+                Option.Some(develop(img,recipe,300,Catalog.lut(recipe.color.lut_key)?) ?? fail bad("Cannot develop preview"))
             } catch {
                 Transient { detail } => fail Transient { detail },
                 // An unreadable photo leaves its thumbnails blank. The photo
@@ -227,7 +243,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             let px = try {
                 slot.load_preview(item,work.epoch)?
                 let .Some(img) = slot.preview else { fail bad("No preview") }
-                Option.Some(develop(img,recipe,edge) ?? fail bad("Cannot develop preview"))
+                Option.Some(develop(img,recipe,edge,Catalog.lut(recipe.color.lut_key)?) ?? fail bad("Cannot develop preview"))
             } catch {
                 Transient { detail } => fail Transient { detail },
                 soret.catalog.Error.InvalidParameter { .. } | soret.catalog.Error.MissingPhoto
@@ -251,15 +267,13 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             .Matte(item.id.clone(),key.clone(),recipe.clone(),covers,move px)
         },
         .Lens(r,v,split) => {
-            slot.load(soret.catalog.summary(r),.Pixels,work.epoch)?
-            slot.load_derivative(r.meta,r.state.recipe.denoise,.Pixels)
-            let pic = slot.render(.Pixels,v,r.state.recipe,RenderFlags { need_before: split }) ?? fail bad("Could not develop optical loupe")
+            slot.load_render(r,.Pixels,work.epoch)?
+            let pic = slot.render(.Pixels,v,r.state.recipe,RenderFlags { need_before: split },.None,Catalog.lut(r.state.recipe.color.lut_key)?) ?? fail bad("Could not develop optical loupe")
             .Lens(r.meta.id.clone(),move pic.developed,move pic.original)
         },
         .Render(r, mode, v, flags) => {
-            slot.load(soret.catalog.summary(r), mode, work.epoch)?
-            slot.load_derivative(r.meta,r.state.recipe.denoise,mode)
-            let pic = slot.render(mode, v, r.state.recipe, flags, work.ruby) ?? fail bad("Could not render ${r.meta.filename}")
+            slot.load_render(r,mode,work.epoch)?
+            let pic = slot.render(mode, v, r.state.recipe, flags, work.ruby,Catalog.lut(r.state.recipe.color.lut_key)?) ?? fail bad("Could not render ${r.meta.filename}")
             if pic.interactive {
                 pic.developed.histogram = visible_histogram(pic.developed.rgba,4,true)
                 if std.mem.replace(mut pic.original,.None) is .Some(px) {
@@ -282,9 +296,8 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
                 id = page.items[0].id.clone()
             }
             let r = if req.record is .Some(cached) { cached.clone() } else { Catalog.photo(id)? }
-            slot.load(soret.catalog.summary(r),req.mode,work.epoch)?
-            slot.load_derivative(r.meta,r.state.recipe.denoise,req.mode)
-            let pic = slot.render(req.mode,req.viewport,r.state.recipe,RenderFlags { interactive: req.interactive }) ?? fail bad("Cannot compare ${r.meta.filename}")
+            slot.load_render(r,req.mode,work.epoch)?
+            let pic = slot.render(req.mode,req.viewport,r.state.recipe,RenderFlags { interactive: req.interactive },.None,Catalog.lut(r.state.recipe.color.lut_key)?) ?? fail bad("Cannot compare ${r.meta.filename}")
             .Peer(move r,req.mode,move pic,req.serial,pos)
         },
         .ReleasePeer => { slot.select(""); .Released },
@@ -437,8 +450,8 @@ priv fn worker_loop(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Resu
             }
             active.store(ticket+1,.Release)
             let result = dispatch(mut slot,mut peer,work,stop,cancel_export)
-            if work.job is .Export(_,_,opts) && opts.edit_in && result.value is .Ok(.Saved(path)) && !stop.is_cancelled() {
-                let full = std.sys.Fs.resolve(path) ?? ""
+            if work.job is .Export(_,_,opts) && opts.edit_in && result.value is .Ok(.Saved(file)) && !stop.is_cancelled() {
+                let full = std.sys.Fs.resolve(file.path) ?? ""
                 if (try launch_editor(opts.editor,full,mut editors)) is .Err(err) { result.value = .Err(err) }
             }
             let _ = results.try_send(move result)
@@ -612,6 +625,7 @@ pub fn State.render_flags(s: State) -> RenderFlags {
 }
 
 priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
+    if std.mem.replace(mut s.lut_request,.None) is .Some((id,path)) { return .Some(.Cube(move id,move path)) }
     if std.mem.replace(mut s.control_work,.None) is .Some(work) {
         // A control request can sit behind a slow foreground render. Recheck
         // the selection and gesture immediately before submitting a write.
@@ -1033,6 +1047,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 return
             }
             s.render_retry.clear(mut s.notice)
+            if current && pic.missing_lut { s.toast = Toast { text: "Missing LUT. Showing photo without it." } }
             if current && pic.warm { s.warm_at = .Some((s.generation,ms+80)) }
             s.shown = move id
             s.local.overlay_for = .None
@@ -1074,6 +1089,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 return
             }
             s.pair.retry.clear(mut s.notice)
+            if current && pic.missing_lut { s.toast = Toast { text: "Missing LUT. Showing photo without it." } }
             if current && pic.warm { s.warm_at = .Some((s.generation,ms+80)) }
             if s.pair.locate { s.pair.outside = pos is .None }
             s.pair.position = pos ?? std.num.min(s.total,s.pair.position)
@@ -1083,7 +1099,22 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             s.pair.record = move r
             present_region(mut s.pair.area, mut s.pair.viewport, move pic.area, current && mode == .Pixels)
         },
-        .Saved(path) => s.complete_export(path,""),
+        .Cube(id,loaded_lut) => if s.record.meta.id == id && s.id() == id && !s.navigating {
+            if loaded_lut is .Err(detail) {
+                s.toast = Toast { text: "Cannot import LUT. $detail" }
+            } else if loaded_lut is .Ok((key,name)) {
+                let r = s.record.state.recipe.clone()
+                r.color.lut_key = .Some(key.clone())
+                r.color.lut_name = name.clone()
+                r.color.lut_strength = 1.0
+                s.edit(.SetRecipe(move r))
+                s.toast = Toast { text: "LUT imported",undo: true }
+            }
+        },
+        .Saved(file) => {
+            if file.missing_lut { s.exports.missing_luts += 1 }
+            s.complete_export(file.path,"")
+        },
         .Scanned(q) => {
             let cancelled = s.imports.cancelling
             s.imports = move q

@@ -159,13 +159,23 @@ Open the white balance menu to choose from seven camera-relative settings. Dismi
 
 **Auto** in Tone meters the framed photo and sets exposure, contrast, highlights, shadows, whites, blacks and vibrance. It resets saturation to zero. **Auto WB** estimates temperature and tint from near-neutral areas. Each action can be undone separately.
 
-Choose **Edit** to switch between Basic, Curves, Mixer, Grade, Optics and Presets. Drag the numeric value horizontally to adjust it, or click to type an exact setting with a decimal point or comma. Enter or leaving the field applies it. Escape cancels. Hold Option (Alt on Windows and Linux) while dragging the slider for finer control. Left and Right adjust a focused slider by one step, or ten with Shift. Double-click the label, track or knob to reset the slider, or press Backspace when it has focus.
+Choose **Edit** to open the nine adjustment cards. Drag a card by its handle to change the order, or press Tab to open the two-column console. Drag the numeric value horizontally to adjust it, or click to type an exact setting with a decimal point or comma. Enter or leaving the field applies it. Escape cancels. Hold Option (Alt on Windows and Linux) while dragging the slider for finer control. Left and Right adjust a focused slider by one step, or ten with Shift. Double-click the label, track or knob to reset the slider, or press Backspace when it has focus.
 
 In **Curves**, choose a channel, then click to add a point or drag an existing one. Double-click a point to remove it, or select it and press Delete, Backspace or **Delete point**. Use **Reset channel** to clear the curve. HSL edits one of eight bands at a time. In **Grade**, drag from the center of the wheel to increase saturation. The angle sets hue.
 
 In **Crop**, choose an aspect ratio and drag a side, a corner, or the inside of the box. Use **Swap orientation** for the reciprocal ratio. Straighten and transforms preview the whole frame. The crop stays inside the rotated image to keep streaks off the edges. Apply, switching photos, changing views or opening another tool saves a changed crop as one Undo step. Cancel or Escape discards the draft. The split comparison uses the same geometry on both sides.
 
-The six built-in looks and custom presets preserve the destination photo’s crop, LUT strength, spots and masks. Saving a custom preset excludes the crop, spots and masks. The desktop stores presets in `presets.json` under `--cache`. **Copy** captures the full recipe. **Paste** preserves each destination’s crop, spots and masks. Choose **Paste…** in the bottom dock to include any of those modules explicitly or to transfer only certain settings.
+The eight built-in looks and custom presets preserve the destination photo’s crop, spots, masks and LUT. Custom presets can include Film settings. They exclude catalog LUTs so you can use them across libraries. The desktop stores presets in `presets.json` under `--cache`. **Copy** captures the full recipe. **Paste** preserves each destination’s crop, spots and masks. Choose **Paste…** in the bottom dock to include any of those modules explicitly or to transfer only certain settings.
+
+### Film and LUTs
+
+Open **Film** and choose a stock. Each stock starts with its own process and grain settings. Select **Off** to remove the emulsion, or use the header switch to bypass the whole card temporarily. Editing a control wakes the card. Use **Push / Pull** for development and **Print Exp** for output exposure. The format changes the scale of the grain and light scatter. Open **Lab** for printer lights, paper grade, pre-flash, interlayer effects, glare, acutance, halation radius and threshold, grain color and toning.
+
+**Compare Stocks** shows Portrait 400, Halation 800T, Vivid Slide 50 and Classic Mono 400 beside your current edit. Adjust Amount, then keep one result in a single Undo step or make a new look. Search the Command Bar for a stock name, **Toggle Film** or **Compare Film Stocks**.
+
+**Import .cube…** accepts 1D and 3D LUTs up to 16 MiB. The catalog stores a validated copy under its content hash. Only the filename and catalog key travel with the recipe. Set **Strength** from 0 to 1 or click **×** to remove it. Selective paste groups LUTs with Color and gives Film its own checkbox. Keep the LUT blobs with your library when moving or backing it up. If a blob is missing, previews and exports skip that LUT and keep the rest of the recipe.
+
+Use `soret-cli --data DIR controls film` to see the typed controls. For example, `soret-cli --data DIR develop ID --set film.enabled=true 'film.stock="Halation800T"' 'film.process="Theater23"' film.halation=65 film.grain=40` sets those values explicitly.
 
 ### Spots and local masks
 
@@ -224,6 +234,8 @@ blood lint pkg/catalog pkg/ingest pkg/server pkg/wasm pkg/desktop
 BLOOD_CPU=native blood test pkg/desktop --release --show-output
 BLOOD_CPU=native BLOOD_NO_VERDICT_CACHE=1 blood test --release pkg/desktop -k "61 MP Retina" --show-output
 make desktop
+./soret-desktop /path/to/photos --view film --headless-render /tmp/soret-film.png
+./soret-desktop /path/to/photos --view film-strip --headless-render /tmp/soret-stocks.png
 ./soret-desktop /path/to/photos --view loupe --headless-size 1180x720 --headless-render /tmp/soret-desktop-narrow.png
 ./soret-desktop /path/to/photos --view grid --headless-render /tmp/soret-desktop-grid.png
 ./soret-desktop /path/to/photos --view loupe --headless-render /tmp/soret-desktop-loupe.png
@@ -235,9 +247,9 @@ make desktop
 ./soret-desktop /path/to/photos --view radial --headless-render /tmp/soret-desktop-radial.png
 ```
 
-Headless rendering defaults to 1440 × 920 points at 2× scale. Use `--headless-size WIDTHxHEIGHT` to change the logical size. The headless `spots` and `masks` views add a temporary example if the photo has none. Use `linear` or `radial` for a specific gradient, or `spots1to1`, `masks1to1` and `radial1to1` to inspect a full-resolution tile. These examples leave the saved recipe unchanged.
+Headless rendering defaults to 1440 × 920 points at 2× scale. Use `--headless-size WIDTHxHEIGHT` to change the logical size. The headless `film` and `optical-split` views temporarily apply Halation 800T with Theater 23. Use `film-strip` for the four-stock Test Strip and `filmstrip` for the thumbnail rail. The headless `spots` and `masks` views add a temporary example if the photo has none. Use `linear` or `radial` for a specific gradient, or `spots1to1`, `masks1to1` and `radial1to1` to inspect a full-resolution tile. These examples leave the saved recipe unchanged.
 
-Use `--view optical` for the Optical Loupe, `--view optical-split` for its Before/After split, or `--view zoom400` for 400% zoom. The headless split example sets exposure to +1.25 EV in memory and leaves the saved recipe unchanged. With `--headless-render`, pass `--headless-focus 0.6,0.35` to position the target in normalized photo coordinates measured from the top left.
+Use `--view optical` for the Optical Loupe, `--view optical-split` for its Before/After split, or `--view zoom400` for 400% zoom. With `--headless-render`, pass `--headless-focus 0.6,0.35` to position the target in normalized photo coordinates measured from the top left.
 
 Additional headless views include `compare`, `compare1to1`, `bw`, `clipping`, `info` (photo overlay), `metadata` (Info panel) and `export`. The headless B&W preview leaves the saved recipe unchanged.
 

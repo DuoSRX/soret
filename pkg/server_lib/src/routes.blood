@@ -32,6 +32,8 @@ priv const AI: u32 = 29
 priv const DERIVATIVE: u32 = 30
 priv const AI_CANCEL: u32 = 31
 priv const SYNC_POST: u32 = 32
+priv const LUT_UPLOAD: u32 = 33
+priv const LUT_READ: u32 = 34
 priv const MAX_BODY: u64 = 268435456
 
 priv shareable service Api {
@@ -81,7 +83,7 @@ priv fn trusted_request(req: http.Request, addr: u32, port: u16) -> bool {
     }
     if (seen & 1) == 0 { return false }
     if !modifying { return true }
-    if req.route_id() == UPLOAD { return req.header("X-Soret-Client") == .Some("1") }
+    if req.route_id() == UPLOAD || req.route_id() == LUT_UPLOAD { return req.header("X-Soret-Client") == .Some("1") }
     let mime = req.header("Content-Type") ?? return false
     mime.splitn(";", 2)[0].trim().eq_ignore_ascii_case("application/json")
 }
@@ -124,6 +126,8 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         b.add_with_plan(.Post, "/api/ops", OPS, json)?
         b.add_with_plan(.Post, "/api/sync", SYNC_POST, json)?
         b.add_with_plan(.Post, "/api/import/folder", FOLDER, json)?
+        b.add_with_plan(.Post, "/api/luts", LUT_UPLOAD, .Worker { max_bytes: .Some(soret.catalog.MAX_LUT_BYTES) })?
+        b.add_with_plan(.Get, "/api/luts/{id}", LUT_READ, read)?
         b.add_with_plan(.Post, "/api/upload", UPLOAD, .Worker { max_bytes: .Some(MAX_BODY) })?
         b.add_with_plan(.Get, "/api/events", EVENTS, .Discard)?
         b.add_with_plan(.Get, "/*path", STATIC, read)?
@@ -263,7 +267,9 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
     // Use one snapshot for validation, cache lookup and rendering. A pasted
     // recipe can acquire its derivative without a new recipe revision.
     let derivative = if route == ORIGINAL { [] } else { soret.ai.cached(r.meta,r.state.recipe.denoise,false) }
+    let lut: Option<heme.ops.CubeLut> = if route == ORIGINAL { .None } else { soret.catalog.BlobStore.lut(r.state.recipe.color.lut_key)? }
     let version = source_version(smart,derivative)
+    if route != ORIGINAL && r.state.recipe.color.lut_key is .Some && lut is .None { version.push("-missing-lut") }
     if r.meta.linked_hash is .Some(hash) { version.push("-$hash") }
     let tag = if route == PREVIEW { "\"${r.meta.id}-preview-$rev-$edge-$version\"" }
         else if route == THUMB { "\"${r.meta.id}-thumb-$rev-$version\"" }
@@ -285,7 +291,7 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
         let mime = if r.meta.thumb_key.ends_with(".webp") { "image/webp" } else { "image/jpeg" }
         http.Response.bytes(200, soret.catalog.BlobStore.get(r.meta.thumb_key)?).with_content_type(mime)
     } else {
-        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge }, smart, derivative, version)?).with_content_type("image/jpeg")
+        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge }, smart, derivative, version, lut)?).with_content_type("image/jpeg")
     }
     res.with_header("ETag", tag).with_header("Cache-Control", policy)
 }
@@ -424,6 +430,16 @@ priv fn handle_photo(req: http.Request, params: Map<str, str>) -> http.Response
     representation(req, record, edge.to_u32(), explicit_rev)?
 }
 
+priv fn known_lut(id: str, recipe: soret.catalog.Recipe) -> bool needs { soret.catalog.Library, soret.catalog.BlobStore } {
+    let key = recipe.color.lut_key ?? return true
+    if !soret.catalog.valid_lut_key(key) { return false }
+    if (soret.catalog.BlobStore.size(key) ?? .None) is .Some { return true }
+    if (try soret.catalog.Library.photo(id)) is .Ok(record) {
+        return record.state.recipe.color.lut_key == .Some(key.clone())
+    }
+    false
+}
+
 priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
     for i in 0..ops.len() {
         if ops[i].kind is .UpsertPhoto(meta) {
@@ -461,6 +477,13 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
         let health = "{\"status\":\"ok\",\"engine\":\"soret\",\"version\":\"${soret.catalog.version()}\",\"photos\":$count,\"seq\":$seq,\"import_restricted\":$restricted,\"capabilities\":$caps}"
         return http.Response.text(200, health).with_content_type("application/json")
     }
+    if route == LUT_UPLOAD { return http.Response.json(200,soret.catalog.import_lut(req.body_bytes())?) }
+    if route == LUT_READ {
+        let id = req.param(0) ?? fail bad("Missing LUT ID")
+        if !soret.catalog.valid_id(id) { fail bad("Invalid LUT ID") }
+        let bytes = soret.catalog.BlobStore.lut_bytes("luts/$id.cube")? ?? return http.Response.status_json(404)
+        return http.Response.bytes(200,move bytes).with_content_type("application/octet-stream")
+    }
     if route == AI || route == DERIVATIVE {
         let record = soret.catalog.Library.photo(req.param(0) ?? fail bad("Missing photo ID"))?
         let input = std.json.decode_bytes<soret.ai.Request>(req.body_bytes())?
@@ -476,6 +499,7 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
         let id = req.param(0) ?? fail bad("missing photo id")
         if route == RECIPE {
             let input = std.json.decode_bytes<soret.automation.ConditionalRecipe>(req.body_bytes())?
+            if !known_lut(id, input.recipe) { fail bad("Unknown LUT key") }
             let result = soret.catalog.Library.apply_recipe_if_rev(id, input.epoch, input.expected_recipe_rev,
                 input.recipe, input.op_id, input.client_id)?
             let status: u16 = match result.status { "catalog_changed" => 409, "conflict" => 412, _ => 200 }
@@ -529,6 +553,12 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
                 .Ok(op) => {
                     if soret.catalog.folder_op(op.kind) || (op.kind is .UpsertPhoto(m) && m.linked_path is .Some) {
                         return http.Response.error_json(403,"local_only","Folder operations require local access")
+                    }
+                    if op.kind is .SetRecipe(recipe) && !known_lut(op.photo_id, recipe) {
+                        slots.push(.Some(soret.catalog.OpResult {
+                            op_id: op.op_id.clone(), status: "rejected", seq: .None, error: .Some("Unknown LUT key"),
+                        }))
+                        continue
                     }
                     valid_ops.push(move op)
                     slots.push(.None)

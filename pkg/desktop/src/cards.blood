@@ -8,10 +8,11 @@ priv const MIXER: u64 = 4
 priv const DETAIL: u64 = 5
 priv const OPTICS: u64 = 6
 priv const FRAME: u64 = 7
+priv const FILM: u64 = 8
 
-priv const CARD_ORDER: [u64; 8] = [LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS,FRAME]
-priv const CARD_KEYS: [str; 8] = ["light","color","curve","grading","mixer","detail","optics","frame"]
-priv const CARD_NAMES: [str; 8] = ["Light","Color","Curve","Color Grading","HSL Mixer","Detail","Optics","Frame"]
+priv const CARD_ORDER: [u64; 9] = [LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS,FRAME,FILM]
+priv const CARD_KEYS: [str; 9] = ["light","color","curve","grading","mixer","detail","optics","frame","film"]
+priv const CARD_NAMES: [str; 9] = ["Light","Color","Curve","Color Grading","HSL Mixer","Detail","Optics","Frame","Film"]
 priv const BANDS: [str; 8] = ["Red","Orange","Yellow","Green","Aqua","Blue","Purple","Magenta"]
 priv const BAND_HUES: [f32; 8] = [2.0,28.0,52.0,128.0,178.0,216.0,272.0,318.0]
 priv const ZONES: [str; 3] = ["Shadows","Midtones","Highlights"]
@@ -25,7 +26,7 @@ priv enum CardAction {
 // A bypass only affects the live view. It ends as soon as one of the card's
 // own values changes, so a slider never looks dead.
 priv struct Bypass {
-    cards: [bool; 8],
+    cards: [bool; 9],
     recipe: soret.catalog.Recipe,
 }
 
@@ -55,6 +56,7 @@ priv fn card_params(card: u64) -> Vec<Param> {
         },
         DETAIL => [Param.Neural,.Texture,.Clarity,.Dehaze,.Luma,.LumaDetail,.Chroma,.Sharpen,.Radius,.Masking,.Vignette,.Grain,.Size,.Roughness],
         OPTICS => [Param.Purple,.Green],
+        FILM => film_params(),
         FRAME => [Param.Angle,.Vertical,.Horizontal,.Distortion],
         _ => [],
     }
@@ -81,6 +83,15 @@ priv fn card_edits(r: soret.catalog.Recipe, card: u64) -> u64 {
     let n = 0u64
     for p in card_params(card) { if p.value(r) != p.value(neutral) { n += 1 } }
     match card {
+        FILM => {
+            if r.film.enabled { n += 1 }
+            if r.film.process != neutral.film.process { n += 1 }
+            if r.film.format != neutral.film.format { n += 1 }
+            if r.color.lut_key is .Some {
+                n += 1
+                if r.color.lut_strength != 1.0 { n += 1 }
+            }
+        },
         COLOR => if r.color.bw {
             n += 1
             for i in 0..8u64 { if Param.Mix(i).value(r) != 0.0 { n += 1 } }
@@ -107,18 +118,22 @@ priv fn card_edits(r: soret.catalog.Recipe, card: u64) -> u64 {
     n
 }
 
-// Sliders, curve channels, wheels and toggles across all eight cards.
-priv const CONTROL_COUNT: u64 = 80
+// Sliders, curve channels, wheels and toggles across all nine cards.
+priv const CONTROL_COUNT: u64 = 103
 
 priv fn edited_controls(r: soret.catalog.Recipe) -> u64 {
     let n = 0u64
-    for i in 0..8u64 { n += card_edits(r,i) }
+    for i in CARD_ORDER { n += card_edits(r,i) }
     n
 }
 
 priv fn clear_card(mut r: soret.catalog.Recipe, card: u64) {
     let d = soret.catalog.Recipe {}
     match card {
+        FILM => {
+            r.film = move d.film
+            if r.color.lut_key is .Some { clear_lut(mut r.color) }
+        },
         LIGHT => r.tone = d.tone,
         COLOR => {
             r.wb = d.wb
@@ -138,6 +153,7 @@ priv fn clear_card(mut r: soret.catalog.Recipe, card: u64) {
 
 priv fn same_card(a: soret.catalog.Recipe, b: soret.catalog.Recipe, card: u64) -> bool {
     match card {
+        FILM => a.film == b.film && a.color.lut_key == b.color.lut_key && a.color.lut_strength == b.color.lut_strength,
         LIGHT => a.tone == b.tone,
         COLOR => a.wb == b.wb && a.color.vibrance == b.color.vibrance && a.color.saturation == b.color.saturation
             && a.color.bw == b.color.bw && a.color.bw_mix == b.color.bw_mix,
@@ -156,7 +172,7 @@ pub fn State.card_off(s: State, card: u64) -> bool {
 }
 
 pub fn State.any_bypassed(s: State) -> bool {
-    for i in 0..8u64 { if s.card_off(i) && card_edits(s.record.state.recipe,i) > 0 { return true } }
+    for i in CARD_ORDER { if s.card_off(i) && card_edits(s.record.state.recipe,i) > 0 { return true } }
     false
 }
 
@@ -167,7 +183,7 @@ pub fn State.wake_cards(mut s: State) {
     let old = (s.bypass.lookup(id) ?? return).clone()
     let live = false
     let changed = false
-    for i in 0..8u64 {
+    for i in CARD_ORDER {
         if !old.cards[i] { continue }
         if same_card(old.recipe,s.record.state.recipe,i) { live = true } else { old.cards[i] = false; changed = true }
     }
@@ -179,7 +195,7 @@ pub fn State.set_bypass(mut s: State, card: u64, off: bool) {
     let id = s.record.meta.id.clone()
     if id == "" { return }
     s.wake_cards()
-    let next = if s.bypass.lookup(id) is .Some(b) { b.clone() } else { Bypass { cards: [false; 8],recipe: soret.catalog.Recipe {} } }
+    let next = if s.bypass.lookup(id) is .Some(b) { b.clone() } else { Bypass { cards: [false; 9],recipe: soret.catalog.Recipe {} } }
     if next.cards[card] == off { return }
     next.cards[card] = off
     next.recipe = s.record.state.recipe.clone()
@@ -208,6 +224,7 @@ priv fn slider_card(p: Slider) -> Option<u64> {
             .Temp | .Tint | .Vibrance | .Saturation | .Mix(_) => .Some(COLOR),
             .GradeLight(_) | .Balance | .Blending => .Some(GRADING),
             .Hue(_) | .Sat(_) | .Light(_) => .Some(MIXER),
+            .FilmValue(_) | .LutStrength => .Some(FILM),
             .Purple | .Green => .Some(OPTICS),
             .Angle | .Vertical | .Horizontal | .Distortion => .Some(FRAME),
             _ => .Some(DETAIL),
@@ -235,8 +252,8 @@ pub fn State.visible_cards(s: State) -> Vec<u64> {
 }
 
 // Rough heights balance the two columns. Cards still read in global order.
-priv fn console_columns(order: [u64; 8]) -> (Vec<u64>,Vec<u64>) {
-    let heights = [230.0f32,196.0,158.0,206.0,274.0,372.0,122.0,196.0]
+priv fn console_columns(order: [u64; 9]) -> (Vec<u64>,Vec<u64>) {
+    let heights = [230.0f32,196.0,158.0,206.0,274.0,372.0,122.0,196.0,360.0]
     let left: Vec<u64> = []
     let right: Vec<u64> = []
     let a = 0.0f32
@@ -257,7 +274,7 @@ pub fn State.card_id(s: State, card: u64) -> ui.Id {
 }
 
 // Move one card within the visible list. Hidden cards keep their places.
-priv fn reorder_cards(order: [u64; 8], visible: [u64], card: u64, slot: u64) -> [u64; 8] {
+priv fn reorder_cards(order: [u64; 9], visible: [u64], card: u64, slot: u64) -> [u64; 9] {
     let rest: Vec<u64> = []
     for i in visible { if i != card { rest.push(i) } }
     if rest.is_empty() { return order }
@@ -271,7 +288,7 @@ priv fn reorder_cards(order: [u64; 8], visible: [u64], card: u64, slot: u64) -> 
         if before is .None && i == after { next.push(card) }
     }
     let out = order
-    for i in 0..8u64 { out[i] = next[i] }
+    for i in CARD_ORDER { out[i] = next[i] }
     out
 }
 
@@ -351,7 +368,7 @@ pub fn State.card_action(mut s: State, action: CardAction) {
             s.move_card(i,if down { at+1 } else { at-1 })
             s.card_scroll = .Some((i,0))
         },
-        .Edited(on) => { s.edited_only = on; s.folded = [false; 8]; s.point = .None },
+        .Edited(on) => { s.edited_only = on; s.folded = [false; 9]; s.point = .None },
         .Console => {
             if !s.darkroom() || s.cropping { return }
             // Never switch a view that is hidden. Bring it back instead.
@@ -371,7 +388,7 @@ pub fn State.card_action(mut s: State, action: CardAction) {
 pub fn State.track_rack(mut s: State, mut scene: ui.Scene<Msg>, now_ns: u64) -> bool {
     let id = rack_id().child("controls")
     let view = scene.rect_of(id) ?? return false
-    for i in 0..8u64 { s.card_rects[i] = scene.rect_of(s.card_id(i)) ?? ui.Rect.zero() }
+    for i in CARD_ORDER { s.card_rects[i] = scene.rect_of(s.card_id(i)) ?? ui.Rect.zero() }
     let most = if scene.scroll_range_for(id.bits) is .Some(range) { range.most } else { 0.0f32 }
     if s.card_drag is .Some(drag) && drag.moved {
         // Nudge a long stack while the pointer rests near either edge.

@@ -72,6 +72,24 @@ export function transformCrop(c, tool) {
   } else if (tool === 'reset') Object.assign(c, framingDefaults);
 }
 
+// Film is sparse on the wire. Validate a saved module without adding it to
+// recipes that predate Film or changing the canonical default recipe.
+function validFilm(f) {
+  if (!f || typeof f.enabled !== 'boolean' ||
+      !['Portrait400', 'Daylight200', 'Cinema500T', 'Halation800T', 'VividSlide50', 'NeutralSlide100', 'ClassicMono400', 'FineMono100'].includes(f.stock) ||
+      !['LabScanWarm', 'LabScanNeutral', 'PrintWarm', 'PrintCool', 'Theater23', 'SilverGelatin', 'DirectSlide'].includes(f.process) ||
+      !['Cine16', 'Mm35', 'Medium120', 'Large4x5'].includes(f.format)) return false;
+  const ranges = {
+    push_ev: [-2, 3], print_exposure: [-2, 2], printer_c: [-1, 1], printer_m: [-1, 1], printer_y: [-1, 1],
+    halation_radius: [.5, 4], halation_threshold: [0, 4], paper_grade: [0, 5], tone_warmth: [-100, 100],
+  };
+  for (const key of ['halation', 'bloom', 'grain', 'grain_size', 'grain_color', 'preflash', 'dir_strength', 'glare', 'acutance']) {
+    ranges[key] = [0, 100];
+  }
+  return Object.keys(f).length === Object.keys(ranges).length + 4 &&
+    Object.entries(ranges).every(([key, [lo, hi]]) => Number.isFinite(f[key]) && f[key] >= lo && f[key] <= hi);
+}
+
 // Custom presets live outside the catalog. Reject damaged or incompatible
 // entries before they can replace a validated recipe or reach the renderer.
 function validPreset(r) {
@@ -89,7 +107,9 @@ function validPreset(r) {
   if (!r?.denoise || typeof r.denoise !== 'object' || Array.isArray(r.denoise)) return false;
   r.denoise = { ai_strength: 0, ai_model: '', ...r.denoise };
   if (r.denoise.ai_strength < 0 || r.denoise.ai_strength > 100) return false;
-  if (r.version !== 1 || !matches({ spots: [], masks: [], ...r }, defaults)) return false;
+  const { film, ...base } = r;
+  if (film !== undefined && !validFilm(film)) return false;
+  if (r.version !== 1 || !matches({ spots: [], masks: [], ...base }, defaults)) return false;
   for (const [section, , specs] of groups) {
     for (const [key, , min = -100, max = 100] of specs) {
       if (r[section][key] < min || r[section][key] > max) return false;
@@ -217,7 +237,11 @@ export class Develop {
       const input = group.querySelector('input'), name = input.value.trim();
       if (!name) return;
       const items = read().filter(p => p.name !== name);
-      items.push({ name, recipe: structuredClone({ ...this.recipe, spots: [], masks: [] }) });
+      const recipe = structuredClone({ ...this.recipe, spots: [], masks: [] });
+      // These browser presets can span catalogs. LUT blobs belong to one catalog.
+      delete recipe.color.lut_key;
+      delete recipe.color.lut_name;
+      items.push({ name, recipe });
       write(items, builtins.length + items.length - 1);
       input.value = '';
     };
@@ -230,7 +254,9 @@ export class Develop {
       recipe.crop = this.recipe.crop;
       recipe.spots = this.recipe.spots ?? [];
       recipe.masks = this.recipe.masks ?? [];
-      recipe.color.lut_strength = this.recipe.color.lut_strength;
+      for (const key of ['lut_strength', 'lut_key', 'lut_name']) {
+        if (key in this.recipe.color) recipe.color[key] = this.recipe.color[key];
+      }
       this.recipe = recipe;
       this.save();
     };

@@ -49,6 +49,28 @@ pub fn controls(section: str = "all") -> Vec<ControlSpec> {
     }
     s.push(ControlSpec { path: "denoise.ai_model",section: "denoise",kind: "string",max: 128.0,
         default: .Str { value: "" },notes: "Derivative model ID returned by ai_denoise" })
+    toggle(mut s,"film.enabled",false)
+    choices(mut s,"film.stock",["Portrait400","Daylight200","Cinema500T","Halation800T","VividSlide50","NeutralSlide100","ClassicMono400","FineMono100"])
+    choices(mut s,"film.process",["LabScanWarm","LabScanNeutral","PrintWarm","PrintCool","Theater23","SilverGelatin","DirectSlide"])
+    choices(mut s,"film.format",["Mm35","Cine16","Medium120","Large4x5"])
+    slider(mut s,"film.push_ev",-2.0,3.0,0.01,0.0)
+    slider(mut s,"film.print_exposure",-2.0,2.0,0.01,0.0)
+    slider(mut s,"film.printer_c",-1.0,1.0,0.01,0.0)
+    slider(mut s,"film.printer_m",-1.0,1.0,0.01,0.0)
+    slider(mut s,"film.printer_y",-1.0,1.0,0.01,0.0)
+    slider(mut s,"film.halation",0.0,100.0,1.0,0.0)
+    slider(mut s,"film.halation_radius",0.5,4.0,0.01,1.5)
+    slider(mut s,"film.halation_threshold",0.0,4.0,0.01,0.8)
+    slider(mut s,"film.bloom",0.0,100.0,1.0,0.0)
+    slider(mut s,"film.grain",0.0,100.0,1.0,0.0)
+    slider(mut s,"film.grain_size",0.0,100.0,1.0,50.0)
+    slider(mut s,"film.grain_color",0.0,100.0,1.0,50.0)
+    slider(mut s,"film.paper_grade",0.0,5.0,0.1,2.0)
+    slider(mut s,"film.preflash",0.0,100.0,1.0,0.0)
+    slider(mut s,"film.dir_strength",0.0,100.0,1.0,50.0)
+    slider(mut s,"film.glare",0.0,100.0,1.0,15.0)
+    slider(mut s,"film.acutance",0.0,100.0,1.0,0.0)
+    slider(mut s,"film.tone_warmth",-100.0,100.0,1.0,0.0)
     slider(mut s,"color.lut_strength",0.0,1.0,0.01,1.0)
     slider(mut s,"detail.grain_size",0.0,100.0,1.0,25.0)
     slider(mut s,"detail.sharpen_amount",0.0,150.0)
@@ -114,6 +136,7 @@ pub struct ModuleSpec { pub name: str, pub fields: Vec<str> }
 // A path to an object or array includes its entire subtree.
 pub fn modules() -> Vec<ModuleSpec> {
     [
+        ModuleSpec { name: "film", fields: ["film"] },
         ModuleSpec { name: "wb", fields: ["wb.temp","wb.tint"] },
         ModuleSpec { name: "tone", fields: ["tone.exposure_ev","tone.contrast","tone.highlights","tone.shadows","tone.whites","tone.blacks"] },
         ModuleSpec { name: "curves", fields: ["curves.master","curves.red","curves.green","curves.blue"] },
