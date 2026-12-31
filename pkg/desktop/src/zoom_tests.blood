@@ -1,0 +1,402 @@
+namespace soret.desktop
+
+test "zoom shortcuts step through Fit to 800 percent and leave ratings unmodified" {
+    for cmd in [true,false] {
+        let s = local_state()
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+        let mods = ui.Mods { cmd,ctrl: !cmd }
+        for z in [1.0f32,2.0,4.0,8.0,8.0] {
+            route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 61 },mods })
+            assert s.mode == .Pixels && s.viewport.zoom_scale == z
+        }
+        for z in [4.0f32,2.0,1.0,0.0] {
+            route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 45 },mods })
+            assert if z == 0.0 { s.mode == .Loupe } else { s.viewport.zoom_scale == z }
+        }
+        for n in [1u32,2,4] {
+            route(mut scene,mut s,mut shell,.Key { key: .Char { ch: n+48 },mods })
+            assert s.mode == .Pixels && s.viewport.zoom_scale == n.to_f32()
+        }
+        s.key(.Char { ch: 122 })
+        assert s.mode == .Loupe
+        s.key(.Char { ch: 122 })
+        assert s.mode == .Pixels && s.viewport.zoom_scale == 4.0
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 48 },mods })
+        assert s.mode == .Loupe && s.edits.is_empty()
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 52 } })
+        assert s.record.state.rating == 4 && s.mode == .Loupe
+    }
+}
+
+test "pinch and modifier scroll anchor the requested crop across queued fractional zoom changes" {
+    let s = local_state()
+    s.record.meta.width = 6400
+    s.record.meta.height = 4800
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    let rect = ui.Rect.new(10.0,52.0,s.bounds.w,s.bounds.h)
+    let x = rect.w*0.5+67.0
+    let y = rect.h*0.5-41.0
+    pinch_event(mut s,rect,0.0,y,0.5,false)
+    assert s.mode == .Loupe
+    pinch_event(mut s,rect,x+rect.x,y+rect.y,0.05,false)
+    assert s.mode == .Pixels && s.viewport.zoom_scale == 1.0
+    let base = viewport_region(6400,4800,soret.catalog.Crop {},s.viewport)
+    pinch_event(mut s,rect,x+rect.x,y+rect.y,0.375,false)
+    assert s.viewport.zoom_scale == 1.375
+    for cmd in [true,false] {
+        let scale = s.viewport.zoom_scale
+        s.apply(.PhotoWheel(false,ui.InputEvent { kind: .Wheel { dx: 0.0,dy: -12.0,precise: true },
+            x,y,rect,mods: ui.Mods { cmd,ctrl: !cmd },time_ns: 0 }))
+        assert s.viewport.zoom_scale > scale
+        let area = viewport_region(6400,4800,soret.catalog.Crop {},s.viewport)
+        let z = s.viewport.zoom_scale
+        assert std.f32.abs((area.x-base.x).to_f32()+area.horizontal.phase+x*2.0/z-x*2.0) < 0.002
+        assert std.f32.abs((area.y-base.y).to_f32()+area.vertical.phase+y*2.0/z-y*2.0) < 0.002
+    }
+    pinch_event(mut s,rect,x+rect.x,y+rect.y,-0.9,false)
+    assert s.mode == .Loupe
+    s.shown = "a"
+    pinch_event(mut s,rect,x+rect.x,y+rect.y,0.0,true)
+    assert s.mode == .Pixels && s.viewport.zoom_scale > 1.0
+    pinch_event(mut s,rect,x+rect.x,y+rect.y,0.0,true)
+    assert s.mode == .Loupe
+}
+
+test "drag and scroll translate exactly in physical pixels at all scales in either pane" {
+    for scale in [1.0f32,2.0,4.0,8.0,3.45] {
+        let s = local_state()
+        s.mode = .Pixels
+        s.bounds.scale = 1.0
+        s.viewport = Viewport { w: 800,h: 600,x: 1200,y: 900,zoom_scale: scale }
+        s.area = viewport_region(6000,4000,soret.catalog.Crop {},s.viewport)
+        s.apply(.Drag(true,100.0,-100.0))
+        assert std.f32.abs((1200.0-s.viewport.x.to_f32()-s.viewport.fx)*scale-100.0) < 0.002
+        assert std.f32.abs((s.viewport.y.to_f32()+s.viewport.fy-900.0)*scale-100.0) < 0.002
+        s.end_pan()
+        s.pan_by(100.0,-100.0)
+        assert std.f32.abs(s.viewport.x.to_f32()+s.viewport.fx-1200.0) < 0.001
+        s.pair.active = true
+        s.pair.area = s.area.clone()
+        s.pair.viewport = s.viewport
+        s.apply(.Pair(.Drag(true,true,100.0,0.0)))
+        assert std.f32.abs((1200.0-s.pair.viewport.x.to_f32()-s.pair.viewport.fx)*scale-100.0) < 0.002
+        assert std.f32.abs(s.viewport.x.to_f32()+s.viewport.fx-s.pair.viewport.x.to_f32()-s.pair.viewport.fx) < 0.001
+    }
+}
+
+priv fn exact_replica(src: Pixels, out: Pixels, scale: f32) {
+    for y in 0..out.h.to_u64() {
+        for x in 0..out.w.to_u64() {
+            let sx = ((x.to_f32()+0.5)/scale).to_u64()
+            let sy = ((y.to_f32()+0.5)/scale).to_u64()
+            for k in 0..4u64 {
+                assert out.rgba[4*(y*out.w.to_u64()+x)+k] == src.rgba[4*(sy*src.w.to_u64()+sx)+k]
+            }
+        }
+    }
+}
+
+test "magnification replicates only the visible RAW tile including Split Before masks spots and warnings" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let slot = Slot { id: "a",source: raw_source(synthetic_frame(728,1064,true)) }
+        defer slot.close()
+        let r = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 1.0 },
+            crop: soret.catalog.Crop { turns: 1,flip_h: true },
+            spots: [soret.catalog.Spot { x: 0.4,y: 0.3,src_x: 0.42,src_y: 0.33,radius: 0.02 }],
+            masks: [soret.catalog.Mask { components: [soret.catalog.MaskComponent { shape: .Linear { x0: 0.2,y0: 0.2,x1: 0.6,y1: 0.5 } }] }] }
+        for scale in [1.0f32,2.0,4.0,8.0,2.37] {
+            let v = Viewport { w: 193,h: 127,x: 182,y: 350,zoom_scale: scale }
+            let flags = RenderFlags { split: true,external: true }
+            let pic = slot.render(.Pixels,v,r,flags,.Some(0))?
+            assert pic.developed.surface == 0 && pic.developed.w == v.w && pic.developed.h == v.h
+            let w = std.f32.ceil(v.w.to_f32()/scale).to_u32()
+            let h = std.f32.ceil(v.h.to_f32()/scale).to_u32()
+            assert pic.area.horizontal.count == w.to_i64() && pic.area.vertical.count == h.to_i64()
+            let refpic = slot.render(.Pixels,Viewport { w,h,x: v.x,y: v.y },r,flags,.Some(0))?
+            exact_replica(refpic.developed,pic.developed,scale)
+            exact_replica(refpic.original ?? fail bad("Missing Before"),pic.original ?? fail bad("Missing Split"),scale)
+            let (_,alpha) = pic.overlay ?? fail bad("Missing mask")
+            let (_,reference) = refpic.overlay ?? fail bad("Missing reference mask")
+            exact_replica(reference,alpha,scale)
+            let s = State { mode: .Pixels,area: pic.area.clone() }
+            let projection = s.projection()
+            let at = projection.source(0.23,0.76)
+            let p = projection.screen(ui.Size { w: 193.0,h: 127.0 },at.x,at.y)
+            assert std.f32.abs(p.x-0.23*193.0) < 0.002 && std.f32.abs(p.y-0.76*127.0) < 0.002
+            let tinted = clipping_pixels(pic.developed.rgba)
+            let raw = clipping_pixels(refpic.developed.rgba)
+            exact_replica(Pixels { rgba: move raw,..refpic.developed.clone() },Pixels { rgba: move tinted,..pic.developed.clone() },scale)
+        }
+    }
+}
+
+test "optical reticle and lens move independently of the Fit canvas and flip at every edge" {
+    let s = local_state()
+    s.key(.Char { ch: 108 })
+    assert s.optical.open
+    for w in [320.0f32,890.0,1150.0] {
+        let h = if w < 400.0 { 240.0f32 } else { 634.0 }
+        for u in [0.0f32,0.5,1.0] {
+            for v in [0.0f32,0.5,1.0] {
+                s.optical.u = u
+                s.optical.v = v
+                let l = s.lens_layout(w,h)
+                assert l.center.x >= l.radius && l.center.x+l.radius <= w
+                assert l.center.y >= l.radius && l.center.y+l.radius <= h
+                assert ui.canvas.Pt.dist(l.center,l.target) > l.radius+10.0
+                if u == 1.0 { assert l.center.x < l.target.x }
+                if v == 1.0 { assert l.center.y < l.target.y }
+            }
+        }
+    }
+    s.optical.u = 0.5
+    s.optical.v = 0.5
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let rect = pinch_canvas(s,scene)
+    for lens in [true,false] {
+        let l = s.lens_layout(rect.w,rect.h)
+        let p = if lens { l.center } else { l.target }
+        pointer_drag(mut scene,mut s,mut shell,rect.x+p.x,rect.y+p.y,-35.0,20.0)
+        let next = s.lens_layout(rect.w,rect.h)
+        assert std.f32.abs(next.target.x-l.target.x+35.0) < 0.01
+        assert std.f32.abs(next.target.y-l.target.y-20.0) < 0.01
+    }
+    pointer_drag(mut scene,mut s,mut shell,rect.x+rect.w*0.5,rect.y+rect.h*0.5,0.0,0.0)
+    assert s.optical.u == 0.5 && s.optical.v == 0.5 && s.mode == .Loupe
+    let l = s.lens_layout(rect.w,rect.h)
+    for scale in [2.0f32,4.0,8.0,1.0] {
+        pointer_drag(mut scene,mut s,mut shell,rect.x+l.center.x,rect.y+l.center.y+l.radius-12.0,0.0,0.0)
+        assert s.optical.scale == scale
+    }
+    pinch_event(mut s,rect,rect.x+l.center.x,rect.y+l.center.y,0.5,false)
+    assert s.optical.scale == 1.5 && s.mode == .Loupe
+    s.apply(.Zoom(.Step(true)))
+    assert s.optical.scale == 2.0
+    s.key(.Escape)
+    assert s.mode == .Loupe && !s.optical.open
+    s.key(.Escape)
+    assert s.mode == .Grid
+}
+
+test "optical live editing links the current recipe and releases its texture even with a late frame" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,ui.WindowHost,ui.MacUnsafeHost,std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let s = local_state()
+        s.apply(.Zoom(.Set(4.0)))
+        s.viewport = Viewport { x: 200,y: 100,w: 320,h: 240,zoom_scale: 4.0 }
+        s.apply(.Zoom(.Optical))
+        assert s.mode == .Loupe && s.optical.open && s.optical.scale == 4.0
+        assert s.optical.u == 0.375 && std.f32.abs(s.optical.v-130.0/480.0) < 0.001
+        s.release_pixels = false
+        s.apply(.Slide(.Exposure,1.0))
+        let work = s.take_work(1) ?? fail bad("Missing edit")
+        let .Render(r,_,_,_) = work.job else { fail bad("Missing fit") }
+        let .Some(.Lens(lens,v)) = work.optical else { fail bad("Missing optical") }
+        assert lens.state.recipe == r.state.recipe && r.state.recipe.tone.exposure_ev == 1.0
+        let slot = Slot { id: "a",source: rgb_source(ramp_image()?) }
+        defer slot.close()
+        let win = ui.Window.open(480.0,480.0,"Optical",.Dark,.Headless {})
+        defer win.close()
+        if !win.is_open() { return }
+        let neutral = slot.render(.Pixels,v,soret.catalog.Recipe {})?
+        let pic = slot.render(.Pixels,v,lens.state.recipe)?
+        assert pic.developed.rgba != neutral.developed.rgba
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Lens("a",move pic.developed)) },2)
+        assert !s.optical.texture.handle.is_none() && !s.optical.clean.is_empty()
+        s.apply(.Clipping)
+        assert s.refresh_clipping(mut win)
+        s.apply(.Compare)
+        assert s.optical.pending && s.optical_job() is .Lens(before,_) && before.state.recipe == soret.catalog.Recipe {}
+        s.apply(.Local(.Masks))
+        s.prune(mut win)
+        assert !s.optical.open && s.optical.texture.handle.is_none() && s.optical.clean.is_empty()
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Lens("a",move neutral.developed)) },3)
+        assert s.optical.texture.handle.is_none()
+    }
+}
+
+test "optical transitions clear the loupe in mutually exclusive workspaces" {
+    for msg in [Msg.Mode(.Grid),.Pair(.Toggle),.Crop,.Local(.Spots),.Local(.Masks),.Key(.Char { ch: 116 }),.Settings(.Open)] {
+        let s = local_state()
+        s.toggle_optical()
+        s.apply(msg.clone())
+        assert !s.optical.open && s.pair.release
+    }
+}
+
+test "zoom popover and command bar offer every level and preserve Compare" {
+    let s = local_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+    let r = panel_rect(scene,["root","body","center","strip","zoom","levels"])
+    pointer_drag(mut scene,mut s,mut shell,r.x+8.0,r.y+10.0,0.0,0.0)
+    assert s.popup is .Some(p) && p.menu == .Zoom
+    let choice = panel_rect(scene,["popup","anchor","list","800%"])
+    assert choice.w > 0.0 && choice.y < r.y
+    pointer_drag(mut scene,mut s,mut shell,choice.x+20.0,choice.y+10.0,0.0,0.0)
+    assert s.popup is .None && s.mode == .Pixels && s.viewport.zoom_scale == 8.0
+    s.enter_pair()
+    for name in ["Zoom to Fit","Zoom 100%","Zoom 200%","Zoom 400%","Zoom 800%","Zoom Out","Zoom In","Toggle Optical Loupe"] {
+        s.line = Line { open: true,text: name.clone() }
+        let options = s.line_options()
+        assert options[0].title == name
+        s.line_action(.Enter)
+        if name != "Toggle Optical Loupe" { assert s.pair.active && s.viewport.zoom_scale == s.pair.viewport.zoom_scale }
+    }
+    assert !s.pair.active && s.optical.open
+}
+
+test "Metal switches between direct presentation and replicated pixels without filtering" {
+    if !std.os.macos() { return }
+    provide { heme.gpu.metal.Native,heme.gpu.metal.Metal,DisplayHistogram,DisplayRing(true),ui.WindowHost,ui.MacUnsafeHost,
+        std.sys.Clock.Live,std.tasks.PoolTasks } {
+        if !metal_available() { return }
+        let slot = Slot { id: "a",source: rgb_source(ramp_image()?) }
+        defer slot.close()
+        let win = ui.Window.open(256.0,128.0,"Pixel zoom",.Dark,.Headless { scale: .Scale1x })
+        defer win.close()
+        let s = sample_state()
+        s.mode = .Pixels
+        s.external = true
+        for scale in [1.0f32,2.0,4.0,8.0,1.0] {
+            s.viewport = Viewport { w: 256,h: 128,zoom_scale: scale }
+            let pic = slot.render(.Pixels,s.viewport,soret.catalog.Recipe {},s.render_flags())?
+            assert pic.developed.metal && (pic.developed.surface != 0) == (scale == 1.0)
+            s.settle(mut win,Result { generation: s.generation,value: .Ok(.Picture("a",.Pixels,move pic)) },1)
+            assert s.developed.handle.is_external() == (scale == 1.0)
+            let frame = capture_photo(mut win,s.developed.handle)
+            assert frame.len() == 256*128*4
+            let n = scale.to_u64()
+            for y in 0..128u64 {
+                for x in 0..256u64 {
+                    let start = 4*((y/n*n)*256+x/n*n)
+                    for k in 0..3u64 { assert frame[4*(y*256+x)+k] == frame[start+k] }
+                }
+            }
+        }
+        s.switch_mode(.Grid)
+        s.prune(mut win)
+        slot.select("")
+        assert heme.develop.gpu.ComputeBackend.live() == heme.develop.gpu.Live {}
+    }
+}
+
+test "pan and drag resolve the queued zoom before the next frame lands" {
+    for zoom_in in [true,false] {
+        for drag in [false,true] {
+            let s = local_state()
+            s.mode = .Pixels
+            s.bounds.scale = 2.0
+            s.viewport = Viewport { x: 2700,y: 1800,w: 1800,h: 1200,zoom_scale: if zoom_in { 1.0 } else { 4.0 } }
+            s.area = viewport_region(6400,4800,soret.catalog.Crop {},s.viewport)
+            let scale = if zoom_in { 4.0f32 } else { 1.0 }
+            s.set_zoom(scale,137.0,-83.0)
+            assert s.viewport.x == -1 && s.viewport.y == -1
+            let pending = viewport_region(6400,4800,soret.catalog.Crop {},s.viewport)
+            if drag {
+                s.apply(.Drag(true,0.0,0.0))
+                s.apply(.Drag(false,-23.0,31.0))
+            } else { s.apply(.PanBy(46.0,-62.0)) }
+            let v = s.viewport
+            assert std.f32.abs((v.x-pending.x).to_f32()+v.fx-pending.horizontal.phase-46.0/scale) < 0.001
+            assert std.f32.abs((v.y-pending.y).to_f32()+v.fy-pending.vertical.phase+62.0/scale) < 0.001
+        }
+    }
+}
+
+test "pinch jitter stays on either side of Fit until sustained travel crosses 1:1" {
+    let s = local_state()
+    let rect = ui.Rect.new(0.0,0.0,640.0,480.0)
+    for fit in [true,false] {
+        let mode = s.mode
+        let sign = if fit { 1.0f32 } else { -1.0 }
+        for _ in 0..80u64 {
+            pinch_event(mut s,rect,320.0,240.0,sign*0.002,false)
+            assert s.mode == mode
+            pinch_event(mut s,rect,320.0,240.0,-sign*0.002,false)
+            assert s.mode == mode
+        }
+        for _ in 0..4u64 {
+            pinch_event(mut s,rect,320.0,240.0,sign*0.01,false)
+            assert s.mode == mode
+        }
+        pinch_event(mut s,rect,320.0,240.0,sign*0.02,false)
+        assert s.pinch_travel == 0.0
+        assert if fit { s.mode == .Pixels && s.viewport.zoom_scale == 1.0 } else { s.mode == .Loupe }
+    }
+}
+
+test "warped Optical Loupe centers the marker seen in the full Fit render" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,std.sys.Clock.Live,std.tasks.PoolTasks } {
+        let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(1000,800,.F32,.LinearSrgb,.Rgb)?)?
+        for k in 0..3u64 { img.tile.f32_data[286*img.tile.stride_elems+598*3+k] = 1.0 }
+        let slot = Slot { id: "a",source: rgb_source(img.clone()) }
+        defer slot.close()
+        for crop in [soret.catalog.Crop { vertical: 40.0 },soret.catalog.Crop { horizontal: -30.0 },
+            soret.catalog.Crop { distortion: 30.0 },soret.catalog.Crop { vertical: 40.0,horizontal: -30.0,distortion: 30.0 },
+            soret.catalog.Crop { vertical: 40.0,horizontal: -30.0,distortion: 30.0,turns: 1,flip_v: true,
+                left: 0.1,right: 0.9,top: 0.1,bottom: 0.8,angle_deg: 5.0 }] {
+            let r = soret.catalog.Recipe { crop }
+            // Locate the brightest pixel independently, with Heme's full raster pass.
+            let fit = develop(img,r,1000)?
+            let peak = 0u64
+            for i in 0..fit.rgba.len()/4 {
+                if fit.rgba[i*4] > fit.rgba[peak*4] { peak = i }
+            }
+            assert fit.rgba[peak*4] > 100
+            let u = ((peak%fit.w.to_u64()).to_f32()+0.5)/fit.w.to_f32()
+            let v = ((peak/fit.w.to_u64()).to_f32()+0.5)/fit.h.to_f32()
+            for scale in [1.0f32,4.0,8.0] {
+                let lens = slot.render(.Pixels,Viewport { lens: true,w: 101,h: 101,u,v,zoom_scale: scale },r)?
+                assert lens.developed.rgba[4*(50*101+50)] > 240
+            }
+        }
+    }
+}
+
+test "navigation settles Fit before the Optical Loupe requests the new original" {
+    provide { ui.MacUnsafeHost,NoSurfaces,heme.develop.gpu.ComputeSim,soret.ingest.CpuExport,soret.ingest.WithoutLibRaw,
+        std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.open(480.0,480.0,"Optical navigation",.Dark,.Headless {})
+            defer win.close()
+            let s = sample_state()
+            s.mode = .Loupe
+            s.toggle_optical()
+            s.select(1)
+            s.open = false
+            s.settle(mut win,Result { generation: s.generation,value: .Ok(.Record(fixture("b"))) },1)
+            let primary = Slot { id: "b",preview: .Some(ramp_image()?) }
+            defer primary.close()
+            let peer = Slot { id: "a",source: raw_source(synthetic_frame()) }
+            defer peer.close()
+            let work = s.take_work(2) ?? fail bad("Missing Fit")
+            assert work.job is .Render && work.optical is .Some
+            let result = dispatch(mut primary,mut peer,work,stop.token())
+            assert result.value is .Ok(.Picture("b",.Loupe,_)) && result.linked is .None && peer.id == "a"
+            s.settle(mut win,move result,3)
+            assert s.shown == "b" && !s.clean.is_empty() && s.optical.pending
+            let handle = s.developed.handle
+            let lens = s.take_work(4) ?? fail bad("Missing lens")
+            assert lens.job is .Lens && !s.optical.pending
+            peer.select("b")
+            peer.set_source(rgb_source(ramp_image()?))
+            s.settle(mut win,dispatch(mut primary,mut peer,lens,stop.token()),5)
+            assert s.developed.handle == handle && s.optical.photo == "b" && !s.optical.clean.is_empty()
+            s.stale()
+            let edit = s.take_work(6) ?? fail bad("Missing paired edit")
+            let both = dispatch(mut primary,mut peer,edit,stop.token())
+            assert both.linked is .Some((_,.Ok(.Lens)))
+        }
+    }
+}

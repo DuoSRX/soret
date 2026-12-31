@@ -1,10 +1,146 @@
 namespace soret.desktop
 
-// Normalized positions refer to the final, cropped and turned photograph.
-// Resolve them only after the worker knows the true decoded dimensions.
-priv fn zoom_axis(origin: i64, focus: f32, size: i64, visible: i64) -> i64 {
-    if origin >= 0 || focus < 0.0 { return position(origin,size-visible) }
-    std.num.clamp(std.f32.round(focus*size.to_f32()-visible.to_f32()/2.0).to_i64(),0i64,size-visible)
+priv const ZOOM_STEPS: [f32; 5] = [0.0,1.0,2.0,4.0,8.0]
+priv const ZOOM_LABELS: [str; 5] = ["Fit","100%","200%","400%","800%"]
+
+@derive(Copy)
+priv enum ZoomAction { Set(f32), Step(bool), Optical }
+
+priv fn percent_label(scale: f32) -> str { "${std.f32.round(scale*100.0).to_u64()}%" }
+
+priv fn zoom_step(scale: f32, up: bool) -> f32 {
+    for i in 0..ZOOM_STEPS.len() {
+        let level = ZOOM_STEPS[if up { i } else { ZOOM_STEPS.len()-1-i }]
+        if up && level > scale || !up && level < scale { return level }
+    }
+    scale
+}
+
+pub fn State.zoom_action(mut s: State, action: ZoomAction) {
+    if s.cropping || s.id() == "" { return }
+    match action {
+        .Optical => s.toggle_optical(),
+        .Step(up) => {
+            if s.optical.open {
+                s.lens_scale(zoom_step(s.optical.scale,up))
+                return
+            }
+            let scale = if s.mode == .Pixels { s.viewport.zoom_scale } else { 0.0 }
+            s.set_zoom(zoom_step(scale,up),0.0,0.0)
+        },
+        .Set(scale) => s.set_zoom(scale,0.0,0.0),
+    }
+}
+
+priv fn requested_axes(v: Viewport, cw: i64, ch: i64) -> (SampleAxis,SampleAxis) {
+    let x = sample_axis(cw,v.w,v.zoom_scale,v.x,v.fx,v.u,v.anchor_x,false)
+    let y = sample_axis(ch,v.h,v.zoom_scale,v.y,v.fy,v.v,v.anchor_y,false)
+    (x,y)
+}
+
+// Reproject the requested viewport, including queued gestures that haven't
+// made it through the RAW worker yet. Offsets are physical pixels from centre.
+priv fn anchored_view(v: Viewport, area: Region, meta: soret.catalog.PhotoMeta, c: soret.catalog.Crop,
+    scale: f32, dx: f32, dy: f32) -> Viewport {
+    let (_,cw) = extent(std.num.max(1u32,if c.turns%2 == 0 { meta.width } else { meta.height }),c.left,c.right)
+    let (_,ch) = extent(std.num.max(1u32,if c.turns%2 == 0 { meta.height } else { meta.width }),c.top,c.bottom)
+    if area.horizontal.count > 0 { cw = area.max_x+area.horizontal.count; ch = area.max_y+area.vertical.count }
+    let (x,y) = requested_axes(v,cw,ch)
+    let u = unit((x.first.to_f32()+x.phase+0.5*x.span+dx/v.zoom_scale)/cw.to_f32())
+    let t = unit((y.first.to_f32()+y.phase+0.5*y.span+dy/v.zoom_scale)/ch.to_f32())
+    Viewport { w: v.w,h: v.h,zoom_scale: scale,u,v: t,anchor_x: dx,anchor_y: dy }
+}
+
+pub fn State.set_zoom(mut s: State, scale: f32, dx: f32, dy: f32) {
+    s.close_optical()
+    if scale < 1.0 { s.switch_mode(.Loupe); return }
+    if s.mode == .Pixels {
+        if scale == s.viewport.zoom_scale { return }
+        s.end_pan()
+        s.viewport = anchored_view(s.viewport,s.area,s.record.meta,s.record.state.recipe.crop,scale,dx,dy)
+        if s.pair.active {
+            let r = s.pair.record
+            s.pair.viewport = anchored_view(s.pair.viewport,s.pair.area,r.meta,r.state.recipe.crop,scale,dx,dy)
+        }
+        s.stale()
+    } else {
+        s.switch_mode(.Pixels)
+        s.viewport.zoom_scale = scale
+        s.pair.viewport.zoom_scale = scale
+        if s.tool_center() is .None {
+            s.viewport = Viewport { zoom_scale: scale,w: s.viewport.w,h: s.viewport.h }
+            s.pair.viewport = s.viewport
+        }
+    }
+}
+
+priv fn zoom_at(mut s: State, x: f32, y: f32, w: f32, h: f32, factor: f32, toggle: bool, peer: bool, pinch: bool = false) {
+    if s.mode == .Grid || s.cropping || s.proof.active || s.settings is .Some || s.local.handle != .None { return }
+    if !pinch || toggle { s.pinch_travel = 0.0 }
+    if s.optical.open && !toggle && s.lens_layout(w,h).hit(x,y) {
+        s.pinch_travel = 0.0
+        s.lens_scale(s.optical.scale*factor)
+        return
+    }
+    let dx = (x-w*0.5)*s.bounds.scale
+    let dy = (y-h*0.5)*s.bounds.scale
+    if s.mode == .Pixels {
+        let scale = s.viewport.zoom_scale*factor
+        if pinch && !toggle {
+            // Only the part of the gesture below 1:1 counts toward Fit.
+            scale += s.pinch_travel
+            s.pinch_travel = std.f32.min(0.0,scale-1.0)
+            if scale > 0.95 { scale = std.f32.max(1.0,scale) }
+            if scale == s.viewport.zoom_scale { return }
+        }
+        s.set_zoom(if toggle { 0.0 } else { std.f32.min(8.0,scale) },dx,dy)
+    } else {
+        if pinch && !toggle {
+            s.pinch_travel = std.f32.max(0.0,s.pinch_travel+(factor-1.0))
+            if 1.0+s.pinch_travel < 1.05 { return }
+        } else if !toggle && factor <= 1.0 { return }
+        let tex = if peer { s.pair.texture } else if s.before && !s.original.handle.is_none() { s.original } else { s.developed }
+        if tex.handle.is_none() { return }
+        let margin = if s.pair.active { 24.0f32 } else { 36.0 }
+        let size = fit(tex,w-margin,h-margin,0.0)
+        let u = unit((x-w*0.5)/size.w+0.5)
+        let t = unit((y-h*0.5)/size.h+0.5)
+        let scale = if toggle { s.viewport.zoom_scale } else { 1.0 }
+        s.set_zoom(scale,dx,dy)
+        s.viewport = Viewport { w: s.viewport.w,h: s.viewport.h,zoom_scale: scale,u,v: t,anchor_x: dx,anchor_y: dy }
+        s.pair.viewport = s.viewport
+    }
+    if !toggle && s.mode == .Pixels { s.note_pan(false) }
+}
+
+priv fn photo_wheel(mut v: ui.View<Msg>, peer: bool) {
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        if ev.kind is .Wheel { .. } { return .Send(Msg.PhotoWheel(peer,move ev)) }
+        .Pass
+    }
+}
+
+pub fn State.photo_wheel(mut s: State, peer: bool, ev: ui.InputEvent) {
+    let .Wheel { dx,dy,precise } = ev.kind else { return }
+    if s.pair.active { s.pair.focus_peer = peer }
+    let lens = s.optical.open && s.lens_layout(ev.rect.w,ev.rect.h).hit(ev.x,ev.y)
+    if lens || ev.mods.ctrl || ev.mods.cmd {
+        if dy == 0.0 { return }
+        if lens && !precise { s.lens_scale(zoom_step(s.optical.scale,dy < 0.0)); return }
+        let delta = if precise { -dy*0.006f32 } else if dy < 0.0 { 0.20 } else { -0.20 }
+        zoom_at(mut s,ev.x,ev.y,ev.rect.w,ev.rect.h,std.f32.exp(std.f32.clamp(delta,-2.0,2.0)),false,peer)
+    } else {
+        let step = if precise { s.bounds.scale } else { s.bounds.scale*48.0 }
+        s.pan_by(dx*step,dy*step)
+    }
+}
+
+// The visible frame supplies the full crop dimensions. Its own origin may
+// still belong to an earlier magnification or an earlier drag sample.
+priv fn pan_origin(v: Viewport, area: Region) -> (f32,f32) {
+    if area.horizontal.count == 0 { return (area.x.to_f32(),area.y.to_f32()) }
+    let (x,y) = requested_axes(v,area.max_x+area.horizontal.count,area.max_y+area.vertical.count)
+    (x.first.to_f32()+x.phase,y.first.to_f32()+y.phase)
 }
 
 pub fn State.pan_by(mut s: State, dx: f32, dy: f32) {
@@ -12,9 +148,35 @@ pub fn State.pan_by(mut s: State, dx: f32, dy: f32) {
     let peer = s.pair.active && s.pair.focus_peer
     let v = if peer { s.pair.viewport } else { s.viewport }
     let area = if peer { s.pair.area } else { s.area }
-    let x = if v.x < 0 { area.x } else { v.x }
-    let y = if v.y < 0 { area.y } else { v.y }
-    s.pan(x+std.f32.round(dx).to_i64(),y+std.f32.round(dy).to_i64())
+    let (x,y) = pan_origin(v,area)
+    s.pan(x+dx/v.zoom_scale,y+dy/v.zoom_scale)
+}
+
+priv fn drag_photo(mut s: State, peer: bool, start: bool, dx: f32, dy: f32) {
+    if start {
+        let area = if peer { s.pair.area } else { s.area }
+        let (x,y) = pan_origin(if peer { s.pair.viewport } else { s.viewport },area)
+        s.drag_x = if area.source.is_empty() { -1.0 } else { x }
+        s.drag_y = y
+    }
+    if s.drag_x < 0.0 { return }
+    let k = s.bounds.scale/s.viewport.zoom_scale
+    s.pan(s.drag_x-dx*k,s.drag_y-dy*k,true)
+}
+
+priv fn panned_view(v: Viewport, area: Region, x: f32, y: f32) -> Viewport {
+    let w = v.w.to_f32()/v.zoom_scale
+    let h = v.h.to_f32()/v.zoom_scale
+    let cw = area.max_x.to_f32()+(if area.horizontal.count > 0 { area.horizontal.count.to_f32() } else { w })
+    let ch = area.max_y.to_f32()+(if area.vertical.count > 0 { area.vertical.count.to_f32() } else { h })
+    let nx = std.f32.clamp(x,0.0,std.f32.max(0.0,cw-w))
+    let ny = std.f32.clamp(y,0.0,std.f32.max(0.0,ch-h))
+    if v.zoom_scale == 1.0 { nx = std.f32.round(nx); ny = std.f32.round(ny) }
+    let ix = std.f32.floor(nx)
+    let iy = std.f32.floor(ny)
+    Viewport { x: ix.to_i64(),y: iy.to_i64(),fx: nx-ix,fy: ny-iy,
+        u: if cw > w { (nx+w*0.5)/cw } else { 0.5 },v: if ch > h { (ny+h*0.5)/ch } else { 0.5 },
+        w: v.w,h: v.h,zoom_scale: v.zoom_scale }
 }
 
 priv fn shape_center(shape: soret.catalog.MaskShape) -> Option<(f32,f32)> {
@@ -49,30 +211,26 @@ pub fn State.tool_center(s: State) -> Option<(f32,f32)> {
 
 pub fn State.zoom_gesture(mut s: State, ev: ui.DragEvent) {
     if s.mode == .Grid || s.cropping || s.eye || s.split || s.local_mode() || s.pair.active { return }
+    if s.optical.open { s.optical_drag(ev); return }
     let dx = ev.x-ev.start_x
     let dy = ev.y-ev.start_y
     if ev.kind == .Start {
-        s.zoom_click = .None
+        s.zoom_click = false
         let tex = if s.before && !s.original.handle.is_none() { s.original } else { s.developed }
         if s.shown == s.id() && !tex.handle.is_none() {
             let size = fit(tex,ev.rect.w-36.0,ev.rect.h-36.0,if s.mode == .Pixels { s.bounds.scale } else { 0.0 })
-            let u = (ev.x-ev.rect.x-ev.rect.w/2.0)/size.w+0.5
-            let v = (ev.y-ev.rect.y-ev.rect.h/2.0)/size.h+0.5
-            if u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 { s.zoom_click = .Some((u,v)) }
+            s.zoom_click = std.f32.abs(ev.x-ev.rect.x-ev.rect.w*0.5) <= size.w*0.5
+                && std.f32.abs(ev.y-ev.rect.y-ev.rect.h*0.5) <= size.h*0.5
         }
         if s.mode == .Pixels { s.apply(.Drag(true,0.0,0.0)) }
         return
     }
-    if dx*dx+dy*dy > 9.0 { s.zoom_click = .None }
+    if dx*dx+dy*dy > 9.0 { s.zoom_click = false }
     if ev.kind is .End | .Cancel {
         let click = s.zoom_click
         s.end_pan()
-        if ev.kind == .End && click is .Some((u,v)) {
-            if s.mode == .Pixels { s.switch_mode(.Loupe) }
-            else {
-                s.switch_mode(.Pixels)
-                s.viewport = Viewport { x: -1,y: -1,u,v,..s.viewport }
-            }
+        if ev.kind == .End && click {
+            zoom_at(mut s,ev.x-ev.rect.x,ev.y-ev.rect.y,ev.rect.w,ev.rect.h,1.0,true,false)
         }
-    } else if s.mode == .Pixels && s.zoom_click is .None { s.apply(.Drag(false,dx,dy)) }
+    } else if s.mode == .Pixels && !s.zoom_click { s.apply(.Drag(false,dx,dy)) }
 }

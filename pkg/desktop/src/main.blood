@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip|settings|display|integrations] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|optical|zoom400|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip|settings|display|integrations] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT] [--headless-focus U,V]]"
 
 priv struct Config {
     server: str = "",
@@ -11,6 +11,7 @@ priv struct Config {
     control: str = "",
     roots: Vec<str> = [],
     out: str = "",
+    focus: Option<(f32,f32)> = .None,
     size_pt: ui.Size = ui.Size { w: WINDOW_W,h: WINDOW_H },
     export_dir: str = "",
     crop: bool = false,
@@ -59,6 +60,13 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             "--external-editor" => { c.editor = value.clone(); c.editor_override = true },
             "--export-dir" => c.export_dir = expand_home(value, home),
             "--headless-render" => c.out = value.clone(),
+            "--headless-focus" => {
+                let pair = value.split_once(",") ?? fail bad("Expected U,V")
+                let u = std.num.parse_f64(pair.before) ?? fail bad("Invalid focus")
+                let v = std.num.parse_f64(pair.after) ?? fail bad("Invalid focus")
+                if !(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0) { fail bad("Focus must be between 0 and 1") }
+                c.focus = .Some((u.to_f32(),v.to_f32()))
+            },
             "--headless-size" => {
                 sized = true
                 let dims = value.split_once("x") ?? fail bad("Expected WIDTHxHEIGHT")
@@ -73,9 +81,9 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 c.split = value == "split"
                 c.grade = value == "grade"
                 c.mode = match value {
-                    "grid" | "settings" | "display" | "integrations" => .Grid, "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
+                    "grid" | "settings" | "display" | "integrations" => .Grid, "optical" | "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
                     "spots" | "masks" | "matte" | "linear" | "radial" => .Loupe,
-                    "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
+                    "zoom400" | "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
                 }
             },
@@ -84,6 +92,7 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
     }
     if !c.roots.is_empty() && (c.control == "" || c.server != "") { fail bad("--allow-import requires a local --control listener") }
     if c.out != "" && c.control != "" { fail bad("--control requires a live window") }
+    if c.out == "" && c.focus is .Some { fail bad("Use --headless-focus with --headless-render") }
     if c.out == "" && sized { fail bad("Use --headless-size with --headless-render") }
     if c.out == "" && c.view == "bw" { fail bad("Use --headless-render with the B&W preview") }
     if c.export_dir == "" { c.export_dir = default_export_dir(home) }
@@ -109,7 +118,8 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64
 
 priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     c: Config)
-    needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces, soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, WinOwner, CatalogApi } {
+    needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces, soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, Pinch, WinOwner, CatalogApi } {
+    defer close_pinch()
     // Leave room for a foreground request immediately after a fire-and-forget warm.
     let jobs = std.sync.Channel.new<Work>(2)
     let results = std.sync.Channel.new<Result>(1)
@@ -233,6 +243,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                                     s.resize(s.zoom.apply_window(mut lw.sh, mut lw.session, info))
                                     changed = true
                                 } else { s.resize(info) }
+                                if pump_pinch(mut s,lw.session.scene,lw.sh.ui_scale()) { changed = true }
                                 if results.try_recv() is .Ok(result) {
                                     s.settle(mut lw.sh, move result, ms)
                                     changed = true
@@ -245,7 +256,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                                 if s.track_line(lw.session.scene) { changed = true }
                                 if s.hover_tick(lw.session.scene,mut lw.sh,tick) { changed = true }
                                 if s.refresh_clipping(mut lw.sh) { changed = true }
-                                if changed || s.pair.release || !s.overlay.handle.is_none() || !s.mattes.is_empty() || !s.proof.tiles.is_empty() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut lw.sh) }
+                                if changed || s.pair.release || !s.optical.open && !s.optical.texture.handle.is_none() || !s.overlay.handle.is_none() || !s.mattes.is_empty() || !s.proof.tiles.is_empty() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut lw.sh) }
                                 if !parked.is_empty() && tick_calls(mut s,mut parked,lw.sh,tick,changed,session.replies) { changed = true }
                                 ready = true
                             }
@@ -327,7 +338,7 @@ priv fn flush(mut s: State, ms: u64) -> str needs {
 
 priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs { CatalogApi, heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces,
     soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net,
-    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
+    std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, Pinch, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let token = std.sys.Random.bytes(16) ?? fail bad("Cannot initialize client ID")
     let s = State { server: c.server.clone(), mode: c.mode, client: "desktop-${std.text.to_hex(token)}" }
@@ -356,6 +367,14 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs { CatalogApi, h
     if c.view == "display" { s.settings = .Some(.Display) }
     if mode != .Grid { s.swap_rail() }
     s.mode = mode
+    if c.view == "optical" { s.optical.open = true }
+    if c.view == "zoom400" { s.viewport.zoom_scale = 4.0 }
+    if c.focus is .Some((u,v)) {
+        s.optical.u = u
+        s.optical.v = v
+        s.viewport.u = u
+        s.viewport.v = v
+    }
     if c.view == "presets" { s.drawer = true }
     if c.view == "console" { s.console = true }
     if c.view == "command" { s.line.open = true }
@@ -410,7 +429,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource) -> u8 needs { CatalogApi, h
 
 priv fn launch(move c: Config) -> u8 needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces,
     soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns,
-    std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
+    std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Signals, Pinch, WinOwner,
 } fails { std.sys.IoError, soret.catalog.Error, Transient, heme.core.HemeError } {
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
@@ -494,7 +513,7 @@ priv fn report_error(interactive: bool, message: str, code: u8 = 1) -> u8 needs 
 }
 
 pub fn main() -> u8 {
-    provide { heme.gpu.metal.Native, soret.ai.Native, soret.libraw.Native, soret.libraw.Runtime, ui.MacUnsafeHost, ui.WindowHost, WinPicker, SystemPicker, std.sys.Host, std.tasks.PoolTasks, WinConsole, WinOwner, std.os.Libc } {
+    provide { heme.gpu.metal.Native, soret.ai.Native, soret.libraw.Native, soret.libraw.Runtime, ui.MacUnsafeHost, ui.WindowHost, WinPicker, SystemPicker, std.sys.Host, std.tasks.PoolTasks, WinConsole, Pinch, WinOwner, std.os.Libc } {
         let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
         provide { soret.libraw.NativeExport(enabled), DisplayRing(enabled) } {
             let args = std.os.args()

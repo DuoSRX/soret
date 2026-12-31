@@ -64,42 +64,66 @@ The path field expands `~` and `~/` (also `~\` on Windows) for local paths, incl
 
 ## Controls
 
+Use ⌘ on macOS and Ctrl on Windows and Linux.
+
 | Action | Shortcut |
 | --- | --- |
-| Open Loupe or return to Grid | Enter, E, D or double click / G, Escape |
-| Move between photos, including at 1:1 | Left / Right |
-| Move one row in Grid | Up / Down |
-| Toggle Library / Inspector | Cmd or Ctrl + [ / Cmd or Ctrl + ] |
-| Hide both panes / restore the previous pair | Tab or Cmd or Ctrl + backslash |
-| Maximize to the usable screen / restore | On macOS, double-click the empty header between the view switcher and Search. On Windows and Linux, use the native title bar. |
-| Switch between Fit and 1:1 | Z or click the photo |
-| Pan at 1:1 | Drag, scroll or Shift + arrow keys |
-| Compare two photos / leave Compare | Shift + C |
-| Step the candidate in Compare | Left / Right |
+| Open selected photo | Enter, E, D or double-click |
+| Return to Grid | G or Escape |
+| Move between photos at any zoom | Left or Right |
+| Move one row in Grid | Up or Down |
+| Toggle Library | ⌘[ |
+| Toggle Inspector | ⌘] |
+| Hide or restore both panes | ⌘ + backslash, or Tab in Grid |
+| Toggle the Darkroom console | Tab in Darkroom |
+| Maximize or restore the window | Double-click the empty header on macOS or the native title bar on Windows and Linux |
+| Switch between Fit and the last zoom level | Z or click the photo |
+| Zoom in one step, up to 800% | ⌘+ or ⌘= |
+| Zoom out one step | ⌘- |
+| Fit the photo to the window | ⌘0 |
+| View at 100% | ⌘1 |
+| View at 200% | ⌘2 |
+| View at 400% | ⌘4 |
+| Zoom around the pointer | Ctrl + scroll, ⌘ + scroll or pinch on a Mac trackpad |
+| Toggle zoom around the pointer | Two-finger double-tap on a Mac trackpad |
+| Pan while zoomed in | Drag, scroll or Shift + arrow keys |
+| Toggle the Optical Loupe | L |
+| Dismiss the Optical Loupe | Escape |
+| Toggle Compare | Shift + C |
+| Step the candidate in Compare | Left or Right |
 | Toggle Auto-Advance | A |
 | Toggle photo information | I |
-| Sample white balance / cancel | W / Escape |
+| Sample white balance | W, then click a neutral patch |
+| Cancel the white balance picker | Escape |
 | Toggle clipping warnings | J |
 | Toggle black and white | V |
 | Auto Tone | Shift + A |
 | Compare before and after | Backslash |
-| Split comparison, drag the divider | Shift + backslash |
+| Toggle split comparison | Shift + backslash, then drag the divider |
 | Show or hide the filmstrip | F |
-| Crop in Fit, apply, cancel | C, Enter, Escape |
-| Open or close Spots / Masks | Q / M |
+| Crop in Fit | C, then Enter to apply or Escape to cancel |
+| Toggle Spots | Q |
+| Toggle Masks | M |
 | Toggle the active mask’s ruby overlay | O |
 | Hide or show on-photo pins and guides | H |
-| Decrease or increase spot or brush radius | [ / ] |
+| Decrease spot or brush radius | [ |
+| Increase spot or brush radius | ] |
 | Paint a subtracting brush stroke | Hold Option while painting |
 | Remove the selected spot in Spots | Delete or Backspace |
-| Leave Spots or Masks and stay in Loupe | Escape |
-| Focus Search | Cmd or Ctrl + F |
-| Open Export / Info | Cmd or Ctrl + E / I |
-| Import | Cmd or Ctrl + Shift + I |
-| Undo / redo across the library | Cmd or Ctrl + Z / Cmd or Ctrl + Shift + Z, Ctrl + Y |
-| Copy / paste develop settings | Cmd or Ctrl + C / V, with or without Shift |
-| Range / toggle selection | Shift-click / Cmd-click or Ctrl-click |
-| Select all matching photos in Grid or Loupe / clear extra selections | Cmd or Ctrl + A / Escape |
+| Leave Spots or Masks and stay in Darkroom | Escape |
+| Focus Search | ⌘F |
+| Open the command bar | ⌘K |
+| Open Export | ⌘E |
+| Open Info | ⌘I |
+| Import | ⌘ + Shift + I |
+| Undo across the library | ⌘Z |
+| Redo across the library | ⌘ + Shift + Z or Ctrl + Y |
+| Copy develop settings | ⌘C, with or without Shift |
+| Paste develop settings | ⌘V, with or without Shift |
+| Select a range | Shift-click |
+| Toggle one photo in the selection | ⌘-click or Ctrl-click |
+| Select all matching photos | ⌘A |
+| Clear extra selections in Grid | Escape |
 | Trash or restore selected photos | Delete or Backspace |
 | Pick, reject or unflag | P, X, U |
 | Clear or set stars | 0–5 |
@@ -111,7 +135,7 @@ The desktop remembers the window dimensions, pane visibility, thumbnail size, so
 
 Grid and the Filmstrip scroll across all results without changing the active photo. Drag the Grid scrollbar to jump through a large catalog. Use the slider above the Grid to choose a thumbnail size from 120 to 320 points. **Select All** follows the current query and stack filter. The status shows **Selecting…** while the desktop collects matching IDs.
 
-**Compare** opens the two marked photos or the current photo and its neighbor. Left and Right or **Prev** and **Next** change the candidate, keeping the first photo fixed. Delete moves the focused photo to Trash. Click **Undo** in the confirmation to bring it back. Click either pane to target it with the keyboard. The coral border follows the focused photo when you swap sides. Use **Z** for Fit or 1:1. Drag either pane to move both or unlock pan to inspect different areas. Each pane has its own flags and stars. Auto-Advance moves after a flag or rating in single-photo culling.
+**Compare** opens the two marked photos or the current photo and its neighbor. Left and Right or **Prev** and **Next** change the candidate, keeping the first photo fixed. Delete moves the focused photo to Trash. Click **Undo** in the confirmation to bring it back. Click either pane to target it with the keyboard. The coral border follows the focused photo when you swap sides. Use **Z** for Fit or the last pixel zoom level. Drag either pane to move both or unlock pan to inspect different areas. Each pane has its own flags and stars. Auto-Advance moves after a flag or rating in single-photo culling.
 
 The Grid chips toggle Picks, four stars and up, edited photos, virtual copies and RAW files. Each chip adds a condition to your current search. Click it again to remove that condition. Use the header’s sort menu to choose date, rating, ISO or filename order. **Auto-Stack** groups unstacked exposures from the same camera model up to two seconds apart. Use **Stack Selected** to group manually. **Collapse Stacks** shows the covers. **Unstack** on a collapsed stack removes all members. Click the count to expand the stack and choose individual members to remove or **Make Cover**.
 
@@ -135,7 +159,7 @@ The six built-in looks and custom presets preserve the destination photo’s cro
 
 ### Spots and local masks
 
-Open **Spots** or **Masks** from the inspector or keyboard. When the Inspector is hidden, wide windows also show both buttons in the Loupe strip. From Grid, either tool opens the current photo in Fit. Press **Z** to switch between Fit and 1:1. Zooming in centers on the selected spot or mask geometry. Use Shift + arrow keys to pan while a tool is active. **Escape** closes the tool. A second **Escape** returns to Grid.
+Open **Spots** or **Masks** from the inspector or keyboard. When the Inspector is hidden, wide windows also show both buttons in the Loupe strip. From Grid, either tool opens the current photo in Fit. Press **Z** to switch between Fit and the last pixel zoom level. Zooming in centers on the selected spot or mask geometry. Use Shift + arrow keys to pan while a tool is active. **Escape** closes the tool. A second **Escape** returns to Grid.
 
 **Spots** removes a blemish with **Heal** or copies pixels with **Clone**. Click to place a target. A gold ring marks the target while the desktop chooses a source. At 1:1, the desktop uses the full preview if the RAW tile is too small for the search. Drag the white target or gold source, or use **Auto Source** to choose again. Size is the radius as a percentage of the shorter image edge. Size, feather, opacity and mode apply to the selected spot and carry over to the next one. A placement or drag takes one Undo. Each photo supports 128 spots.
 
@@ -164,15 +188,17 @@ The same choices work with `--external-editor APP`. Supply only the application 
 
 ## Preview quality and timing
 
-Click a point in Fit to inspect it at 1:1. Click again without dragging to return to Fit. Left and Right preserve the same relative location across a burst, even if the image dimensions change.
+Click a point in Fit to inspect it at the last zoom level (initially 100%). Click again without dragging to return to Fit. The arrow beside the **1:1** or zoom percentage tab lists 100%, 200%, 400% and 800%. At 100%, one image pixel maps to one physical display pixel. Higher levels replicate pixels without smoothing. Left and Right preserve the same relative location across a burst, even if the image dimensions change.
 
-Fit uses the HDR smart preview when available, with a JPEG fallback. When sensor decoding succeeds, Grid uses the neutral sensor rendering and measures the selected RAW histogram at Fit resolution. Reimporting an older RAW refreshes its stored derivatives without resetting edits. The 1:1 viewport uses backing pixels, so its dimensions vary with display scale.
+Press **L** to inspect detail without losing the full composition. The Optical Loupe opens over Fit at the center of the zoomed view. Drag the lens or its target ring, or click another point in the photo. Click the percentage badge to cycle magnification, use **⌘+** or **⌘-**, or scroll or pinch over the lens. The full-resolution crop follows edits, Before and clipping warnings.
 
-In 1:1, Loupe and Compare render the visible viewport first. Slider edits reuse the linear tile and develop only the visible area. After 80 ms of idle time, a background task prepares up to 384 extra pixels per side for straight, unwarped crops, subject to a pixel budget. Small pans then copy the visible pixels from that cache. Vignette and grain use the exact viewport throughout a pan to keep their reference frame consistent. Before and Split request a neutral render only when needed.
+Fit uses the HDR smart preview when available, with a JPEG fallback. When sensor decoding succeeds, Grid uses the neutral sensor rendering and measures the selected RAW histogram at Fit resolution. Reimporting an older RAW refreshes its stored derivatives without resetting edits. The zoomed viewport uses backing pixels, so its dimensions vary with display scale.
+
+At 100%, Darkroom and Compare render the visible viewport first. Slider edits reuse the linear tile and develop only the visible area. After 80 ms of idle time, a background task prepares up to 384 extra pixels per side for straight, unwarped crops, subject to a pixel budget. Small pans then copy the visible pixels from that cache. Vignette and grain use the exact viewport throughout a pan to keep their reference frame consistent. Before and Split request a neutral render only when needed.
 
 During a drag, scroll or keyboard pan, the histogram holds its last measured bins while the clipping indicators follow the displayed slice. A RAW pan outside the cached tile uses a smaller bilinear draft. Releasing the drag, entering another tool or pausing for 120 ms after panning restores RCD quality and refreshes the visible histogram.
 
-**Dehaze is disabled in 1:1** because estimating airlight from a small tile would change the result while panning. Fit and full-resolution Export apply the saved Dehaze setting to the full frame. Straightening follows the full crop while panning. Vignetting and perspective corrections use the tile as their frame of reference. Use Fit or Export to judge whole-frame effects. Sony ARW and supported Bayer DNG use Heme sensor tiles. Other supported RAWs use a full-resolution linear Display P3 raster from the [optional LibRaw runtime](../../README.md#optional-camera-raw-support). DNG zoom can fall back to an embedded JPEG only for photos without a smart preview. A sensor import requires a working decoder at 1:1.
+**Dehaze is disabled in pixel zoom and the Optical Loupe** because estimating airlight from a small tile would change the result while panning. Fit and full-resolution Export apply the saved Dehaze setting to the full frame. At pixel zoom, straightening follows the full crop while perspective and distortion corrections use the viewport. The Optical Loupe maps its target through the full photo’s corrections, then shows the underlying pixels without warping them again. Vignette is centered on the lens tile, just as it is centered on the viewport at 1:1. Use Fit or Export to judge whole-frame effects. Sony ARW and supported Bayer DNG use Heme sensor tiles. Other supported RAWs use a full-resolution linear Display P3 raster from the [optional LibRaw runtime](../../README.md#optional-camera-raw-support). DNG zoom can fall back to an embedded JPEG only for photos without a smart preview. A sensor import requires a working decoder at 1:1.
 
 ## Verification
 
@@ -196,6 +222,8 @@ make desktop
 ```
 
 Headless rendering defaults to 1440 × 920 points at 2× scale. Use `--headless-size WIDTHxHEIGHT` to change the logical size. The headless `spots` and `masks` views add a temporary example if the photo has none. Use `linear` or `radial` for a specific gradient, or `spots1to1`, `masks1to1` and `radial1to1` to inspect a full-resolution tile. These examples leave the saved recipe unchanged.
+
+Use `--view optical` for the Optical Loupe or `--view zoom400` for 400% zoom. With `--headless-render`, pass `--headless-focus 0.6,0.35` to position the target in normalized photo coordinates measured from the top left.
 
 Additional headless views include `compare`, `compare1to1`, `bw`, `clipping`, `info` (photo overlay), `metadata` (Info panel) and `export`. The headless B&W preview leaves the saved recipe unchanged.
 

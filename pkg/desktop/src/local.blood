@@ -90,6 +90,7 @@ pub fn State.leave_local(mut s: State, settle: bool = true) {
 
 pub fn State.enter_local(mut s: State, panel: u64) {
     if s.navigating || s.id() == "" || s.pair.active { return }
+    s.close_optical()
     s.end_pan()
     s.clear_look_hover()
     let hidden = !s.inspector

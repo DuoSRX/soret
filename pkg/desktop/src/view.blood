@@ -84,14 +84,14 @@ priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
             v.text("reset","Double-click slider to reset",t.note)
             v.text("cull", "P  Pick     X  Reject     U  Clear", t.note)
             v.text("rate", "0–5  Rating      6–9  Label", t.note)
-            v.text("zoom", "Z  1:1     \\  Before     G  Grid", t.note)
+            v.text("zoom", "Z  Zoom     \\  Before     G  Grid", t.note)
             v.text("develop", "W  WB picker     J  Clipping", t.note)
             v.text("view", "V  B&W     I  Info     |  Split", t.note)
             v.text("local", "Q  Spots     M  Masks     T  Test strip", t.note)
             v.text("pins", "O  Overlay     H  Hide pins", t.note)
             v.text("pair", "Shift+C  Compare   ← →  Candidate", t.note)
             v.text("select","$mod_key A  Select all matches",t.note)
-            v.text("step","← →  Photos    Click  Fit / 1:1",t.note)
+            v.text("step","← →  Photos    L  Optical Loupe",t.note)
             v.text("pan","Pan  Drag, scroll or Shift+arrows",t.note)
         }
     }
@@ -120,7 +120,7 @@ priv fn spot_hint(count: u64) -> str {
 }
 
 priv fn zoom_label(s: State, l: Layout) -> str {
-    if s.mode == .Pixels { return "100%" }
+    if s.mode == .Pixels { return percent_label(s.viewport.zoom_scale) }
     let before = s.before && !s.original.handle.is_none()
     // The presented crop can differ while Frame is off or being edited.
     let c = if before { soret.catalog.Crop {} } else { s.area.crop }
@@ -128,7 +128,7 @@ priv fn zoom_label(s: State, l: Layout) -> str {
     let w = if c.turns%2 == 0 { m.width } else { m.height }
     if w == 0 || s.developed.w == 0 || s.developed.h == 0 { return "Fit" }
     let (_,pixels) = extent(w,c.left,c.right)
-    let size = fit(if before { s.original } else { s.developed },l.w-36.0,l.h-36.0,0.0)
+    let size = fit(if before { s.original } else { s.developed },l.w-36.0,s.image_height(l.h)-36.0,0.0)
     let percent = std.f32.round(size.w*l.scale*100.0/pixels.to_f32()).to_u64()
     "Fit · $percent%"
 }
@@ -139,7 +139,7 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
         v.row("art", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let tex = if s.before && !s.original.handle.is_none() { s.original } else { s.developed }
             if s.shown == s.id() && !tex.handle.is_none() {
-                let size = fit(tex, l.w - 36.0, l.h - 36.0, if zoom { l.scale } else { 0.0 })
+                let size = fit(tex, l.w - 36.0, l.h - 36.0, if zoom && !s.area.source.is_empty() { l.scale } else { 0.0 })
                 v.stack("frame", ui.Box.fixed(size.w,size.h)) { mut v =>
                     v.image("image", size, tex.handle)
                     if s.eye {
@@ -160,7 +160,7 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
             if s.info { info_overlay(mut v,s,l) }
             v.col("hud", ui.Box { h: .Fill,gap: 6.0,pad: ui.Insets { left: 16.0,top: 15.0 } }) { mut v =>
                 if s.show_timing && s.engine != "" {
-                    let label = if zoom { "${s.engine}  ·  (${s.area.x}, ${s.area.y})  ·  ${ms(s.elapsed)} ms" }
+                    let label = if zoom { "${s.engine.replace("1:1 ","")}  ·  ${percent_label(s.viewport.zoom_scale)}  ·  (${s.area.x}, ${s.area.y})  ·  ${ms(s.elapsed)} ms" }
                         else { "${s.engine}  ·  ${s.developed.w} × ${s.developed.h}  ·  ${ms(s.elapsed)} ms" }
                     chip(mut v,label,"timing")
                 }
@@ -174,17 +174,11 @@ priv fn loupe(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                 v.col("before", at(l.w - 90.0, 15.0)) { mut v => chip(mut v, "BEFORE") }
             }
         }
-    }
-    if zoom {
-        let scale = l.scale
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            if ev.kind is .Wheel { dx,dy,precise } {
-                let step = if precise { scale } else { scale*48.0 }
-                return .Send(Msg.PanBy(dx*step,dy*step))
-            }
-            .Pass
+        if s.optical.open && s.shown == s.id() && !s.developed.handle.is_none() {
+            optical_view(mut v,s,l.w,l.h)
         }
     }
+    if !s.cropping { photo_wheel(mut v,false) }
     if !s.cropping && !s.split && !s.eye && !s.local_mode() {
         v.on_drag { ev => .Some(Msg.ZoomGesture(ev)) }
     }
@@ -304,10 +298,21 @@ priv fn zoom_tabs(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
             let style = v.style(ui.Style { radius: 5.0,bg: .Some(if on { hex(t.p.on) } else { ui.Color.clear() }),
                 hover_bg: .Some(hex(if on { t.p.on_hover } else { t.p.hover })),color: .Some(hex(if on { t.p.text } else { t.p.soft })),
                 pad: ui.Insets.xy(0.0,2.5),font: ui.Font { tabular_digits: true,..ui.Font.aligned(11.5,ui.FACE_MEDIUM,.Center) } })
-            v.button_box(if pixels { "1:1" } else { "Fit" },if pixels { "1:1" } else if on { zoom_label(s,l) } else { "Fit" },
-                fixed(if pixels { 36.0 } else { 77.0 }),fixed(20.0),style,.Mode(if pixels { .Pixels } else { .Loupe }))
+            let active = s.mode == .Pixels
+            let width = if pixels { if active { 56.0f32 } else { 32.0 } } else if active { 38.0 } else { 62.0 }
+            let label = if on { zoom_label(s,l) } else if pixels { "1:1" } else { "Fit" }
+            v.button_box(if pixels { "1:1" } else { "Fit" },label,fixed(width),fixed(20.0),style,
+                .Zoom(.Set(if pixels { 1.0 } else { 0.0 })))
             v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },if pixels { "Actual pixels" } else { "Fit to window" })
         }
+        let more = v.style(ui.Style { bg: .Some(ui.Color.clear()),hover_bg: .Some(hex(t.p.hover)),radius: 4.0,color: .Some(hex(t.p.soft)),
+            pad: ui.Insets.zero(),font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Center) })
+        v.button_box("levels","▾",fixed(18.0),fixed(20.0),more,.Popup(.Zoom,ui.Rect.zero()))
+        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+            if ev.kind is .Down { button: .Left,.. } { return .Send(Msg.Popup(.Zoom,ev.rect)) }
+            .Pass
+        }
+        v.describe(0,"Choose zoom level")
     }
 }
 
@@ -329,18 +334,19 @@ priv fn strip(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout, inspector_visi
     let dark = s.darkroom()
     let cancel = if s.importing() { 68.0f32 } else if !s.exports.ids.is_empty() { 104.0 } else { 0.0 }
     let edits = dark && !inspector_visible && !s.cropping && s.panel != 6
-    let base = l.w-20.0-52.0-(if status { cancel } else { 0.0 })-(if edits { 262.0 } else { 0.0 })
+    let arrows = l.w >= 400.0 || !dark
+    let base = l.w-20.0-(if arrows { 52.0 } else { 0.0 })-(if status { cancel } else { 0.0 })-(if edits { 262.0 } else { 0.0 })
     let font = ui.Font.sized(12.0,ui.FACE_REGULAR)
     // Name and exposure go before the lesser tools, but never before Fit and
     // 1:1. Before stays too unless that leaves no room for any exposure.
     let reserve = 110.0f32
     if !status && m.id != "" && dark && !s.cropping {
         let need = v.measure_text("${m.filename} · ${std.text.join(footer_facts(m)," · ")}",font)+36.0
-        reserve = std.f32.clamp(need,110.0,std.f32.max(110.0,base-(if base >= 336.0 { 186.0 } else { 122.0 })))
+        reserve = std.f32.clamp(need,110.0,std.f32.max(110.0,base-(if base >= 362.0 { 248.0 } else { 184.0 })))
     }
     let room = base-reserve
     let shown = [false; 5]
-    let widths = [122.0f32,64.0,50.0,74.0,68.0]
+    let widths = [184.0f32,64.0,50.0,74.0,68.0]
     if dark && !s.cropping {
         for i in 0..5u64 {
             if i == 4 && s.dark || room < widths[i] { continue }
@@ -350,7 +356,7 @@ priv fn strip(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout, inspector_visi
     } else if !dark { room -= 92.0 }
     rule(mut v,"strip-line",t)
     v.row("strip", ui.Box { h: fixed(STRIP_H-t.pixel), style: t.panel, align: .Center, gap: 2.0, pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
-        strip_arrows(mut v,s,t)
+        if arrows { strip_arrows(mut v,s,t) }
         let limit = reserve+std.f32.max(0.0,room)
         if status {
             strip_status(mut v,s,t,limit)
@@ -385,7 +391,10 @@ priv fn strip(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout, inspector_visi
             }
             return
         }
-        if shown[0] { zoom_tabs(mut v,s,t,l) }
+        if shown[0] {
+            zoom_tabs(mut v,s,t,l)
+            strip_toggle(mut v,"optical","Loupe","L",60.0,s.optical.open,.Zoom(.Optical),t)
+        }
         if shown[1] {
             v.row("divider",ui.Box { w: fixed(9.0),justify: .Center }) { mut v => v.rect("line",ui.Box.fixed(t.pixel,14.0).with_style(fill(mut v,t.p.edge))) }
             strip_toggle(mut v,"compare","Before","\\",widths[1]-11.0,s.before,.Compare,t)
@@ -461,7 +470,7 @@ priv fn window_keys(mut v: ui.View<Msg>,s: State) {
         v.key(.Up,shift,.PanBy(0.0,-128.0))
         v.key(.Down,shift,.PanBy(0.0,128.0))
     }
-    for ch in [81u32,113,77,109,79,111,72,104,91,93,65,97,73,105,74,106,86,118,87,119,48,49,50,51,52,53,54,55,56,57,92,67,68,69,70,71,80,85,88,90,99,100,101,102,103,112,117,120,122,124,84,116] {
+    for ch in [76u32,108,81,113,77,109,79,111,72,104,91,93,65,97,73,105,74,106,86,118,87,119,48,49,50,51,52,53,54,55,56,57,92,67,68,69,70,71,80,85,88,90,99,100,101,102,103,112,117,120,122,124,84,116] {
         let k = ui.KeyIn.Char { ch }
         v.key(k, ui.Mods {}, .Key(k))
     }
@@ -480,6 +489,14 @@ priv fn window_keys(mut v: ui.View<Msg>,s: State) {
         v.key(.Char { ch: 93 },plain,.ToggleInspector)
         v.key(.Char { ch: 92 },plain,.TogglePanes)
         let shift = ui.Mods { shift: true, ..plain }
+        if s.mode != .Grid && !s.proof.active && !s.cropping {
+            for ch in [43u32,61] {
+                v.key(.Char { ch },plain,.Zoom(.Step(true)))
+                v.key(.Char { ch },shift,.Zoom(.Step(true)))
+            }
+            v.key(.Char { ch: 45 },plain,.Zoom(.Step(false)))
+            for n in [0u32,1,2,4] { v.key(.Char { ch: 48+n },plain,.Zoom(.Set(n.to_f32()))) }
+        }
         for base in [65u32,97] {
             v.key(.Char { ch: base }, plain, .MarkAll)
             v.key(.Char { ch: base+25 }, plain, .Undo(false))

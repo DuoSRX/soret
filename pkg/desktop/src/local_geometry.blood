@@ -4,6 +4,8 @@ namespace soret.desktop
 // padding. Geometry operates on the displayed raster, which may be an inset
 // of the backing tile when a perspective warp has extra filter margins.
 pub struct Projection {
+    horizontal: SampleAxis = SampleAxis {},
+    vertical: SampleAxis = SampleAxis {},
     crop: soret.catalog.Crop,
     rect: heme.core.TileRect,
     full: heme.core.TileRect,
@@ -15,7 +17,7 @@ pub fn State.projection(s: State) -> Projection {
         if s.area.warp_window is .Some(w) {
             rect = heme.core.TileRect { x: rect.x+w.x, y: rect.y+w.y, w: w.w, h: w.h }
         }
-        return Projection { crop: s.area.crop, rect, full: s.area.full }
+        return Projection { horizontal: s.area.horizontal,vertical: s.area.vertical,crop: s.area.crop, rect, full: s.area.full }
     }
     if s.mode == .Loupe && !s.area.full.is_empty() {
         return Projection { crop: s.area.crop, rect: s.area.full, full: s.area.full }
@@ -27,7 +29,7 @@ pub fn State.projection(s: State) -> Projection {
 
 pub fn Projection.source(p: Projection, vx: f32, vy: f32) -> ui.canvas.Pt {
     let r = p.rect
-    let (x,y) = soret.ingest.map_coords(p.crop,r.w,r.h,unit(vx),unit(vy),true) ?? (unit(vx),unit(vy))
+    let (x,y) = soret.ingest.map_coords(p.crop,r.w,r.h,unit(p.horizontal.tile(vx)),unit(p.vertical.tile(vy)),true) ?? (unit(vx),unit(vy))
     if r == p.full { return ui.canvas.Pt.new(x,y) }
     ui.canvas.Pt.new(unit((r.x.to_f32()+x*r.w.to_f32())/p.full.w.to_f32()),
         unit((r.y.to_f32()+y*r.h.to_f32())/p.full.h.to_f32()))
@@ -40,7 +42,7 @@ pub fn Projection.screen(p: Projection, size: ui.Size, x: f32, y: f32) -> ui.can
     // Off-tile handles can exceed map_coords' input bounds. Project them
     // without clamping so an ellipse or guide crossing the frame stays true.
     let (u,v) = heme.develop.source_to_view(soret.ingest.develop_crop(p.crop),r.w.to_f32()/r.h.to_f32(),sx,sy)
-    ui.canvas.Pt.new(u*size.w,v*size.h)
+    ui.canvas.Pt.new(p.horizontal.display(u)*size.w,p.vertical.display(v)*size.h)
 }
 
 pub fn Projection.scale(p: Projection) -> ui.canvas.Pt {

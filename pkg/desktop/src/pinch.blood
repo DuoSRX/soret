@@ -1,0 +1,59 @@
+namespace soret.desktop
+
+priv extern service Pinch {
+    @target(os: "macos")
+    fn canvas(x: f32,y: f32,w: f32,h: f32,scale: f32) = "soret_magnify_canvas"
+    @target(os: "macos")
+    fn next(mut x: f32,mut y: f32,mut delta: f32) -> i32 = "soret_magnify_next"
+    @target(os: "macos")
+    fn close() = "soret_magnify_close"
+}
+
+priv fn pinch_canvas(s: State, scene: ui.Scene<Msg>) -> ui.Rect {
+    if s.mode == .Grid || s.proof.active || s.cropping || s.popup is .Some || s.settings is .Some
+        || s.line.open || s.local.handle != .None || s.shown == "" { return ui.Rect.zero() }
+    let root = window_root().child("root")
+    if s.pair.active {
+        let rect = scene.rect_of(root.child("pair")) ?? return ui.Rect.zero()
+        return ui.Rect { h: rect.h-44.0,..rect }
+    }
+    scene.rect_of(root.child("body").child("center").child("loupe")) ?? ui.Rect.zero()
+}
+
+priv fn pinch_event(mut s: State, rect: ui.Rect, x: f32, y: f32, delta: f32, smart: bool) {
+    let px = x-rect.x
+    let py = y-rect.y
+    if px < 0.0 || px >= rect.w || py < 0.0 || py >= rect.h { return }
+    let w = rect.w
+    let peer = false
+    if s.pair.active {
+        w = (w-2.0)*0.5
+        let right = px >= w+2.0
+        if right { px -= w+2.0 }
+        peer = right != s.pair.swapped
+        s.pair.focus_peer = peer
+    }
+    zoom_at(mut s,px,py,w,rect.h,std.f32.max(0.01,1.0+delta),smart,peer,true)
+}
+
+priv fn pump_pinch(mut s: State, scene: ui.Scene<Msg>, scale: f32) -> bool needs { Pinch } {
+    if !(std.os.target() is .MacOs) { return false }
+    let r = pinch_canvas(s,scene)
+    Pinch.canvas(r.x,r.y,r.w,r.h,scale)
+    let changed = false
+    loop {
+        let x = 0.0f32
+        let y = 0.0f32
+        let delta = 0.0f32
+        let kind = Pinch.next(mut x,mut y,mut delta)
+        if kind == 0 { break }
+        if kind == 3 { s.pinch_travel = 0.0; continue }
+        pinch_event(mut s,r,x,y,delta,kind == 2)
+        changed = true
+    }
+    changed
+}
+
+priv fn close_pinch() needs { Pinch } {
+    if std.os.target() is .MacOs { Pinch.close() }
+}

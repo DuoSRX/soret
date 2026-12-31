@@ -38,6 +38,7 @@ priv struct Shift { label: str, text: str, from: f32 = 0.0, to: f32 = 0.0, ticks
 
 pub fn State.enter_proof(mut s: State) {
     if s.navigating || s.id() == "" || s.proof.active { return }
+    s.close_optical()
     if s.pair.active { s.leave_pair() }
     if s.cropping { s.end_crop(true) }
     s.commit_slider()

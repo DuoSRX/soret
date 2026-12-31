@@ -2,7 +2,8 @@ Package {
     name: "soret.desktop"
     entry: "soret.desktop.main"
     ffi: Ffi {
-        symbols: ["AttachConsole", "GetStdHandle", "SetStdHandle", "soret_owns_control_file", "soret_pick_path"]
+        symbols: ["soret_magnify_*", "AttachConsole", "GetStdHandle", "SetStdHandle", "soret_owns_control_file", "soret_pick_path"]
+        macos: Link { c_sources: ["mac/magnify_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
         windows: Link { c_sources: ["win/control_owner.c"], libs: ["advapi32", "ole32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
     deps: [

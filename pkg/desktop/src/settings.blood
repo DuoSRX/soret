@@ -49,6 +49,7 @@ pub fn State.prompt_model(mut s: State,i: u64) {
 pub fn State.settings_action(mut s: State,action: SettingsAction) {
     match action {
         .Open => {
+            s.close_optical()
             // The modal can take pointer capture before the editor gets its release.
             s.commit_slider()
             s.end_slider()
@@ -203,7 +204,7 @@ priv const MCP_COPIED: str = "Copied MCP config"
 priv const MCP_COPY_FAILED: str = "Clipboard unavailable"
 
 priv fn mcp_command(executable: str) -> str needs { std.sys.Fs } {
-    let dir = std.path.parent(executable) ?? return "soret-mcp"
+    let dir = std.path.parent_in(std.path.host_flavor(),executable) ?? return "soret-mcp"
     let path = soret.catalog.join_path(dir,if std.os.windows() { "soret-mcp.exe" } else { "soret-mcp" })
     let info = std.sys.Fs.stat(path) ?? return "soret-mcp"
     if info.kind == .File { move path } else { "soret-mcp" }
@@ -212,7 +213,7 @@ priv fn mcp_command(executable: str) -> str needs { std.sys.Fs } {
 priv fn mcp_config(command: str,cache: str,default_cache: str) -> str needs { std.sys.Fs } {
     let extra = if cache == default_cache { "" } else {
         // MCP clients can launch from a different working directory.
-        let path = if std.path.is_abs(cache) { cache.clone() } else { std.sys.Fs.resolve(cache) ?? cache.clone() }
+        let path = if std.path.is_abs_in(std.path.host_flavor(),cache) { cache.clone() } else { std.sys.Fs.resolve(cache) ?? cache.clone() }
         ", \"--cache\", ${std.json.encode(path)}"
     }
     "{\n  \"mcpServers\": {\n    \"soret\": {\n      \"command\": ${std.json.encode(command)},\n      \"args\": [\"--control\", \"auto\", \"--when-closed\", \"error\"$extra]\n    }\n  }\n}"

@@ -5,6 +5,11 @@ priv enum Mode { Grid, Loupe, Pixels }
 
 @derive(Copy, Eq)
 priv struct Viewport {
+    // w and h stay in physical display pixels. Origins are in image pixels.
+    zoom_scale: f32 = 1.0,
+    fx: f32 = 0.0, fy: f32 = 0.0,
+    anchor_x: f32 = 0.0, anchor_y: f32 = 0.0,
+    lens: bool = false,
     w: u32 = 1600,
     h: u32 = 1000,
     // Negative origins request the normalized focus, or center by default.
@@ -16,6 +21,8 @@ priv struct Viewport {
 
 @derive(Eq)
 priv struct Region {
+    horizontal: SampleAxis = SampleAxis {},
+    vertical: SampleAxis = SampleAxis {},
     crop: soret.catalog.Crop = soret.catalog.Crop {},
     source: heme.core.TileRect = heme.core.TileRect.empty(),
     full: heme.core.TileRect = heme.core.TileRect.empty(),
@@ -43,16 +50,26 @@ priv fn position(value: i64, limit: i64) -> i64 {
 // Heme expects coordinates relative to the already cropped, EXIF-oriented
 // sensor. Undo the recipe's mirrors and quarter turns, in reverse order, so
 // the pointer and arrow keys always pan in displayed pixel coordinates.
-priv fn viewport_region(width: u32, height: u32, c: soret.catalog.Crop, v: Viewport) -> Region {
+priv fn viewport_region(width: u32, height: u32, crop_frame: soret.catalog.Crop, view: Viewport) -> Region {
+    let c = crop_frame
+    let v = view
     let odd = c.turns % 2 == 1
     let tw = if odd { height } else { width }
     let th = if odd { width } else { height }
+    if v.lens && (c.vertical != 0.0 || c.horizontal != 0.0 || c.distortion != 0.0 || c.angle_deg != 0.0) {
+        // Project once in the full turned frame. The tile extraction below
+        // handles mirrors and turns, and the lens shows native source pixels.
+        let geometry = soret.catalog.Crop { turns: 0,flip_h: false,flip_v: false,..c }
+        let (u,t) = heme.develop.view_to_source(soret.ingest.develop_crop(geometry),tw.to_f32()/th.to_f32(),v.u,v.v)
+        v = Viewport { u,v: t,..v }
+        c = soret.catalog.Crop { turns: c.turns,flip_h: c.flip_h,flip_v: c.flip_v }
+    }
     let (left, cw) = extent(tw, c.left, c.right)
     let (top, ch) = extent(th, c.top, c.bottom)
-    let w = std.num.min(cw, v.w.to_i64())
-    let h = std.num.min(ch, v.h.to_i64())
-    let x = zoom_axis(v.x,v.u,cw,w)
-    let y = zoom_axis(v.y,v.v,ch,h)
+    let horizontal = sample_axis(cw,v.w,v.zoom_scale,v.x,v.fx,v.u,v.anchor_x,v.lens)
+    let vertical = sample_axis(ch,v.h,v.zoom_scale,v.y,v.fy,v.v,v.anchor_y,v.lens)
+    let (x,y) = (horizontal.first,vertical.first)
+    let (w,h) = (horizontal.count,vertical.count)
     let u = left+x
     let t = top+y
     let rw = w
@@ -90,7 +107,7 @@ priv fn viewport_region(width: u32, height: u32, c: soret.catalog.Crop, v: Viewp
     let source = heme.core.TileRect {
         x: sx, y: sy, w: (if odd { rh } else { rw }).to_u32(), h: (if odd { rw } else { rh }).to_u32(),
     }
-    Region { source, full: heme.core.TileRect.from_size(width, height), crop, x, y, max_x: cw - w, max_y: ch - h }
+    Region { horizontal,vertical,source, full: heme.core.TileRect.from_size(width, height), crop, x, y, max_x: cw - w, max_y: ch - h }
 }
 
 priv fn raw_region(probe: heme.raw.Probe, c: soret.catalog.Crop, v: Viewport) -> Region {
@@ -572,6 +589,9 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
             engine: move kind, elapsed }
     }
 
+    // Only a 1:1 raster can go directly to the external surface. For
+    // magnification Metal still develops the small tile and returns RGBA.
+    external = external && v.zoom_scale == 1.0 && !v.lens
     let c = recipe.crop
     let .Some(source) = s.source else { fail .InvalidParameter { detail: "No source" } }
     let raw = source.with { src => src is .Raw }
@@ -582,7 +602,7 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
         w: if odd { area.source.h } else { area.source.w }, h: if odd { area.source.w } else { area.source.h } }
     let r = soret.ingest.edits(recipe)
     expand_region(mut area,mut r)
-    let simple = can_overscan(area,recipe)
+    let simple = !v.lens && v.zoom_scale == 1.0 && can_overscan(area,recipe)
     // A warm full-quality tile can serve a draft. The reverse is forbidden,
     // even when just the lens interpolation (not demosaicing) differs.
     let method: heme.raw.DemosaicMethod = if interactive && raw { .Bilinear } else { .Rcd }
@@ -673,6 +693,17 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
                 if !interactive { s.before = .Some(Before { rect, crop: neutral.crop, pixels: px.clone() }) }
                 original = .Some(move px)
             }
+        }
+    }
+    if v.zoom_scale > 1.0 || v.lens {
+        replicate(mut developed,area,v.zoom_scale)
+        if std.mem.replace(mut original,.None) is .Some(px) {
+            replicate(mut px,area,v.zoom_scale)
+            original = .Some(move px)
+        }
+        if std.mem.replace(mut overlay,.None) is .Some((i,px)) {
+            replicate(mut px,area,v.zoom_scale)
+            overlay = .Some((i,move px))
         }
     }
     let engine = if !raw { "1:1 RGB" } else if tile.method == .Bilinear { "1:1 RAW draft" }

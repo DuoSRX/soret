@@ -151,7 +151,9 @@ pub struct State {
     hints: bool = false,
     window: ui.WindowInfo = ui.WindowInfo { w: WINDOW_W,h: WINDOW_H,scale: 2.0 },
     zoom: WindowZoom = WindowZoom {},
-    zoom_click: Option<(f32,f32)> = .None,
+    zoom_click: bool = false,
+    pinch_travel: f32 = 0.0,
+    optical: Optical = Optical {},
     panning: bool = false,
     pan_drag: bool = false,
     pan_deadline: u64 = 0,
@@ -227,8 +229,8 @@ pub struct State {
     bounds: Layout = layout(WINDOW_W, WINDOW_H, 2.0, true, true, 230, RAIL_W, RACK_W),
     viewport: Viewport = Viewport {},
     area: Region = Region {},
-    drag_x: i64 = -1,
-    drag_y: i64 = -1,
+    drag_x: f32 = -1.0,
+    drag_y: f32 = -1.0,
     thumb: u64 = 230,
     scroll: f32 = 0.0,
     // Shapes by result position. Zero marks a page that hasn't been read.
@@ -311,10 +313,10 @@ pub fn State.stale(mut s: State) {
 
 pub fn State.center(mut s: State) {
     s.end_pan()
-    s.viewport = Viewport { w: s.viewport.w,h: s.viewport.h }
+    s.viewport = Viewport { w: s.viewport.w,h: s.viewport.h,zoom_scale: s.viewport.zoom_scale }
     s.area = Region {}
-    s.drag_x = -1
-    s.drag_y = -1
+    s.drag_x = -1.0
+    s.drag_y = -1.0
     s.stale()
 }
 
@@ -529,22 +531,22 @@ pub fn State.navigate(mut s: State, delta: i64) {
 }
 
 pub fn State.end_pan(mut s: State) {
-    s.zoom_click = .None
+    s.zoom_click = false
     s.pan_drag = false
     s.pan_deadline = 0
-    s.drag_x = -1
-    s.drag_y = -1
+    s.drag_x = -1.0
+    s.drag_y = -1.0
     // Also supersede a draft still in the worker when the drag ends.
     if std.mem.replace(mut s.panning,false) && s.mode == .Pixels { s.stale() }
 }
 
-priv fn State.note_pan(mut s: State, drag: bool) {
+pub fn State.note_pan(mut s: State, drag: bool) {
     s.panning = true
     s.pan_drag = drag
     s.pan_deadline = 0
 }
 
-pub fn State.pan(mut s: State, x: i64, y: i64, drag: bool = false) {
+pub fn State.pan(mut s: State, x: f32, y: f32, drag: bool = false) {
     if s.pair.active {
         let generation = s.generation
         s.pair_pan(s.pair.focus_peer,x,y)
@@ -552,16 +554,10 @@ pub fn State.pan(mut s: State, x: i64, y: i64, drag: bool = false) {
         return
     }
     if s.area.source.is_empty() { return }
-    let nx = std.num.clamp(x, 0i64, s.area.max_x)
-    let ny = std.num.clamp(y, 0i64, s.area.max_y)
-    if nx == s.viewport.x && ny == s.viewport.y { return }
+    let next = panned_view(s.viewport,s.area,x,y)
+    if next == s.viewport { return }
     s.note_pan(drag)
-    s.viewport.x = nx
-    s.viewport.y = ny
-    let w = s.viewport.w.to_f32()
-    let h = s.viewport.h.to_f32()
-    if s.area.max_x > 0 { s.viewport.u = (nx.to_f32()+w/2.0)/(s.area.max_x.to_f32()+w) }
-    if s.area.max_y > 0 { s.viewport.v = (ny.to_f32()+h/2.0)/(s.area.max_y.to_f32()+h) }
+    s.viewport = next
     s.stale()
 }
 
@@ -733,6 +729,7 @@ pub fn State.render_record(s: State) -> soret.catalog.PhotoRecord {
 }
 
 pub fn State.start_crop(mut s: State) {
+    s.close_optical()
     if s.navigating || s.id() == "" { return }
     s.panes(s.rail,true)
     s.leave_local()
@@ -767,11 +764,16 @@ pub fn State.end_crop(mut s: State, save: bool) {
 
 pub fn State.switch_mode(mut s: State, mode: Mode) {
     if mode == s.mode { return }
+    s.pinch_travel = 0.0
+    // Keep the fitted texture visible and the pinch stream active while
+    // the worker opens the original for the first pixel frame.
+    let keep_fit = s.mode == .Loupe && mode == .Pixels && s.shown == s.id()
+    s.close_optical()
     if s.ai_view is .Some { s.ai_cancel = true }
     s.history_focus = ""
-    s.zoom_click = .None
+    s.zoom_click = false
     if mode == .Pixels && s.tool_center() is .Some((u,v)) {
-        s.viewport = Viewport { x: -1,y: -1,u,v,..s.viewport }
+        s.viewport = Viewport { w: s.viewport.w,h: s.viewport.h,zoom_scale: s.viewport.zoom_scale,u,v }
     }
     if mode == .Grid { s.leave_local() }
     s.cancel_pointer()
@@ -798,13 +800,14 @@ pub fn State.switch_mode(mut s: State, mode: Mode) {
         if s.items.is_empty() { s.flush_metadata(); s.unload_record() }
         else { s.select(s.selected) }
     }
-    s.shown = ""
+    if !keep_fit { s.shown = "" }
     s.before = false
     s.engine = ""
     s.stale()
 }
 
 pub fn State.key(mut s: State, key: ui.KeyIn) {
+    if key == .Escape && s.optical.open { s.close_optical(); return }
     if key == .Escape && s.card_drag is .Some { s.card_drag = .None; return }
     if s.proof.active { s.proof_key(key); return }
     if !s.pair.active && (key is .Char { ch: 84 } | .Char { ch: 116 }) { s.enter_proof(); return }
@@ -879,6 +882,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.leave_local()
             if s.id() == "" { return }
             if s.mode == .Grid { s.switch_mode(.Loupe) }
+            if s.before && s.optical.open { s.optical.pending = true }
             s.before = false
             s.split = false
             s.eye = !s.eye
@@ -956,16 +960,9 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .PanBy(dx,dy) => s.pan_by(dx,dy),
         .ZoomGesture(ev) => s.zoom_gesture(ev),
-        .Drag(start, dx, dy) => {
-            if start {
-                // Ignore the entire gesture if its starting point had no image.
-                s.drag_x = if s.area.source.is_empty() { -1 } else { s.area.x }
-                s.drag_y = if s.area.source.is_empty() { -1 } else { s.area.y }
-            }
-            if s.drag_x < 0 || s.drag_y < 0 { return }
-            s.pan(s.drag_x - std.f32.round(dx * s.bounds.scale).to_i64(),
-                s.drag_y - std.f32.round(dy * s.bounds.scale).to_i64(),true)
-        },
+        .Zoom(action) => s.zoom_action(action),
+        .PhotoWheel(peer,ev) => s.photo_wheel(peer,ev),
+        .Drag(start,dx,dy) => drag_photo(mut s,false,start,dx,dy),
         .EndPan => s.end_pan(),
         .Typing(on) => s.typing = on,
         .DiscardMetadata(i) => {
@@ -1037,6 +1034,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.eye = false
             s.sample = .None
             s.before = !s.before
+            if s.optical.open { s.optical.pending = true }
             // An older job may still replace the current comparison texture
             // with a frame that was requested while Before was off.
             if s.split || s.before && (s.original.handle.is_none() || s.busy || s.render)
@@ -1117,6 +1115,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         },
         .Paste => if !s.cropping { s.paste() },
         .Split => if !s.cropping && s.mode != .Grid {
+            s.close_optical()
             s.end_pan()
             s.leave_local()
             s.eye = false

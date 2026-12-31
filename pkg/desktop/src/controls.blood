@@ -143,7 +143,7 @@ priv enum Msg {
     Header(bool), EndPan, ToggleInspector, TogglePanes, Hints,
     Auto(bool), Mode(Mode), ToggleRail, Search(str), Sort(u64), Popup(Menu,ui.Rect), Dismiss, MenuItem(u64), MenuStep(bool), Select(u64, bool), Move(i64), Scroll(f32),
     Choose(u64,bool,bool,bool), ThumbSize(u64), FilmScroll(f32), Bar(bool,f32,f32,f32),
-    ZoomGesture(ui.DragEvent), PanBy(f32,f32),
+    Zoom(ZoomAction), PhotoWheel(bool,ui.InputEvent), ZoomGesture(ui.DragEvent), PanBy(f32,f32),
     Key(ui.KeyIn), Drag(bool, f32, f32), Compare, Blur, Slide(Param, f32), Set(Param, f32), Geometry(Transform),
     Mark(u64, bool), MarkAll, Undo(bool), Copy, Paste, Split, Wipe(f32), Film,
     Crop, CancelCrop, ApplyCrop, ResetCrop, SwapAspect, Aspect(u64), CropDrag(ui.DragEvent),
@@ -168,6 +168,7 @@ priv fn shortcut(key: ui.KeyIn, mode: Mode, cols: u64) -> Option<Msg> {
             match (if ch >= 65 && ch <= 90 { ch + 32 } else { ch }) {
                 112 => .Some(.Flag(.Pick)), 120 => .Some(.Flag(.Reject)), 117 => .Some(.Flag(.None)),
                 101 | 100 => .Some(.Mode(.Loupe)), 103 => .Some(.Mode(.Grid)),
+                108 => .Some(.Zoom(.Optical)),
                 122 => .Some(.Mode(if mode == .Pixels { .Loupe } else { .Pixels })),
                 92 => .Some(.Compare), 124 => .Some(.Split),
                 105 => .Some(.Info), 106 => .Some(.Clipping), 119 => .Some(.Eye),

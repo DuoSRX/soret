@@ -119,6 +119,14 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "chart.bar",title: "Histogram",words: "chart graph meter show hide",on: s.show_histogram,msg: .Theme(.Histogram) },
         Verb { icon: "timer",title: "Render time",words: "ms timing speed hud performance",on: s.show_timing,msg: .Theme(.Timing) },
         Verb { icon: "crop",title: "Crop and straighten",words: "frame rotate aspect",hint: if s.mode == .Grid { "" } else { "C" },msg: .Line(.Go(.Crop)) },
+        Verb { icon: "magnifyingglass",title: "Zoom to Fit",words: "fit window",hint: "${m}0",msg: .Zoom(.Set(0.0)) },
+        Verb { icon: "magnifyingglass",title: "Zoom 100%",words: "actual pixels",hint: "${m}1",msg: .Zoom(.Set(1.0)) },
+        Verb { icon: "magnifyingglass",title: "Zoom 200%",words: "pixels",hint: "${m}2",msg: .Zoom(.Set(2.0)) },
+        Verb { icon: "magnifyingglass",title: "Zoom 400%",words: "pixels",hint: "${m}4",msg: .Zoom(.Set(4.0)) },
+        Verb { icon: "magnifyingglass",title: "Zoom 800%",words: "pixels",msg: .Zoom(.Set(8.0)) },
+        Verb { icon: "plus.magnifyingglass",title: "Zoom In",words: "enlarge",hint: "${m}+",msg: .Zoom(.Step(true)) },
+        Verb { icon: "minus.magnifyingglass",title: "Zoom Out",words: "reduce",hint: "${m}−",msg: .Zoom(.Step(false)) },
+        Verb { icon: "magnifyingglass",title: "Toggle Optical Loupe",words: "lens magnifier",hint: "L",on: s.optical.open,msg: .Zoom(.Optical) },
         Verb { icon: "square.split.2x1",title: "Before and after",words: "original compare",hint: "\\",on: s.before,msg: .Compare },
         Verb { icon: "exclamationmark.triangle",title: "Clipping warnings",words: "highlights shadows",hint: "J",on: s.clipping,msg: .Clipping },
         Verb { icon: "square.on.square",title: "Create virtual copy",words: "version duplicate vc",msg: .Library(.Virtual) },
@@ -372,7 +380,7 @@ pub fn State.line_action(mut s: State, move action: LineAction) {
             s.close_line()
             if s.cropping && !(msg is .Line(.Set | .Go(.Crop)) | .Undo) { s.end_crop(true) }
             // Compare has no room for develop tools.
-            if s.pair.active && !(msg is .Settings | .Theme | .Flag | .Undo | .Clipping | .Line(.Go(.Compare | .Dark | .Light | .Blood | .Neutral))) { s.leave_pair() }
+            if s.pair.active && !(msg is .Settings | .Theme | .Flag | .Undo | .Clipping | .Zoom(.Set(_) | .Step(_)) | .Line(.Go(.Compare | .Dark | .Light | .Blood | .Neutral))) { s.leave_pair() }
             s.apply(move msg)
         },
         .Go(to) => s.go(to),

@@ -1,0 +1,69 @@
+namespace soret.desktop
+
+// A display pixel samples the sensor at its centre. A fractional pan may
+// expose one partial source pixel on each side. Keep that phase through
+// development, the nearest-neighbour pass and both directions of hit testing.
+@derive(Copy, Eq)
+pub struct SampleAxis {
+    first: i64 = 0,
+    count: i64 = 0,
+    output: u32 = 0,
+    phase: f32 = 0.0,
+    span: f32 = 1.0,
+}
+
+priv fn sample_axis(size: i64, pixels: u32, scale: f32, origin: i64, fraction: f32, focus: f32,
+    anchor: f32, lens: bool) -> SampleAxis {
+    let length = size.to_f32()
+    let output = if lens { pixels } else { std.num.min(pixels,std.f32.round(length*scale).to_u32()) }
+    let span = output.to_f32()/scale
+    let start = if origin >= 0 { origin.to_f32()+fraction }
+        else if focus < 0.0 { std.f32.floor((length-span)*0.5) }
+        else { focus*length-span*0.5-anchor/scale }
+    if scale == 1.0 { start = std.f32.round(start) }
+    // At a photo edge leave the missing part of the lens transparent.
+    // Clamping its centre instead would put the wrong pixel under the reticle.
+    if !lens { start = std.f32.clamp(start,0.0,std.f32.max(0.0,length-span)) }
+    let first = std.num.clamp(std.f32.floor(start).to_i64(),0i64,size-1)
+    let phase = start-first.to_f32()
+    let count = std.num.clamp(std.f32.ceil(phase+span).to_i64(),1i64,size-first)
+    SampleAxis { first,count,output,phase,span }
+}
+
+pub fn SampleAxis.tile(a: SampleAxis, u: f32) -> f32 {
+    if a.count == 0 { u } else { (a.phase+u*a.span)/a.count.to_f32() }
+}
+
+pub fn SampleAxis.display(a: SampleAxis, u: f32) -> f32 {
+    if a.count == 0 { u } else { (u*a.count.to_f32()-a.phase)/a.span }
+}
+
+pub fn SampleAxis.index(a: SampleAxis, i: u64, scale: f32) -> i64 {
+    std.f32.floor(a.phase+(i.to_f32()+0.5)/scale).to_i64()
+}
+
+priv fn replicate(mut px: Pixels, area: Region, scale: f32) needs { std.tasks.Tasks } {
+    let x = area.horizontal
+    let y = area.vertical
+    if px.w == x.output && px.h == y.output && scale == 1.0 { return }
+    let columns = Vec.with_capacity<i64>(x.output.to_u64())
+    for i in 0..x.output.to_u64() { columns.push(x.index(i,scale)) }
+    let src = px.rgba.view_of()
+    let stride = x.output.to_u64()*4
+    let out = Vec.filled<u8>(stride*y.output.to_u64(),0)
+    let w = px.w.to_i64()
+    let h = px.h.to_i64()
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(),stride) { j,mut row =>
+        let sy = y.index(j,scale)
+        if sy < 0 || sy >= h { return }
+        for i in 0..columns.len() {
+            let sx = columns[i]
+            if sx < 0 || sx >= w { continue }
+            let at = (sy*w+sx).to_u64()*4
+            for k in 0..4u64 { row[4*i+k] = src[at+k] }
+        }
+    }
+    px.w = x.output
+    px.h = y.output
+    px.rgba = move out
+}

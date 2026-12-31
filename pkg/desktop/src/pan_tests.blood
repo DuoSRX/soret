@@ -267,7 +267,7 @@ test "Compare, crop, view changes and photo navigation end captured pans" {
         s.apply(.Drag(true,-5.0,-8.0))
         assert s.pan_drag
         s.apply(msg.clone())
-        assert !s.pan_drag && !s.panning && s.drag_x < 0 && s.drag_y < 0
+        assert !s.pan_drag && !s.panning && s.drag_x < 0.0 && s.drag_y < 0.0
     }
 }
 

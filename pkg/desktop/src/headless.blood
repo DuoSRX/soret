@@ -132,6 +132,7 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
         for tile in s.tiles { if tile.texture.handle.is_none() { fail bad("Missing thumbnail texture") } }
         if !s.tiles_ready() { fail bad("Incomplete grid") }
     } else {
+        if s.optical.open && s.optical.texture.handle.is_none() { fail bad("No optical texture") }
         if s.pair.active && s.pair.texture.handle.is_none() { fail bad("No comparison texture") }
         if s.developed.handle.is_none() { fail bad("No loupe texture") }
         std.sys.Stdio.eprintln("${s.record.meta.filename} ${s.engine} ${s.developed.w} × ${s.developed.h}, ${ms(s.elapsed)} ms")

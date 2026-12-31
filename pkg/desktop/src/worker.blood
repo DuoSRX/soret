@@ -34,6 +34,7 @@ priv enum Job {
     // Coverage of the one mask in this recipe.
     Matte(soret.catalog.PhotoSummary,soret.catalog.Recipe,str),
     Render(soret.catalog.PhotoRecord, Mode, Viewport, RenderFlags),
+    Lens(soret.catalog.PhotoRecord,Viewport),
     Peer(PeerRequest), ReleasePeer,
     Pick(soret.catalog.PhotoSummary,Mode,Region,soret.catalog.Recipe,Pick),
     Sample(str, Mode, Region, soret.catalog.Recipe, f32, f32),
@@ -46,6 +47,7 @@ priv struct Work {
     generation: u64, epoch: str, job: Job,
     history_focus: str = "",
     ruby: Option<u64> = .None,
+    optical: Option<Job> = .None,
     // During a locked pan both panes must use the same gesture sample.
     linked: Option<PeerRequest> = .None,
 }
@@ -65,6 +67,7 @@ priv enum Done {
     Matte(str,str,soret.catalog.Recipe,f32,Option<Pixels>),
     Versions(str,Vec<Version>), Proof(str,soret.catalog.Recipe,u64,u32,Option<Pixels>),
     Picture(str, Mode, Picture),
+    Lens(str,Pixels),
     Saved(str),
     Peer(soret.catalog.PhotoRecord, Mode, Picture,u64,Option<u64>),
     Scanned(ImportQueue), Imported(soret.catalog.IngestReport),
@@ -244,6 +247,12 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
                     | soret.catalog.Error.CorruptLog { .. } => Option<Pixels>.None,
             }
             .Matte(item.id.clone(),key.clone(),recipe.clone(),covers,move px)
+        },
+        .Lens(r,v) => {
+            slot.load(soret.catalog.summary(r),.Pixels,work.epoch)?
+            slot.load_derivative(r.meta,r.state.recipe.denoise,.Pixels)
+            let pic = slot.render(.Pixels,v,r.state.recipe) ?? fail bad("Could not develop optical loupe")
+            .Lens(r.meta.id.clone(),move pic.developed)
         },
         .Render(r, mode, v, flags) => {
             slot.load(soret.catalog.summary(r), mode, work.epoch)?
@@ -443,8 +452,16 @@ priv fn dispatch(mut slot: Slot, mut peer: Slot, work: Work, stop: std.tasks.Can
     cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result
     needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     if work.job is .ReleasePixels { peer.release_pixels() }
-    if work.job is .Peer | .ReleasePeer { return run_job(mut peer,work,stop) }
+    if work.job is .Peer | .ReleasePeer | .Lens { return run_job(mut peer,work,stop) }
     let result = run_job(mut slot,work,stop,cancel_export)
+    // Keep edits in sync once the original is resident. On navigation
+    // return Fit before starting the full-resolution download and decode.
+    if work.optical is .Some(job) && job is .Lens(r,_) && peer.id == r.meta.id
+        && peer.source is .Some && !stop.is_cancelled() {
+        let other = Work { job: job.clone(),generation: work.generation,epoch: work.epoch.clone() }
+        let frame = run_job(mut peer,other,stop)
+        result.linked = .Some((move frame.retry,move frame.value))
+    }
     if work.linked is .Some(req) && !stop.is_cancelled() {
         let other = Work { job: .Peer(req.clone()), generation: work.generation, epoch: work.epoch.clone() }
         let frame = run_job(mut peer,other,stop)
@@ -471,6 +488,12 @@ priv fn State.visible_keys(s: State) -> Set<str> {
 // Physical GPU ownership stays on the window thread. Only the rows in the
 // current window survive a page change, with no library-sized texture array.
 pub fn State.prune(mut s: State, mut win: ui.Window) needs { Surfaces, ui.WindowHost } {
+    if !s.optical.open || s.optical.photo != s.id() {
+        if !s.optical.texture.handle.is_none() { win.release_image(s.optical.texture.handle) }
+        s.optical.texture = Texture {}
+        s.optical.clean = []
+        s.optical.photo = ""
+    }
     s.prune_looks(mut win)
     s.prune_mattes(mut win)
     s.prune_proof(mut win)
@@ -648,6 +671,9 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         return .Some(.Render(s.render_record(), s.mode, s.viewport,
             s.render_flags()))
     }
+    if s.optical.open && s.optical.pending && !s.navigating && s.record.meta.id != "" {
+        return .Some(s.optical_job())
+    }
     if s.pair.active && s.pair.pending && !s.navigating && ms >= s.pair.retry.after { return .Some(.Peer(s.peer_request())) }
     if s.selection is .Some { return s.selection_job() }
     if s.edits.is_empty() && !s.batches.is_empty() && ms >= s.batch_retry.after {
@@ -728,7 +754,8 @@ pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
         && s.pair.pending && s.pair.record.meta.id != "" && ms >= s.pair.retry.after {
         .Some(s.peer_request())
     } else { .None }
-    .Some(Work { history_focus: if s.mode == .Grid { s.history_focus.clone() } else { "" },job: move job, ruby: s.ruby_index(), linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone() })
+    let optical: Option<Job> = if job is .Render && s.optical.open { .Some(s.optical_job()) } else { .None }
+    .Some(Work { optical: move optical,history_focus: if s.mode == .Grid { s.history_focus.clone() } else { "" },job: move job, ruby: s.ruby_index(), linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone() })
 }
 
 pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
@@ -739,6 +766,9 @@ pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u
     let Result { generation, retry, value, linked } = move result
     if linked is .Some((other,frame)) {
         s.settle_one(mut win,Result { generation, retry: move other, value: move frame },ms)
+    } else if s.optical.open && value is .Ok(.Picture(id,.Loupe,_)) && id == s.id() {
+        // Queue the latest reticle and recipe, even if either moved in flight.
+        s.optical.pending = true
     }
     s.settle_one(mut win,Result { generation, retry: move retry, value: move value },ms)
 }
@@ -750,6 +780,14 @@ priv fn present_region(mut visible: Region, mut viewport: Viewport, move area: R
     if current {
         viewport.x = visible.x
         viewport.y = visible.y
+        viewport.fx = visible.horizontal.phase
+        viewport.fy = visible.vertical.phase
+        viewport.anchor_x = 0.0
+        viewport.anchor_y = 0.0
+        if visible.horizontal.count > 0 {
+            viewport.u = (visible.x.to_f32()+viewport.fx+visible.horizontal.span*0.5)/(visible.max_x+visible.horizontal.count).to_f32()
+            viewport.v = (visible.y.to_f32()+viewport.fy+visible.vertical.span*0.5)/(visible.max_y+visible.vertical.count).to_f32()
+        }
     }
 }
 
@@ -946,6 +984,11 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         .Proof(photo,recipe,index,edge,px) => { let state = s.install_proof(mut win,photo,move recipe,index,edge,move px); s.note_preview(state,ms) },
         .Matte(photo,key,recipe,covers,px) => { let state = s.install_matte(mut win,photo,move key,move recipe,covers,move px); s.note_preview(state,ms) },
         .Look(photo,key,version,px) => { let state = s.install_look(mut win,photo,move key,version,move px); s.note_preview(state,ms) },
+        .Lens(id,px) => {
+            if !s.optical.open || id != s.id() { return }
+            if display(mut win,mut s.optical.texture,mut s.optical.clean,move px,s.clipping) { s.optical.photo = move id }
+            else { s.notice = "Could not upload optical loupe" }
+        },
         .Picture(id, mode, pic) => {
             // During a long drag, present completed frames for this photo while
             // the newest sample waits. Never rewind the requested coordinates.

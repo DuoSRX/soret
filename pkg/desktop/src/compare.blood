@@ -40,6 +40,7 @@ pub fn State.enter_pair(mut s: State) {
         s.notice = "Choose two photos to compare"
         return
     }
+    s.close_optical()
     let other = ""
     if s.marked.len() == 2 && s.marked.contains(s.id()) {
         for id in s.marked { if id != s.id() { other = id.clone() } }
@@ -60,7 +61,7 @@ pub fn State.enter_pair(mut s: State) {
     s.locate_candidate()
     s.pair.swapped = false
     s.pair.focus_peer = false
-    s.pair.viewport = Viewport { w: s.viewport.w, h: s.viewport.h }
+    s.pair.viewport = Viewport { w: s.viewport.w, h: s.viewport.h,zoom_scale: s.viewport.zoom_scale }
     s.pair.record = blank()
     s.pair.area = Region {}
     s.pair.reload = true
@@ -88,19 +89,28 @@ pub fn State.peer_request(mut s: State) -> PeerRequest {
 
 // Map the pan range, not the sensor dimensions. Both panes can reach
 // their edges even when crops or orientations differ.
-priv fn matched_axis(value: i64, limit: i64, other: i64) -> i64 {
-    if value < 0 || limit == 0 { return other/2 }
-    (value*other+limit/2)/limit
+priv fn pan_range(limit: i64, axis: SampleAxis, span: f32) -> f32 {
+    if axis.count == 0 { return limit.to_f32() }
+    std.f32.max(0.0,(limit+axis.count).to_f32()-span)
+}
+
+priv fn matched_axis(value: f32, limit: f32, other: f32) -> f32 {
+    if value < 0.0 || limit <= 0.0 { return other*0.5 }
+    value*other/limit
 }
 
 priv fn matched_view(v: Viewport, area: Region, other: Region) -> Viewport {
-    Viewport { x: matched_axis(v.x,area.max_x,other.max_x), y: matched_axis(v.y,area.max_y,other.max_y), ..v }
+    let w = v.w.to_f32()/v.zoom_scale
+    let h = v.h.to_f32()/v.zoom_scale
+    let x = matched_axis(v.x.to_f32()+v.fx,pan_range(area.max_x,area.horizontal,w),pan_range(other.max_x,other.horizontal,w))
+    let y = matched_axis(v.y.to_f32()+v.fy,pan_range(area.max_y,area.vertical,h),pan_range(other.max_y,other.vertical,h))
+    panned_view(v,other,x,y)
 }
 
-pub fn State.pair_pan(mut s: State, peer: bool, x: i64, y: i64) {
+pub fn State.pair_pan(mut s: State, peer: bool, x: f32, y: f32) {
     let area = if peer { s.pair.area } else { s.area }
     if area.source.is_empty() { return }
-    let v = Viewport { x: std.num.clamp(x,0i64,area.max_x), y: std.num.clamp(y,0i64,area.max_y), ..s.viewport }
+    let v = panned_view(if peer { s.pair.viewport } else { s.viewport },area,x,y)
     if !peer || s.pair.locked {
         let next = if peer { matched_view(v,area,s.area) } else { v }
         if next != s.viewport { s.viewport = next; s.render = true; s.generation += 1 }
@@ -118,7 +128,8 @@ pub fn State.pair_action(mut s: State, move action: PairAction) {
             s.pair.locked = !s.pair.locked
             if s.pair.locked {
                 let area = if s.pair.focus_peer { s.pair.area } else { s.area }
-                s.pair_pan(s.pair.focus_peer,area.x,area.y)
+                let (x,y) = pan_origin(if s.pair.focus_peer { s.pair.viewport } else { s.viewport },area)
+                s.pair_pan(s.pair.focus_peer,x,y)
             }
         },
         .Focus(peer) => s.pair.focus_peer = peer,
@@ -126,14 +137,7 @@ pub fn State.pair_action(mut s: State, move action: PairAction) {
         .Drag(peer,start,dx,dy) => {
             s.pair.focus_peer = peer
             if s.mode != .Pixels { return }
-            let area = if peer { s.pair.area } else { s.area }
-            if start {
-                s.drag_x = if area.source.is_empty() { -1 } else { area.x }
-                s.drag_y = area.y
-            }
-            if s.drag_x < 0 { return }
-            s.pan(s.drag_x-std.f32.round(dx*s.bounds.scale).to_i64(),
-                s.drag_y-std.f32.round(dy*s.bounds.scale).to_i64(),true)
+            drag_photo(mut s,peer,start,dx,dy)
         },
         .Flag(peer,flag) => {
             s.pair.focus_peer = peer
@@ -155,10 +159,12 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
         let art = v.style(ui.Style { bg: .Some(hex(t.p.mat)),clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(t.p.accent,0.86)) })
         v.row("art", ui.Box { h: .Fill, align: .Center, justify: .Center, style: art }) { mut v =>
             if r.meta.id != "" && !tex.handle.is_none() && (peer || s.shown == r.meta.id) {
-                let size = fit(tex,w-24.0,h-68.0,if zoom { s.bounds.scale } else { 0.0 })
+                let ready = if peer { !s.pair.area.source.is_empty() } else { !s.area.source.is_empty() }
+                let size = fit(tex,w-24.0,h-68.0,if zoom && ready { s.bounds.scale } else { 0.0 })
                 v.image("photo",size,tex.handle)
             } else { v.text("loading","Developing…",t.note) }
         }
+        photo_wheel(mut v,peer)
         if zoom {
             v.on_drag { ev =>
                 if ev.kind is .Cancel | .End { return .Some(Msg.EndPan) }
@@ -200,7 +206,7 @@ priv fn compare_view(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, h: f32) {
         let omitted = s.area.omitted_spots + s.pair.area.omitted_spots
         let status = if s.notice != "" { s.notice.clone() }
             else if s.mode == .Pixels && omitted > 0 { "$side active   ·   ${spot_hint(omitted)}" }
-            else { "$side active   ·   Click to focus   ·   Z for Fit / 1:1   ·   Drag to pan" }
+            else { "$side active   ·   Click to focus   ·   Z for Fit or zoom   ·   Drag to pan" }
         v.text_box("status",status,.Fill,fixed(18.0),t.body)
         cancel_button(mut v,s,t)
         tool_button(mut v,"prev","‹ Prev",62.0,25.0,t.button,.Move(-1),s.candidate(-1) is .Some,t)

@@ -24,7 +24,7 @@ priv struct Inspection {
 }
 
 priv fn gesturing(s: State) -> bool {
-    s.dragging || s.number is .Some || s.fine is .Some || s.pan_drag || s.slider_press is .Some || s.local.name_draft is .Some || s.local.handle != .None
+    s.dragging || s.number is .Some || s.fine is .Some || s.pan_drag || s.optical.grab is .Some || s.slider_press is .Some || s.local.name_draft is .Some || s.local.handle != .None
 }
 
 priv fn loaded(s: State) -> bool { s.id() != "" && s.record.meta.id == s.id() && !s.navigating }
@@ -32,7 +32,7 @@ priv fn loaded(s: State) -> bool { s.id() != "" && s.record.meta.id == s.id() &&
 priv fn settled(s: State) -> bool {
     if s.selection is .Some || s.busy && !s.exports.in_flight || gesturing(s) || s.navigating || s.panning || s.reload || s.sync || s.open || !s.edits.is_empty()
         || s.control_work is .Some || s.auto is .Some || s.paste_request is .Some || s.preparing_paste
-        || s.clipping_retry || s.pair.pending || s.id() != s.record.meta.id { return false }
+        || s.clipping_retry || s.optical.pending || s.pair.pending || s.id() != s.record.meta.id { return false }
     if s.id() == "" { return true }
     if s.mode != .Grid && (s.render || s.shown != s.id() || s.developed.handle.is_none()) { return false }
     if s.proof.active && !s.proof_ready() { return false }
@@ -54,7 +54,9 @@ priv fn inspect(s: State) -> Inspection {
         collapse_stacks: s.collapse, rail: s.rail, inspector: s.inspector, before: s.before, split: s.split,
         clipping: s.clipping, bw: s.preview_bw || s.record.state.recipe.color.bw,
         flag: s.record.state.flag, rating: s.record.state.rating,
-        zoom: ZoomRect { x: s.area.x,y: s.area.y,width: s.viewport.w,height: s.viewport.h },
+        zoom: ZoomRect { x: s.area.x,y: s.area.y,
+            width: if s.area.horizontal.count > 0 { s.area.horizontal.count.to_u32() } else { s.viewport.w },
+            height: if s.area.vertical.count > 0 { s.area.vertical.count.to_u32() } else { s.viewport.h } },
         undo_depth: s.past.len(), redo_depth: s.future.len(),
         busy: !settled(s), notice: s.notice.clone(), recipe_rev: s.record.state.recipe_rev, generation: s.generation }
 }

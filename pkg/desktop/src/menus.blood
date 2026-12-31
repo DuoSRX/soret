@@ -1,7 +1,7 @@
 namespace soret.desktop
 
 @derive(Copy, Eq)
-priv enum Menu { Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp), Display }
+priv enum Menu { Zoom, Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp), Display }
 
 priv const DISPLAY_ITEMS: [str; 4] = ["Histogram","Render time (ms)","Blood accent","Settings…"]
 
@@ -13,7 +13,7 @@ priv struct Popup {
 }
 
 priv fn menu_count(menu: Menu) -> u64 {
-    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), .Display => DISPLAY_ITEMS.len(), _ => SHAPES.len()+SEMANTIC.len() }
+    match menu { .Zoom => ZOOM_STEPS.len(), .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), .Display => DISPLAY_ITEMS.len(), _ => SHAPES.len()+SEMANTIC.len() }
 }
 
 pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
@@ -23,6 +23,7 @@ pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
         return
     }
     match menu {
+        .Zoom => s.apply(.Zoom(.Set(ZOOM_STEPS[i]))),
         .Sort => s.apply(.Sort(i)),
         .Balance => s.apply(.Develop(.Wb(i))),
         .Aspect => s.apply(.Aspect(i)),
@@ -62,11 +63,11 @@ priv fn menu_button(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing,
 
 // The overlay belongs to the window, outside the inspector scroll clip.
 priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
-    let width = 172.0f32
+    let width = if p.menu == .Zoom { 118.0f32 } else { 172.0 }
     let height = 10.0+28.0*menu_count(p.menu).to_f32()
     let vp = v.vp()
     let anchor = p.rect
-    let raw_x = if p.menu == .Display { anchor.x+anchor.w-width } else { anchor.x }
+    let raw_x = if p.menu == .Display || p.menu == .Zoom { anchor.x+anchor.w-width } else { anchor.x }
     let x = if anchor.w == 0.0 { (vp.w-width)/2.0 } else { std.f32.clamp(raw_x,8.0,vp.w-width-8.0) }
     let below = anchor.y+anchor.h+4.0
     let y = if anchor.h == 0.0 { (vp.h-height)/2.0 } else if below+height <= vp.h-8.0 { below } else { anchor.y-height-4.0 }
@@ -85,10 +86,12 @@ priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
             v.col("list",ui.Box { w: fixed(width),pad: ui.Insets.all(5.0),style }) { mut v =>
                 for i in 0..menu_count(p.menu) {
                     let label = match p.menu {
+                        .Zoom => ZOOM_LABELS[i].clone(),
                         .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), .Aspect => ASPECTS[i].clone(),
                         .Display => DISPLAY_ITEMS[i].clone(), _ => if i < SHAPES.len() { SHAPE_NAMES[i].clone() } else { SEMANTIC[i-SHAPES.len()].clone() },
                     }
                     let on = match p.menu {
+                        .Zoom => ZOOM_STEPS[i] == (if s.mode == .Pixels { s.viewport.zoom_scale } else { 0.0 }),
                         .Sort => s.sort == i, .Balance => wb_index(s.record.state.recipe.wb) == i,
                         .Display => match i { 0 => s.show_histogram, 1 => s.show_timing, 2 => s.blood_accent, _ => false },
                         _ => false,

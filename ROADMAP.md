@@ -18,6 +18,7 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 - People and Faces view: XMP face region read/write, editable face boxes in Loupe, `person:` search, and optional local face detection/recognition.
 
 ### Darkroom and retouching depth
+- **Realistic physical film simulation** with spectral dye-layer film stocks, chemical print process curves, physically modeled silver-halide grain, optical halation, and highlight bloom.
 - Spots and removal: PatchMatch content-aware fill, Visualize Spots dust overlay, and red/pet eye removal.
 - Tone and color: parametric tone curve splits, on-image Targeted Adjustment Tool for Curves and HSL, Point Color, and Camera Calibration.
 - Optics and geometry: Auto Upright (Auto, Level, Vertical, Full, Guided) and Auto Straighten.

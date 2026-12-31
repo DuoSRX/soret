@@ -124,15 +124,21 @@ test "Fit clicks, clean zoom out, wheel and drag retain normalized burst focus" 
     s.shown = "a"
     scene.invalidate()
     s.area = viewport_region(6000,4000,soret.catalog.Crop {},s.viewport)
-    assert s.area.x == 3700 && s.area.y == 1100
+    // A Fit click preserves the point under the pointer, not the centre.
+    let left = std.f32.round(3700.0f32-image.w*0.5).to_i64()
+    let top = std.f32.round(1100.0f32+image.h*0.2).to_i64()
+    assert s.area.x == left && s.area.y == top
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     route(mut scene,mut s,mut shell,.Wheel { x: 550.0,y: 350.0,precise: true,dx: 12.0,dy: -5.0 })
-    assert s.viewport.x == 3724 && s.viewport.y == 1090
+    assert s.viewport.x == left+24 && s.viewport.y == top-10
     pointer_drag(mut scene,mut s,mut shell,550.0,350.0,30.0,20.0)
-    assert s.mode == .Pixels && s.viewport.x == 3640 && s.viewport.y == 1060
+    // The wheel's pending displacement survives the drag and navigation.
+    let x = left+24-60
+    let y = top-10-40
+    assert s.mode == .Pixels && s.viewport.x == x && s.viewport.y == y
     s.key(.Right)
     let next = viewport_region(12000,8000,soret.catalog.Crop {},s.viewport)
-    assert s.id() == "b" && next.x == 8080 && next.y == 2620
+    assert s.id() == "b" && next.x == 2*x+800 && next.y == 2*y+500
     s.shown = "b"
     scene.invalidate()
     s.area = move next
