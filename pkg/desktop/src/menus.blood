@@ -1,7 +1,9 @@
 namespace soret.desktop
 
 @derive(Copy, Eq)
-priv enum Menu { Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp) }
+priv enum Menu { Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp), Display }
+
+priv const DISPLAY_ITEMS: [str; 3] = ["Histogram","Render time (ms)","Blood accent"]
 
 @derive(Copy)
 priv struct Popup {
@@ -11,7 +13,7 @@ priv struct Popup {
 }
 
 priv fn menu_count(menu: Menu) -> u64 {
-    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), _ => SHAPES.len() }
+    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), .Display => DISPLAY_ITEMS.len(), _ => SHAPES.len() }
 }
 
 pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
@@ -23,6 +25,11 @@ pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
         .Append(op) => {
             s.apply(.Local(.Operation(op)))
             s.apply(.Local(.Append(SHAPES[i])))
+        },
+        .Display => match i {
+            0 => s.apply(.Theme(.Histogram)),
+            1 => s.apply(.Theme(.Timing)),
+            _ => s.apply(.Theme(.Accent(!s.blood_accent))),
         },
     }
 }
@@ -53,7 +60,8 @@ priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
     let height = 10.0+28.0*menu_count(p.menu).to_f32()
     let vp = v.vp()
     let anchor = p.rect
-    let x = if anchor.w == 0.0 { (vp.w-width)/2.0 } else { std.f32.clamp(anchor.x,8.0,vp.w-width-8.0) }
+    let raw_x = if p.menu == .Display { anchor.x+anchor.w-width } else { anchor.x }
+    let x = if anchor.w == 0.0 { (vp.w-width)/2.0 } else { std.f32.clamp(raw_x,8.0,vp.w-width-8.0) }
     let below = anchor.y+anchor.h+4.0
     let y = if anchor.h == 0.0 { (vp.h-height)/2.0 } else if below+height <= vp.h-8.0 { below } else { anchor.y-height-4.0 }
     let layer = v.style(ui.Style { overlay: true,blocks_input: true })
@@ -71,10 +79,13 @@ priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
             v.col("list",ui.Box { w: fixed(width),pad: ui.Insets.all(5.0),style }) { mut v =>
                 for i in 0..menu_count(p.menu) {
                     let label = match p.menu {
-                        .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), .Aspect => ASPECTS[i].clone(), _ => SHAPE_NAMES[i].clone(),
+                        .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), .Aspect => ASPECTS[i].clone(),
+                        .Display => DISPLAY_ITEMS[i].clone(), _ => SHAPE_NAMES[i].clone(),
                     }
                     let on = match p.menu {
-                        .Sort => s.sort == i, .Balance => wb_index(s.record.state.recipe.wb) == i, _ => false,
+                        .Sort => s.sort == i, .Balance => wb_index(s.record.state.recipe.wb) == i,
+                        .Display => match i { 0 => s.show_histogram, 1 => s.show_timing, _ => s.blood_accent },
+                        _ => false,
                     }
                     let item = v.style(ui.Style { bg: .Some(hex(if p.cursor == .Some(i) { t.p.hover } else { t.p.raise })),
                         hover_bg: .Some(hex(t.p.hover)),radius: 5.0 })

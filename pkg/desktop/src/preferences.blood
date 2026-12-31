@@ -3,7 +3,7 @@ namespace soret.desktop
 @derive(Eq,std.Json)
 priv struct Preferences {
     width: u64, height: u64, rail: bool, inspector: bool, sort: u64, panel: u64, thumb: u64,
-    darkroom_rail: bool, dark: bool, blood_accent: bool, dark_mat: bool,
+    darkroom_rail: bool, dark: bool, blood_accent: bool, dark_mat: bool, show_histogram: bool, show_timing: bool,
     card_order: Vec<u64>, cards_open: Vec<bool>, console: bool, drawer: bool,
 }
 
@@ -12,7 +12,7 @@ pub fn State.preferences(s: State) -> Preferences {
     Preferences { width: std.f32.round(s.window.w).to_u64(),height: std.f32.round(s.window.h).to_u64(),
         rail: if grid { s.rail } else { s.other_rail },darkroom_rail: if grid { s.other_rail } else { s.rail },
         inspector: s.inspector,sort: s.sort,panel: if s.panel == 4 { 0 } else { s.panel },thumb: s.thumb,
-        dark: s.dark,blood_accent: s.blood_accent,dark_mat: s.dark_mat,
+        dark: s.dark,blood_accent: s.blood_accent,dark_mat: s.dark_mat,show_histogram: s.show_histogram,show_timing: s.show_timing,
         card_order: s.card_order.to_vec(),cards_open: s.opened.to_vec(),console: s.console,drawer: s.drawer }
 }
 
@@ -60,6 +60,8 @@ pub fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
     s.dark = saved_flag(obj,"dark",s.dark)
     s.blood_accent = saved_flag(obj,"blood_accent",s.blood_accent)
     s.dark_mat = saved_flag(obj,"dark_mat",s.dark_mat)
+    s.show_histogram = saved_flag(obj,"show_histogram",s.show_histogram)
+    s.show_timing = saved_flag(obj,"show_timing",s.show_timing)
     s.console = saved_flag(obj,"console",s.console)
     s.drawer = saved_flag(obj,"drawer",s.drawer)
     s.card_order = saved_order(obj,s.card_order)

@@ -30,9 +30,10 @@ priv fn tooltip_text(id: ui.Id) -> str {
         if id == head.child(key) { return text.clone() }
     }
     if id == line_id() { return "Search   ${mod_key}F     Commands   ${mod_key}K" }
-    for (key,text) in [("Neutral","Neutral accent"),("Blood","Blood accent")] {
-        if id == head.child("accent").child(key) { return text.clone() }
-    }
+    if id == head.child("display") { return "Display options" }
+    let warnings = rack.child("meter").child("plot").child("warnings")
+    if id == warnings.child("Shadows") { return "Shadow clipping (crushed blacks) · Click or press J" }
+    if id == warnings.child("Highlights") { return "Highlight clipping (blown whites) · Click or press J" }
     for (key,text) in [("undo","Undo   ${mod_key}Z"),("redo","Redo   ${shift_key}Z")] {
         if id == head.child("history").child(key) { return text.clone() }
     }

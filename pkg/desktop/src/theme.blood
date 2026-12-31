@@ -49,13 +49,15 @@ priv fn palette(dark: bool = true, blood: bool = true, dark_mat: bool = false) -
 }
 
 @derive(Copy, Eq)
-priv enum ThemeAction { Dark, Accent(bool), Mat }
+priv enum ThemeAction { Dark, Accent(bool), Mat, Histogram, Timing }
 
 pub fn State.theme_action(mut s: State, action: ThemeAction) {
     match action {
         .Dark => s.dark = !s.dark,
         .Accent(blood) => s.blood_accent = blood,
         .Mat => s.dark_mat = !s.dark_mat,
+        .Histogram => s.show_histogram = !s.show_histogram,
+        .Timing => s.show_timing = !s.show_timing,
     }
 }
 
@@ -148,6 +150,7 @@ priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, style: ui.St
         "arrow.counterclockwise" => "↺",
         "bandage" => "✚",
         "camera.filters" => "◍",
+        "chart.bar" => "▤",
         "circle" => "○",
         "circle.circle" => "◎",
         "circle.dashed" => "◌",
@@ -157,12 +160,14 @@ priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, style: ui.St
         "doc.on.clipboard" => "doc.on.doc",
         "drop" => "◊",
         "exclamationmark.triangle" => "⚠",
+        "gearshape" => "⚙",
         "line.3.horizontal" => "≡",
         "paintbrush.pointed" => "✎",
         "rectangle.split.3x1" => "▥",
         "square.on.circle" => "⧉",
         "square.split.2x1" => "◧",
         "square.stack.3d.up" => "❐",
+        "timer" => "⏱",
         "wand.and.stars" => "✦",
         _ => name.clone(),
     } }
@@ -225,33 +230,19 @@ priv fn mode_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, active
     v.describe(if active { ui.SELECTED } else { 0 },label)
 }
 
-priv fn accent_toggle(mut v: ui.View<Msg>, t: Theme) {
-    let style = v.style(ui.Style { bg: .Some(hex(t.p.well)),corners: .Capsule,border_w: t.pixel,border: .Some(hex(t.p.line)) })
-    v.row("accent",ui.Box { w: .Hug,h: fixed(24.0),align: .Center,gap: 1.0,pad: ui.Insets.xy(2.0,0.0),style }) { mut v =>
-        for blood in [false,true] {
-            let on = t.p.blood == blood
-            let label = if blood { "Blood" } else { "Neutral" }
-            let face = v.style(ui.Style { corners: .Capsule,bg: .Some(if on { hex(t.p.on) } else { ui.Color.clear() }),
-                hover_bg: .Some(hex(if on { t.p.on_hover } else { t.p.hover },if on { 1.0 } else { 0.7 })) })
-            v.row(label,ui.Box { w: .Hug,h: fixed(20.0),align: .Center,gap: 5.0,pad: ui.Insets.xy(if on { 7.0 } else { 5.0 },0.0),style: face }) { mut v =>
-                if blood { dot(mut v,"dot",0xd93b3e,8.0) }
-                else {
-                    // Half light, half dark. The pair reads as "no color".
-                    v.row("dot",ui.Box { w: .Hug }) { mut v =>
-                        for left in [true,false] {
-                            let r = 4.0f32
-                            let half = v.style(ui.Style { bg: .Some(hex(if left { 0xd6d7dc } else { 0x77787f })),
-                                radii: .Some(ui.CornerRadii.new(if left { r } else { 0.0 },if left { 0.0 } else { r },if left { 0.0 } else { r },if left { r } else { 0.0 })) })
-                            v.rect(if left { "light" } else { "dark" },ui.Box.fixed(4.0,8.0).with_style(half))
-                        }
-                    }
-                }
-                if on { v.text("label",label,ink(mut v,t.p.text,11.5,ui.FACE_MEDIUM)) }
-            }
-            v.on_click(.Theme(.Accent(blood)))
-            v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },"$label accent")
-        }
+priv fn display_button(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let open = s.popup is .Some(p) && p.menu == .Display
+    let style = v.style(ui.Style { radius: 6.0,bg: .Some(if open { hex(t.p.raise) } else { ui.Color.clear() }),
+        hover_bg: .Some(hex(t.p.hover,0.7)) })
+    v.row("display",ui.Box { w: fixed(28.0),h: fixed(28.0),align: .Center,justify: .Center,style }) { mut v =>
+        symbol(mut v,"glyph","gearshape",15.0,ink(mut v,if open { t.p.accent_text } else { t.p.soft },15.0))
     }
+    v.on_click(.Popup(.Display,ui.Rect.zero()))
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        if ev.kind is .Down { button: .Left,.. } { return .Send(Msg.Popup(.Display,ev.rect)) }
+        .Pass
+    }
+    v.describe(if open { ui.EXPANDED } else { 0 },"Display options")
 }
 
 priv fn sidebar_button(mut v: ui.View<Msg>, left: bool, shown: bool, t: Theme) {
@@ -338,7 +329,7 @@ priv fn header(mut v: ui.View<Msg>, s: State, t: Theme) {
         }
         icon_button(mut v,"theme",if s.dark { "moon" } else { "sun.max" },if s.dark { "Switch to light mode" } else { "Switch to dark mode" },
             .Theme(.Dark),t)
-        accent_toggle(mut v,t)
+        display_button(mut v,s,t)
         if !s.pair.active && s.id() != "" {
             if !s.proof.active { sidebar_button(mut v,false,s.inspector,t) }
             let style = v.style(ui.Style { radius: 7.0,bg: .Some(hex(t.p.cta)),hover_bg: .Some(hex(t.p.cta_hover)),pressed_bg: .Some(hex(t.p.cta_press)) })

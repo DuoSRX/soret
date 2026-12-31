@@ -59,12 +59,13 @@ priv fn histogram(mut v: ui.View<Msg>, hist: heme.develop.Histogram, t: Theme, c
         v.row("warnings",ui.Box { h: fixed(22.0),pad: ui.Insets.xy(3.0,2.0) }) { mut v =>
             for shadow in [true,false] {
                 let label = if shadow { "Shadows" } else { "Highlights" }
+                let kind = if shadow { "Shadow" } else { "Highlight" }
                 let lit = if shadow { hist.clipped_shadows > 0 } else { hist.clipped_highlights > 0 }
                 let color = if lit { if shadow { t.p.shadow_clip } else { 0xe5484d } } else { t.p.faint }
                 let style = v.style(ui.Style { radius: 5.0,bg: .Some(if clipping { hex(t.p.on) } else { ui.Color.clear() }),hover_bg: .Some(hex(t.p.hover,0.8)) })
                 v.row(label,ui.Box { w: fixed(18.0),h: fixed(18.0),align: .Center,justify: .Center,style }) { mut v => dot(mut v,"dot",color,if lit { 7.0 } else { 5.0 }) }
                 v.on_click(.Clipping)
-                v.describe(if clipping { ui.SELECTED } else { 0 },if lit { "$label are clipped. Toggle warnings" } else { "Toggle clipping warnings" })
+                v.describe(if clipping { ui.SELECTED } else { 0 },if lit { "$label are clipped. Click or press J to toggle overlay" } else { "$kind clipping warning. Click or press J to toggle overlay" })
                 if shadow { v.space() }
             }
         }
@@ -480,15 +481,18 @@ priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme, width: f32) {
         panel_tabs(mut v,s,t)
         let console = s.console_open()
         let editing = s.editing()
-        if editing || s.panel == MASKS {
-            let matte = s.panel == MASKS && s.local.mask < s.record.state.recipe.masks.len()
+        let matte = s.panel == MASKS && s.local.mask < s.record.state.recipe.masks.len()
+        let meter = (editing || s.panel == MASKS) && (s.show_histogram || matte)
+        if meter {
             v.row("meter",ui.Box {}) { mut v =>
-                histogram(mut v,s.current_histogram(),t,s.clipping,if matte { w-MATTE_W } else { w },if console { 62.0 } else if s.panel == MASKS { MATTE_H } else { 84.0 })
-                if matte { matte_preview(mut v,s,t) }
+                if s.show_histogram {
+                    histogram(mut v,s.current_histogram(),t,s.clipping,if matte { w-MATTE_W } else { w },if console { 62.0 } else if s.panel == MASKS { MATTE_H } else { 84.0 })
+                }
+                if matte { matte_preview(mut v,s,t,if s.show_histogram { MATTE_W } else { w }) }
             }
         }
         if editing && !console { edited_filter(mut v,s,t) }
-        else if s.panel == MASKS { rule(mut v,"meter-line",t) }
+        else if s.panel == MASKS && meter { rule(mut v,"meter-line",t) }
         if editing {
             v.scroll("controls",ui.Box { h: .Fill,pad: ui.Insets { left: 8.0-t.pixel,right: 8.0,bottom: 6.0 } }) { mut v => edit_stack(mut v,s,t) }
         } else {

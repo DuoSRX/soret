@@ -328,7 +328,7 @@ pub fn State.proof_key(mut s: State, key: ui.KeyIn) {
 // Anything else that acts on a photo returns to the darkroom first.
 priv fn keeps_proof(msg: Msg) -> bool {
     msg is .Key | .Proof | .Theme | .Line | .SliderSample | .SliderEnd | .SliderReset | .FineStart | .FineMove | .ScrubEnd
-        | .Typing | .Blur | .Header | .FieldShortcut | .FieldTab | .Popup | .Dismiss | .Reveal | .Copy | .Hints | .Export | .Deliver | .Field
+        | .Typing | .Blur | .Header | .FieldShortcut | .FieldTab | .Popup | .Dismiss | .MenuItem | .MenuStep | .Reveal | .Copy | .Hints | .Export | .Deliver | .Field
 }
 
 priv fn short_band(p: Param) -> str {

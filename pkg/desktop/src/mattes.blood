@@ -130,9 +130,9 @@ priv fn matte_image(mut v: ui.View<Msg>, s: State, name: str, key: str, w: f32, 
     }
 }
 
-priv fn matte_preview(mut v: ui.View<Msg>, s: State, t: Theme) {
+priv fn matte_preview(mut v: ui.View<Msg>, s: State, t: Theme, w: f32 = MATTE_W) {
     let on = s.local.cover == .Matte
-    matte_image(mut v,s,"matte",mask_key(s.local.mask),MATTE_W,MATTE_H,true,t)
+    matte_image(mut v,s,"matte",mask_key(s.local.mask),w,MATTE_H,true,t)
     v.on_click(.Local(.Cover(if on { .Ruby } else { .Matte })))
     v.describe(if on { ui.SELECTED } else { 0 },if on { "Show the photo again" } else { "Show this matte over the photo" })
 }

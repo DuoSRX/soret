@@ -42,12 +42,23 @@ test "theme, accent and photo mat switch live and survive a restart" {
         assert !s.dark && s.palette().chrome == 0xf3f3f5 && s.palette().card == 0xffffff && s.palette().mat == 0xe6e6eb
         clicks_at(mut scene,mut s,mut shell,panel_rect(scene,mat),1)
         assert s.dark_mat && s.palette().mat == 0x1a1a1a && s.palette().chrome == 0xf3f3f5
-        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","accent","Neutral"]),1)
+        assert panel_rect(scene,["root","header","accent"]).w == 0.0
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","display"]),1)
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","Blood accent"]),1)
         assert !s.blood_accent
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","display"]),1)
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","Histogram"]),1)
+        assert !s.show_histogram
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","display"]),1)
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","Render time (ms)"]),1)
+        assert s.show_timing
         s.checkpoint(1)?
         let b = State {}
         b.restore("prefs")
-        assert !b.dark && !b.blood_accent && b.dark_mat && b.palette() == s.palette()
+        assert !b.dark && !b.blood_accent && b.dark_mat && !b.show_histogram && b.show_timing && b.palette() == s.palette()
         for mods in [ui.Mods { cmd: true,shift: true },ui.Mods { ctrl: true,shift: true }] {
             for ch in [76u32,108] {
                 let before = s.dark
@@ -55,15 +66,60 @@ test "theme, accent and photo mat switch live and survive a restart" {
                 assert s.dark != before
             }
         }
-        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","accent","Blood"]),1)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","display"]),1)
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","Blood accent"]),1)
         assert s.blood_accent
         // Unknown or damaged values fall back one by one.
         std.sys.Fs.write_atomic(soret.catalog.join_path("prefs","preferences.json"),
-            b"{\"dark\":\"no\",\"blood_accent\":false,\"card_order\":[0,1,2,3,4,5,6,6],\"cards_open\":[true],\"console\":true}")?
+            b"{\"dark\":\"no\",\"blood_accent\":false,\"show_histogram\":\"bad\",\"show_timing\":true,\"card_order\":[0,1,2,3,4,5,6,6],\"cards_open\":[true],\"console\":true}")?
         let c = State {}
         c.restore("prefs")
-        assert c.dark && !c.blood_accent && c.card_order == CARD_ORDER && c.opened == (State {}).opened && c.console
+        assert c.dark && !c.blood_accent && c.show_histogram && c.show_timing && c.card_order == CARD_ORDER && c.opened == (State {}).opened && c.console
     }
+}
+
+test "hiding histogram reclaims space, timing toggles in Loupe and Grid, and clipping dots have tooltips" {
+    let s = local_state()
+    s.shown = s.id()
+    s.engine = "HSP1"
+    s.elapsed = 12400000
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let plot_h = panel_rect(scene,["root","body","rack","meter","plot"]).h
+    let controls_h = panel_rect(scene,["root","body","rack","controls"]).h
+    assert plot_h > 80.0
+    assert panel_rect(scene,["root","body","center","loupe","hud","timing"]).w == 0.0
+    let shadow_id = window_root().child("root").child("body").child("rack").child("meter").child("plot").child("warnings").child("Shadows")
+    let highlight_id = window_root().child("root").child("body").child("rack").child("meter").child("plot").child("warnings").child("Highlights")
+    assert tooltip_text(shadow_id).contains("Shadow clipping") && tooltip_text(highlight_id).contains("Highlight clipping")
+    // Hide histogram via Command Line and enable render timing.
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("histogram")))
+    s.apply(.Line(.Enter))
+    assert !s.show_histogram
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("render time")))
+    s.apply(.Line(.Enter))
+    assert s.show_timing
+    frame(mut scene,s,mut shell)
+    assert panel_rect(scene,["root","body","rack","meter","plot"]).h == 0.0
+    assert panel_rect(scene,["root","body","rack","controls"]).h >= controls_h + plot_h - 1.0
+    assert panel_rect(scene,["root","body","center","loupe","hud","timing"]).w > 40.0
+    // In Masks with a mask and hidden histogram, the matte preview expands to full rack width.
+    s.apply(.Local(.Masks))
+    s.apply(.Local(.Create(.Linear)))
+    frame(mut scene,s,mut shell)
+    assert panel_rect(scene,["root","body","rack","meter","plot"]).w == 0.0
+    assert panel_rect(scene,["root","body","rack","meter","matte"]).w > MATTE_W + 100.0
+    // Grid timing shows in the timeline strip when enabled.
+    s.apply(.Mode(.Grid))
+    s.engine = "Grid"
+    s.elapsed = 4200000
+    frame(mut scene,s,mut shell)
+    assert panel_rect(scene,["root","body","center","strip","timing"]).w > 40.0
 }
 
 // A column of accented switches would drown the photo. Only an edit earns it.

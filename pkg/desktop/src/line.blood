@@ -112,6 +112,8 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "sun.max",title: "Light mode",words: "theme",hint: if s.dark { "⇧${m}L" } else { "" },on: !s.dark,msg: .Line(.Go(.Light)) },
         Verb { icon: "circle.fill",title: "Blood accent",words: "red crimson color",on: s.blood_accent,msg: .Line(.Go(.Blood)) },
         Verb { icon: "circle",title: "Neutral accent",words: "gray grey color",on: !s.blood_accent,msg: .Line(.Go(.Neutral)) },
+        Verb { icon: "chart.bar",title: "Histogram",words: "chart graph meter show hide",on: s.show_histogram,msg: .Theme(.Histogram) },
+        Verb { icon: "timer",title: "Render time",words: "ms timing speed hud performance",on: s.show_timing,msg: .Theme(.Timing) },
         Verb { icon: "crop",title: "Crop and straighten",words: "frame rotate aspect",hint: if s.mode == .Grid { "" } else { "C" },msg: .Line(.Go(.Crop)) },
         Verb { icon: "square.split.2x1",title: "Before and after",words: "original compare",hint: "\\",on: s.before,msg: .Compare },
         Verb { icon: "exclamationmark.triangle",title: "Clipping warnings",words: "highlights shadows",hint: "J",on: s.clipping,msg: .Clipping },

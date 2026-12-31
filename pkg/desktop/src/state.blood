@@ -108,6 +108,8 @@ pub struct State {
     dark: bool = true,
     blood_accent: bool = true,
     dark_mat: bool = false,
+    show_histogram: bool = true,
+    show_timing: bool = false,
     card_order: [u64; 8] = CARD_ORDER,
     opened: [bool; 8] = [true,true,false,false,false,false,false,false],
     edited_only: bool = false,

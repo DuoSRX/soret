@@ -259,7 +259,13 @@ priv fn timeline_bar(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                 v.on_click(.Time(.Clear))
                 v.describe(0,"Show every date")
             }
-            density(mut v,s,l.w-24.0-size-width-24.0,t)
+            let timing_w = if s.show_timing && s.engine != "" && l.w >= 640.0 { 96.0f32 } else { 0.0 }
+            density(mut v,s,l.w-24.0-size-width-24.0-(if timing_w > 0.0 { timing_w+12.0 } else { 0.0 }),t)
+            if timing_w > 0.0 {
+                v.row("timing",ui.Box { w: fixed(timing_w),justify: .End }) { mut v =>
+                    v.text("value","${s.engine} · ${ms(s.elapsed)} ms",v.style(ui.Style { color: .Some(hex(t.p.soft)),font: numeric_font(.Right,11.5) }))
+                }
+            }
         }
         v.row("scale",ui.Box { w: fixed(size),justify: .End }) { mut v => thumbnail_slider(mut v,s.thumb,t) }
     }

@@ -271,6 +271,8 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
         s.dark = prefs.dark
         s.blood_accent = prefs.blood_accent
         s.dark_mat = prefs.dark_mat
+        s.show_histogram = prefs.show_histogram
+        s.show_timing = prefs.show_timing
         s.card_order = prefs.card_order
         s.opened = prefs.opened
         s.console = prefs.console
