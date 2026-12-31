@@ -1,0 +1,440 @@
+namespace soret.desktop
+
+priv fn proof_state(w: f32 = 1440.0, h: f32 = 900.0) -> State {
+    let s = local_state()
+    s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+    s.apply(.Proof(.Toggle))
+    s.proof.versions = .Some([])
+    move s
+}
+
+test "the test strip opens from every entrance and Escape changes nothing" {
+    let s = local_state()
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    s.key(.Char { ch: 116 })
+    assert s.proof.active && inspect(s).mode == "strip"
+    s.key(.Escape)
+    assert !s.proof.active && s.mode == .Loupe && s.past.is_empty()
+    frame(mut scene,s,mut shell)
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","views","proof"]),1)
+    assert s.proof.active
+    s.proof.versions = .Some([])
+    frame(mut scene,s,mut shell)
+    // One current edit and four strips fill the window side by side.
+    let right = 0.0f32
+    for i in 0..5u64 {
+        let strip = scene.rect_of(window_root().child("root").child("proof").child("strip").index(i)) ?? ui.Rect.zero()
+        assert strip.w > 200.0 && strip.x >= right && strip.h > 600.0
+        right = strip.x+strip.w
+    }
+    assert std.f32.abs(right-1440.0) < 1.0
+    let bar = panel_rect(scene,["root","proof-tools"])
+    assert bar.h >= 43.0 && bar.h <= PROOF_BAR && bar.y+bar.h <= 900.5
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","proof-tools","cancel"]),1)
+    assert !s.proof.active
+    // Any other tool closes it and still does its job.
+    s.apply(.Proof(.Toggle))
+    s.apply(.Rate(3))
+    assert !s.proof.active && s.record.state.rating == 3
+    s.apply(.Proof(.Toggle))
+    s.apply(.Local(.Masks))
+    assert !s.proof.active && s.panel == MASKS
+    let empty = State {}
+    empty.apply(.Proof(.Toggle))
+    assert !empty.proof.active
+}
+
+test "four curated looks fill the strip, skipping the look already on the photo" {
+    let s = proof_state()
+    let names: Vec<str> = []
+    for x in s.strips() { names.push(x.title.clone()) }
+    assert std.text.join(names," / ") == "Ember / Portra Warm / Nordic Cool / Silver B&W"
+    assert s.strips()[0].look == .Some(PROOF_LOOKS[0]) && s.strips()[0].recipe == look(PROOF_LOOKS[0])
+    let list = s.strips()
+    for i in 0..4u64 { for j in 0..i { assert list[i].recipe != list[j].recipe && list[i].title != list[j].title } }
+    s.leave_proof()
+    s.apply(.Preset(PROOF_LOOKS[1]))
+    s.apply(.Proof(.Toggle))
+    s.proof.versions = .Some([])
+    assert s.strips().len() == 4 && !s.strips().any({ x => x.look == .Some(PROOF_LOOKS[1]) })
+    // Other versions of the photo go first.
+    s.proof.versions = .Some([Version { id: "x",title: "Original",recipe: soret.catalog.Recipe {} },Version { id: "y",title: "Copy 2",recipe: look(5) }])
+    let mixed = s.strips()
+    assert mixed.len() == 4 && mixed[0].title == "Original" && mixed[1].recipe == look(5) && mixed[1].look is .None && mixed[2].look is .Some
+}
+
+test "1 to 4 and the arrows choose a strip and Amount scales only that strip" {
+    let s = proof_state()
+    let base = s.strips()
+    for (key,at) in [(ui.KeyIn.Char { ch: 51 },2u64),(.Char { ch: 49 },0),(.Left,3),(.Right,0),(.Right,1)] {
+        s.key(key)
+        assert s.proof.cursor == at
+    }
+    s.apply(.Proof(.Amount(140.0,false)))
+    let next = s.strips()
+    assert next[1].recipe != base[1].recipe && next[0].recipe == base[0].recipe && next[2].recipe == base[2].recipe
+    let p = recipe_shifts(soret.catalog.Recipe {},base[1].recipe)[0]
+    let q = recipe_shifts(soret.catalog.Recipe {},next[1].recipe)[0]
+    assert p.ticks && std.f32.abs(q.to-0.5) >= std.f32.abs(p.to-0.5)
+    for (asked,kept) in [(20.0f32,0.6f32),(400.0,1.4),(100.0,1.0)] {
+        s.apply(.Proof(.Amount(asked,false)))
+        assert s.proof.amounts[1] == kept && s.proof.amounts[0] == 1.0
+    }
+    assert s.strips()[1].recipe == base[1].recipe && s.past.is_empty() && s.edits.is_empty()
+    // The slider itself, dragged on screen.
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let bar = panel_rect(scene,["root","proof-tools","Amount"])
+    assert bar.w == 180.0
+    pointer_drag(mut scene,mut s,mut shell,bar.x+90.0,bar.y+bar.h/2.0,45.0,0.0)
+    assert s.proof.amounts[1] > 1.1 && s.proof.amounts[1] <= 1.4 && !s.dragging && s.past.is_empty()
+    let photo = scene.rect_of(window_root().child("root").child("proof").child("strip").index(4).child("photo")) ?? ui.Rect.zero()
+    clicks_at(mut scene,mut s,mut shell,photo,1)
+    assert s.proof.cursor == 3
+}
+
+test "a version blends between the current edit and itself" {
+    let now = look(1)
+    let to = look(3)
+    assert blend(now,to,1.0) == to
+    let less = blend(now,to,0.6)
+    let more = blend(now,to,1.4)
+    for p in look_params() {
+        let (a,b) = (p.value(now),p.value(to))
+        if a == b { assert p.value(less) == a && p.value(more) == a; continue }
+        let (lo,hi) = p.bounds()
+        assert std.f32.abs(p.value(less)-(a+(b-a)*0.6)) <= p.step()
+        assert std.f32.abs(p.value(more)-std.f32.clamp(a+(b-a)*1.4,lo,hi)) <= p.step()
+    }
+}
+
+test "Keep is one Undo step, Tweak continues in the darkroom and Keep as new look adds a version" {
+    let s = proof_state()
+    s.key(.Char { ch: 50 })
+    s.apply(.Proof(.Amount(120.0,false)))
+    let want = s.strips()[1].recipe
+    s.key(.Enter)
+    assert !s.proof.active && s.record.state.recipe == want && s.past.len() == 1 && s.edits.len() == 1
+    assert s.mode == .Loupe && s.marked_look() == .Some(PROOF_LOOKS[1]) && !s.toast.agent
+    s.undo(false)
+    assert s.record.state.recipe.is_default() && s.past.is_empty()
+    s.undo(true)
+    assert s.record.state.recipe == want
+    s.apply(.Proof(.Toggle))
+    s.proof.versions = .Some([])
+    s.inspector = false
+    let tweak = s.strips()[0].recipe
+    s.key(.Char { ch: 116 })
+    assert !s.proof.active && s.record.state.recipe == tweak && s.past.len() == 2 && s.inspector && s.panel == 0
+    // From the Grid, Keep returns there and Tweak doesn't.
+    s.apply(.Mode(.Grid))
+    s.apply(.Proof(.Toggle))
+    s.proof.versions = .Some([])
+    s.key(.Char { ch: 52 })
+    s.key(.Enter)
+    assert s.mode == .Grid && s.past.len() == 3
+}
+
+test "strips read other versions from the catalog, render on the worker and save as copies" {
+    provide { soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            std.sys.Fs.make_dir_all("photos")?
+            std.sys.Fs.write_atomic("photos/test.jpg",example()?)?
+            let _ = Catalog.import_path("photos",false,stop.token())?
+            let s = State { client: "editor",reload: false,sync: false }
+            s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 1.0 })
+            s.browse(Catalog.page(Query {})?)
+            s.receive_record(Catalog.photo(s.id())?)
+            let id = s.id()
+            let slot = Slot { id: id.clone(),preview: .Some(test_linear()?) }
+            defer slot.close()
+            s.apply(.Proof(.Toggle))
+            let order: Vec<u64> = []
+            for step in 0..12u64 {
+                let job = s.proof_job() ?? break
+                let done = run_job(mut slot,Work { generation: s.generation,epoch: "",job: move job },stop.token())
+                if done.value is .Ok(.Proof(_,_,index,_,px)) { order.push(index); assert px is .Some }
+                s.settle(mut win,move done,step)
+                // The test window has no GPU to upload to.
+                if !s.proof.tiles.is_empty() { let i = s.proof.tiles.len()-1; pretend_drawn(mut s.proof.tiles[i].state,mut s.proof.tiles[i].texture) }
+            }
+            assert order == [0u64,1,2,3,4].to_vec() && s.proof_ready() && s.proof.versions is .Some(list) && list.is_empty()
+            // A drag redraws the strip in hand alone, at half the size.
+            let full = s.proof_edge()
+            s.apply(.Proof(.Amount(80.0,true)))
+            assert s.proof_job() is .Some(.Proof(_,_,index,edge)) && index == 1 && edge == full/2
+            s.dragging = false
+            assert !s.proof_ready()
+            let recipe = s.strips()[0].recipe
+            s.apply(.Proof(.Fork))
+            assert s.proof.active && s.proof.saved[0] && s.past.is_empty()
+            s.issue_copy()
+            assert s.past.len() == 1 && s.record.state.recipe.is_default()
+            let copy = s.edits[0].photo_id.clone()
+            assert copy != id && s.edits.len() == 2 && s.edits[0].kind is .CreateVirtualCopy { source_id,copy_label }
+                && source_id == id && copy_label.ends_with("80%")
+            s.stamp_edits(now_ms())
+            assert Catalog.push(s.edits,"")?.applied.len() == 2
+            s.edits.clear()
+            assert Catalog.photo(copy)?.state.recipe == recipe && Catalog.photo(id)?.state.recipe.is_default()
+            // The next strip starts with the copy, and the copy sees its original.
+            let own = find_versions(soret.catalog.summary(Catalog.photo(id)?))?
+            assert own.len() == 1 && own[0].id == copy && own[0].recipe == recipe && own[0].title.ends_with("80%")
+            let other = find_versions(soret.catalog.summary(Catalog.photo(copy)?))?
+            assert other.len() == 1 && other[0].id == id && other[0].title == "Original"
+            // One Undo removes the copy and nothing else.
+            s.undo(false)
+            assert s.edits.len() == 1 && s.edits[0].photo_id == copy && s.edits[0].kind == .SetDeleted(true)
+            s.leave_proof()
+            s.prune_proof(mut win)
+            assert s.proof.tiles.is_empty()
+        }
+    }
+}
+
+test "shifts rank the strongest changes and assistant edits are marked apart from your own" {
+    let now = soret.catalog.Recipe {}
+    let next = soret.catalog.Recipe {}
+    set_param(.Exposure,mut next,1.0)
+    set_param(.Shadows,mut next,60.0)
+    set_param(.Clarity,mut next,5.0)
+    set_param(.Temp,mut next,-10.0)
+    let list = recipe_shifts(now,next)
+    assert list.len() == 4 && list[0].label == "Shadows" && list[0].text == "+60" && list[0].from == 0.5 && list[0].to == 0.8
+    assert recipe_shifts(now,now).is_empty() && shift_summary(now,next).ends_with("· 1 more")
+    let s = local_state()
+    s.cursor.epoch = "catalog"
+    let input = soret.automation.ConditionalRecipe { epoch: "catalog",op_id: "agent",client_id: "agent",expected_recipe_rev: 0,recipe: next.clone() }
+    s.install_commit("a",input,soret.catalog.RecipeCommit { status: "applied",seq: 1,current_recipe_rev: 1,updated_at_ms: 9 })
+    assert s.toast.agent && s.toast.undo && s.toast.text == shift_summary(now,next) && s.past.len() == 1
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
+    frame(mut scene,s,mut shell)
+    assert panel_rect(scene,["feedback","toast","agent"]).w > 0.0
+    s.apply(.Develop(.Bw))
+    s.apply(.Copy)
+    assert !s.toast.agent
+    // Safelight amber never matches the Blood accent, in either theme.
+    for dark in [true,false] {
+        s.dark = dark
+        s.blood_accent = true
+        let p = s.palette()
+        assert p.agent != p.accent && (p.agent == 0xfb923c || p.agent == 0xf59e0b)
+    }
+}
+
+test "strip, masks, sentence and commands keep their layout in both themes and sizes" {
+    for (w,h) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
+        for dark in [true,false] {
+            for view in ["strip","mixed","masks","matte","spots","sentence","command","grid","unfolded"] {
+                let s = local_state()
+                s.dark = dark
+                s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+                s.fields[5] = "/Users/test/A long folder name for exported photos"
+                match view {
+                    "strip" | "mixed" => {
+                        s.record.state.recipe = look(1)
+                        s.apply(.Proof(.Toggle))
+                        s.proof.versions = .Some(if view == "strip" { [] } else {
+                            [Version { id: "x",title: "A version with a very long name that cannot fit",recipe: look(5) }] })
+                    },
+                    "masks" | "matte" => {
+                        s.apply(.Local(.Masks))
+                        s.apply(.Local(.Create(.Linear)))
+                        s.apply(.Local(.Create(.Radial)))
+                        s.apply(.Local(.Append(.Luma)))
+                        s.apply(.Local(.Append(.Color)))
+                        if view == "matte" { s.apply(.Local(.Cover(.Matte))); s.apply(.Local(.Reverse(1))) }
+                    },
+                    "spots" => s.apply(.Local(.Spots)),
+                    "sentence" => s.apply(.Line(.Export)),
+                    "command" => { s.apply(.Line(.Open)); s.apply(.Line(.Text("e"))) },
+                    _ => {
+                        s.mode = .Grid
+                        s.items[0].stack_id = .Some("one")
+                        s.items[0].stack_count = 12
+                        s.items[0].rating = 5
+                        s.items[0].flag = .Pick
+                        s.items[0].recipe_rev = 3
+                        s.items[1].source_id = .Some("a")
+                        s.collapse = view == "grid"
+                    },
+                }
+                let scene = ui.Scene.open<Msg>(4096,w,h)
+                defer scene.close()
+                let shell = ui.FakeShell {}
+                frame(mut scene,s,mut shell)
+                for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
+                    let known = f.rule is .RowAlignmentDrift | .PillPadAsymmetry
+                    let note = if known { "" } else { "$view $w $dark: ${f.rule.slug()} ${f.detail} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}" }
+                    assert note == ""
+                }
+            }
+        }
+    }
+}
+
+// Stand in for an upload where a test has no GPU.
+priv fn pretend_drawn(mut state: PreviewState, mut texture: Texture) {
+    state = .Ready
+    if ui.ExternalSlot.new(1) is .Some(slot) { texture = Texture { handle: ui.ImageId.external(slot),w: 64,h: 48 } }
+}
+
+// Finish all five strips without a worker.
+priv fn draw_strips(mut s: State) {
+    s.proof.tiles.clear()
+    for i in 0..5u64 {
+        let r = s.proof_recipe(i) ?? soret.catalog.Recipe {}
+        s.proof.tiles.push(ProofTile { index: i,recipe: move r,edge: s.proof_edge(),texture: Texture { handle: s.developed.handle,w: 64,h: 48 } })
+    }
+}
+
+priv fn tiny_picture() -> Option<Pixels> { .Some(Pixels { w: 2,h: 2,rgba: Vec.filled<u8>(16,200),histogram: heme.develop.Histogram {} }) }
+
+priv fn first_shift(s: State, next: soret.catalog.Recipe) -> str {
+    let list = recipe_shifts(s.record.state.recipe,next)
+    if list.is_empty() { "" } else { "${list[0].label} ${list[0].text}" }
+}
+
+test "a strip is ready only with a picture on the GPU, and a refused upload ends in a clean failure" {
+    provide { ui.WindowHost } {
+        let s = proof_state()
+        let edge = s.proof_edge()
+        draw_strips(mut s)
+        s.render = false
+        assert !s.developed.handle.is_none() && s.proof_ready() && settled(s) && s.proof_job() is .None
+        // An empty handle is not a picture, whatever the state says.
+        s.proof.tiles[2].texture = Texture {}
+        assert !s.proof_ready() && !settled(s) && !s.proof_failed() && s.proof_job() is .Some(.Proof(_,_,index,_)) && index == 2
+        // A picture drawn for a smaller strip is not done either.
+        draw_strips(mut s)
+        s.proof.tiles[1].edge = edge/2
+        assert !s.proof_ready()
+        // This window has no GPU, so every upload is refused.
+        draw_strips(mut s)
+        let _ = s.proof.tiles.pop()?
+        let win = ui.Window.headless(.Dark)
+        let recipe = s.proof_recipe(4) ?? fail bad("Missing strip")
+        let ms = 1000u64
+        for step in 1..UPLOAD_TRIES+1 {
+            let job = s.proof_job() ?? fail bad("Missing retry")
+            assert job is .Proof(_,r,index,_) && index == 4 && r == recipe
+            s.settle(mut win,Result { generation: s.generation,value: .Ok(.Proof("a",recipe.clone(),4,edge,tiny_picture())) },ms)
+            assert !s.proof_ready() && !settled(s) && s.notice == "Could not upload preview"
+            assert s.proof_failed() == (step == UPLOAD_TRIES)
+            // Tries are spaced out, never a busy loop.
+            if step < UPLOAD_TRIES { assert s.thumb_retry.after > ms }
+            ms = s.thumb_retry.after+1
+        }
+        assert s.proof_job() is .None
+        // Automation hears about it at once instead of waiting for a timeout.
+        let shot = Waiting { req_id: 5,slot: 0,method: "ui_screenshot",args: UiArgs {},expected_photo: "a",target_gen: 0,deadline: 90000 }
+        assert advance_control(mut s,mut shot,win,1,false) is .Some(reply) && reply.error && reply.json.contains("CAPTURE_FAILED")
+        // A new proposal gets new tries.
+        s.apply(.Proof(.Choose(3)))
+        s.apply(.Proof(.Amount(80.0,false)))
+        assert !s.proof_failed() && s.proof_job() is .Some
+        s.leave_proof()
+        assert !s.proof_failed()
+    }
+}
+
+test "preset and mask thumbnails retry a refused upload, then stop" {
+    provide { ui.WindowHost } {
+        // This window has no GPU, so every upload is refused.
+        let win = ui.Window.headless(.Dark)
+        let s = local_state()
+        s.drawer = true
+        let job = s.look_job() ?? fail bad("Missing thumbnail")
+        assert job is .Look(_,_,key,version) && key == "built-in/Natural" && version == s.look_version
+        for step in 1..UPLOAD_TRIES+1 {
+            let state = s.install_look(mut win,"a","built-in/Natural",s.look_version,tiny_picture())
+            assert state == (if step < UPLOAD_TRIES { PreviewState.Retry(step) } else { .Failed })
+            assert s.look_job() is .Some(.Look(_,_,key,_)) && (key == "built-in/Natural") == (step < UPLOAD_TRIES)
+        }
+        s.look_version += 1
+        assert s.look_job() is .Some(.Look(_,_,key,_)) && key == "built-in/Natural"
+        let m = local_state()
+        m.apply(.Local(.Masks))
+        m.apply(.Local(.Create(.Linear)))
+        let want = matte_recipe(m.record.state.recipe,m.record.state.recipe.masks[0])
+        for step in 1..UPLOAD_TRIES+1 {
+            let state = m.install_matte(mut win,"a","mask/0",want.clone(),0.5,tiny_picture())
+            assert (state == .Failed) == (step == UPLOAD_TRIES) && m.mask_covers() is .None
+            assert m.matte_job() is .Some(.Matte(_,_,key)) && (key == "mask/0") == (step < UPLOAD_TRIES)
+        }
+    }
+}
+
+test "a version that differs only outside the usual sliders is never called the same" {
+    let s = proof_state()
+    assert first_shift(s,s.record.state.recipe) == ""
+    for i in 0..8u64 {
+        let r = s.record.state.recipe.clone()
+        let want = match i {
+            0 => { r.optics.lens_correction = false; "Lens profile Off" },
+            1 => { r.color.defringe_purple = 40.0; "Purple" },
+            2 => { r.denoise.luma_detail = 70.0; "Luma Detail" },
+            3 => { r.optics.remove_ca = false; "Remove CA Off" },
+            4 => { r.color.bw_mix.red = 20.0; "Other adjustments" },
+            5 => { r.color.lut_strength = 0.5; "Other adjustments" },
+            6 => { r.crop.vertical = 12.0; "Vertical" },
+            _ => { r.color.grade.blending = 80.0; "Blending" },
+        }
+        assert first_shift(s,r).starts_with(want)
+        s.proof.versions = .Some([Version { id: "v",title: "Copy 1",recipe: r.clone() }])
+        s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+        let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        let notes = window_root().child("root").child("proof").child("strip").index(1).child("notes").child("words")
+        assert scene.rect_of(notes.child("same")) is .None && scene.rect_of(notes.child("shifts")) is .Some
+        s.proof.versions = .Some([Version { id: "v",title: "Copy 1",recipe: s.record.state.recipe.clone() }])
+        frame(mut scene,s,mut shell)
+        assert scene.rect_of(notes.child("same")) is .Some && scene.rect_of(notes.child("shifts")) is .None
+    }
+}
+
+test "virtual copies are found by their original, not by a shared file name" {
+    provide { soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        // Two folders, each with its own IMG_0001 and one copy of it.
+        let ops: Vec<soret.catalog.SyncOp> = []
+        for i in 0..2u64 {
+            let meta = fixture(std.text.repeat(["a","b"][i],64)).meta
+            meta.filename = "IMG_0001.jpg"
+            meta.thumb_key = "thumbs/sample.jpg"
+            meta.preview_key = "previews/sample.jpg"
+            meta.original_key = "originals/sample.jpg"
+            let copy = std.text.repeat(["c","d"][i],64)
+            ops.push(soret.catalog.SyncOp { op_id: "photo$i",client_id: "t",timestamp_ms: 1,photo_id: meta.id.clone(),kind: .UpsertPhoto(meta.clone()) })
+            ops.push(soret.catalog.SyncOp { op_id: "copy$i",client_id: "t",timestamp_ms: 2,photo_id: move copy,
+                kind: .CreateVirtualCopy { source_id: meta.id.clone(),copy_label: "Copy" } })
+        }
+        assert log.append(ops)?.len() == 4
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let (a,b,c) = (std.text.repeat("a",64),std.text.repeat("b",64),std.text.repeat("c",64))
+            assert Catalog.page(Query { text: "IMG_0001.jpg" })?.total == 4
+            let s = State { reload: false,sync: false }
+            s.apply(.Library(.Copies(a.clone())))
+            let page = Catalog.page(Query { text: s.query.clone() })?
+            assert page.total == 2 && !page.items.any({ p => p.id != a && p.source_id != .Some(a.clone()) })
+            let own = find_versions(soret.catalog.summary(Catalog.photo(a)?))?
+            assert own.len() == 1 && own[0].id == c
+            let other = find_versions(soret.catalog.summary(Catalog.photo(c)?))?
+            assert other.len() == 1 && other[0].id == a && other[0].id != b
+        }
+    }
+}

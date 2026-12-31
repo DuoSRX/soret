@@ -1,6 +1,5 @@
 namespace soret.desktop
 
-priv const LOOKS: [str; 6] = ["Natural Punch", "Warm Film", "Cool Matte", "High-Contrast B&W", "Portrait Soft", "Landscape Clarity"]
 priv const FORMATS: [str; 6] = ["jpeg", "png", "webp", "avif", "jxl", "tiff"]
 
 @derive(std.Json, Eq)
@@ -23,36 +22,6 @@ priv struct PasteRequest {
     mask: soret.catalog.RecipeMask,
     ids: Vec<str>,
     recipe: soret.catalog.Recipe,
-}
-
-priv fn look(i: u64) -> soret.catalog.Recipe {
-    let r = soret.catalog.Recipe {}
-    match i {
-        0 => { r.tone.contrast = 16.0; r.color.vibrance = 20.0; r.detail.clarity = 10.0 },
-        1 => {
-            r.wb.temp = 15.0
-            r.tone.highlights = -24.0
-            r.tone.blacks = 12.0
-            r.color.saturation = -10.0
-            r.color.grade.highlights = soret.catalog.GradeWheel { hue_deg: 42.0, saturation: 14.0 }
-        },
-        2 => {
-            r.wb.temp = -12.0
-            r.tone.contrast = -10.0
-            r.color.saturation = -12.0
-            r.curves.master = [soret.catalog.CurvePoint { x: 0.0, y: 0.08 },
-                soret.catalog.CurvePoint { x: 0.55, y: 0.55 }, soret.catalog.CurvePoint { x: 1.0, y: 0.96 }]
-        },
-        3 => { r.color.bw = true; r.tone.contrast = 36.0; r.tone.blacks = -18.0 },
-        4 => {
-            r.detail.clarity = -18.0
-            r.tone.shadows = 20.0
-            r.wb.temp = 6.0
-            r.color.hsl.orange.luminance = 10.0
-        },
-        _ => { r.detail.clarity = 25.0; r.detail.dehaze = 12.0; r.color.vibrance = 28.0; r.tone.highlights = -30.0 },
-    }
-    move r
 }
 
 priv fn output(fields: [str], format: u64) -> Output fails { soret.catalog.Error } {
@@ -197,6 +166,7 @@ pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapsh
         if next == item.recipe { continue }
         changes.push(recipe_change(item.id,item.recipe,next))
         s.enqueue(item.id,.SetRecipe(move next))
+        if item.id == s.record.meta.id { s.recall_look() }
     }
     if changes.is_empty() { return }
     let what = if changes.len() == 1 { s.photo_name(changes[0].id) } else { "${changes.len()} photos" }

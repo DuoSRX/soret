@@ -1,0 +1,394 @@
+namespace soret.desktop
+
+priv const LIGHT: u64 = 0
+priv const COLOR: u64 = 1
+priv const CURVE: u64 = 2
+priv const GRADING: u64 = 3
+priv const MIXER: u64 = 4
+priv const DETAIL: u64 = 5
+priv const OPTICS: u64 = 6
+priv const FRAME: u64 = 7
+
+priv const CARD_ORDER: [u64; 8] = [LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS,FRAME]
+priv const CARD_KEYS: [str; 8] = ["light","color","curve","grading","mixer","detail","optics","frame"]
+priv const CARD_NAMES: [str; 8] = ["Light","Color","Curve","Color Grading","HSL Mixer","Detail","Optics","Frame"]
+priv const BANDS: [str; 8] = ["Red","Orange","Yellow","Green","Aqua","Blue","Purple","Magenta"]
+priv const BAND_HUES: [f32; 8] = [2.0,28.0,52.0,128.0,178.0,216.0,272.0,318.0]
+priv const ZONES: [str; 3] = ["Shadows","Midtones","Highlights"]
+
+@derive(Copy)
+priv enum CardAction {
+    Fold(u64), Bypass(u64), Reset(u64), Grip(u64,ui.DragEvent), Step(u64,bool),
+    Edited(bool), Console, Mixer(u64), ResetWheel(u64),
+}
+
+// A bypass only affects the live view. It ends as soon as one of the card's
+// own values changes, so a slider never looks dead.
+priv struct Bypass {
+    cards: [bool; 8],
+    recipe: soret.catalog.Recipe,
+}
+
+@derive(Copy)
+priv struct CardDrag {
+    card: u64,
+    y: f32,
+    moved: bool = false,
+    // Position among the other visible cards.
+    slot: u64 = 0,
+}
+
+// The panel names used by automation predate the cards.
+priv fn panel_card(panel: u64) -> Option<u64> {
+    match panel { 0 => .Some(LIGHT), 1 => .Some(CURVE), 2 => .Some(MIXER), 3 => .Some(GRADING), 8 => .Some(OPTICS), _ => .None }
+}
+
+priv fn card_params(card: u64) -> Vec<Param> {
+    match card {
+        LIGHT => [Param.Exposure,.Contrast,.Highlights,.Shadows,.Whites,.Blacks],
+        COLOR => [Param.Temp,.Tint,.Vibrance,.Saturation],
+        GRADING => [Param.Balance,.Blending],
+        MIXER => {
+            let list: Vec<Param> = []
+            for i in 0..24u64 { list.push(mixer_param(i/8,i%8)) }
+            move list
+        },
+        DETAIL => [Param.Texture,.Clarity,.Dehaze,.Luma,.LumaDetail,.Chroma,.Sharpen,.Radius,.Masking,.Vignette,.Grain,.Size,.Roughness],
+        OPTICS => [Param.Purple,.Green],
+        FRAME => [Param.Angle,.Vertical,.Horizontal,.Distortion],
+        _ => [],
+    }
+}
+
+priv fn mixer_param(tab: u64, band: u64) -> Param {
+    match tab { 0 => .Hue(band), 1 => .Sat(band), _ => .Light(band) }
+}
+
+pub fn Param.edited(p: Param, r: soret.catalog.Recipe) -> bool { p.value(r) != p.value(soret.catalog.Recipe {}) }
+
+priv fn flat(p: [soret.catalog.CurvePoint]) -> bool {
+    if p.len() < 2 { return true }
+    for a in p { if a.x != a.y { return false } }
+    p[0].x == 0.0 && p[p.len()-1].x == 1.0
+}
+
+priv fn wheel_edited(w: soret.catalog.GradeWheel) -> bool { w.saturation != 0.0 || w.luminance != 0.0 }
+
+// Count what the photographer can see and reset. A hue at zero saturation
+// or a B&W mix on a color photo has no effect.
+priv fn card_edits(r: soret.catalog.Recipe, card: u64) -> u64 {
+    let neutral = soret.catalog.Recipe {}
+    let n = 0u64
+    for p in card_params(card) { if p.value(r) != p.value(neutral) { n += 1 } }
+    match card {
+        COLOR => if r.color.bw {
+            n += 1
+            for i in 0..8u64 { if Param.Mix(i).value(r) != 0.0 { n += 1 } }
+        },
+        CURVE => for i in 0..4u64 { if !flat(points(r.curves,i)) { n += 1 } },
+        GRADING => for i in 0..3u64 {
+            let w = wheel(r.color.grade,i)
+            if w.saturation != 0.0 { n += 1 }
+            if w.luminance != 0.0 { n += 1 }
+        },
+        OPTICS => {
+            if !r.optics.lens_correction { n += 1 }
+            if !r.optics.remove_ca { n += 1 }
+        },
+        FRAME => {
+            let c = r.crop
+            if c.left != 0.0 || c.top != 0.0 || c.right != 1.0 || c.bottom != 1.0 { n += 1 }
+            if c.turns != 0 { n += 1 }
+            if c.flip_h { n += 1 }
+            if c.flip_v { n += 1 }
+        },
+        _ => {},
+    }
+    n
+}
+
+// Sliders, curve channels, wheels and toggles across all eight cards.
+priv const CONTROL_COUNT: u64 = 80
+
+priv fn edited_controls(r: soret.catalog.Recipe) -> u64 {
+    let n = 0u64
+    for i in 0..8u64 { n += card_edits(r,i) }
+    n
+}
+
+priv fn clear_card(mut r: soret.catalog.Recipe, card: u64) {
+    let d = soret.catalog.Recipe {}
+    match card {
+        LIGHT => r.tone = d.tone,
+        COLOR => {
+            r.wb = d.wb
+            r.color.vibrance = 0.0
+            r.color.saturation = 0.0
+            r.color.bw = false
+            r.color.bw_mix = d.color.bw_mix
+        },
+        CURVE => r.curves = move d.curves,
+        GRADING => r.color.grade = d.color.grade,
+        MIXER => r.color.hsl = d.color.hsl,
+        DETAIL => { r.detail = d.detail; r.denoise = d.denoise },
+        OPTICS => { r.optics = d.optics; r.color.defringe_purple = 0.0; r.color.defringe_green = 0.0 },
+        _ => r.crop = d.crop,
+    }
+}
+
+priv fn same_card(a: soret.catalog.Recipe, b: soret.catalog.Recipe, card: u64) -> bool {
+    match card {
+        LIGHT => a.tone == b.tone,
+        COLOR => a.wb == b.wb && a.color.vibrance == b.color.vibrance && a.color.saturation == b.color.saturation
+            && a.color.bw == b.color.bw && a.color.bw_mix == b.color.bw_mix,
+        CURVE => a.curves == b.curves,
+        GRADING => a.color.grade == b.color.grade,
+        MIXER => a.color.hsl == b.color.hsl,
+        DETAIL => a.detail == b.detail && a.denoise == b.denoise,
+        OPTICS => a.optics == b.optics && a.color.defringe_purple == b.color.defringe_purple && a.color.defringe_green == b.color.defringe_green,
+        _ => a.crop == b.crop,
+    }
+}
+
+pub fn State.card_off(s: State, card: u64) -> bool {
+    if s.bypass.lookup(s.record.meta.id) is .Some(b) { return b.cards[card] && same_card(b.recipe,s.record.state.recipe,card) }
+    false
+}
+
+pub fn State.any_bypassed(s: State) -> bool {
+    for i in 0..8u64 { if s.card_off(i) && card_edits(s.record.state.recipe,i) > 0 { return true } }
+    false
+}
+
+// Drop the bypass for good once a value has changed. Comparing alone would
+// switch the card off again if a drag passes over the stored value.
+pub fn State.wake_cards(mut s: State) {
+    let id = s.record.meta.id.clone()
+    let old = (s.bypass.lookup(id) ?? return).clone()
+    let live = false
+    let changed = false
+    for i in 0..8u64 {
+        if !old.cards[i] { continue }
+        if same_card(old.recipe,s.record.state.recipe,i) { live = true } else { old.cards[i] = false; changed = true }
+    }
+    if !changed { return }
+    if live { s.bypass.insert(id,move old) } else { let _ = s.bypass.remove(id) }
+}
+
+pub fn State.set_bypass(mut s: State, card: u64, off: bool) {
+    let id = s.record.meta.id.clone()
+    if id == "" { return }
+    s.wake_cards()
+    let next = if s.bypass.lookup(id) is .Some(b) { b.clone() } else { Bypass { cards: [false; 8],recipe: soret.catalog.Recipe {} } }
+    if next.cards[card] == off { return }
+    next.cards[card] = off
+    next.recipe = s.record.state.recipe.clone()
+    let live = false
+    for on in next.cards { if on { live = true } }
+    if live { s.bypass.insert(id,move next) } else { let _ = s.bypass.remove(id) }
+}
+
+pub fn State.darkroom(s: State) -> bool { s.mode != .Grid && !s.pair.active && !s.proof.active }
+pub fn State.editing(s: State) -> bool { s.panel <= 4 || s.panel == 8 }
+pub fn State.console_open(s: State) -> bool { s.console && s.darkroom() && s.editing() && !s.cropping }
+
+pub fn State.card_open(s: State, card: u64) -> bool {
+    if s.console_open() { true } else if s.edited_only { !s.folded[card] } else { s.opened[card] }
+}
+
+pub fn State.holding(s: State, p: Slider) -> bool {
+    s.held == .Some(p) || s.number == .Some(p) || s.fine is .Some((key,_,_)) && key == p
+}
+
+priv fn slider_card(p: Slider) -> Option<u64> {
+    match p {
+        .Wheel(_) => .Some(GRADING),
+        .Global(key) => match key {
+            .Exposure | .Contrast | .Highlights | .Shadows | .Whites | .Blacks => .Some(LIGHT),
+            .Temp | .Tint | .Vibrance | .Saturation | .Mix(_) => .Some(COLOR),
+            .GradeLight(_) | .Balance | .Blending => .Some(GRADING),
+            .Hue(_) | .Sat(_) | .Light(_) => .Some(MIXER),
+            .Purple | .Green => .Some(OPTICS),
+            .Angle | .Vertical | .Horizontal | .Distortion => .Some(FRAME),
+            _ => .Some(DETAIL),
+        },
+        _ => .None,
+    }
+}
+
+// Keep the control under the pointer mounted while its value crosses zero.
+priv fn State.held_card(s: State) -> Option<u64> {
+    if s.held is .Some(p) { return slider_card(p) }
+    if s.number is .Some(p) { return slider_card(p) }
+    if s.fine is .Some((p,_,_)) { return slider_card(p) }
+    if s.curving { .Some(CURVE) } else { .None }
+}
+
+pub fn State.visible_cards(s: State) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let held = s.held_card()
+    for i in s.card_order {
+        if s.edited_only && !s.console_open() && card_edits(s.record.state.recipe,i) == 0 && held != .Some(i) { continue }
+        list.push(i)
+    }
+    move list
+}
+
+// Rough heights balance the two columns. Cards still read in global order.
+priv fn console_columns(order: [u64; 8]) -> (Vec<u64>,Vec<u64>) {
+    let heights = [230.0f32,196.0,158.0,206.0,274.0,372.0,122.0,196.0]
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let a = 0.0f32
+    let b = 0.0f32
+    for i in order {
+        if a <= b { left.push(i); a += heights[i] } else { right.push(i); b += heights[i] }
+    }
+    (move left,move right)
+}
+
+priv fn rack_id() -> ui.Id { window_root().child("root").child("body").child("rack") }
+
+pub fn State.card_id(s: State, card: u64) -> ui.Id {
+    let root = rack_id().child("controls")
+    if !s.console_open() { return root.child(CARD_KEYS[card]) }
+    let (left,_) = console_columns(s.card_order)
+    root.child("columns").child(if left.contains(card) { "left" } else { "right" }).child(CARD_KEYS[card])
+}
+
+// Move one card within the visible list. Hidden cards keep their places.
+priv fn reorder_cards(order: [u64; 8], visible: [u64], card: u64, slot: u64) -> [u64; 8] {
+    let rest: Vec<u64> = []
+    for i in visible { if i != card { rest.push(i) } }
+    if rest.is_empty() { return order }
+    let next: Vec<u64> = []
+    let before: Option<u64> = if slot < rest.len() { .Some(rest[slot]) } else { .None }
+    let after = rest[rest.len()-1]
+    for i in order {
+        if i == card { continue }
+        if before == .Some(i) { next.push(card) }
+        next.push(i)
+        if before is .None && i == after { next.push(card) }
+    }
+    let out = order
+    for i in 0..8u64 { out[i] = next[i] }
+    out
+}
+
+pub fn State.move_card(mut s: State, card: u64, slot: u64) {
+    s.card_order = reorder_cards(s.card_order,s.visible_cards(),card,slot)
+}
+
+priv fn State.drag_card(mut s: State, card: u64, ev: ui.DragEvent) {
+    if ev.kind is .Cancel { s.card_drag = .None; return }
+    if ev.kind is .Start { s.card_drag = .Some(CardDrag { card,y: ev.y }); return }
+    let drag = s.card_drag ?? return
+    if std.f32.abs(ev.y-ev.start_y) >= 4.0 { drag.moved = true }
+    drag.y = ev.y
+    drag.slot = 0
+    let present = s.visible_cards()
+    let old = 0u64
+    let seen = 0u64
+    for i in present {
+        if i == card { old = seen; continue }
+        seen += 1
+        let r = s.card_rects[i]
+        if r.h > 0.0 && ev.y > r.y+r.h/2.0 { drag.slot = seen }
+    }
+    if ev.kind is .End {
+        s.card_drag = .None
+        // The drag claims the press, so a plain click arrives here as well.
+        if !drag.moved { s.card_action(.Fold(card)) }
+        else if drag.slot != old { s.move_card(card,drag.slot) }
+    } else { s.card_drag = .Some(drag) }
+}
+
+pub fn State.show_card(mut s: State, card: u64) {
+    if s.edited_only && card_edits(s.record.state.recipe,card) == 0 { s.edited_only = false }
+    if s.edited_only { s.folded[card] = false } else { s.opened[card] = true }
+    s.card_scroll = .Some((card,0))
+}
+
+pub fn State.card_action(mut s: State, action: CardAction) {
+    match action {
+        .Fold(i) => {
+            if s.console_open() { return }
+            if s.edited_only { s.folded[i] = !s.folded[i] } else { s.opened[i] = !s.opened[i] }
+            if i == CURVE { s.point = .None }
+            if s.card_open(i) { s.card_scroll = .Some((i,0)) }
+        },
+        .Bypass(i) => {
+            if s.navigating || s.record.meta.id == "" { return }
+            let off = !s.card_off(i)
+            s.set_bypass(i,off)
+            if card_edits(s.record.state.recipe,i) == 0 { return }
+            s.before = false
+            if i == FRAME { s.center() } else { s.stale() }
+        },
+        .Reset(i) => {
+            if s.navigating || s.record.meta.id == "" { return }
+            let r = s.record.state.recipe.clone()
+            clear_card(mut r,i)
+            if i == CURVE { s.point = .None }
+            if r == s.record.state.recipe { return }
+            if i == FRAME { s.center() }
+            s.edit(.SetRecipe(move r))
+            s.toast = Toast { text: "${CARD_NAMES[i]} reset",undo: true }
+        },
+        .ResetWheel(zone) => {
+            if s.navigating || s.record.meta.id == "" { return }
+            let r = s.record.state.recipe.clone()
+            set_wheel(mut r.color.grade,zone,soret.catalog.GradeWheel { luminance: wheel(r.color.grade,zone).luminance })
+            s.edit(.SetRecipe(move r))
+        },
+        .Grip(i,ev) => s.drag_card(i,ev),
+        .Step(i,down) => {
+            let list = s.visible_cards()
+            let at = list.len()
+            for k in 0..list.len() { if list[k] == i { at = k } }
+            if at == list.len() { return }
+            if !down && at == 0 || down && at+1 == list.len() { return }
+            s.move_card(i,if down { at+1 } else { at-1 })
+            s.card_scroll = .Some((i,0))
+        },
+        .Edited(on) => { s.edited_only = on; s.folded = [false; 8]; s.point = .None },
+        .Console => {
+            if !s.darkroom() || s.cropping { return }
+            // Never switch a view that is hidden. Bring it back instead.
+            let hidden = !s.editing() || !s.inspector
+            if !s.editing() { s.apply(.Panel(0)) }
+            s.console = hidden || !s.console
+            s.inspector = true
+            s.card_drag = .None
+            s.reflow()
+        },
+        .Mixer(i) => if i < 3 { s.mixer = i },
+    }
+}
+
+// Scroll offsets and presented rectangles belong to the scene. Copy the few
+// a card drag needs, and bring a card requested by name into view.
+pub fn State.track_rack(mut s: State, mut scene: ui.Scene<Msg>, now_ns: u64) -> bool {
+    let id = rack_id().child("controls")
+    let view = scene.rect_of(id) ?? return false
+    for i in 0..8u64 { s.card_rects[i] = scene.rect_of(s.card_id(i)) ?? ui.Rect.zero() }
+    let most = if scene.scroll_range_for(id.bits) is .Some(range) { range.most } else { 0.0f32 }
+    if s.card_drag is .Some(drag) && drag.moved {
+        // Nudge a long stack while the pointer rests near either edge.
+        let up = view.y+30.0-drag.y
+        let down = drag.y-(view.y+view.h-30.0)
+        let dy = if up > 0.0 { -std.f32.min(up,30.0)/3.0 } else if down > 0.0 { std.f32.min(down,30.0)/3.0 } else { 0.0f32 }
+        return dy != 0.0 && scene.eph.scroll_by(id,dy,most,now_ns)
+    }
+    let (card,tries) = s.card_scroll ?? return false
+    let r = s.card_rects[card]
+    // The first frame after a request may still show the folded card.
+    if tries < 6 && (r.h == 0.0 || s.card_open(card) && r.h < 44.0) { s.card_scroll = .Some((card,tries+1)); return true }
+    s.card_scroll = .None
+    if r.h == 0.0 { return false }
+    let top = r.y-view.y-7.0
+    let bottom = r.y+r.h-(view.y+view.h)+7.0
+    let dy = if top < 0.0 || r.h > view.h-14.0 { top } else if bottom > 0.0 { bottom } else { 0.0f32 }
+    if std.f32.abs(dy) < 0.5 { return false }
+    scene.eph.scroll_by(id,dy,most,now_ns)
+}

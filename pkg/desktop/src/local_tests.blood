@@ -175,12 +175,12 @@ test "local scene excludes letterboxing, handles 128 targets and guards new shor
     route(mut scene,mut s,mut shell,.Key { key: .Backspace })
     route(mut scene,mut s,mut shell,.Key { key: .Delete })
     route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 122 },mods: ui.Mods { cmd: true } })
-    assert s.local.ruby && !s.local.hide_pins && s.panel == MASKS && s.record.state.recipe.masks.len() == 1
+    assert s.local.cover == .Ruby && !s.local.hide_pins && s.panel == MASKS && s.record.state.recipe.masks.len() == 1
     assert s.local.name_draft is .Some(text) && text.contains("qmoh[") && !s.in_trash()
     route(mut scene,mut s,mut shell,.Key { key: .Enter })
     assert s.record.state.recipe.masks[0].name.contains("qmoh[") && s.local.name_draft is .None
     route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 111 } })
-    assert !s.local.ruby && scene.focused().is_none()
+    assert s.local.cover == .Off && scene.focused().is_none()
 }
 
 test "local mask operations cover every shape, opacity, invert, enable, name and stack bounds" {
@@ -566,9 +566,9 @@ test "local RAW undo and redo preserve the panned frame and suppress pins until 
     s.mode = .Pixels
     let viewport = Viewport { w: 640,h: 480,x: 73,y: 281 }
     let area = viewport_region(4000,3000,s.record.state.recipe.crop,viewport)
+    s.apply(.Local(.Spots))
     s.viewport = viewport
     s.area = area.clone()
-    s.apply(.Local(.Spots))
     let base = s.record.state.recipe.clone()
     s.finish_pick("a",base,.Spot(s.local.defaults,.None),0.3,0.2)
     s.apply(.Local(.Masks))
@@ -833,17 +833,13 @@ test "local Loupe status fits export progress, cancel and notices at the minimum
             scene.invalidate()
             let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
             let label = if exporting { "progress" } else { "notice" }
-            let status = panel_rect(scene,["root","body","center","strip","metadata",label])
-            let file = panel_rect(scene,["root","body","center","strip","metadata","top","file"])
-            assert file.w > 0.0 && file.y >= 668.0 && file.y+file.h <= status.y
+            let status = panel_rect(scene,["root","body","center","strip",label])
+            assert status.y >= 720.0-STRIP_H
             assert status.w >= 90.0 && status.h == 18.0 && status.y+status.h <= 720.0
             let cancel = panel_rect(scene,["root","body","center","strip","cancel-export"])
             if exporting { assert cancel.w == 102.0 && cancel.x >= status.x+status.w }
-            let spots = panel_rect(scene,["root","body","center","strip","spots"])
-            let masks = panel_rect(scene,["root","body","center","strip","masks"])
-            assert spots.w == 0.0 && masks.w == 0.0
             for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
-                if f.rect.y >= 656.0 && f.rect.x >= RAIL_W && f.rect.x < width-RACK_W {
+                if f.rect.y >= 720.0-STRIP_H && f.rect.x >= RAIL_W && f.rect.x < width-RACK_W {
                     assert !(f.rule is .ContentOverflow | .ClipSlice | .SiblingOverlap)
                 }
             }

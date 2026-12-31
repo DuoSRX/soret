@@ -1,0 +1,254 @@
+namespace soret.desktop
+
+// Photos keep their shape and fill every row edge to edge. Unloaded pages
+// use a common shape until their summaries arrive.
+priv const GRID_GAP: f32 = 4.0
+priv const GRID_PAD: f32 = 10.0
+priv const GRID_TOP: f32 = 48.0
+priv const BAR_H: f32 = 40.0
+// Leaves the last row clear of the floating culling bar.
+priv const CULL_ROOM: f32 = 66.0
+priv const PLAIN_RATIO: f32 = 1.5
+
+@derive(Copy, Eq, Show)
+pub struct GridRow {
+    first: u64, count: u64,
+    y: f32, h: f32, w: f32,
+    // Total aspect ratio of its photos.
+    sum: f32,
+}
+
+pub struct Justified {
+    width: f32 = -1.0, target: f32 = 0.0, total: u64 = 0, version: u64 = 0,
+    height: f32 = 0.0,
+    rows: Vec<GridRow> = [],
+}
+
+priv fn clamp_ratio(w: f32, h: f32) -> f32 {
+    if !(w > 0.0 && h > 0.0) { return PLAIN_RATIO }
+    std.f32.clamp(w/h,0.55,2.4)
+}
+
+priv fn ratio_at(ratios: [f32], pos: u64) -> f32 {
+    if pos < ratios.len() && ratios[pos] > 0.0 { ratios[pos] } else { PLAIN_RATIO }
+}
+
+priv fn target_height(target: f32) -> f32 { std.f32.round(target*0.78) }
+
+priv fn justify(ratios: [f32], total: u64, width: f32, target: f32) -> Justified {
+    let out = Justified { width,target,total }
+    let first = 0u64
+    let sum = 0.0f32
+    for i in 0..total {
+        let r = ratio_at(ratios,i)
+        let n = i-first
+        if n > 0 {
+            // Every open row is taller than the target. Close it here if one
+            // more photo would leave it further from the target than now.
+            let now = (width-GRID_GAP*(n-1).to_f32())/sum
+            let next = (width-GRID_GAP*n.to_f32())/(sum+r)
+            if next < target && now*next < target*target && now <= target*1.6 {
+                out.push_row(first,n,sum,now,width)
+                first = i
+                sum = 0.0
+            }
+        }
+        sum += r
+        let count = i+1-first
+        let h = (width-GRID_GAP*(count-1).to_f32())/sum
+        if h <= target {
+            out.push_row(first,count,sum,h,width)
+            first = i+1
+            sum = 0.0
+        }
+    }
+    if first < total {
+        // The last row keeps its natural size instead of stretching.
+        let count = total-first
+        let gaps = GRID_GAP*(count-1).to_f32()
+        let h = std.f32.min(target,(width-gaps)/sum)
+        out.push_row(first,count,sum,h,std.f32.min(width,h*sum+gaps))
+    }
+    move out
+}
+
+pub fn Justified.push_row(mut g: Justified, first: u64, count: u64, sum: f32, h: f32, w: f32) {
+    let row = GridRow { first,count,sum,y: g.height,h: std.f32.max(1.0,std.f32.round(h)),w }
+    g.height += row.h+GRID_GAP
+    g.rows.push(row)
+}
+
+// Edges are rounded together, so a full row always ends at the same column.
+pub fn GridRow.edges(row: GridRow, ratios: [f32]) -> Vec<(f32,f32)> {
+    let out: Vec<(f32,f32)> = []
+    let room = row.w-GRID_GAP*(row.count-1).to_f32()
+    let seen = 0.0f32
+    for k in 0..row.count {
+        let gap = GRID_GAP*k.to_f32()
+        let x = std.f32.round(room*seen/row.sum)+gap
+        seen += ratio_at(ratios,row.first+k)
+        out.push((x,std.f32.max(1.0,std.f32.round(room*seen/row.sum)+gap-x)))
+    }
+    move out
+}
+
+// The row covering a height or a photo. Rows are ordered by both.
+pub fn Justified.row_at(g: Justified, y: f32) -> u64 {
+    let lo = 0u64
+    let hi = g.rows.len()
+    while lo+1 < hi {
+        let mid = (lo+hi)/2
+        if g.rows[mid].y <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Justified.row_of(g: Justified, pos: u64) -> u64 {
+    let lo = 0u64
+    let hi = g.rows.len()
+    while lo+1 < hi {
+        let mid = (lo+hi)/2
+        if g.rows[mid].first <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Justified.limit(g: Justified, view: f32) -> f32 {
+    std.f32.max(0.0,g.height-GRID_GAP+CULL_ROOM-view)
+}
+
+// Rows touched by a viewport, widened on both sides.
+pub fn Justified.visible(g: Justified, y: f32, view: f32, margin: u64) -> Span {
+    if g.rows.is_empty() { return Span { first: 0,end: 0 } }
+    let last = g.row_at(std.f32.max(y,y+view-0.01))
+    Span { first: g.row_at(y).saturating_sub(margin),end: std.num.min(g.rows.len(),last+margin+1) }
+}
+
+pub fn Layout.grid_width(l: Layout) -> f32 { l.w-GRID_PAD-12.0 }
+
+pub fn Layout.grid_height(l: Layout) -> f32 { std.f32.max(80.0,l.h-GRID_TOP-(BAR_H-STRIP_H)) }
+
+pub fn State.grid_fits(s: State) -> bool {
+    s.grid.width == s.bounds.grid_width() && s.grid.target == target_height(s.thumb.to_f32())
+        && s.grid.total == s.total && s.grid.version == s.shape_version
+}
+
+pub fn State.build_grid(s: State) -> Justified {
+    let g = justify(s.ratios,s.total,s.bounds.grid_width(),target_height(s.thumb.to_f32()))
+    g.version = s.shape_version
+    move g
+}
+
+// Input can arrive between a change and the next arrangement. Never read
+// rows that describe another width, zoom or result set.
+pub fn State.with_grid<R>(s: State, body: (Justified) -> R) -> R {
+    if s.grid_fits() { return body(s.grid) }
+    let fresh = s.build_grid()
+    body(fresh)
+}
+
+// Rearrange around what is on screen. The row at the top edge keeps its
+// place even when shapes above it change.
+pub fn State.arrange(mut s: State, follow: bool = true) {
+    if s.grid_fits() { return }
+    let pos = s.offset+(if s.navigating { s.target } else { s.selected })
+    let anchor = 0u64
+    let into = 0.0f32
+    let shown = true
+    if !s.grid.rows.is_empty() {
+        let at = s.grid.row_at(s.scroll)
+        let row = s.grid.rows[at]
+        anchor = row.first
+        into = (s.scroll-row.y)/(row.h+GRID_GAP)
+        let old = s.grid.rows[s.grid.row_of(pos)]
+        shown = old.y+old.h > s.scroll && old.y < s.scroll+s.bounds.grid_height()
+    }
+    s.grid = s.build_grid()
+    if !s.grid.rows.is_empty() && s.scroll > 0.0 {
+        let row = s.grid.rows[s.grid.row_of(anchor)]
+        s.scroll = row.y+into*(row.h+GRID_GAP)
+    }
+    s.scroll = std.f32.clamp(s.scroll,0.0,s.grid_limit())
+    if follow && shown { s.reveal_row(pos) }
+}
+
+pub fn State.reveal_row(mut s: State, pos: u64) {
+    let view = s.bounds.grid_height()
+    let (y,h,limit) = s.with_grid { g =>
+        if g.rows.is_empty() { return (0.0f32,0.0f32,0.0f32) }
+        let row = g.rows[g.row_of(pos)]
+        (row.y,row.h,g.limit(view))
+    }
+    let low = std.f32.min(y,std.f32.max(0.0,y+h+CULL_ROOM-view))
+    s.scroll = std.f32.min(limit,std.f32.clamp(s.scroll,low,y))
+}
+
+// Remember a page's shapes after the page itself is dropped.
+pub fn State.learn_shapes(mut s: State, offset: u64, items: [soret.catalog.PhotoSummary]) {
+    if s.ratios.len() > s.total { s.ratios.truncate(s.total) }
+    for _ in s.ratios.len()..s.total { s.ratios.push(0.0) }
+    let changed = false
+    for i in 0..items.len() {
+        let pos = offset+i
+        if pos >= s.ratios.len() { break }
+        let p = items[i]
+        let next = s.shapes.lookup(p.id) ?? clamp_ratio(p.width.to_f32(),p.height.to_f32())
+        if ratio_at(s.ratios,pos) != next { changed = true }
+        s.ratios[pos] = next
+    }
+    if changed { s.shape_version += 1 }
+}
+
+// A summary describes the uncropped photo. The thumbnail shows the real
+// frame, so trust it once it has arrived.
+pub fn State.learn_tile(mut s: State, pos: u64, id: str, w: u32, h: u32) {
+    if pos >= s.ratios.len() || w == 0 || h == 0 { return }
+    let real = clamp_ratio(w.to_f32(),h.to_f32())
+    let known = ratio_at(s.ratios,pos)
+    if std.f32.abs(real/known-1.0) < 0.02 { return }
+    s.shapes.insert(id.clone(),real)
+    s.ratios[pos] = real
+    s.shape_version += 1
+}
+
+pub fn State.forget_shapes(mut s: State) {
+    s.ratios.clear()
+    s.shape_version += 1
+}
+
+// The photo above or below whose middle is closest to the current one.
+pub fn State.row_step(s: State, down: bool) -> i64 {
+    let pos = s.offset+(if s.navigating { s.target } else { s.selected })
+    if pos >= s.total { return 0 }
+    s.with_grid { g =>
+        let at = g.row_of(pos)
+        if !down && at == 0 { return -pos.to_i64() }
+        if down && at+1 >= g.rows.len() { return s.total.to_i64()-1-pos.to_i64() }
+        let row = g.rows[at]
+        let (x,w) = row.edges(s.ratios)[pos-row.first]
+        let center = x+w/2.0
+        let next = g.rows[if down { at+1 } else { at-1 }]
+        let best = 0u64
+        let distance = std.f32.MAX
+        let edges = next.edges(s.ratios)
+        for k in 0..edges.len() {
+            let (left,width) = edges[k]
+            let d = std.f32.abs(left+width/2.0-center)
+            if d < distance { distance = d; best = k }
+        }
+        (next.first+best).to_i64()-pos.to_i64()
+    }
+}
+
+pub fn State.settle_shapes(mut s: State) {
+    let span = s.window_span(2)
+    for pos in span.first..span.end {
+        let p = s.photo_at(pos) ?? continue
+        if s.mode != .Grid { break }
+        if s.tile(tile_key(p)) is .Some(i) {
+            let (w,h) = (s.tiles[i].texture.w,s.tiles[i].texture.h)
+            s.learn_tile(pos,p.id,w,h)
+        }
+    }
+    s.arrange(false)
+}

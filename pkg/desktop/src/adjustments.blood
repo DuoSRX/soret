@@ -43,7 +43,7 @@ pub fn State.adjust(mut s: State, action: Adjustment) {
 pub fn Slot.sample_wb(slot: Slot, mode: Mode, area: Region, base: soret.catalog.Recipe, x: f32, y: f32)
     -> soret.catalog.Recipe fails { soret.catalog.Error } {
     let edits = soret.ingest.edits(base)
-    let wb = if mode == .Pixels && slot.tile is .Some(tile) && tile.rect.contains_rect(area.source) && tile.optics == base.optics {
+    let wb = if mode == .Pixels && slot.tile is .Some(tile) && tile.rect.contains_rect(area.source) && tile.optics == area.optics {
         edits.crop = soret.ingest.develop_crop(area.crop)
         let rect = source_rect(tile,area.source)
         if area.warp_window is .Some(w) { rect = heme.core.TileRect { x: rect.x+w.x,y: rect.y+w.y,..w } }
@@ -52,6 +52,8 @@ pub fn Slot.sample_wb(slot: Slot, mode: Mode, area: Region, base: soret.catalog.
             try heme.develop.wb_from_patch(input, x, y, edits)
         } else { try heme.develop.wb_from_patch(tile.image, x, y, edits) }
     } else if mode == .Loupe && slot.preview is .Some(image) {
+        // The photo on screen may have its Frame card switched off.
+        if !area.full.is_empty() { edits.crop = soret.ingest.develop_crop(area.crop) }
         try heme.develop.wb_from_patch(image, x, y, edits)
     } else { fail bad("Wait for the photo to finish loading and sample again") }
     let .Ok(value) = wb else { fail bad("Unusable WB patch. Try a neutral area with no clipping.") }

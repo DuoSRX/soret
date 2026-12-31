@@ -1,0 +1,308 @@
+namespace soret.desktop
+
+priv fn line_state() -> State {
+    let s = local_state()
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    move s
+}
+
+// Type a command into the Line and press Return.
+priv fn command(mut s: State, text: str) {
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text(text.clone())))
+    s.apply(.Line(.Enter))
+}
+
+priv fn press_char(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, ch: u32, cmd: bool = false) {
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch },mods: ui.Mods { cmd } })
+}
+
+test "slider commands set, nudge and clamp one value in one Undo step" {
+    let cases: Vec<(str,Param,f32)> = [("exposure +0.5",Param.Exposure,0.5),("shadows 30",.Shadows,30.0),("highlights -40",.Highlights,-40.0),
+        ("temp 5",.Temp,5.0),("vibrance 15",.Vibrance,15.0),("clarity 12",.Clarity,12.0),("Contrast −12",.Contrast,-12.0),
+        ("shadows 900",.Shadows,100.0),("exposure to 1,25",.Exposure,1.25),("whites = 8",.Whites,8.0),("blue saturation 20",.Sat(5),20.0),
+        ("dehaze 10%",.Dehaze,10.0),("vig -20",.Vignette,-20.0)]
+    for (text,p,value) in cases {
+        let s = line_state()
+        command(mut s,text)
+        assert p.value(s.record.state.recipe) == value && s.past.len() == 1 && !s.line.open
+        assert s.edits.len() == 1 && s.panel == 0
+        s.undo(false)
+        assert s.record.state.recipe.is_default()
+    }
+    let s = line_state()
+    command(mut s,"exposure 0.5")
+    command(mut s,"exposure by 0.25")
+    assert s.record.state.recipe.tone.exposure_ev == 0.75
+    command(mut s,"exposure by -1")
+    assert s.record.state.recipe.tone.exposure_ev == -0.25 && s.past.len() == 3
+    // A slider name alone waits for its value.
+    command(mut s,"shadows")
+    assert s.line.open && s.line.text == "shadows " && s.past.len() == 3
+    s.apply(.Line(.Text("shadows 12")))
+    assert s.line_options()[0].title == "Set Shadows to +12" && s.line_options()[0].detail.starts_with("now")
+    s.apply(.Line(.Enter))
+    assert s.record.state.recipe.tone.shadows == 12.0
+}
+
+test "each quick command is the first match for its own words" {
+    let s = line_state()
+    s.apply(.Line(.Open))
+    assert s.line_options().len() == 9
+    for (text,title) in [("auto tone","Auto tone"),("auto wb","Auto WB"),("reset","Reset develop settings"),("b&w","B&W"),("presets","Presets"),
+        ("masks","Masks"),("spots","Spots"),("compare","Compare"),("test strip","Test strip"),("dark mode","Dark mode"),("light mode","Light mode"),
+        ("blood accent","Blood accent"),("neutral accent","Neutral accent"),("expo","Exposure"),("dark","Dark mode")] {
+        s.apply(.Line(.Text(text.clone())))
+        assert s.line_options()[0].title == title
+    }
+    s.apply(.Line(.Text("export")))
+    // Return opens the sentence first, so nothing is exported unseen.
+    assert !s.sentence_open() && s.line_options()[0].title == "Export…"
+    s.apply(.Line(.Enter))
+    assert s.sentence_open() && s.exports.ids.is_empty()
+    s.apply(.Line(.Close))
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("export png")))
+    assert s.sentence_open()
+    s.apply(.Line(.Text("no such thing")))
+    let only = s.line_options()
+    assert only.len() == 1 && only[0].msg is .Line(.Find(text)) && text == "no such thing"
+    s.apply(.Line(.Close))
+    assert !s.line.open && s.line.text == ""
+}
+
+test "quick commands reach their tools from any view" {
+    let s = line_state()
+    command(mut s,"b&w")
+    assert s.record.state.recipe.color.bw && s.past.len() == 1
+    command(mut s,"reset")
+    assert s.record.state.recipe.is_default() && s.past.len() == 2
+    command(mut s,"masks")
+    assert s.panel == MASKS && s.tools_shown()
+    command(mut s,"spots")
+    assert s.panel == SPOTS
+    command(mut s,"presets")
+    assert s.drawer_open() && !s.local_mode()
+    command(mut s,"light mode")
+    assert !s.dark
+    command(mut s,"light mode")
+    assert !s.dark
+    command(mut s,"dark mode")
+    assert s.dark
+    command(mut s,"neutral accent")
+    assert !s.blood_accent
+    command(mut s,"blood accent")
+    assert s.blood_accent
+    command(mut s,"test strip")
+    assert s.proof.active
+    command(mut s,"compare")
+    assert s.pair.active && !s.proof.active
+    // Develop tools have no room in Compare.
+    command(mut s,"masks")
+    assert !s.pair.active && s.panel == MASKS
+    command(mut s,"library")
+    assert s.mode == .Grid && !s.local_mode()
+    command(mut s,"test strip")
+    assert s.proof.active && s.mode == .Loupe
+    s.apply(.Mode(.Grid))
+    command(mut s,"auto tone")
+    assert !s.line.open && s.auto == .Some(false)
+}
+
+test "⌘K opens commands, ⌘F searches and Escape steps back out" {
+    let s = line_state()
+    s.mode = .Grid
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let query = window_root().child("root").child("header").child("search").child("query")
+    frame(mut scene,s,mut shell)
+    press_char(mut scene,mut s,mut shell,102,true)
+    assert !s.line.open && !s.commanding()
+    route(mut scene,mut s,mut shell,.Focus { id: query })
+    route(mut scene,mut s,mut shell,.Commit { text: "stars:>=4" })
+    assert s.query == "stars:>=4" && !s.line.open && s.reload
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert s.query == "" && s.mode == .Grid
+    s.browse(sample_page(["a","b","c"],3))
+    s.receive_record(fixture("a"))
+    press_char(mut scene,mut s,mut shell,107,true)
+    assert s.line.open && s.commanding() && panel_rect(scene,["line","layer","anchor","panel"]).w >= 460.0
+    route(mut scene,mut s,mut shell,.Focus { id: query })
+    route(mut scene,mut s,mut shell,.Commit { text: "raw:true" })
+    // Filters typed after ⌘K still search.
+    assert s.query == "" && s.line_options().len() == 1
+    route(mut scene,mut s,mut shell,.Key { key: .Enter })
+    assert s.query == "raw:true" && !s.line.open
+    s.browse(sample_page(["a","b","c"],3))
+    s.receive_record(fixture("a"))
+    press_char(mut scene,mut s,mut shell,107,true)
+    route(mut scene,mut s,mut shell,.Key { key: .Down })
+    route(mut scene,mut s,mut shell,.Key { key: .Down })
+    route(mut scene,mut s,mut shell,.Key { key: .Up })
+    assert s.line.cursor == 1 && s.id() == "a"
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert !s.line.open && s.mode == .Grid && s.query == "raw:true"
+    // A click outside closes it without choosing the photo below.
+    press_char(mut scene,mut s,mut shell,107,true)
+    clicks_at(mut scene,mut s,mut shell,ui.Rect.new(500.0,700.0,20.0,20.0),1)
+    assert !s.line.open && s.id() == "a"
+    // In the darkroom ⌘F still searches photos.
+    s.apply(.Mode(.Loupe))
+    frame(mut scene,s,mut shell)
+    assert s.commanding()
+    press_char(mut scene,mut s,mut shell,102,true)
+    assert !s.commanding()
+}
+
+test "Export opens a sentence whose words cycle, send and save a preset" {
+    provide { std.sys.Host } {
+        let s = line_state()
+        s.fields[5] = "/Users/test/Pictures/Prints/"
+        let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","export"]),1)
+        assert s.sentence_open() && s.panel == 0 && s.track_line(scene)
+        frame(mut scene,s,mut shell)
+        let words: Vec<str> = []
+        for piece in s.sentence() { words.push(piece.text.clone()) }
+        assert std.text.join(words," ") == "Export this photo as JPEG 92 · Full res · Keep metadata · saved to Prints…"
+        let anchor = panel_rect(scene,["line","layer","anchor","panel"])
+        let field = panel_rect(scene,["root","header","search"])
+        assert anchor.y >= field.y+field.h && std.f32.abs(anchor.x+anchor.w/2.0-field.x-field.w/2.0) < 2.0
+        for want in ["AVIF 85","JXL 88","PNG","16-bit TIFF","JPEG 92"] {
+            s.apply(.Line(.Cycle(.Format)))
+            assert s.format_text() == want && (try output(s.fields,s.format)) is .Ok
+        }
+        for want in ["2560 px","2048 px","Full res"] {
+            s.apply(.Line(.Cycle(.Size)))
+            assert s.edge_text() == want
+        }
+        for part in ["format","size","gps"] {
+            frame(mut scene,s,mut shell)
+            clicks_at(mut scene,mut s,mut shell,sentence_rect(scene,part),1)
+        }
+        assert s.format_text() == "AVIF 85" && s.edge_text() == "2560 px" && s.strip_gps
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["line","layer","anchor","panel","actions","keep"]),1)
+        let saved = s.export_presets[s.export_presets.len()-1]
+        assert saved.name == "AVIF 85 · 2560 px · No GPS" && saved.format == 3 && saved.quality == 85 && saved.edge == 2560 && saved.strip_gps
+        assert s.sentence_open() && s.exports.ids.is_empty()
+        frame(mut scene,s,mut shell)
+        route(mut scene,mut s,mut shell,.Key { key: .Enter })
+        assert !s.line.open && s.exports.ids == ["a"].to_vec() && s.exports.opts.format == 3
+        assert s.exports.opts.edge == 2560 && s.exports.opts.strip_gps && s.exports.opts.dir == "/Users/test/Pictures/Prints/"
+        // The full panel is still one shortcut away.
+        s.exports = ExportQueue {}
+        command(mut s,"export")
+        assert s.sentence_open()
+        s.apply(.Line(.Options))
+        assert s.panel == 6 && !s.line.open
+    }
+}
+
+priv fn sentence_rect(scene: ui.Scene<Msg>, part: str) -> ui.Rect {
+    for n in 0..3u64 {
+        let id = window_root().child("line").child("layer").child("anchor").child("panel").child("sentence").child("line").index(n).child(part)
+        if scene.rect_of(id) is .Some(r) { return r }
+    }
+    ui.Rect.zero()
+}
+
+test "words after export fill in the sentence and a selection can shrink to one photo" {
+    let s = line_state()
+    s.fields[5] = "/tmp"
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("export avif 80 2048 ")))
+    assert s.format_text() == "AVIF 80" && s.edge_text() == "2048 px"
+    s.apply(.Line(.Text("export jpeg full strip gps ")))
+    assert s.format_text() == "JPEG 92" && s.edge_text() == "Full res" && s.strip_gps
+    s.apply(.Line(.Text("export tif")))
+    // The word still being typed doesn't count yet.
+    assert s.format_text() == "JPEG 92"
+    s.apply(.Line(.Close))
+    s.mode = .Grid
+    s.marked = ["a","b","c"]
+    s.apply(.Line(.Export))
+    assert s.export_count() == 3 && s.sentence()[1].text == "3 selected"
+    s.apply(.Line(.Cycle(.Photos)))
+    assert s.export_count() == 1 && s.sentence()[1].text == "this photo"
+    s.apply(.Line(.Send))
+    assert s.exports.ids == ["a"].to_vec() && s.marked.len() == 3
+    s.exports = ExportQueue {}
+    s.apply(.Line(.Export))
+    s.apply(.Line(.Send))
+    assert s.exports.ids.len() == 3
+}
+
+test "Return and Save preset finish the last word, and a clicked option outlasts it" {
+    // No space after the last word in any of these.
+    let s = line_state()
+    s.fields[5] = "/tmp"
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("export jpeg strip gps")))
+    assert !s.strip_gps
+    s.apply(.Line(.Enter))
+    assert !s.line.open && s.exports.ids == ["a"].to_vec() && s.exports.opts.format == 0 && s.strip_gps && s.exports.opts.strip_gps
+    s.exports = ExportQueue {}
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("export avif 2048")))
+    s.apply(.Line(.Send))
+    assert s.exports.opts.format == 3 && s.exports.opts.edge == 2048
+    s.exports = ExportQueue {}
+    // Saving a preset names and stores what was typed.
+    s.fields[4] = ""
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("export jxl 70 no metadata 2560")))
+    s.apply(.Line(.Keep))
+    let saved = s.export_presets[s.export_presets.len()-1]
+    assert saved.name == "JXL 70 · 2560 px · No metadata" && saved.edge == 2560 && saved.quality == 70 && saved.strip_metadata
+    // A click first takes the word in progress, then changes its own option.
+    // Neither Return nor more typing brings the old word back.
+    s.apply(.Line(.Close))
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("export avif")))
+    s.apply(.Line(.Cycle(.Format)))
+    assert s.format_text() == "JXL 88"
+    s.apply(.Line(.Text("export avif 20")))
+    s.apply(.Line(.Text("export avif 2048")))
+    assert s.format_text() == "JXL 88"
+    s.apply(.Line(.Cycle(.Size)))
+    assert s.edge_text() == "Full res"
+    s.apply(.Line(.Enter))
+    assert s.exports.opts.format == 4 && s.exports.opts.edge == 0
+    s.exports = ExportQueue {}
+    // Changing the word itself does count again.
+    s.apply(.Line(.Open))
+    s.apply(.Line(.Text("export avif ")))
+    s.apply(.Line(.Cycle(.Format)))
+    s.apply(.Line(.Text("export png")))
+    s.apply(.Line(.Options))
+    assert s.panel == 6 && s.format_text() == "PNG"
+}
+
+test "the sentence never claims to keep what metadata stripping removes" {
+    let s = line_state()
+    s.fields[5] = "/tmp"
+    s.strip_metadata = true
+    s.apply(.Line(.Export))
+    let words: Vec<str> = []
+    for piece in s.sentence() { words.push(piece.text.clone()) }
+    let line = std.text.join(words," ")
+    assert line.contains("No metadata") && !line.contains("Keep") && !line.contains("GPS")
+    for (want,gps,all) in [("Keep metadata",false,false),("Strip GPS",true,false),("No metadata",true,true),("Keep metadata",false,false)] {
+        s.apply(.Line(.Cycle(.Gps)))
+        assert s.metadata_text() == want && s.strip_gps == gps && s.strip_metadata == all
+    }
+    for (text,want) in [("export strip metadata","No metadata"),("export strip gps","No metadata"),("export keep gps","Keep metadata"),
+        ("export strip gps","Strip GPS"),("export keep metadata","Keep metadata"),("export no exif","No metadata")] {
+        s.apply(.Line(.Close))
+        s.apply(.Line(.Open))
+        s.apply(.Line(.Text(text.clone())))
+        s.apply(.Line(.Send))
+        assert s.metadata_text() == want && s.exports.opts.strip_metadata == (want == "No metadata")
+        s.exports = ExportQueue {}
+    }
+}

@@ -1,7 +1,7 @@
 namespace soret.desktop
 
 priv enum LibraryAction {
-    Collapse, Expand(str), Stack, Unstack, Cover, AutoStack, Year(str),
+    Collapse, Expand(str), Copies(str), Fold, Stack, Unstack, Cover, AutoStack, Year(str),
     SaveBar, Save, Remove(str), Virtual, Metadata, Shift, ImportBar, Import(bool), Choose(Picker), CancelImport,
 }
 
@@ -20,12 +20,16 @@ pub fn State.cull(mut s: State, move kind: soret.catalog.SyncOpKind) {
     }
 }
 
+priv struct CopyRequest { seq: u64, source: str, label: str = "Virtual Copy", recipe: Option<soret.catalog.Recipe> = .None }
+
 pub fn State.issue_copy(mut s: State) needs { std.sys.Random } {
-    let (_,source) = std.mem.replace(mut s.copy_source,.None) ?? return
+    let CopyRequest { source,label,recipe,.. } = std.mem.replace(mut s.copy_source,.None) ?? return
     let bytes = std.sys.Random.bytes(32) ?? { s.notice = "Cannot generate virtual copy ID"; return }
     let id = std.text.to_hex(bytes)
-    s.enqueue(id,.CreateVirtualCopy { source_id: source.clone(), copy_label: "Virtual Copy" })
-    s.record_action(Action { title: "Virtual copy created",undo_focus: move source,
+    s.enqueue(id,.CreateVirtualCopy { source_id: source.clone(), copy_label: label.clone() })
+    let look = recipe is .Some
+    if move recipe is .Some(r) { s.enqueue(id,.SetRecipe(move r)) }
+    s.record_action(Action { title: if look { "Saved $label as a new version" } else { "Virtual copy created" },undo_focus: move source,
         changes: [Change { id: move id,before: .SetDeleted(true),after: .SetDeleted(false) }] })
 }
 
@@ -132,7 +136,13 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
     }
     match move action {
         .Collapse => s.search(s.query.clone(),!s.collapse),
-        .Expand(id) => s.search("stack:$id",false),
+        .Expand(id) => {
+            let cover = ""
+            for p in s.items { if p.stack_id is .Some(key) && key == id && (cover == "" || p.stack_cover) { cover = p.id.clone() } }
+            s.unfold("stack:$id",cover)
+        },
+        .Copies(id) => s.unfold(copies_query(id),id),
+        .Fold => s.fold(),
         .Year(y) => s.year = if s.year == y { "" } else { move y },
         .Stack => {
             if s.marked.len() < 2 { s.notice = "Select at least two photos to stack"; return }
@@ -181,7 +191,7 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
             s.save_bar = false
         },
         .Remove(name) => s.smart_change(name,""),
-        .Virtual => if s.id() != "" { s.copy_source = .Some((s.next_history_seq(),s.id())) },
+        .Virtual => if s.id() != "" { s.copy_source = .Some(CopyRequest { seq: s.next_history_seq(),source: s.id() }) },
         .Metadata => s.flush_metadata(),
         .Shift => {
             if s.id() == "" || s.shift is .Some || s.shifting { return }
@@ -263,7 +273,9 @@ pub fn State.receive_record(mut s: State, move record: soret.catalog.PhotoRecord
             s.slider_edit = .None
         }
     }
+    let fresh = s.record.meta.id != record.meta.id || s.record.state.recipe != record.state.recipe
     s.record = move record
+    if fresh { s.wake_cards(); s.recall_look() }
     s.check_selection()
 }
 

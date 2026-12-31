@@ -1,0 +1,567 @@
+namespace soret.desktop
+
+// One line finds photos and runs commands. Plain text in the library is a
+// search. In the darkroom, or after ⌘K, the same field takes commands.
+@derive(Copy, Eq)
+priv enum LinePart { Photos, Format, Size, Gps, Folder }
+
+@derive(Copy, Eq)
+priv enum LineGo { Presets, Masks, Spots, Compare, Proof, Dark, Light, Blood, Neutral, Crop, Library, Darkroom, Export }
+
+priv enum LineAction {
+    Open, Export, Close, Focus(bool), Text(str), Step(bool), Enter, Run(u64),
+    Go(LineGo), Find(str), Set(Param,f32), Cycle(LinePart), Send, Keep, Options,
+}
+
+priv struct Line {
+    open: bool = false,
+    // ⌘F searches from anywhere, even where typing means commands.
+    finding: bool = false,
+    text: str = "",
+    cursor: u64 = 0,
+    // The Export command opened its sentence.
+    export: bool = false,
+    // Export only the current photo from a larger selection.
+    solo: bool = false,
+    // Words already copied into the export settings.
+    applied: Vec<str> = [],
+    rect: ui.Rect = ui.Rect.zero(),
+}
+
+priv struct Suggestion {
+    icon: str, title: str, detail: str = "", hint: str = "",
+    msg: Msg,
+}
+
+priv struct Verb { icon: str, title: str, words: str, hint: str = "", on: bool = false, msg: Msg }
+
+priv fn line_id() -> ui.Id { window_root().child("root").child("header").child("search") }
+
+pub fn State.commanding(s: State) -> bool { s.line.open || !s.line.finding && (s.mode != .Grid || s.pair.active) }
+
+pub fn State.sentence_open(s: State) -> bool {
+    if !s.line.open { return false }
+    // "export" alone is still a command. Details after it open the sentence.
+    let words = query_terms(s.line.text.lower())
+    !words.is_empty() && words[0] == "export" && (s.line.export || s.line.text.len() > 6)
+}
+
+pub fn State.close_line(mut s: State) {
+    s.line = Line { rect: s.line.rect }
+    s.typing = false
+}
+
+priv fn line_params() -> Vec<(Param,str)> {
+    let list: Vec<(Param,str)> = [(Param.Exposure,"exposure|ev|brightness"),(.Contrast,"contrast"),(.Highlights,"highlights"),(.Shadows,"shadows"),
+        (.Whites,"whites"),(.Blacks,"blacks"),(.Temp,"temp|temperature|warmth"),(.Tint,"tint"),(.Vibrance,"vibrance"),(.Saturation,"saturation"),
+        (.Clarity,"clarity"),(.Dehaze,"dehaze"),(.Texture,"texture"),(.Vignette,"vignette"),(.Grain,"grain|film grain"),(.Sharpen,"sharpen|sharpness"),
+        (.Luma,"noise|luma denoise|denoise"),(.Chroma,"color noise|chroma denoise"),(.Angle,"straighten|angle|rotate"),
+        (.Vertical,"vertical"),(.Horizontal,"horizontal"),(.Distortion,"distortion")]
+    for i in 0..8u64 {
+        let band = BANDS[i].lower()
+        list.push((.Hue(i),"$band hue"))
+        list.push((.Sat(i),"$band saturation"))
+        list.push((.Light(i),"$band luminance"))
+    }
+    move list
+}
+
+priv struct LineValue { name: str, value: Option<f32> = .None, relative: bool = false }
+
+// "shadows 30", "exposure to +0.5" and "highlights by -10" all end in a number.
+priv fn line_value(text: str) -> LineValue {
+    let words = query_terms(text.lower().replace("−","-").replace("=", " = "))
+    let out = LineValue { name: "" }
+    let n = words.len()
+    if n > 0 && (words[n-1] == "+" || words[n-1] == "-") { n -= 1 }
+    if n > 1 {
+        let raw = words[n-1].strip_suffix("%") ?? words[n-1].clone()
+        let digits = (raw.strip_prefix("+") ?? raw.clone()).replace(",",".")
+        if (try std.num.parse_f64(digits)) is .Ok(value) && std.f32.is_finite(value.to_f32()) {
+            out.value = .Some(value.to_f32())
+            n -= 1
+            if words[n-1] == "by" { out.relative = true; n -= 1 }
+            else if n > 1 && (words[n-1] == "to" || words[n-1] == "=") { n -= 1 }
+        }
+    }
+    if n > 1 && out.value is .None && (words[n-1] == "to" || words[n-1] == "by" || words[n-1] == "=") { n -= 1 }
+    out.name = std.text.join(words.slice(0,n)," ")
+    move out
+}
+
+priv fn param_icon(p: Param) -> str {
+    match slider_card(.Global(p)) ?? DETAIL {
+        LIGHT => "sun.max", COLOR => "thermometer.medium", MIXER => "circle.hexagongrid", FRAME => "crop", _ => "slider.horizontal.3",
+    }
+}
+
+pub fn State.line_verbs(s: State) -> Vec<Verb> {
+    let m = if std.os.macos() { "⌘" } else { "Ctrl+" }
+    let list: Vec<Verb> = [
+        Verb { icon: "wand.and.stars",title: "Auto tone",words: "auto light exposure",hint: "⇧A",msg: .Auto(false) },
+        Verb { icon: "eyedropper",title: "Auto WB",words: "auto white balance color",msg: .Auto(true) },
+        Verb { icon: "circle.lefthalf.filled",title: "B&W",words: "bw black and white mono monochrome",hint: "V",on: s.record.state.recipe.color.bw,msg: .Develop(.Bw) },
+        Verb { icon: "rectangle.split.3x1",title: "Test strip",words: "compare looks versions proof",hint: "T",msg: .Line(.Go(.Proof)) },
+        Verb { icon: "rectangle.3.group",title: "Presets",words: "looks drawer",hint: "⇧P",on: s.drawer_open(),msg: .Line(.Go(.Presets)) },
+        Verb { icon: "circle.dashed",title: "Masks",words: "local adjustments",hint: "M",msg: .Line(.Go(.Masks)) },
+        Verb { icon: "bandage",title: "Spots",words: "heal clone retouch dust",hint: "Q",msg: .Line(.Go(.Spots)) },
+        Verb { icon: "rectangle.split.2x1",title: "Compare",words: "two photos side by side",hint: "⇧C",msg: .Line(.Go(.Compare)) },
+        Verb { icon: "square.and.arrow.up",title: "Export…",words: "export save jpeg avif jxl tiff",msg: .Line(.Go(.Export)) },
+        Verb { icon: "arrow.counterclockwise",title: "Reset develop settings",words: "reset clear undo all",msg: .Reset },
+        Verb { icon: "moon",title: "Dark mode",words: "theme",hint: if s.dark { "" } else { "⇧${m}L" },on: s.dark,msg: .Line(.Go(.Dark)) },
+        Verb { icon: "sun.max",title: "Light mode",words: "theme",hint: if s.dark { "⇧${m}L" } else { "" },on: !s.dark,msg: .Line(.Go(.Light)) },
+        Verb { icon: "circle.fill",title: "Blood accent",words: "red crimson color",on: s.blood_accent,msg: .Line(.Go(.Blood)) },
+        Verb { icon: "circle",title: "Neutral accent",words: "gray grey color",on: !s.blood_accent,msg: .Line(.Go(.Neutral)) },
+        Verb { icon: "crop",title: "Crop and straighten",words: "frame rotate aspect",hint: if s.mode == .Grid { "" } else { "C" },msg: .Line(.Go(.Crop)) },
+        Verb { icon: "square.split.2x1",title: "Before and after",words: "original compare",hint: "\\",on: s.before,msg: .Compare },
+        Verb { icon: "exclamationmark.triangle",title: "Clipping warnings",words: "highlights shadows",hint: "J",on: s.clipping,msg: .Clipping },
+        Verb { icon: "square.on.square",title: "Create virtual copy",words: "version duplicate vc",msg: .Library(.Virtual) },
+        Verb { icon: "arrow.uturn.backward",title: "Undo",words: "back",hint: "${m}Z",msg: .Undo(false) },
+        Verb { icon: "arrow.uturn.forward",title: "Redo",words: "again",hint: "⇧${m}Z",msg: .Undo(true) },
+        Verb { icon: "doc.on.doc",title: "Copy settings",words: "recipe",hint: "${m}C",msg: .Copy },
+        Verb { icon: "doc.on.clipboard",title: "Paste settings",words: "recipe look",hint: "${m}V",msg: .Paste },
+        Verb { icon: "square.grid.2x2",title: "Library",words: "grid photos",hint: "G",on: s.mode == .Grid,msg: .Line(.Go(.Library)) },
+        Verb { icon: "slider.horizontal.3",title: "Darkroom",words: "develop loupe edit",hint: "E",on: s.darkroom(),msg: .Line(.Go(.Darkroom)) },
+        Verb { icon: "flag",title: "Pick",words: "flag keep",hint: "P",msg: .Flag(.Pick) },
+        Verb { icon: "xmark",title: "Reject",words: "flag drop",hint: "X",msg: .Flag(.Reject) },
+    ]
+    for i in 0..s.look_count() {
+        if s.look_at(i) is .Some(p) { list.push(Verb { icon: "camera.filters",title: "Preset: ${p.name}",words: "look apply",on: s.marked_look() == .Some(i),msg: .Preset(i) }) }
+    }
+    move list
+}
+
+// Lower is better. Every typed word has to start a word of the command.
+priv fn match_score(title: str, words: str, typed: [str], phrase: str) -> Option<u64> {
+    let name = title.lower().replace("…","")
+    if name == phrase { return .Some(0) }
+    if name.starts_with(phrase) { return .Some(1) }
+    let own = query_terms(name)
+    let all = query_terms("$name $words")
+    let direct = true
+    for w in typed {
+        if !all.any({ x => x.starts_with(w) }) { return .None }
+        if !own.any({ x => x.starts_with(w) }) { direct = false }
+    }
+    .Some(if direct { 2 } else { 3 })
+}
+
+pub fn State.line_options(s: State) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    let phrase = s.line.text.lower().trim()
+    let typed = query_terms(phrase)
+    let search = Suggestion { icon: "magnifyingglass",title: "Search photos for “${s.line.text.trim()}”",msg: .Line(.Find(s.line.text.trim())) }
+    // Filters like stars:>=4 are never commands.
+    if phrase.contains(":") { out.push(move search); return move out }
+    let value = line_value(phrase)
+    if value.name.len() >= 2 && s.id() != "" {
+        let exact = false
+        for (p,names) in line_params() {
+            if out.len() >= 4 { break }
+            let best = 0u64
+            for name in names.split("|") {
+                if name == value.name { best = 2 } else if best == 0 && name.starts_with(value.name) { best = 1 }
+            }
+            if best == 0 || exact && best == 1 { continue }
+            let now = p.value(s.record.state.recipe)
+            let (lo,hi) = p.bounds()
+            let signed = lo < 0.0
+            if value.value is .Some(n) {
+                let raw = std.f32.clamp(if value.relative { now+n } else { n },lo,hi)
+                let next = std.f32.round(raw/p.step())*p.step()
+                let item = Suggestion { icon: param_icon(p),title: "Set ${p.label()} to ${number_text(next,p.step(),signed)}",
+                    detail: "now ${number_text(now,p.step(),signed)}",msg: .Line(.Set(p,next)) }
+                if best == 2 && !exact { exact = true; out = [move item] } else { out.push(move item) }
+            } else {
+                out.push(Suggestion { icon: param_icon(p),title: p.label(),detail: "${number_text(lo,1.0,signed)} to ${number_text(hi,1.0,signed)}",
+                    hint: "now ${number_text(now,p.step(),signed)}",msg: .Line(.Text("${names.split("|")[0]} ")) })
+            }
+        }
+        if value.value is .Some && !out.is_empty() { return move out }
+    }
+    let verbs = s.line_verbs()
+    if phrase == "" {
+        for i in 0..9u64 { out.push(suggestion(verbs[i])) }
+        return move out
+    }
+    let params = out.len()
+    for score in 0..4u64 {
+        for verb in verbs {
+            if out.len() >= 8 { break }
+            if match_score(verb.title,verb.words,typed,phrase) != .Some(score) { continue }
+            // A command typed in full goes ahead of sliders that share its start.
+            if score == 0 { out.insert(0,suggestion(verb)) ?? {} } else { out.push(suggestion(verb)) }
+        }
+        if score == 0 && out.len() > params { params = 0 }
+    }
+    out.push(move search)
+    move out
+}
+
+priv fn suggestion(verb: Verb) -> Suggestion {
+    Suggestion { icon: verb.icon.clone(),title: verb.title.clone(),detail: if verb.on { "On" } else { "" },hint: verb.hint.clone(),msg: verb.msg.clone() }
+}
+
+priv const LINE_FORMATS: [(u64,str,u8); 5] = [(0,"JPEG",92),(3,"AVIF",85),(4,"JXL",88),(1,"PNG",0),(5,"16-bit TIFF",0)]
+priv const LINE_EDGES: [str; 3] = ["","2560","2048"]
+
+priv fn lossy(format: u64) -> bool { FORMATS[format] != "png" && FORMATS[format] != "tiff" }
+
+pub fn State.format_text(s: State) -> str {
+    let name = if FORMATS[s.format] == "webp" { "WebP" } else { "" }
+    for (i,label,_) in LINE_FORMATS { if i == s.format { name = label.clone() } }
+    if lossy(s.format) { "$name ${s.fields[3].trim()}" } else { name }
+}
+
+pub fn State.edge_text(s: State) -> str { if s.fields[4].trim() == "" { "Full res" } else { "${s.fields[4].trim()} px" } }
+
+priv fn folder_name(path: str) -> str {
+    let clean = path.trim().replace("\\","/")
+    let short = clean.strip_suffix("/") ?? clean.clone()
+    if short == "" { return "Choose folder" }
+    let parts = short.split("/")
+    parts[parts.len()-1].clone()
+}
+
+pub fn State.export_count(s: State) -> u64 { if s.line.solo { 1 } else { s.targets().len() } }
+
+priv fn count_text(n: u64) -> str { if n == 1 { "this photo" } else { "$n selected" } }
+
+pub fn State.cycle_part(mut s: State, part: LinePart) {
+    match part {
+        .Photos => if s.targets().len() > 1 { s.line.solo = !s.line.solo },
+        .Format => {
+            let at = LINE_FORMATS.len()-1
+            for i in 0..LINE_FORMATS.len() { let (format,_,_) = LINE_FORMATS[i]; if format == s.format { at = i } }
+            let (format,_,quality) = LINE_FORMATS[(at+1)%LINE_FORMATS.len()]
+            s.format = format
+            if quality > 0 { s.fields[3] = "$quality" }
+        },
+        .Size => {
+            let at = LINE_EDGES.len()-1
+            for i in 0..LINE_EDGES.len() { if LINE_EDGES[i] == s.fields[4].trim() { at = i } }
+            s.fields[4] = LINE_EDGES[(at+1)%LINE_EDGES.len()].clone()
+        },
+        // Keep metadata, then Strip GPS, then No metadata.
+        .Gps => {
+            if s.strip_metadata { s.strip_metadata = false; s.strip_gps = false }
+            else if s.strip_gps { s.strip_metadata = true }
+            else { s.strip_gps = true }
+        },
+        .Folder => s.apply(.Library(.Choose(.Destination))),
+    }
+}
+
+// Words after "export" set the sentence, so "export avif 2048" is enough.
+// Each word counts once. An option clicked afterwards stays as it is while
+// the rest of the line is typed.
+priv fn State.export_words(mut s: State, last: bool = false) {
+    let words = query_terms(s.line.text.lower())
+    // Leave the last word alone while it is still being typed.
+    let done = if last || s.line.text.ends_with(" ") { words.len() } else { words.len().saturating_sub(1) }
+    let same = 0u64
+    while same < words.len() && same < s.line.applied.len() && words[same] == s.line.applied[same] { same += 1 }
+    let first = std.num.max(1u64,same)
+    for i in first..std.num.max(first,done) {
+        let before = words[i-1]
+        let strip = before == "strip" || before == "no" || before == "without"
+        let w = words[i].strip_suffix("px") ?? words[i].clone()
+        match w {
+            "jpeg" | "jpg" => { s.format = 0; s.fields[3] = "92" },
+            "avif" => { s.format = 3; s.fields[3] = "85" },
+            "jxl" => { s.format = 4; s.fields[3] = "88" },
+            "webp" => { s.format = 2; s.fields[3] = "85" },
+            "png" => s.format = 1,
+            "tiff" | "tif" => s.format = 5,
+            "full" => s.fields[4] = "",
+            "web" => s.apply(.Deliver(.Preset(0))),
+            "gps" => {
+                s.strip_gps = strip
+                if before == "keep" || before == "with" { s.strip_metadata = false }
+            },
+            "metadata" | "exif" => {
+                if strip { s.strip_metadata = true }
+                else if before == "keep" || before == "with" { s.strip_metadata = false; s.strip_gps = false }
+            },
+            _ => {
+                let n = std.num.parse_u64(w) ?? continue
+                if n >= 200 && n <= 20000 { s.fields[4] = "$n" }
+                else if n >= 1 && n <= 100 && lossy(s.format) { s.fields[3] = "$n" }
+            },
+        }
+    }
+    s.line.applied = words.slice(0,std.num.max(same,done))
+}
+
+// The settings are about to be used, so the last word is finished.
+priv fn State.commit_words(mut s: State) { if s.sentence_open() { s.export_words(true) } }
+
+// Stripping all metadata removes GPS as well, whatever its own switch says.
+pub fn State.metadata_text(s: State) -> str {
+    if s.strip_metadata { "No metadata" } else if s.strip_gps { "Strip GPS" } else { "Keep metadata" }
+}
+
+pub fn State.preset_title(s: State) -> str {
+    "${s.format_text()} · ${s.edge_text()}${if s.strip_metadata { " · No metadata" } else if s.strip_gps { " · No GPS" } else { "" }}"
+}
+
+priv fn State.go(mut s: State, to: LineGo) {
+    match to {
+        .Export => { s.line = Line { open: true,export: true,text: "export",rect: s.line.rect }; return },
+        .Dark | .Light => { if s.dark != (to == .Dark) { s.theme_action(.Dark) } },
+        .Blood | .Neutral => s.theme_action(.Accent(to == .Blood)),
+        .Library => s.apply(.Mode(.Grid)),
+        .Darkroom => { s.leave_local(); if s.mode == .Grid { s.apply(.Mode(.Loupe)) } },
+        .Presets => {
+            if s.id() == "" { return }
+            s.leave_local()
+            if s.mode == .Grid { s.apply(.Mode(.Loupe)) }
+            if !s.drawer_open() { s.drawer_action(.Toggle) }
+        },
+        .Masks => if s.panel != MASKS { s.apply(.Local(.Masks)) },
+        .Spots => if s.panel != SPOTS { s.apply(.Local(.Spots)) },
+        .Compare => if !s.pair.active { s.apply(.Pair(.Toggle)) },
+        .Crop => if !s.cropping { s.start_crop() },
+        .Proof => s.enter_proof(),
+    }
+}
+
+pub fn State.line_action(mut s: State, move action: LineAction) {
+    match move action {
+        .Open => {
+            s.popup = .None
+            s.line = Line { open: true,rect: s.line.rect }
+        },
+        .Export => {
+            if s.id() == "" { return }
+            s.popup = .None
+            if s.sentence_open() { s.close_line() } else { s.go(.Export) }
+        },
+        .Close => s.close_line(),
+        .Focus(on) => {
+            s.typing = on
+            if on && s.commanding() && !s.line.open { s.line = Line { open: true,rect: s.line.rect } }
+            if !on && !s.line.open { s.line.finding = false }
+        },
+        .Text(text) => {
+            s.line.open = true
+            s.line.text = move text
+            s.line.cursor = 0
+            if s.sentence_open() { s.export_words() }
+        },
+        .Step(down) => {
+            let n = s.line_options().len()
+            if n > 0 { s.line.cursor = (s.line.cursor+(if down { 1 } else { n-1 }))%n }
+        },
+        .Enter => if s.sentence_open() { s.line_action(.Send) } else { s.line_action(.Run(s.line.cursor)) },
+        .Run(i) => {
+            let list = s.line_options()
+            if i >= list.len() { return }
+            let msg = list[i].msg.clone()
+            if msg is .Line(.Text(_) | .Go(.Export)) { s.apply(move msg); return }
+            s.close_line()
+            if s.cropping && !(msg is .Line(.Set | .Go(.Crop)) | .Undo) { s.end_crop(true) }
+            // Compare has no room for develop tools.
+            if s.pair.active && !(msg is .Theme | .Flag | .Undo | .Clipping | .Line(.Go(.Compare | .Dark | .Light | .Blood | .Neutral))) { s.leave_pair() }
+            s.apply(move msg)
+        },
+        .Go(to) => s.go(to),
+        .Find(text) => {
+            if s.pair.active { s.leave_pair() }
+            s.switch_mode(.Grid)
+            s.search(move text,s.collapse)
+        },
+        .Set(p,value) => {
+            s.apply(.Set(p,value))
+            if s.editing() && slider_card(.Global(p)) is .Some(card) { s.show_card(card) }
+        },
+        .Cycle(part) => { s.commit_words(); s.cycle_part(part) },
+        .Options => { s.commit_words(); s.close_line(); s.apply(.Panel(6)) },
+        .Keep => {
+            s.commit_words()
+            s.fields[12] = s.preset_title()
+            s.deliver(.Save)
+        },
+        .Send => {
+            if s.navigating || s.record.meta.id == "" || s.selection is .Some { return }
+            s.commit_words()
+            let solo = s.line.solo
+            s.close_line()
+            if solo {
+                let marks = std.mem.replace(mut s.marked,[])
+                s.queue_exports(false)
+                s.marked = move marks
+            } else { s.queue_exports(false) }
+        },
+    }
+}
+
+pub fn State.track_line(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let r = scene.rect_of(line_id()) ?? return false
+    let old = s.line.rect
+    s.line.rect = r
+    s.line.open && (old.x != r.x || old.w != r.w)
+}
+
+priv fn line_width(s: State, w: f32) -> f32 {
+    let library = s.mode == .Grid && !s.pair.active
+    if !library { return std.f32.clamp(w-(if s.pair.active || s.proof.active { 700.0 } else { 874.0 }),250.0,460.0) }
+    // The save button and the connection label come and go beside the field.
+    let extra = (if s.query == "" { 0.0 } else { 69.0f32 })+(if s.server == "" { 0.0 } else if s.live { 38.0f32 } else if w >= WIDE { 74.0 } else { 0.0 })
+    if w >= WIDE { std.f32.clamp(w-1174.0-extra,190.0,420.0) } else { std.f32.clamp(w-1004.0-extra,140.0,260.0) }
+}
+
+priv fn search_field(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let on = s.line.open
+    let commanding = s.commanding()
+    let style = v.style(ui.Style { bg: .Some(hex(if on { t.p.raise } else { t.p.well })),radius: 8.0,border_w: if on { 1.0 } else { t.pixel },border: .Some(hex(if on { t.p.edge } else { t.p.line })) })
+    let w = line_width(s,v.vp().w)
+    v.row("search",ui.Box { w: fixed(w),h: fixed(29.0),style,align: .Center,gap: 6.0,pad: ui.Insets.xy(10.0,0.0) }) { mut v =>
+        symbol(mut v,"icon",if commanding && !on { "command" } else { "magnifyingglass" },13.0,t.note)
+        let empty = if commanding { s.line.text == "" } else { s.query == "" }
+        let face = v.style(ui.Style { bg: .Some(ui.Color.clear()),color: .Some(hex(if empty { t.p.soft } else { t.p.text })),
+            pad: ui.Insets.xy(3.0,3.0),font: ui.Font.sized(12.0,ui.FACE_REGULAR) })
+        let hint = if !commanding { "Search photos" } else if on { "Type a command, or exposure +0.5" } else { "Find, run or adjust" }
+        if commanding {
+            v.field("query",hint,s.line.text,ui.FieldSpec { h: fixed(26.0),style: face }) { move text => Msg.Line(.Text(move text)) }
+        } else {
+            v.field("query",hint,s.query,ui.FieldSpec { h: fixed(26.0),style: face }) { move text => Msg.Search(move text) }
+        }
+        v.on_input { move ev =>
+            match ev.kind { .Focus => .Send(Msg.Line(.Focus(true))), .Blur => .Send(Msg.Line(.Focus(false))), _ => .Pass }
+        }
+        field_shortcuts(mut v)
+        for cmd in [true,false] { for ch in [75u32,107] { v.on_key(.Char { ch },ui.Mods { cmd,ctrl: !cmd },if on { Msg.Line(.Close) } else { Msg.Line(.Open) }) } }
+        if commanding {
+            v.on_key(.Enter,ui.Mods {},.Line(.Enter))
+            v.on_key(.Escape,ui.Mods {},.Line(.Close))
+            v.on_key(.Up,ui.Mods {},.Line(.Step(false)))
+            v.on_key(.Down,ui.Mods {},.Line(.Step(true)))
+        } else {
+            v.on_key(.Enter,ui.Mods {},.Blur)
+            v.on_key(.Escape,ui.Mods {},if s.query == "" { Msg.Blur } else { Msg.Search("") })
+        }
+        if s.typing && !on || !on && !commanding && s.query != "" { return }
+        v.text("hint",if on { "esc" } else if std.os.macos() { "⌘K" } else { "Ctrl K" },ink(mut v,t.p.soft,11.0))
+    }
+}
+
+priv struct Piece { text: str, part: Option<LinePart> = .None }
+
+pub fn State.sentence(s: State) -> Vec<Piece> {
+    [Piece { text: "Export" },Piece { text: count_text(s.export_count()),part: .Some(.Photos) },Piece { text: "as" },
+        Piece { text: s.format_text(),part: .Some(.Format) },Piece { text: "·" },Piece { text: s.edge_text(),part: .Some(.Size) },Piece { text: "·" },
+        Piece { text: s.metadata_text(),part: .Some(.Gps) },Piece { text: "·" },Piece { text: "saved to" },
+        Piece { text: "${folder_name(s.fields[5])}…",part: .Some(.Folder) }]
+}
+
+priv fn part_key(part: LinePart) -> str {
+    match part { .Photos => "photos", .Format => "format", .Size => "size", .Gps => "gps", .Folder => "folder" }
+}
+
+priv fn piece_width(mut v: ui.View<Msg>, piece: Piece) -> f32 {
+    let bold = ui.Font.sized(14.0,ui.FACE_MEDIUM)
+    if piece.part is .Some { v.measure_text(short_text(mut v,piece.text,bold,180.0),bold)+18.0 }
+    else { v.measure_text(piece.text,ui.Font.sized(14.0,ui.FACE_REGULAR)) }
+}
+
+priv fn export_sentence(mut v: ui.View<Msg>, s: State, w: f32, t: Theme) {
+    let bold = ui.Font.sized(14.0,ui.FACE_MEDIUM)
+    let pieces = s.sentence()
+    // Words flow onto a second line in a narrow window.
+    let lines: Vec<Vec<u64>> = [[]]
+    let used = 0.0f32
+    for i in 0..pieces.len() {
+        let pw = piece_width(mut v,pieces[i])
+        if used > 0.0 && used+pw+6.0 > w-36.0 {
+            lines.push([])
+            used = 0.0
+        }
+        used += pw+6.0
+        lines[lines.len()-1].push(i)
+    }
+    v.col("sentence",ui.Box { pad: ui.Insets { left: 18.0,right: 18.0,top: 14.0,bottom: 14.0 },gap: 4.0 }) { mut v =>
+        for n in 0..lines.len() {
+            v.row_at("line",n,ui.Box { h: fixed(28.0),align: .Center,gap: 6.0 }) { mut v =>
+                for i in lines[n] {
+                    let piece = pieces[i]
+                    if piece.part is .Some(part) {
+                        let style = v.style(ui.Style { radius: 6.0,bg: .Some(hex(t.p.on)),hover_bg: .Some(hex(t.p.on_hover)),border_w: if t.p.dark { 0.0 } else { 1.0 },border: .Some(hex(t.p.edge)) })
+                        v.row(part_key(part),ui.Box { w: .Hug,h: fixed(26.0),align: .Center,pad: ui.Insets.xy(9.0,0.0),style }) { mut v =>
+                            v.text("label",short_text(mut v,piece.text,bold,180.0),ink(mut v,t.p.text,14.0,ui.FACE_MEDIUM))
+                        }
+                        v.on_click(.Line(.Cycle(part)))
+                        v.describe(0,if part == .Folder { "Choose the export folder" } else { "${piece.text}. Click for the next option" })
+                    } else { v.text_box("word$i",piece.text,.Hug,fixed(18.0),ink(mut v,t.p.soft,14.0)) }
+                }
+            }
+        }
+    }
+    rule(mut v,"actions-line",t)
+    v.row("actions",ui.Box { h: fixed(46.0),align: .Center,gap: 6.0,pad: ui.Insets { left: 14.0,right: 10.0 } }) { mut v =>
+        let n = s.export_count()
+        let ready = s.exports.ids.is_empty() && !s.navigating && s.record.meta.id != ""
+        let style = v.style(ui.Style { radius: 7.0,bg: .Some(hex(if ready { t.p.cta } else { t.p.raise })),hover_bg: .Some(hex(if ready { t.p.cta_hover } else { t.p.raise })),pressed_bg: .Some(hex(if ready { t.p.cta_press } else { t.p.raise })) })
+        v.row("send",ui.Box { w: .Hug,h: fixed(28.0),align: .Center,gap: 8.0,pad: ui.Insets.xy(13.0,0.0),style }) { mut v =>
+            let color = if ready { t.p.cta_text } else { t.p.faint }
+            v.text("label",if n == 1 { "Export" } else { "Export $n photos" },ink(mut v,color,12.5,ui.FACE_SEMIBOLD))
+            v.text("key","↵",ink(mut v,color,12.0))
+        }
+        if ready { v.on_click(.Line(.Send)) }
+        v.describe(0,"Export")
+        key_button(mut v,"keep","Save preset","",t.p.text,false,.Line(.Keep),t)
+        v.space()
+        key_button(mut v,"options","All options",if std.os.macos() { "⌘E" } else { "Ctrl E" },t.p.soft,false,.Line(.Options),t)
+    }
+}
+
+priv fn line_popover(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let vp = v.vp()
+    let sentence = s.sentence_open()
+    let anchor = s.line.rect
+    let w = std.f32.max(460.0,anchor.w)
+    if sentence {
+        let words = 37.0f32
+        for piece in s.sentence() { words += piece_width(mut v,piece)+6.0 }
+        w = std.f32.min(std.f32.max(420.0,std.f32.ceil(words)),std.f32.min(760.0,vp.w-24.0))
+    }
+    let middle = if anchor.w > 0.0 { anchor.x+anchor.w/2.0 } else { vp.w/2.0 }
+    let x = std.f32.clamp(middle-w/2.0,12.0,vp.w-w-12.0)
+    // The header stays live, so its field can keep the caret.
+    v.col("line",at(0.0,HEADER_H)) { mut v =>
+        let layer = v.style(ui.Style { overlay: true,blocks_input: true })
+        v.stack("layer",ui.Box.fill().with_style(layer)) { mut v =>
+            v.key(.Escape,ui.Mods {},.Line(.Close))
+            v.key(.Enter,ui.Mods {},.Line(.Enter))
+            v.key(.Up,ui.Mods {},.Line(.Step(false)))
+            v.key(.Down,ui.Mods {},.Line(.Step(true)))
+            v.rect("outside",ui.Box.fill())
+            v.on_click(.Line(.Close))
+            v.decorative()
+            v.col("anchor",at(x,4.0)) { mut v =>
+                let style = v.style(ui.Style { bg: .Some(hex(if t.p.dark { 0x222226 } else { 0xffffff })),radius: 12.0,border_w: 1.0,
+                    border: .Some(hex(t.p.edge)),shadow_blur: 26.0,shadow_dy: 10.0,shadow_alpha: if t.p.dark { 0.5 } else { 0.2 } })
+                v.col("panel",ui.Box { w: fixed(w),style }) { mut v =>
+                    if sentence { export_sentence(mut v,s,w,t); return }
+                    v.col("options",ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+                        let list = s.line_options()
+                        for i in 0..list.len() {
+                            let item = list[i]
+                            let on = i == s.line.cursor
+                            let face = v.style(ui.Style { radius: 7.0,bg: .Some(hex(t.p.hover,if on { 1.0 } else { 0.0 })),hover_bg: .Some(hex(t.p.hover,if on { 1.0 } else { 0.5 })) })
+                            v.row_at("option",i,ui.Box { h: fixed(31.0),align: .Center,gap: 10.0,pad: ui.Insets.xy(9.0,0.0),style: face }) { mut v =>
+                                symbol(mut v,"glyph",item.icon,14.0,ink(mut v,if on { t.p.text } else { t.p.soft },14.0))
+                                v.text_box("title",short_text(mut v,item.title,ui.Font.sized(12.5,ui.FACE_REGULAR),w-190.0),.Fill,fixed(17.0),ink(mut v,t.p.text,12.5))
+                                if item.detail != "" { v.text("detail",item.detail,t.note) }
+                                if item.hint != "" { v.text("hint",item.hint,ink(mut v,t.p.soft,11.5)) }
+                            }
+                            v.on_click(.Line(.Run(i)))
+                            v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },item.title)
+                        }
+                    }
+                }
+                v.on_input_masked(ui.InputMask.of(.Down)) { move _ev => .Take }
+            }
+        }
+    }
+}

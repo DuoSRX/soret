@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
 
 priv struct Config {
     server: str = "",
@@ -73,8 +73,8 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 c.split = value == "split"
                 c.grade = value == "grade"
                 c.mode = match value {
-                    "grid" => .Grid, "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" => .Loupe,
-                    "spots" | "masks" | "linear" | "radial" => .Loupe,
+                    "grid" => .Grid, "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
+                    "spots" | "masks" | "matte" | "linear" | "radial" => .Loupe,
                     "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
                 }
@@ -122,6 +122,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
     } else { .None }
     defer { if move watcher is .Some(w) { w.close() ?? () } }
     let ready = false
+    let appearance: Option<bool> = .None
     let cancel_export = std.sync.Atomic.new(false)
     scope {
         let task = fork { worker(jobs, results, notices, stop.token(),cancel_export) }
@@ -162,7 +163,13 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                     let leased = runner.take_slot(ix)
                     if move leased is .Some(lw) {
                         defer runner.restore_slot(ix, move lw)
-                        if s.panel == 3 && s.disk.is_none() { s.prepare_wheel(mut lw.sh); changed = true }
+                        let ring = s.disk_px
+                        s.prepare_wheel(mut lw.sh)
+                        if s.disk_px != ring { changed = true }
+                        if appearance != .Some(s.dark) {
+                            appearance = .Some(s.dark)
+                            let _ = lw.sh.set_theme(if s.dark { .Dark } else { .Light })
+                        }
                         if s.zoom.capture || s.zoom.pending {
                             s.resize(s.zoom.apply_window(mut lw.sh, mut lw.session, info))
                             changed = true
@@ -175,9 +182,11 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                             s.notice = move message
                             changed = true
                         }
+                        if s.track_rack(mut lw.session.scene,std.sys.Clock.now()) { changed = true }
+                        if s.track_line(lw.session.scene) { changed = true }
                         if s.hover_tick(lw.session.scene,mut lw.sh,tick) { changed = true }
                         if s.refresh_clipping(mut lw.sh) { changed = true }
-                        if changed || s.pair.release || !s.overlay.handle.is_none() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut lw.sh) }
+                        if changed || s.pair.release || !s.overlay.handle.is_none() || !s.mattes.is_empty() || !s.proof.tiles.is_empty() || s.mode != .Grid && !s.tiles.is_empty() { s.prune(mut lw.sh) }
                         if !parked.is_empty() && tick_calls(mut s,mut parked,lw.sh,tick,changed,replies) { changed = true }
                         ready = true
                     }
@@ -193,7 +202,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                 let _ = jobs.try_send(move work)
             }
             let pending = ms < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
-            runner.set_idle_wait_ms(if s.busy { 4 } else if s.panning { 12 } else if controlled { if parked.is_empty() { 40 } else { 16 } } else if pending { 25 }
+            runner.set_idle_wait_ms(if s.busy { 4 } else if s.panning || s.card_drag is .Some || s.card_scroll is .Some { 12 } else if controlled { if parked.is_empty() { 40 } else { 16 } } else if pending { 25 }
                 else if base != "" || s.toast.text != "" || s.hover.title != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
             if changed { runner.invalidate(ui.app.MAIN) }
         }
@@ -249,32 +258,51 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs {
     s.home = soret.automation.user_home()
     s.fields[5] = c.export_dir.clone()
     s.fields[13] = c.editor.clone()
+    // Preferences describe Grid. Enter the darkroom only once they are read.
+    let mode = std.mem.replace(mut s.mode,.Grid)
     if c.out == "" {
         s.restore(c.cache)
         if c.view != "" { s.panel = 0 }
-        if s.local_mode() { s.mode = .Loupe }
+        if s.local_mode() { mode = .Loupe }
+    } else if c.cache != "" {
+        let prefs = State { cache: c.cache.clone() }
+        prefs.restore_preferences()
+        s.thumb = prefs.thumb
+        s.dark = prefs.dark
+        s.blood_accent = prefs.blood_accent
+        s.dark_mat = prefs.dark_mat
+        s.card_order = prefs.card_order
+        s.opened = prefs.opened
+        s.console = prefs.console
+        s.drawer = prefs.drawer
+        s.rail = prefs.rail
+        s.other_rail = prefs.other_rail
     }
+    if mode != .Grid { s.swap_rail() }
+    s.mode = mode
+    if c.view == "presets" { s.drawer = true }
+    if c.view == "console" { s.console = true }
+    if c.view == "command" { s.line.open = true }
+    if c.view == "sentence" { s.line = Line { open: true,export: true,text: "export" } }
     s.film = c.view == "film"
     s.info = c.view == "info"
     s.clipping = c.view == "clipping"
     s.compare_on_open = c.view == "compare" || c.view == "compare1to1"
+    s.proof.on_open = c.view == "strip"
     if c.view == "bw" {
         s.panel = 2
+        s.show_card(COLOR)
         s.preview_bw = true
     }
     s.split = c.split
-    if c.grade { s.panel = 3 }
+    if c.grade { s.panel = 3; s.show_card(GRADING) }
     if c.view == "export" { s.panel = 6 }
     if c.view == "metadata" { s.panel = 5 }
     s.crop_on_open = c.crop
     if c.view == "spots" || c.view == "spots1to1" { s.panel = SPOTS }
-    if c.view == "masks" || c.view == "masks1to1" || c.view == "linear" || c.view == "radial" || c.view == "radial1to1" {
+    if c.view == "matte" { s.local.cover = .Matte }
+    if c.view == "masks" || c.view == "matte" || c.view == "masks1to1" || c.view == "linear" || c.view == "radial" || c.view == "radial1to1" {
         s.panel = MASKS
-    }
-    if c.out != "" && c.cache != "" {
-        let prefs = State { cache: c.cache.clone() }
-        prefs.restore_preferences()
-        s.thumb = prefs.thumb
     }
     if c.out != "" { return headless(mut s, c.out, stop.token(), c.view,c.size_pt)? }
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -343,8 +371,8 @@ priv fn launch(move c: Config) -> u8 needs {
 priv fn draw_error(message: str, mut v: ui.View<bool>) {
     v.key(.Enter, ui.Mods {}, true)
     v.key(.Escape, ui.Mods {}, true)
-    let panel = v.style(ui.Style { bg: .Some(hex(PANEL)) })
-    let body = v.style(ui.Style { color: .Some(hex(TEXT)), font: ui.Font.aligned(14.0,ui.FACE_REGULAR,.Left) })
+    let panel = v.style(ui.Style { bg: .Some(hex(0x18181b)) })
+    let body = v.style(ui.Style { color: .Some(hex(0xeceef2)), font: ui.Font.aligned(14.0,ui.FACE_REGULAR,.Left) })
     v.col("error", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0,18.0), gap: 14.0, style: panel }) { mut v =>
         v.scroll("details", ui.Box { h: .Fill }) { mut v =>
             v.text_box("message",message,.Fill,.Hug,body)

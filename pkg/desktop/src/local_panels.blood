@@ -3,13 +3,9 @@ namespace soret.desktop
 priv fn spot_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     let spot = s.current_spot()
     v.row("spots",ui.Box { align: .Center, h: fixed(28.0) }) { mut v =>
-        v.text("title","Spot Removal",t.title)
+        v.text("title",if spot.mode == .Heal { "Heal" } else { "Clone" },t.title)
         v.space()
         if s.record.state.recipe.spots.len() >= 96 { v.text("count","${s.record.state.recipe.spots.len()} / 128",t.number) }
-    }
-    v.row("mode",ui.Box { gap: 5.0 }) { mut v =>
-        select_button(mut v,"Heal",spot.mode == .Heal,.Local(.Mode(.Heal)),t)
-        select_button(mut v,"Clone",spot.mode == .Clone,.Local(.Mode(.Clone)),t)
     }
     local_slider(mut v,s,.Size,"Size (Radius)",spot.radius*100.0,2.5,t)
     local_slider(mut v,s,.Feather,"Feather",spot.feather,50.0,t)
@@ -20,7 +16,6 @@ priv fn spot_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
         select_button(mut v,"Delete Spot",false,.Local(.DeleteSpot),t)
         select_button(mut v,"Clear All",false,.Local(.ClearSpots),t)
     }
-    select_button(mut v,if s.local.hide_pins { "Show pins   H" } else { "Hide pins   H" },false,.Local(.Pins),t)
     v.text("place","Click the photo to place a spot.",t.body)
     v.text("drag","Drag the target or the gold source pin.",t.note)
     v.text("size","[  ]   Radius as % of the shorter edge",t.note)
@@ -73,47 +68,78 @@ priv fn shape_panel(mut v: ui.View<Msg>, s: State, mask: soret.catalog.Mask, t: 
     }
 }
 
-priv fn components(mut v: ui.View<Msg>, s: State, mask: soret.catalog.Mask, t: Theme) {
-    let n = mask.components.len()
-    let count = if n >= 48 { "$n / 64" } else { "$n" }
-    let open = s.local.expanded
-    v.row("parts",ui.Box { align: .Center,h: fixed(26.0),gap: 7.0,style: v.style(ui.Style { hover_bg: .Some(hex(CONTROL)),radius: 5.0 }) }) { mut v =>
-        symbol(mut v,"toggle",if open { "chevron.down" } else { "chevron.right" },12.0,t.note)
-        v.text("label","Components ($count)",t.title)
-        v.space()
-        if !open && s.local.armed is .Some { v.text("painting","Paint on photo",t.note) }
-        else if !open && s.local.picking { v.text("pick","Pick on photo",t.note) }
-        else if !open && s.local.component < n { v.text("kind",shape_name(mask.components[s.local.component].shape),t.note) }
+priv fn shape_detail(part: soret.catalog.MaskComponent) -> str {
+    let text = match part.shape {
+        .Linear { .. } => "",
+        .Radial { feather,.. } => "Feather ${std.f32.round(feather).to_i64()}",
+        .Brush { points,.. } => if points.len() == 1 { "1 dab" } else { "${points.len()} dabs" },
+        .LumaRange { low,high,.. } => "${std.f32.round(low*100.0).to_i64()} to ${std.f32.round(high*100.0).to_i64()}",
+        .ColorRange { hue_deg,.. } => "Hue ${std.f32.round(hue_deg).to_i64()}°",
     }
-    v.on_click(.Local(.Components))
-    v.describe(if open { ui.EXPANDED } else { 0 },"Components ($count)")
-    if !open { return }
-    v.row("op",ui.Box { gap: 4.0 }) { mut v =>
-        menu_button(mut v,"add","+ Add",fixed(70.0),.Append(.Add),t)
-        menu_button(mut v,"subtract","− Subtract",.Fill,.Append(.Subtract),t)
-        menu_button(mut v,"intersect","Intersect",.Fill,.Append(.Intersect),t)
-    }
-    for i in 0..mask.components.len() {
-        let part = mask.components[i]
-        let op = match part.op { .Add => "+", .Subtract => "−", .Intersect => "Intersect" }
-        v.row_at("part",i,ui.Box { gap: 4.0 }) { mut v =>
-            let on = i == s.local.component && s.local.armed is .None
-            v.button_box("select","$op   ${shape_name(part.shape)}",.Fill,fixed(26.0),if on { t.on } else { t.button },.Local(.Component(i)))
-            v.button_box("invert","Invert",fixed(56.0),fixed(26.0),if part.invert { t.on } else { t.button },.Local(.Reverse(i)))
-            v.button_box("remove","Delete",fixed(56.0),fixed(26.0),t.button,.Local(.Remove(i)))
+    if !part.invert { return move text }
+    if text == "" { "Inverted" } else { "$text, inverted" }
+}
+
+priv fn op_mark(mut v: ui.View<Msg>, op: soret.catalog.MaskOp, t: Theme) {
+    v.row("op",ui.Box { w: fixed(16.0),align: .Center,justify: .Center }) { mut v =>
+        v.canvas_static(match op { .Add => "add",.Subtract => "subtract",.Intersect => "intersect" },ui.Size { w: 12.0,h: 12.0 }) { mut c =>
+            let stroke = ui.canvas.StrokeStyle { ink: hex(t.p.soft),width: 1.5 }
+            if op == .Intersect {
+                c.arc(ui.canvas.Pt.new(6.0,6.0),4.0,std.f32.PI,std.f32.TAU,stroke)
+                for x in [2.0f32,10.0] { c.line(ui.canvas.Pt.new(x,6.0),ui.canvas.Pt.new(x,11.0),stroke) }
+                return
+            }
+            c.line(ui.canvas.Pt.new(1.5,6.0),ui.canvas.Pt.new(10.5,6.0),stroke)
+            if op == .Add { c.line(ui.canvas.Pt.new(6.0,1.5),ui.canvas.Pt.new(6.0,10.5),stroke) }
         }
     }
+}
+
+// A matte beside its name and one quiet detail.
+priv fn matte_label(mut v: ui.View<Msg>, name: str, detail: str, on: bool, t: Theme) {
+    v.col("words",ui.Box { w: .Fill,gap: 1.0 }) { mut v =>
+        v.text_box("name",name,.Fill,fixed(16.0),ink(mut v,t.p.text,12.0,if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }))
+        if detail != "" { v.text_box("detail",detail,.Fill,fixed(14.0),ink(mut v,t.p.soft,11.0)) }
+    }
+}
+
+priv fn components(mut v: ui.View<Msg>, s: State, mask: soret.catalog.Mask, t: Theme) {
+    let n = mask.components.len()
+    v.col("parts",ui.Box { gap: 1.0 }) { mut v =>
+        for i in 0..n {
+            let part = mask.components[i]
+            let on = i == s.local.component && s.local.armed is .None
+            let row = v.style(ui.Style { radius: 6.0,bg: .Some(if on { hex(t.p.raise) } else { ui.Color.clear() }),hover_bg: .Some(hex(t.p.hover,if on { 1.0 } else { 0.5 })) })
+            v.row_at("part",i,ui.Box { h: fixed(38.0),align: .Center,gap: 0.0,pad: ui.Insets { right: 2.0 },style: row }) { mut v =>
+                v.row("select",ui.Box { w: .Fill,h: .Fill,align: .Center,gap: 8.0,pad: ui.Insets { left: 4.0 } }) { mut v =>
+                    op_mark(mut v,part.op,t)
+                    matte_image(mut v,s,"matte",part_matte(i),45.0,30.0,false,t)
+                    matte_label(mut v,shape_name(part.shape),shape_detail(part),on,t)
+                }
+                v.on_click(.Local(.Component(i)))
+                v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },"${shape_name(part.shape)} component")
+                icon_button(mut v,"invert","circle.lefthalf.filled",if part.invert { "Restore this component" } else { "Invert this component" },.Local(.Reverse(i)),t,part.invert,true,13.0)
+                icon_button(mut v,"remove","xmark","Delete this component",.Local(.Remove(i)),t,false,true,10.0)
+            }
+        }
+    }
+    v.row("op",ui.Box { gap: 4.0 }) { mut v =>
+        menu_button(mut v,"add","+ Add",fixed(58.0),.Append(.Add),t)
+        menu_button(mut v,"subtract","− Subtract",.Fill,.Append(.Subtract),t)
+        menu_button(mut v,"intersect","Intersect",fixed(108.0),.Append(.Intersect),t)
+    }
+    if n >= 48 { v.text("limit","$n of 64 components",t.note) }
     v.col("shape",ui.Box { gap: SLIDER_GAP }) { mut v => shape_panel(mut v,s,mask,t) }
 }
 
 priv fn mask_eye(mut v: ui.View<Msg>, i: u64, enabled: bool, t: Theme) {
-    let style = v.style(ui.Style { hover_bg: .Some(hex(HOVER)),radius: 5.0 })
+    let style = v.style(ui.Style { hover_bg: .Some(hex(t.p.hover)),radius: 5.0 })
     v.row("enable",ui.Box { w: fixed(30.0),h: fixed(28.0),align: .Center,justify: .Center,style }) { mut v =>
         if std.os.macos() {
             symbol(mut v,"eye",if enabled { "eye" } else { "eye.slash" },17.0,if enabled { t.body } else { t.note })
         } else {
             v.canvas_static(if enabled { "eye" } else { "hidden" },ui.Size { w: 18.0,h: 16.0 }) { mut c =>
-                let stroke = ui.canvas.StrokeStyle { ink: hex(if enabled { TEXT } else { MUTED }),width: 1.5 }
+                let stroke = ui.canvas.StrokeStyle { ink: hex(if enabled { t.p.text } else { t.p.soft }),width: 1.5 }
                 for sign in [-1.0f32,1.0] {
                     let a = ui.canvas.Pt.new(1.0,8.0)
                     for j in 1..13u64 {
@@ -134,17 +160,14 @@ priv fn mask_eye(mut v: ui.View<Msg>, i: u64, enabled: bool, t: Theme) {
 
 priv fn mask_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     let masks = s.record.state.recipe.masks
-    v.row("heading",ui.Box { align: .Center,gap: 8.0 }) { mut v =>
-        menu_button(mut v,"new","+ New Mask",.Fill,.NewMask,t)
-        if masks.len() >= 12 { v.text("count","${masks.len()} / 16",t.number) }
-        v.button_box("ruby","Overlay   O",fixed(96.0),fixed(27.0),if s.local.ruby { t.on } else { t.button },.Local(.Ruby))
-    }
-    if masks.is_empty() { v.text("hint","Choose a shape to start a local adjustment.",t.note); return }
-    rule(mut v,"stack-line",t)
     let index = s.local.mask
-    if index >= masks.len() { return }
+    if index >= masks.len() {
+        v.text("hint","Choose a shape on the left to start.",t.body)
+        v.text("more","A mask limits its sliders to one part of the photo.",t.note)
+        return
+    }
     let m = masks[index]
-    let style = v.style(ui.Style { bg: .Some(hex(0x343944)), radius: 5.0, color: .Some(hex(TEXT)),
+    let style = v.style(ui.Style { bg: .Some(hex(t.p.well)), radius: 5.0, color: .Some(hex(t.p.text)),
         pad: ui.Insets.xy(9.0,4.0), font: ui.Font.sized(12.0,ui.FACE_SEMIBOLD) })
     v.row("rename",ui.Box { align: .Center, gap: 5.0 }) { mut v =>
         let name = if s.local.name_draft is .Some(text) { text } else { m.name }
@@ -155,33 +178,29 @@ priv fn mask_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
         field_shortcuts(mut v)
         v.on_key(.Enter,ui.Mods {},.Blur)
         v.on_key(.Escape,ui.Mods {},.Blur)
-        if masks.len() > 1 {
-            let label = if s.local.listing { "Close list" } else { "Masks (${masks.len()}) ▾" }
-            v.button_box("more",label,fixed(86.0),fixed(27.0),t.button,.Local(.MaskList))
-        }
+        v.button_box("Invert","Invert",fixed(62.0),fixed(27.0),if m.invert { t.on } else { t.quiet },.Local(.Invert))
         mask_eye(mut v,index,m.enabled,t)
     }
+    components(mut v,s,m,t)
+    rule(mut v,"adjust-line",t)
+    local_slider(mut v,s,.Opacity,"Opacity",m.opacity,100.0,t)
+    local_sliders(mut v,s,m.adjustments,t)
+    if masks.len() < 2 { return }
+    rule(mut v,"others-line",t)
+    v.row("others",ui.Box { h: fixed(24.0),align: .Center }) { mut v => v.text("label","Also on this photo",t.title) }
     for i in 0..masks.len() {
-        if !s.local.listing { break }
         if i == index { continue }
         let other = masks[i]
-        v.row_at("mask",i,ui.Box { gap: 5.0,align: .Center }) { mut v =>
-            let row = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),radius: 5.0 })
-            v.row("select",ui.Box { style: row,h: fixed(27.0),pad: ui.Insets.xy(9.0,0.0),align: .Center }) { mut v =>
-                v.text_box("name",if other.name == "" { "Mask ${i+1}" } else { other.name },.Fill,fixed(16.0),t.body)
+        let row = v.style(ui.Style { radius: 6.0,hover_bg: .Some(hex(t.p.hover,0.5)) })
+        v.row_at("mask",i,ui.Box { h: fixed(38.0),align: .Center,style: row }) { mut v =>
+            v.row("select",ui.Box { w: .Fill,h: .Fill,align: .Center,gap: 8.0,pad: ui.Insets { left: 4.0 } }) { mut v =>
+                matte_image(mut v,s,"matte",mask_key(i),45.0,30.0,false,t)
+                let n = other.components.len()
+                let detail = if n == 1 { shape_name(other.components[0].shape) } else { "$n components" }
+                matte_label(mut v,if other.name == "" { "Mask ${i+1}" } else { other.name },if other.enabled { detail } else { "$detail, hidden" },false,t)
             }
             v.on_click(.Local(.Choose(i)))
             mask_eye(mut v,i,other.enabled,t)
         }
     }
-    v.row("options",ui.Box { gap: 4.0 }) { mut v =>
-        select_button(mut v,"Invert",m.invert,.Local(.Invert),t)
-        select_button(mut v,"Duplicate",false,.Local(.Duplicate),t)
-        select_button(mut v,"Delete",false,.Local(.DeleteMask),t)
-    }
-    local_slider(mut v,s,.Opacity,"Opacity",m.opacity,100.0,t)
-    rule(mut v,"component-line",t)
-    components(mut v,s,m,t)
-    rule(mut v,"adjust-line",t)
-    local_sliders(mut v,s,m.adjustments,t)
 }

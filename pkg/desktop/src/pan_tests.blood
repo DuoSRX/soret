@@ -249,7 +249,8 @@ test "entering Split, Eye, Spots, Masks or Before mid drag forces exact RAW and 
             let settle = s.take_work(20) ?? fail bad("Missing exact frame")
             let .Render(record,zoom,pos,options) = settle.job else { fail bad("Missing settle render") }
             let exact = slot.render(zoom,pos,record.state.recipe,options)?
-            assert !exact.interactive && exact.area == draft.area && exact.engine == "1:1 RAW"
+            // The tool rail takes its width from the photo.
+            assert !exact.interactive && (exact.area == draft.area || s.local_mode()) && exact.engine == "1:1 RAW"
             assert slot.tile is .Some(tile) && tile.method == .Rcd && tile.rect == exact.area.source
             assert exact.developed.histogram != heme.develop.Histogram {}
             route(mut scene,mut s,mut shell,.Up { x: 410.0,y: 288.0 })

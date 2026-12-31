@@ -1,7 +1,7 @@
 namespace soret.desktop
 
 @derive(Copy, Eq)
-priv enum Menu { Sort, Balance, NewMask, Append(soret.catalog.MaskOp) }
+priv enum Menu { Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp) }
 
 @derive(Copy)
 priv struct Popup {
@@ -11,13 +11,14 @@ priv struct Popup {
 }
 
 priv fn menu_count(menu: Menu) -> u64 {
-    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), _ => SHAPES.len() }
+    match menu { .Sort => SORTS.len(), .Balance => WB_NAMES.len(), .Aspect => ASPECTS.len(), _ => SHAPES.len() }
 }
 
 pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
     match menu {
         .Sort => s.apply(.Sort(i)),
         .Balance => s.apply(.Develop(.Wb(i))),
+        .Aspect => s.apply(.Aspect(i)),
         .NewMask => s.apply(.Local(.Create(SHAPES[i]))),
         .Append(op) => {
             s.apply(.Local(.Operation(op)))
@@ -26,12 +27,12 @@ pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
     }
 }
 
-priv fn menu_button(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing, menu: Menu, t: Theme) {
+priv fn menu_button(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing, menu: Menu, t: Theme, height: f32 = 27.0) {
     if menu is .Append(.Intersect) {
-        let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),radius: 5.0 })
+        let style = v.style(ui.Style { bg: .Some(hex(t.p.raise)),hover_bg: .Some(hex(t.p.hover)),radius: 5.0 })
         v.row(key,ui.Box { w: width,h: fixed(27.0),justify: .Center,align: .Center,gap: 5.0,style }) { mut v =>
             v.canvas_static("intersection",ui.Size { w: 12.0,h: 12.0 }) { mut c =>
-                let stroke = ui.canvas.StrokeStyle { ink: hex(TEXT),width: 1.5 }
+                let stroke = ui.canvas.StrokeStyle { ink: hex(t.p.text),width: 1.5 }
                 c.arc(ui.canvas.Pt.new(6.0,6.0),4.5,std.f32.PI,std.f32.TAU,stroke)
                 for x in [1.5f32,10.5] { c.line(ui.canvas.Pt.new(x,6.0),ui.canvas.Pt.new(x,11.0),stroke) }
             }
@@ -39,7 +40,7 @@ priv fn menu_button(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing,
         }
         v.on_click(.Popup(menu,ui.Rect.zero()))
         v.describe(0,label)
-    } else { v.button_box(key,"$label  ▾",width,fixed(27.0),t.button,.Popup(menu,ui.Rect.zero())) }
+    } else { v.button_box(key,"$label  ▾",width,fixed(height),t.button,.Popup(menu,ui.Rect.zero())) }
     v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
         if ev.kind is .Down { button: .Left,.. } { return .Send(Msg.Popup(menu,ev.rect)) }
         .Pass
@@ -65,18 +66,18 @@ priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
         v.on_click(.Dismiss)
         v.decorative()
         v.col("anchor",at(x,y)) { mut v =>
-            let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),radius: 9.0,border_w: t.pixel,
-                border: .Some(hex(0x515864)),shadow_blur: 16.0,shadow_dy: 5.0,shadow_alpha: 0.4 })
+            let style = v.style(ui.Style { bg: .Some(hex(t.p.raise)),radius: 9.0,border_w: t.pixel,
+                border: .Some(hex(t.p.edge)),shadow_blur: 16.0,shadow_dy: 5.0,shadow_alpha: if t.p.dark { 0.4 } else { 0.18 } })
             v.col("list",ui.Box { w: fixed(width),pad: ui.Insets.all(5.0),style }) { mut v =>
                 for i in 0..menu_count(p.menu) {
                     let label = match p.menu {
-                        .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), _ => SHAPE_NAMES[i].clone(),
+                        .Sort => SORT_NAMES[i].clone(), .Balance => WB_NAMES[i].clone(), .Aspect => ASPECTS[i].clone(), _ => SHAPE_NAMES[i].clone(),
                     }
                     let on = match p.menu {
                         .Sort => s.sort == i, .Balance => wb_index(s.record.state.recipe.wb) == i, _ => false,
                     }
-                    let item = v.style(ui.Style { bg: .Some(hex(if p.cursor == .Some(i) { HOVER } else { CONTROL })),
-                        hover_bg: .Some(hex(0x394151)),radius: 5.0 })
+                    let item = v.style(ui.Style { bg: .Some(hex(if p.cursor == .Some(i) { t.p.hover } else { t.p.raise })),
+                        hover_bg: .Some(hex(t.p.hover)),radius: 5.0 })
                     v.row(label,ui.Box { style: item,h: fixed(28.0),align: .Center,pad: ui.Insets.xy(7.0,0.0),gap: 6.0 }) { mut v =>
                         if on { symbol(mut v,"check","checkmark",13.0,t.body) }
                         else { v.spacer("gap",fixed(13.0),fixed(1.0)) }

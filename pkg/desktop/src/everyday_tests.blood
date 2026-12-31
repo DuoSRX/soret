@@ -261,7 +261,7 @@ test "stack badge, expand and quick pills are real scene targets at the minimum 
     let grid = window_root().child("root").child("body").child("center").child("grid")
     let tile = grid.child("window").child("photos").child("row").index(0).child("a").child("photo")
     let rect = scene.rect_of(tile.child("stack").child("count")) ?? fail bad("Missing badge")
-    assert rect.h == 25.0
+    assert rect.h == 20.0
     route(mut scene,mut s,mut shell,.Down { x: rect.x+6.0,y: rect.y+6.0 })
     route(mut scene,mut s,mut shell,.Up { x: rect.x+6.0,y: rect.y+6.0 })
     assert s.query == "stack:burst" && !s.collapse

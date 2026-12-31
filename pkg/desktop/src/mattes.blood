@@ -1,0 +1,138 @@
+namespace soret.desktop
+
+// How the active mask is drawn over the photo.
+@derive(Copy, Eq)
+priv enum Cover { Ruby, Matte, Off }
+
+priv const MATTE_EDGE: u32 = 256
+priv const MATTE_W: f32 = 118.0
+priv const MATTE_H: f32 = 78.0
+
+// Coverage of one mask, or of one of its components, as a small image. The
+// recipe it was rendered from tells whether it is still current.
+priv struct MatteTile {
+    photo: str, key: str, recipe: soret.catalog.Recipe,
+    covers: f32 = 0.0,
+    state: PreviewState = .Ready,
+    texture: Texture = Texture {},
+}
+
+// A matte shows the shape alone, whatever the mask's strength or sliders.
+priv fn matte_recipe(r: soret.catalog.Recipe, mask: soret.catalog.Mask, part: Option<u64> = .None) -> soret.catalog.Recipe {
+    let shape = soret.catalog.Mask { components: mask.components.clone(),invert: mask.invert }
+    if part is .Some(i) {
+        shape.invert = false
+        shape.components = [soret.catalog.MaskComponent { op: .Add,..mask.components[i].clone() }]
+    }
+    soret.catalog.Recipe { crop: r.crop,optics: r.optics,masks: [move shape] }
+}
+
+priv fn mask_key(i: u64) -> str { "mask/$i" }
+priv fn part_matte(i: u64) -> str { "part/$i" }
+
+pub fn State.matte_at(s: State, key: str) -> Option<u64> {
+    for i in 0..s.mattes.len() { if s.mattes[i].key == key && s.mattes[i].photo == s.record.meta.id { return .Some(i) } }
+    .None
+}
+
+// The active mask comes first, then its components, then the other masks.
+pub fn State.matte_keys(s: State) -> Vec<(str,u64,Option<u64>)> {
+    let list: Vec<(str,u64,Option<u64>)> = []
+    let masks = s.record.state.recipe.masks
+    let m = s.local.mask
+    if s.panel != MASKS || !s.darkroom() || m >= masks.len() { return move list }
+    list.push((mask_key(m),m,.None))
+    for i in 0..masks[m].components.len() { list.push((part_matte(i),m,.Some(i))) }
+    for i in 0..masks.len() { if i != m { list.push((mask_key(i),i,.None)) } }
+    move list
+}
+
+pub fn State.matte_job(mut s: State) -> Option<Job> {
+    if s.panel != MASKS || s.record.meta.id == "" || s.navigating || s.local.mattes_for == .Some(s.generation) { return .None }
+    let r = s.record.state.recipe
+    for (key,m,part) in s.matte_keys() {
+        let want = matte_recipe(r,r.masks[m],part)
+        if s.matte_at(key) is .Some(i) && s.mattes[i].recipe == want && !(s.mattes[i].state is .Retry(_)) { continue }
+        return .Some(.Matte(soret.catalog.summary(s.record),move want,key.clone()))
+    }
+    // Nothing to redraw until the photo or its recipe changes.
+    s.local.mattes_for = .Some(s.generation)
+    .None
+}
+
+pub fn State.install_matte(mut s: State, mut win: ui.Window, photo: str, move key: str, move recipe: soret.catalog.Recipe,
+    covers: f32, move px: Option<Pixels>) -> PreviewState needs { ui.WindowHost } {
+    if photo != s.record.meta.id || s.panel != MASKS || !s.matte_keys().any({ item => item.0 == key }) { return .Ready }
+    let texture = Texture {}
+    let state = PreviewState.Ready
+    let old = -1i64
+    for i in 0..s.mattes.len() { if s.mattes[i].key == key { old = i.to_i64() } }
+    if old >= 0 {
+        let tile = s.mattes.swap_remove(old.to_u64()) ?? return .Ready
+        if tile.photo == photo && tile.recipe == recipe { state = tile.state }
+        texture = move tile.texture
+    }
+    state = place_preview(mut win,mut texture,move px,state)
+    s.mattes.push(MatteTile { photo: photo.clone(),key: move key,recipe: move recipe,covers,state,texture: move texture })
+    state
+}
+
+pub fn State.prune_mattes(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    if s.mattes.is_empty() { return }
+    let keys = s.matte_keys()
+    let i = s.mattes.len()
+    while i > 0 {
+        i -= 1
+        if s.mattes[i].photo == s.record.meta.id && keys.any({ item => item.0 == s.mattes[i].key }) { continue }
+        let tile = s.mattes.swap_remove(i) ?? continue
+        win.release_image(tile.texture.handle)
+    }
+}
+
+// The share of the photo under the active mask, in percent.
+pub fn State.mask_covers(s: State) -> Option<u64> {
+    if s.matte_at(mask_key(s.local.mask)) is .Some(i) && !s.mattes[i].texture.handle.is_none() {
+        return .Some(std.f32.round(s.mattes[i].covers*100.0).to_u64())
+    }
+    .None
+}
+
+priv fn mean_coverage(alpha: heme.core.RasterImage) -> f32 {
+    let w = alpha.meta.width.to_u64()
+    let h = alpha.meta.height.to_u64()
+    let channels = alpha.meta.channels().to_u64()
+    let sum = 0.0f64
+    for y in 0..h {
+        for x in 0..w { sum += unit(alpha.tile.f32_data[y*alpha.tile.stride_elems+x*channels]).to_f64() }
+    }
+    (sum/std.num.max(1u64,w*h).to_f64()).to_f32()
+}
+
+priv fn render_matte(img: heme.core.RasterImage, recipe: soret.catalog.Recipe) -> (Pixels,f32)
+    needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    let alpha = heme.develop.render_mask_overlay_parallel(img,soret.ingest.edits(recipe),0,heme.develop.RenderOptions { max_edge: MATTE_EDGE })?
+    let covers = mean_coverage(alpha)
+    (paint_coverage(alpha,true),covers)
+}
+
+// Fill a small frame like the photo's own thumbnail, or show the whole shape.
+priv fn matte_image(mut v: ui.View<Msg>, s: State, name: str, key: str, w: f32, h: f32, whole: bool, t: Theme) {
+    let style = v.style(ui.Style { bg: .Some(hex(if whole { t.p.well } else { 0x000000 })),radius: if whole { 0.0 } else { 4.0 },clip_children: true,
+        border_w: if whole { 0.0 } else { t.pixel },border: .Some(hex(t.p.edge)) })
+    v.row(name,ui.Box { w: fixed(w),h: fixed(h),align: .Center,justify: .Center,style }) { mut v =>
+        if s.matte_at(key) is .Some(i) && !s.mattes[i].texture.handle.is_none() {
+            let tex = s.mattes[i].texture
+            let kx = w/tex.w.to_f32()
+            let ky = h/tex.h.to_f32()
+            let k = if whole { std.f32.min(kx,ky) } else { std.f32.max(kx,ky) }
+            v.image("image",ui.Size { w: tex.w.to_f32()*k,h: tex.h.to_f32()*k },tex.handle)
+        } else if whole && s.matte_at(key) is .Some(i) && s.mattes[i].state == .Failed { v.text("failed","No preview",t.note) }
+    }
+}
+
+priv fn matte_preview(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let on = s.local.cover == .Matte
+    matte_image(mut v,s,"matte",mask_key(s.local.mask),MATTE_W,MATTE_H,true,t)
+    v.on_click(.Local(.Cover(if on { .Ruby } else { .Matte })))
+    v.describe(if on { ui.SELECTED } else { 0 },if on { "Show the photo again" } else { "Show this matte over the photo" })
+}

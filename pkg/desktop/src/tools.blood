@@ -1,0 +1,119 @@
+namespace soret.desktop
+
+priv const TOOLS_W: f32 = 52.0
+priv const SHAPE_ICONS: [str; 5] = ["line.3.horizontal","circle.circle","paintbrush.pointed","circle.lefthalf.filled","drop"]
+priv const SHAPE_WORDS: [str; 5] = ["Linear","Radial","Brush","Luma","Color"]
+
+pub fn State.tools_shown(s: State) -> bool { s.local_mode() && s.darkroom() && !s.cropping }
+
+priv fn shape_kind(shape: soret.catalog.MaskShape) -> ShapeKind {
+    match shape {
+        .Linear { .. } => .Linear, .Radial { .. } => .Radial, .Brush { .. } => .Brush,
+        .LumaRange { .. } => .Luma, .ColorRange { .. } => .Color,
+    }
+}
+
+// The shape in hand: an armed brush, or the selected component.
+pub fn State.held_shape(s: State) -> Option<ShapeKind> {
+    if s.panel != MASKS { return .None }
+    if s.local.armed is .Some { return .Some(.Brush) }
+    let masks = s.record.state.recipe.masks
+    if s.local.mask >= masks.len() || s.local.component >= masks[s.local.mask].components.len() { return .None }
+    .Some(shape_kind(masks[s.local.mask].components[s.local.component].shape))
+}
+
+// Each shape starts a mask. An empty one left by an unused brush is reused.
+pub fn State.take_shape(mut s: State, kind: ShapeKind) {
+    if s.panel != MASKS { s.enter_local(MASKS) }
+    if s.panel != MASKS || s.record.meta.id == "" { return }
+    s.commit_name()
+    let masks = s.record.state.recipe.masks
+    let empty = s.local.mask < masks.len() && masks[s.local.mask].components.is_empty()
+    if empty {
+        s.local.op = .Add
+        s.create_shape(kind,false)
+    } else { s.create_shape(kind,true) }
+}
+
+pub fn State.take_retouch(mut s: State, mode: soret.catalog.SpotMode) {
+    if s.panel != SPOTS { s.enter_local(SPOTS) }
+    if s.panel == SPOTS { s.local_action(.Mode(mode)) }
+}
+
+priv fn tool(mut v: ui.View<Msg>, label: str, icon: str, hint: str, on: bool, move msg: Msg, t: Theme) {
+    let style = v.style(ui.Style { radius: 7.0,bg: .Some(if on { hex(t.p.on) } else { ui.Color.clear() }),hover_bg: .Some(hex(if on { t.p.on_hover } else { t.p.hover },if on { 1.0 } else { 0.7 })) })
+    v.col(label,ui.Box { w: fixed(44.0),h: fixed(44.0),align: .Center,justify: .Center,gap: 4.0,style }) { mut v =>
+        symbol(mut v,"glyph",icon,16.0,ink(mut v,if on { t.p.accent } else { t.p.soft },16.0))
+        v.text_box("label",label,fixed(44.0),fixed(13.0),ink(mut v,if on { t.p.text } else { t.p.soft },10.5,if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR },.Center))
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },hint)
+}
+
+priv fn tool_rail(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.col("tools",ui.Box { w: fixed(TOOLS_W-t.pixel),h: .Fill,style: t.panel,align: .Center,gap: 3.0,pad: ui.Insets { top: 10.0 } }) { mut v =>
+        let held = s.held_shape()
+        for i in 0..SHAPES.len() {
+            tool(mut v,SHAPE_WORDS[i],SHAPE_ICONS[i],"New ${SHAPE_NAMES[i]} mask",held == .Some(SHAPES[i]),.Local(.Tool(SHAPES[i])),t)
+        }
+        v.row("divider",ui.Box { h: fixed(11.0),align: .Center,justify: .Center }) { mut v =>
+            v.rect("line",ui.Box.fixed(24.0,t.pixel).with_style(fill(mut v,t.p.edge)))
+        }
+        let spots = s.panel == SPOTS
+        let mode = s.current_spot().mode
+        tool(mut v,"Heal","bandage","Heal spots",spots && mode == .Heal,.Local(.Retouch(.Heal)),t)
+        tool(mut v,"Clone","square.on.circle","Clone spots",spots && mode == .Clone,.Local(.Retouch(.Clone)),t)
+    }
+}
+
+priv fn cover_tab(mut v: ui.View<Msg>, label: str, w: f32, on: bool, hint: str, move msg: Msg, t: Theme) {
+    let style = v.style(ui.Style { radius: 5.0,bg: .Some(if on { hex(t.p.on) } else { ui.Color.clear() }),
+        hover_bg: .Some(hex(if on { t.p.on_hover } else { t.p.hover })),color: .Some(hex(if on { t.p.text } else { t.p.soft })),
+        pad: ui.Insets.xy(0.0,2.5),font: ui.Font.aligned(11.5,ui.FACE_MEDIUM,.Center) })
+    v.button_box(label,label,fixed(w),fixed(20.0),style,move msg)
+    v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },hint)
+}
+
+pub fn State.local_summary(s: State) -> str {
+    let r = s.record.state.recipe
+    let n = r.masks.len()
+    let parts: Vec<str> = [s.record.meta.filename.clone()]
+    parts.push(if n >= 12 { "$n of 16 masks" } else if n == 1 { "1 mask" } else { "$n masks" })
+    let spots = r.spots.len()
+    parts.push(if spots >= 96 { "$spots of 128 spots" } else if spots == 1 { "1 spot" } else { "$spots spots" })
+    if s.panel == MASKS && s.local.mask < n && s.mask_covers() is .Some(percent) {
+        let name = r.masks[s.local.mask].name
+        parts.push("${if name == "" { "Mask" } else { name }} covers $percent%")
+    }
+    std.text.join(parts," · ")
+}
+
+priv fn local_strip(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
+    let status = s.importing() || s.exports.cancelling || !s.exports.ids.is_empty() || s.notice != ""
+    let cancel = if s.importing() { 68.0f32 } else if !s.exports.ids.is_empty() { 104.0 } else { 0.0 }
+    let masks = s.panel == MASKS
+    let zoom = l.w >= 700.0
+    rule(mut v,"strip-line",t)
+    v.row("strip",ui.Box { h: fixed(STRIP_H-t.pixel),style: t.panel,align: .Center,gap: 8.0,pad: ui.Insets { left: 10.0,right: 6.0 } }) { mut v =>
+        strip_arrows(mut v,s,t)
+        let limit = l.w-16.0-50.0-(if masks { 150.0 } else { 88.0 })-58.0-32.0-(if zoom { 126.0 } else { 0.0 })
+        if status {
+            strip_status(mut v,s,t,limit-cancel)
+            cancel_button(mut v,s,t)
+        } else {
+            let line = s.local_summary()
+            let font = ui.Font.sized(12.0,ui.FACE_REGULAR)
+            v.text_box("info",short_text(mut v,line,font,limit-6.0),.Fill,fixed(17.0),ink(mut v,t.p.soft,12.0))
+            v.describe(0,line)
+        }
+        if zoom { zoom_tabs(mut v,s,t,l) }
+        if masks {
+            v.row("overlay",ui.Box { w: fixed(150.0),h: fixed(24.0),gap: 1.0,pad: ui.Insets.all(2.0),style: fill(mut v,t.p.well,6.5) }) { mut v =>
+                cover_tab(mut v,"Ruby",48.0,s.local.cover == .Ruby,"Tint the masked area red",.Local(.Cover(.Ruby)),t)
+                cover_tab(mut v,"Matte",52.0,s.local.cover == .Matte,"Show the mask in black and white",.Local(.Cover(.Matte)),t)
+                cover_tab(mut v,"Off",44.0,s.local.cover == .Off,"Show the photo alone",.Local(.Cover(.Off)),t)
+            }
+        } else { strip_toggle(mut v,"pins",if s.local.hide_pins { "Show pins" } else { "Hide pins" },"H",88.0,false,.Local(.Pins),t) }
+        v.button_box("done","Done",fixed(58.0),fixed(24.0),t.primary,.Local(.Done))
+    }
+}

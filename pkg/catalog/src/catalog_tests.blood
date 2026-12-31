@@ -513,6 +513,14 @@ test "virtual copies flatten on creation, snapshot same-batch edits and survive 
         let page = replay.search("virtual:true edited:true")?
         assert page.total == 1 && page.items[0].copy_label == "Second" && page.items[0].id == b
         assert replay.search("virtual:false edited:true")?.total == 1
+        // One family by its original's ID. Another photo may share the name.
+        let twin = example(4).meta
+        twin.filename = master.filename.clone()
+        let _ = replay.append([targeted(twin.id, "twin", 12, .UpsertPhoto(twin.clone()))])?
+        let family = replay.search("source:${master.id}")?
+        assert family.total == 2 && !family.items.any({ p => p.id == twin.id || p.id == a })
+        assert replay.search("source:${twin.id}")?.total == 1 && replay.search("source:$b")?.total == 0
+        assert replay.search("source:${master.id} virtual:true")?.items[0].id == b
         let compact = SyncLog.open("compact")?
         let _ = compact.append([stored[0].clone(), stored[6].clone()])?
         assert SyncLog.open("compact")?.photo(b)? == copy

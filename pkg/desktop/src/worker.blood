@@ -27,6 +27,12 @@ priv enum Job {
     Open(str),
     Push(Vec<soret.catalog.SyncOp>),
     Thumbs(Vec<soret.catalog.PhotoSummary>),
+    // One preset thumbnail of the open photo.
+    Look(soret.catalog.PhotoSummary,soret.catalog.Recipe,str,u64),
+    Versions(soret.catalog.PhotoSummary),
+    Proof(soret.catalog.PhotoSummary,soret.catalog.Recipe,u64,u32),
+    // Coverage of the one mask in this recipe.
+    Matte(soret.catalog.PhotoSummary,soret.catalog.Recipe,str),
     Render(soret.catalog.PhotoRecord, Mode, Viewport, RenderFlags),
     Peer(PeerRequest), ReleasePeer,
     Pick(soret.catalog.PhotoSummary,Mode,Region,soret.catalog.Recipe,Pick),
@@ -55,6 +61,9 @@ priv enum Done {
     EpochChanged(str),
     Released,
     Tiles(Vec<(str, Option<Pixels>)>, u64, str),
+    Look(str,str,u64,Option<Pixels>),
+    Matte(str,str,soret.catalog.Recipe,f32,Option<Pixels>),
+    Versions(str,Vec<Version>), Proof(str,soret.catalog.Recipe,u64,u32,Option<Pixels>),
     Picture(str, Mode, Picture),
     Saved(str),
     Peer(soret.catalog.PhotoRecord, Mode, Picture,u64,Option<u64>),
@@ -63,7 +72,7 @@ priv enum Done {
     Prepared(PasteRequest, Vec<Snapshot>),
 }
 
-priv enum Retry { None, Window, Selection(u64), Meter(str), Peer, Batch(BatchRequest), Paste(PasteRequest), Browse(bool), Open(str), Render(str, Mode) }
+priv enum Retry { None, Window, Versions, Selection(u64), Meter(str), Peer, Batch(BatchRequest), Paste(PasteRequest), Browse(bool), Open(str), Render(str, Mode) }
 
 priv struct Result {
     retry: Retry = .None,
@@ -194,6 +203,48 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             }
             .Tiles(move tiles, std.sys.Clock.now() - start, move retry)
         },
+        .Look(item,recipe,key,version) => {
+            let px = try {
+                slot.load_preview(item,work.epoch)?
+                let .Some(img) = slot.preview else { fail bad("No preview") }
+                Option.Some(develop(img,recipe,300) ?? fail bad("Cannot develop preview"))
+            } catch {
+                Transient { detail } => fail Transient { detail },
+                // An unreadable photo leaves its thumbnails blank. The photo
+                // itself already reports why. Only a lost request repeats.
+                soret.catalog.Error.InvalidParameter { .. } | soret.catalog.Error.MissingPhoto
+                    | soret.catalog.Error.CorruptLog { .. } => Option<Pixels>.None,
+            }
+            .Look(item.id.clone(),key.clone(),version,move px)
+        },
+        .Versions(item) => .Versions(item.id.clone(),find_versions(item)?),
+        .Proof(item,recipe,index,edge) => {
+            let px = try {
+                slot.load_preview(item,work.epoch)?
+                let .Some(img) = slot.preview else { fail bad("No preview") }
+                Option.Some(develop(img,recipe,edge) ?? fail bad("Cannot develop preview"))
+            } catch {
+                Transient { detail } => fail Transient { detail },
+                soret.catalog.Error.InvalidParameter { .. } | soret.catalog.Error.MissingPhoto
+                    | soret.catalog.Error.CorruptLog { .. } => Option<Pixels>.None,
+            }
+            .Proof(item.id.clone(),recipe.clone(),index,edge,move px)
+        },
+        .Matte(item,recipe,key) => {
+            let covers = 0.0f32
+            let px = try {
+                slot.load_preview(item,work.epoch)?
+                let .Some(img) = slot.preview else { fail bad("No preview") }
+                let (image,share) = render_matte(img,recipe) ?? fail bad("Cannot render mask")
+                covers = share
+                Option.Some(move image)
+            } catch {
+                Transient { detail } => fail Transient { detail },
+                soret.catalog.Error.InvalidParameter { .. } | soret.catalog.Error.MissingPhoto
+                    | soret.catalog.Error.CorruptLog { .. } => Option<Pixels>.None,
+            }
+            .Matte(item.id.clone(),key.clone(),recipe.clone(),covers,move px)
+        },
         .Render(r, mode, v, flags) => {
             slot.load(soret.catalog.summary(r), mode, work.epoch)?
             let pic = slot.render(mode, v, r.state.recipe, flags, work.ruby) ?? fail bad("Could not render ${r.meta.filename}")
@@ -288,7 +339,8 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
     } catch {
         Transient { detail } => {
             let retry: Retry = match work.job {
-                .Window => .Window,
+                .Window | .Look | .Matte | .Proof => .Window,
+                .Versions => .Versions,
                 .SelectIds(_,serial) => .Selection(serial),
                 .Meter(key,_,_) => .Meter(key.clone()),
                 .Peer(_) => .Peer,
@@ -304,6 +356,7 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
         err => {
             let retry: Retry = match work.job {
                 .Window => .Window,
+                .Versions => .Versions,
                 .SelectIds(_,serial) => .Selection(serial),
                 .Meter(key,_,_) => .Meter(key.clone()),
                 _ => .None,
@@ -404,6 +457,9 @@ priv fn State.visible_keys(s: State) -> Set<str> {
 // Physical GPU ownership stays on the window thread. Only the rows in the
 // current window survive a page change, with no library-sized texture array.
 pub fn State.prune(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
+    s.prune_looks(mut win)
+    s.prune_mattes(mut win)
+    s.prune_proof(mut win)
     if s.mode == .Grid || s.shown != s.id() || s.local.overlay_for is .None || s.local.overlay_for != s.ruby_index() {
         if !s.overlay.handle.is_none() { win.release_image(s.overlay.handle); s.overlay = Texture {} }
         s.local.overlay_for = .None
@@ -446,6 +502,37 @@ priv fn upload(mut win: ui.Window, mut texture: Texture, move px: Pixels) -> boo
     true
 }
 
+// A preview is only ready once the GPU holds it. A refused upload repeats a
+// few times, then stays failed until the preview itself changes.
+priv const UPLOAD_TRIES: u64 = 3
+
+@derive(Copy, Eq)
+priv enum PreviewState { Ready, Retry(u64), Failed }
+
+priv fn place_preview(mut win: ui.Window, mut texture: Texture, move px: Option<Pixels>, before: PreviewState = .Ready) -> PreviewState
+    needs { ui.WindowHost } {
+    let readable = px is .Some
+    if move px is .Some(p) && upload(mut win,mut texture,move p) { return .Ready }
+    // The old picture no longer matches what was asked for.
+    win.release_image(texture.handle)
+    texture = Texture {}
+    let tries = if before is .Retry(n) { n+1 } else { 1u64 }
+    if !readable || tries >= UPLOAD_TRIES { .Failed } else { .Retry(tries) }
+}
+
+pub fn State.note_preview(mut s: State, state: PreviewState, ms: u64) {
+    match state {
+        .Ready => s.thumb_retry.clear(mut s.notice),
+        .Retry(_) => {
+            let detail = "Could not upload preview"
+            s.thumb_retry.wait(ms,detail)
+            s.notice = detail
+        },
+        // Give the other previews their turn and leave the notice up.
+        .Failed => s.thumb_retry = Backoff {},
+    }
+}
+
 pub fn State.stamp_edits(mut s: State, ms: u64) {
     for i in 0..s.edits.len() {
         if s.edits[i].timestamp_ms == 0 {
@@ -474,6 +561,10 @@ priv fn pending_batch(mut s: State, ms: u64) -> Vec<soret.catalog.SyncOp> {
 priv fn next_export(mut queue: ExportQueue) -> Job {
     queue.in_flight = true
     .Export(queue.ids[queue.index].clone(),queue.current.clone(),queue.opts.clone())
+}
+
+pub fn State.render_flags(s: State) -> RenderFlags {
+    RenderFlags { split: s.split,need_before: s.before || s.split,interactive: s.panning,matte: s.local.cover == .Matte }
 }
 
 priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
@@ -512,7 +603,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     if render && (s.slider_press is .Some || recipe && (s.dragging || ms < s.save_at)) {
         s.render = false
         return .Some(.Render(s.render_record(), s.mode, s.viewport,
-            RenderFlags { split: s.split,need_before: s.before || s.split,interactive: s.panning }))
+            s.render_flags()))
     }
     // A live catalog refresh must not commit or replace the first half of
     // a double-click before the matching reset can discard it.
@@ -535,10 +626,11 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         s.adjusting = true
         return .Some(.Auto(s.record.clone(),wb))
     }
+    if ms >= s.thumb_retry.after && s.proof_job() is .Some(job) { return .Some(move job) }
     if render {
         s.render = false
         return .Some(.Render(s.render_record(), s.mode, s.viewport,
-            RenderFlags { split: s.split,need_before: s.before || s.split,interactive: s.panning }))
+            s.render_flags()))
     }
     if s.pair.active && s.pair.pending && !s.navigating && ms >= s.pair.retry.after { return .Some(.Peer(s.peer_request())) }
     if s.selection is .Some { return s.selection_job() }
@@ -579,6 +671,8 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         let q = s.query_page(s.offset,PAGE_SIZE)
         return .Some(.Browse(move q, s.cursor.clone(), false))
     }
+    if ms >= s.thumb_retry.after && s.matte_job() is .Some(job) { return .Some(move job) }
+    if ms >= s.thumb_retry.after && s.look_job() is .Some(job) { return .Some(move job) }
     if !s.pair.active && (s.mode == .Grid || s.film) && !s.navigating && ms >= s.thumb_retry.after {
         let span = s.window_span(0)
         if s.load_window(span) is .Some(job) { return .Some(move job) }
@@ -675,6 +769,8 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             } else {
                 match result.retry {
                     .Window => s.thumb_retry.wait(ms,detail),
+                    // The built-in looks need no catalog.
+                    .Versions => { if s.proof.active { s.proof.versions = .Some([]) }; return },
                     .Selection(serial) => if serial == s.selection_serial { s.selection = .None },
                     .Meter(key) => { s.meter = key.clone(); s.grid_hist = .None },
                     .Peer => {
@@ -822,12 +918,17 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 }
                 s.tiles.push(Tile { key: move key, texture: move texture })
             }
+            s.settle_shapes()
             if retry == "" { s.thumb_retry.clear(mut s.notice) }
             else if s.mode == .Grid || s.film {
                 s.thumb_retry.wait(ms, retry)
                 s.notice = move retry
             }
         },
+        .Versions(photo,list) => if s.proof.active && photo == s.proof.photo { s.proof.versions = .Some(move list) },
+        .Proof(photo,recipe,index,edge,px) => { let state = s.install_proof(mut win,photo,move recipe,index,edge,move px); s.note_preview(state,ms) },
+        .Matte(photo,key,recipe,covers,px) => { let state = s.install_matte(mut win,photo,move key,move recipe,covers,move px); s.note_preview(state,ms) },
+        .Look(photo,key,version,px) => { let state = s.install_look(mut win,photo,move key,version,move px); s.note_preview(state,ms) },
         .Picture(id, mode, pic) => {
             // During a long drag, present completed frames for this photo while
             // the newest sample waits. Never rewind the requested coordinates.
@@ -844,7 +945,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
             if current && pic.warm { s.warm_at = .Some((s.generation,ms+80)) }
             s.shown = move id
             s.local.overlay_for = .None
-            if pic.overlay is .Some((i,px)) && s.ruby_index() == .Some(i) {
+            if pic.overlay is .Some((i,px)) && s.ruby_index() == .Some(i) && pic.matte == (s.local.cover == .Matte) {
                 if upload(mut win,mut s.overlay,move px) { s.local.overlay_for = .Some(i) }
                 else { s.notice = "Could not upload mask overlay" }
             }

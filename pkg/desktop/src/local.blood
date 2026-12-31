@@ -7,7 +7,8 @@ priv const MASKS: u64 = 10
 priv enum ShapeKind { Linear, Radial, Brush, Luma, Color }
 
 priv enum LocalAction {
-    Spots, Masks, MaskList, Group(u64), Components, Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
+    Spots, Masks, Group(u64), Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
+    Cover(Cover), Tool(ShapeKind), Retouch(soret.catalog.SpotMode), Done,
     Mode(soret.catalog.SpotMode), AutoSource, DeleteSpot, ClearSpots,
     Create(ShapeKind), Choose(u64), Enable(u64), Name(str), CommitName, Invert, Duplicate, DeleteMask,
     Operation(soret.catalog.MaskOp), Append(ShapeKind), Component(u64), Reverse(u64), Remove(u64),
@@ -34,8 +35,6 @@ priv struct LocalTools {
     hide_pins: bool = false,
     mask: u64 = 0,
     name_draft: Option<str> = .None,
-    expanded: bool = false,
-    listing: bool = false,
     group: u64 = 0,
     component: u64 = 0,
     op: soret.catalog.MaskOp = .Add,
@@ -43,8 +42,12 @@ priv struct LocalTools {
     armed: Option<soret.catalog.MaskOp> = .None,
     brush: Brush = Brush {},
     picking: bool = false,
-    ruby: bool = true,
+    cover: Cover = .Ruby,
+    // What the overlay shortcut returns to.
+    last_cover: Cover = .Ruby,
     overlay_for: Option<u64> = .None,
+    // The generation whose mattes are all drawn.
+    mattes_for: Option<u64> = .None,
     picks: Vec<Pick> = [],
     awaiting_pick: Option<Pick> = .None,
     handle: Handle = .None,
@@ -55,7 +58,7 @@ priv struct LocalTools {
 pub fn State.local_mode(s: State) -> bool { s.panel == SPOTS || s.panel == MASKS }
 
 pub fn State.ruby_index(s: State) -> Option<u64> {
-    if s.panel == MASKS && s.local.ruby && s.mode != .Grid && !s.pair.active
+    if s.panel == MASKS && s.local.cover != .Off && s.mode != .Grid && !s.pair.active
         && s.local.mask < s.record.state.recipe.masks.len() && s.record.state.recipe.masks[s.local.mask].enabled {
         .Some(s.local.mask)
     } else { .None }
@@ -70,25 +73,29 @@ pub fn State.cancel_pointer(mut s: State) {
 pub fn State.reset_local(mut s: State) {
     s.cancel_pointer()
     s.local = LocalTools { defaults: s.local.defaults, brush: s.local.brush,
-        hide_pins: s.local.hide_pins, ruby: s.local.ruby }
+        hide_pins: s.local.hide_pins, cover: s.local.cover, last_cover: s.local.last_cover }
 }
 
-pub fn State.leave_local(mut s: State) {
+pub fn State.leave_local(mut s: State, settle: bool = true) {
     if !s.local_mode() { return }
     s.commit_name()
     s.reset_local()
     s.dragging = false
     s.drag_recorded = false
     s.panel = 0
+    // The tools may return in two columns.
+    if settle { s.reflow() }
 }
 
-priv fn State.enter_local(mut s: State, panel: u64) {
+pub fn State.enter_local(mut s: State, panel: u64) {
     if s.navigating || s.id() == "" || s.pair.active { return }
     s.end_pan()
+    s.clear_look_hover()
     let hidden = !s.inspector
     s.show_inspector()
     if s.panel == panel { if !hidden { s.leave_local() }; return }
-    s.leave_local()
+    // Spots and Masks share a frame. Measure it once, below.
+    s.leave_local(false)
     s.end_crop(true)
     s.crop_on_open = false
     s.eye = false
@@ -98,6 +105,7 @@ priv fn State.enter_local(mut s: State, panel: u64) {
     if s.split { s.split = false; s.stale() }
     if s.mode == .Grid { s.switch_mode(.Loupe) }
     s.panel = panel
+    s.reflow()
     s.check_selection()
     if s.ruby_index() is .Some { s.stale() }
 }
@@ -165,8 +173,6 @@ priv fn State.select_component(mut s: State, index: u64) {
 }
 
 priv fn State.choose_mask(mut s: State, index: u64) {
-    s.local.expanded = false
-    s.local.listing = false
     s.local.mask = index
     s.local.overlay_for = .None
     s.local.op = .Add
@@ -174,7 +180,7 @@ priv fn State.choose_mask(mut s: State, index: u64) {
     s.stale()
 }
 
-priv fn State.create_shape(mut s: State, kind: ShapeKind, new_mask: bool) {
+pub fn State.create_shape(mut s: State, kind: ShapeKind, new_mask: bool) {
     let r = s.record.state.recipe.clone()
     if new_mask {
         if r.masks.len() >= 16 { s.notice = "Limit of 16 masks reached"; return }
@@ -228,6 +234,9 @@ pub fn State.local_action(mut s: State, move action: LocalAction) {
     match action {
         .Spots => { s.enter_local(SPOTS); return },
         .Masks => { s.enter_local(MASKS); return },
+        .Tool(kind) => { s.take_shape(kind); return },
+        .Retouch(mode) => { s.take_retouch(mode); return },
+        .Done => { s.leave_local(); return },
         _ => {},
     }
     if !s.local_mode() || s.record.meta.id == "" { return }
@@ -242,10 +251,15 @@ pub fn State.local_action(mut s: State, move action: LocalAction) {
         .CommitName => return,
         .Pointer(ev) => { s.pointer(ev); return },
         .Ruby => {
-            if s.panel != MASKS { return }
-            s.local.ruby = !s.local.ruby
+            s.local_action(.Cover(if s.local.cover == .Off { s.local.last_cover } else { .Off }))
+            return
+        },
+        .Cover(cover) => {
+            if s.panel != MASKS || s.local.cover == cover { return }
+            if cover != .Off { s.local.last_cover = cover }
+            s.local.cover = cover
             s.local.overlay_for = .None
-            if s.local.ruby { s.stale() }
+            if cover != .Off { s.stale() }
             return
         },
         .Pins => { s.local.hide_pins = !s.local.hide_pins; return },
@@ -261,8 +275,6 @@ pub fn State.local_action(mut s: State, move action: LocalAction) {
             return
         },
         .Group(i) => { if i < 3 { s.local.group = i }; return },
-        .MaskList => { s.local.listing = !s.local.listing; return },
-        .Components => { s.local.expanded = !s.local.expanded; return },
         .Create(kind) => { s.create_shape(kind,true); return },
         .Append(kind) => { s.create_shape(kind,false); return },
         .Operation(op) => {

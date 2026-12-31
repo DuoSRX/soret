@@ -139,6 +139,11 @@ priv fn advance_control(mut s: State, mut p: Waiting, win: ui.Window, now: u64, 
         return .Some(rejected(p.req_id,"BUSY","Selection changed before presentation"))
     }
     if p.args.wait_settled && outbox_pending(s) { return .None }
+    // A strip the GPU refused will never settle. Answer now, not at the deadline.
+    if p.args.wait_settled && s.proof_failed() {
+        if acknowledged(p,s) { return .Some(complete(p,s)) }
+        if shot { return .Some(rejected(p.req_id,"CAPTURE_FAILED","The test strip has no preview")) }
+    }
     if p.track_serial && !outbox_pending(s) { p.changed = s.serial != p.start_serial }
     if p.stage == .Queued { p.stage = .Saved }
     if p.args.wait_settled && !settled(s) { p.stage = .Saved; return .None }

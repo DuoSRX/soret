@@ -41,41 +41,38 @@ priv fn field_shortcuts(mut v: ui.View<Msg>, id: ui.Id = ui.Id.none(), order: [u
     }
 }
 
-priv fn field(mut v: ui.View<Msg>, s: State, i: u64, hint: str, move submit: Msg, order: [ui.Id] = []) {
-    let style = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 5.0, color: .Some(hex(if s.fields[i] == "" { 0x808896 } else { TEXT })),
+priv fn field(mut v: ui.View<Msg>, s: State, i: u64, hint: str, move submit: Msg, t: Theme, order: [ui.Id] = []) {
+    let style = v.style(ui.Style { bg: .Some(hex(t.p.well)), radius: 6.0, color: .Some(hex(if s.fields[i] == "" { t.p.soft } else { t.p.text })),
         pad: ui.Insets.xy(7.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     v.field("field$i", hint, s.fields[i], ui.FieldSpec { h: fixed(28.0), style }) { move text => Msg.Field(i, move text) }
     field_focus(mut v,i == 6 || i == 7)
     field_shortcuts(mut v,v.scope_id().child("field$i"),order)
     v.on_key(.Enter, ui.Mods {}, move submit)
-    v.on_key(.Escape, ui.Mods {}, if i == 6 || i == 7 { Msg.DiscardMetadata(i) } else { Msg.Blur })
+    v.on_key(.Escape, ui.Mods {}, if i == 6 || i == 7 { Msg.DiscardMetadata(i) } else if i == 2 { Msg.Drawer(.Name(false)) } else { Msg.Blur })
 }
 
-priv fn geometry(mut v: ui.View<Msg>, s: State, t: Theme) {
-    let c = if s.cropping { s.draft.box } else { s.record.state.recipe.crop }
-    v.row("tools", ui.Box { gap: 4.0 }) { mut v =>
-        for left in [true,false] {
-            let label = if left { "Rotate left" } else { "Rotate right" }
-            let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),radius: 5.0 })
-            v.row(label,ui.Box { h: fixed(27.0),align: .Center,justify: .Center,gap: 5.0,style }) { mut v =>
-                if std.os.macos() {
-                    symbol(mut v,"rotate",if left { "rotate.left" } else { "rotate.right" },15.0,t.body)
-                    v.text("amount","90°",t.body)
-                } else { v.text("direction",if left { "Left 90°" } else { "Right 90°" },t.body) }
-            }
-            v.on_click(.Geometry(if left { .Ccw } else { .Cw }))
-            v.describe(0,label)
+priv fn frame_tools(mut v: ui.View<Msg>, c: soret.catalog.Crop, t: Theme) {
+    for left in [true,false] {
+        let label = if left { "Rotate left" } else { "Rotate right" }
+        let style = v.style(ui.Style { bg: .Some(hex(t.p.raise)),hover_bg: .Some(hex(t.p.hover)),radius: 5.0 })
+        v.row(label,ui.Box { h: fixed(24.0),align: .Center,justify: .Center,gap: 4.0,style }) { mut v =>
+            if std.os.macos() {
+                symbol(mut v,"rotate",if left { "rotate.left" } else { "rotate.right" },12.0,t.body)
+                v.text("amount","90°",t.note)
+            } else { v.text("direction",if left { "Left 90°" } else { "Right 90°" },t.note) }
         }
-        select_button(mut v, "Flip H", c.flip_h, .Geometry(.Horizontal), t)
-        select_button(mut v, "Flip V", c.flip_v, .Geometry(.Vertical), t)
+        v.on_click(.Geometry(if left { .Ccw } else { .Cw }))
+        v.describe(0,label)
     }
+    small_button(mut v,"Flip H","Flip H",.Fill,c.flip_h,.Geometry(.Horizontal),t)
+    small_button(mut v,"Flip V","Flip V",.Fill,c.flip_v,.Geometry(.Vertical),t)
 }
 
 priv fn crop_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.col("crop-panel", ui.Box { pad: ui.Insets.xy(18.0, 18.0), gap: 12.0 }) { mut v =>
+    v.col("crop-panel", ui.Box { h: .Fill,pad: ui.Insets { left: 16.0-t.pixel,top: 16.0,right: 16.0 }, gap: 12.0 }) { mut v =>
         v.text("head", "Crop & Straighten", t.title)
         v.row("aspect",ui.Box { align: .Center }) { mut v =>
-            v.text("label","ASPECT RATIO",t.caption)
+            v.text("label","Aspect ratio",t.caption)
             v.space()
             v.button_box("swap","Swap orientation",fixed(120.0),fixed(26.0),t.button,.SwapAspect)
         }
@@ -89,13 +86,8 @@ priv fn crop_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
             }
         }
         let recipe = soret.catalog.Recipe { crop: s.draft.box }
-        v.col("transform",ui.Box { gap: SLIDER_GAP }) { mut v =>
-            slider(mut v,s, .Angle, "Straighten", recipe, t)
-            slider(mut v,s, .Vertical, "Vertical", recipe, t)
-            slider(mut v,s, .Horizontal, "Horizontal", recipe, t)
-            slider(mut v,s, .Distortion, "Distortion", recipe, t)
-        }
-        geometry(mut v, s, t)
+        v.col("transform",ui.Box {}) { mut v => for p in card_params(FRAME) { param_row(mut v,s,p,recipe,t) } }
+        v.row("tools",ui.Box { gap: 4.0 }) { mut v => frame_tools(mut v,s.draft.box,t) }
         rule(mut v, "line", t)
         v.row("accept", ui.Box { gap: 5.0 }) { mut v =>
             select_button(mut v, "Reset Crop", false, .ResetCrop, t)
@@ -106,43 +98,59 @@ priv fn crop_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     }
 }
 
-priv fn curve_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
+priv fn curve_body(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let console = s.console_open()
     let labels = ["Master", "Red", "Green", "Blue"]
-    let colors = [TEXT, CORAL, GREEN, 0x72a9ff]
-    v.text("head", "Tone Curves", t.title)
-    v.row("channels", ui.Box { gap: 4.0 }) { mut v =>
-        for i in 0..4u64 { select_button(mut v, labels[i], s.channel == i, .Channel(i), t) }
+    let colors = if t.p.dark { [t.p.text, 0xff6b6b, 0x58cf9c, 0x72a9ff] } else { [t.p.text, 0xcf3438, 0x1f8a55, 0x2f6bd6] }
+    let curves = s.record.state.recipe.curves
+    v.row("channels", row_box(s)) { mut v =>
+        for i in 0..4u64 {
+            let edited = !flat(points(curves,i))
+            let on = s.channel == i
+            let style = v.style(ui.Style { radius: 5.0,bg: .Some(if on { hex(t.p.raise) } else { ui.Color.clear() }),hover_bg: .Some(hex(t.p.hover,if on { 1.0 } else { 0.6 })) })
+            v.row(labels[i],ui.Box { h: fixed(22.0),align: .Center,justify: .Center,gap: 5.0,style }) { mut v =>
+                if i > 0 { dot(mut v,"tint",colors[i],6.0) }
+                v.text("label",labels[i],ink(mut v,if on || edited { t.p.text } else { t.p.soft },11.5,if edited { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }))
+            }
+            v.on_click(.Channel(i))
+            v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },labels[i])
+        }
     }
-    let p = points(s.record.state.recipe.curves, s.channel)
+    let p = points(curves, s.channel)
     if p.is_empty() { p = identity_points() }
     let samples = curve_samples(p)
     let color = colors[s.channel]
-    v.stack("curve", ui.Box.fixed(284.0, 204.0).with_style(fill(mut v, CANVAS, 5.0))) { mut v =>
-        v.canvas("line", ui.Size { w: 284.0, h: 204.0 }) { mut c, _time =>
-            let guide = ui.canvas.StrokeStyle { ink: hex(0x41454e) }
+    let w = if console { CONSOLE_ROW-12.0 } else { SLIDER_W-12.0 }
+    let h = if console { 92.0f32 } else { 118.0 }
+    let line = t.p.line
+    v.stack("curve", ui.Box.fixed(w, h).with_style(fill(mut v, t.p.well, 5.0))) { mut v =>
+        v.canvas("line", ui.Size { w, h }) { mut c, _time =>
+            let guide = ui.canvas.StrokeStyle { ink: hex(line) }
             for i in 1..4u64 {
-                let x = 71.0f32*i.to_f32()
-                let y = 51.0f32*i.to_f32()
-                c.line(ui.canvas.Pt.new(x,0.0), ui.canvas.Pt.new(x,204.0), guide)
-                c.line(ui.canvas.Pt.new(0.0,y), ui.canvas.Pt.new(284.0,y), guide)
+                let x = w*i.to_f32()/4.0
+                let y = h*i.to_f32()/4.0
+                c.line(ui.canvas.Pt.new(x,0.0), ui.canvas.Pt.new(x,h), guide)
+                c.line(ui.canvas.Pt.new(0.0,y), ui.canvas.Pt.new(w,y), guide)
             }
-            c.line(ui.canvas.Pt.new(0.0,204.0), ui.canvas.Pt.new(284.0,0.0), guide)
-            let live = ui.canvas.StrokeStyle { ink: hex(color), width: 1.8 }
-            let prev = ui.canvas.Pt.new(0.0,204.0*(1.0-samples[0]))
+            c.line(ui.canvas.Pt.new(0.0,h), ui.canvas.Pt.new(w,0.0), guide)
+            let live = ui.canvas.StrokeStyle { ink: hex(color), width: 1.6 }
+            let prev = ui.canvas.Pt.new(0.0,h*(1.0-samples[0]))
             for i in 1..193u64 {
-                let point = ui.canvas.Pt.new(i.to_f32()*284.0/192.0, 204.0*(1.0-samples[i]))
+                let point = ui.canvas.Pt.new(i.to_f32()*w/192.0, h*(1.0-samples[i]))
                 c.line(prev, point, live)
                 prev = point
             }
         }
         // Keep knots on a separate canvas from the 199 guide and curve strokes.
         let active = s.point
-        v.canvas("knots", ui.Size { w: 284.0, h: 204.0 }) { mut c, _time =>
+        let well = t.p.well
+        let mark = t.p.warn
+        v.canvas("knots", ui.Size { w, h }) { mut c, _time =>
             for i in 0..std.num.min(p.len(),128u64) {
-                let center = ui.canvas.Pt.new(p[i].x*284.0,(1.0-p[i].y)*204.0)
-                c.arc(center, 3.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(CANVAS), width: 6.0 })
-                c.arc(center, 3.5, 0.0, std.f32.TAU, ui.canvas.StrokeStyle {
-                    ink: hex(if active == .Some(i) { GOLD } else { color }), width: 2.5 })
+                let center = ui.canvas.Pt.new(p[i].x*w,(1.0-p[i].y)*h)
+                c.arc(center, 3.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(well), width: 5.0 })
+                c.arc(center, 3.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle {
+                    ink: hex(if active == .Some(i) { mark } else { color }), width: 2.0 })
             }
         }
     }
@@ -154,42 +162,7 @@ priv fn curve_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
         if ev.kind is .Down { button: .Left, clicks } && clicks >= 2 { return .Send(Msg.DeletePoint) }
         .Pass
     }
-    v.text("hint", "Drag to adjust. Double-click to remove.", t.note)
-    v.row("actions", ui.Box { gap: 5.0 }) { mut v =>
-        select_button(mut v, "Delete point", false, .DeletePoint, t)
-        select_button(mut v, "Reset channel", false, .ResetCurve, t)
-    }
-}
-
-priv fn mixer_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
-    let labels = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"]
-    let colors = [CORAL, 0xff9e52, GOLD, GREEN, 0x66d6cd, 0x68a6ff, 0xad88f6, 0xed7ac9]
-    let mono = s.record.state.recipe.color.bw || s.preview_bw
-    v.row("mode",ui.Box { align: .Center }) { mut v =>
-        v.text("head",if mono { "B&W Channel Mixer" } else { "HSL Mixer" },t.title)
-        v.space()
-        v.button_box("bw","B&W   V",fixed(80.0),fixed(26.0),if mono { t.on } else { t.button },.Develop(.Bw))
-    }
-    if mono {
-        for i in 0..8u64 { slider(mut v,s,.Mix(i),labels[i],s.record.state.recipe,t) }
-        select_button(mut v,"Reset B&W Mix",false,.Develop(.ResetMix),t)
-        return
-    }
-    for j in 0..2u64 {
-        v.row_at("bands", j, ui.Box { gap: 4.0 }) { mut v =>
-            for i in j*4..j*4+4 {
-                v.col_at("swatch", i, ui.Box { gap: 2.0 }) { mut v =>
-                    select_button(mut v, labels[i], s.band_index == i, .Band(i), t)
-                    v.rect("line", ui.Box { h: fixed(2.0), style: fill(mut v, colors[i]) })
-                }
-            }
-        }
-    }
-    let r = s.record.state.recipe
-    slider(mut v,s, .Hue(s.band_index), "Hue", r, t)
-    slider(mut v,s, .Sat(s.band_index), "Saturation", r, t)
-    slider(mut v,s, .Light(s.band_index), "Luminance", r, t)
-    select_button(mut v, "Reset mixer", false, .ResetHsl, t)
+    v.describe(0,"${labels[s.channel]} tone curve. Drag to adjust, double-click a point to remove it")
 }
 
 priv fn wheel_rgb(hue: f32, radius: f32) -> [f32; 3] {
@@ -207,84 +180,79 @@ priv fn wheel_rgb(hue: f32, radius: f32) -> [f32; 3] {
     rgb
 }
 
-// One antialiased OKLCH texture per window keeps the disk continuous at
-// every radius and avoids rebuilding a colored mesh during pointer drags.
+priv const WHEEL: f32 = 68.0
+priv const RING: f32 = 4.0
+
+// One antialiased ring drawn at the window's own pixel density. It holds
+// only hue, so dragging a wheel never rebuilds it.
 pub fn State.prepare_wheel(mut s: State, mut win: ui.Window) needs { ui.WindowHost } {
-    if s.panel != 3 || !s.disk.is_none() { return }
-    let pixels = Vec.filled<u8>(360*360*4,0)
-    for y in 0..360u64 {
-        for x in 0..360u64 {
-            let dx = x.to_f32()-179.5
-            let dy = y.to_f32()-179.5
+    let n = std.f32.round(WHEEL*std.f32.max(1.0,s.window.scale)).to_u64()
+    if !s.disk.is_none() && s.disk_px == n { return }
+    let pixels = Vec.filled<u8>(n*n*4,0)
+    let scale = n.to_f32()/WHEEL
+    let outer = n.to_f32()/2.0
+    let inner = outer-RING*scale
+    for y in 0..n {
+        for x in 0..n {
+            let dx = x.to_f32()+0.5-outer
+            let dy = y.to_f32()+0.5-outer
             let r = std.f32.sqrt(dx*dx+dy*dy)
-            if r > 180.0 { continue }
-            let rgb = wheel_rgb(std.f32.atan2(dy,dx)*180.0/std.f32.PI,r/180.0)
-            let j = (y*360+x)*4
+            let cover = std.f32.min(unit(outer-r+0.5),unit(r-inner+0.5))
+            if cover <= 0.0 { continue }
+            let rgb = wheel_rgb(std.f32.atan2(dy,dx)*180.0/std.f32.PI,0.62)
+            let j = (y*n+x)*4
             for i in 0..3u64 { pixels[j+i] = (unit(rgb[i])*255.0+0.5).to_u8() }
-            pixels[j+3] = (unit(180.0-r)*255.0).to_u8()
+            pixels[j+3] = (cover*255.0).to_u8()
         }
     }
-    s.disk = win.replace_image(s.disk,pixels,360,360)
+    s.disk = win.replace_image(s.disk,pixels,n,n)
+    s.disk_px = n
 }
 
-priv fn grade_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
-    let zones = ["Shadows", "Midtones", "Highlights"]
-    v.text("head", "Color Grading", t.title)
-    v.row("zones", ui.Box { gap: 4.0 }) { mut v =>
-        for i in 0..3u64 { select_button(mut v, zones[i], s.zone == i, .Zone(i), t) }
-    }
+priv fn grade_wheel(mut v: ui.View<Msg>, s: State, zone: u64, t: Theme) {
     let r = s.record.state.recipe
-    let w = wheel(r.color.grade, s.zone)
-    v.row("disk", ui.Box { justify: .Center }) { mut v =>
-        v.stack("wheel", ui.Box.fixed(180.0,180.0)) { mut v =>
-            if !s.disk.is_none() { v.image("colors",ui.Size { w: 180.0,h: 180.0 },s.disk) }
-            v.canvas("pointer", ui.Size { w: 180.0, h: 180.0 }) { mut c, _time =>
-                let angle = w.hue_deg*std.f32.PI/180.0
-                let pos = ui.canvas.Pt.new(90.0+0.9*w.saturation*std.f32.cos(angle), 90.0+0.9*w.saturation*std.f32.sin(angle))
-                c.arc(pos, 5.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(CANVAS), width: 4.0 })
-                c.arc(pos, 5.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(0xffffff), width: 2.0 })
+    let w = wheel(r.color.grade,zone)
+    let console = s.console_open()
+    let d = if console { 58.0f32 } else { WHEEL }
+    let set = wheel_edited(w)
+    let angle = w.hue_deg*std.f32.PI/180.0
+    // The pointer rides the middle of the ring at full saturation.
+    let reach = d/2.0-RING/2.0
+    v.col(ZONES[zone],ui.Box { w: fixed(82.0),align: .Center,gap: 3.0 }) { mut v =>
+        v.stack("wheel", ui.Box.fixed(d,d)) { mut v =>
+            v.col("well",at(RING+1.0,RING+1.0)) { mut v =>
+                let face = v.style(ui.Style { corners: .Circle,bg: .Some(hex(if t.p.dark { 0x26262b } else { 0xf0f0f3 })) })
+                v.rect("face",ui.Box.fixed(d-2.0*RING-2.0,d-2.0*RING-2.0).with_style(face))
             }
+            if !s.disk.is_none() { v.image("ring",ui.Size { w: d,h: d },s.disk) }
+            let c = t.p
+            v.canvas("pointer", ui.Size { w: d, h: d }) { mut g, _time =>
+                let center = ui.canvas.Pt.new(d/2.0,d/2.0)
+                let k = reach*w.saturation/100.0
+                let pos = ui.canvas.Pt.new(d/2.0+k*std.f32.cos(angle), d/2.0+k*std.f32.sin(angle))
+                g.arc(center,0.8,0.0,std.f32.TAU,ui.canvas.StrokeStyle { ink: hex(c.soft,0.8),width: 1.6 })
+                if w.saturation > 0.0 { g.line(center,pos,ui.canvas.StrokeStyle { ink: hex(c.soft,0.7),width: 1.2 }) }
+                g.arc(pos, 2.6, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(c.halo,if c.dark { 0.6 } else { 0.5 }), width: 6.6 })
+                g.arc(pos, 2.4, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(if w.saturation > 0.0 { c.thumb } else { c.rest }), width: 4.8 })
+            }
+        }
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Left, clicks } && clicks >= 2 { return .Send(Msg.SliderReset(.Wheel(zone),0.0)) }
+            .Pass
         }
         v.on_drag { ev =>
             if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
-            .Some(Msg.Wheel(2.0*ev.ratio_x()-1.0, 2.0*ev.ratio_y()-1.0))
+            let k = d/2.0/reach
+            .Some(Msg.Wheel(zone,k*(2.0*ev.ratio_x()-1.0), k*(2.0*ev.ratio_y()-1.0)))
         }
-    }
-    v.text("values", "Hue  ${std.f32.round(w.hue_deg).to_u32()}°      Saturation  ${std.f32.round(w.saturation).to_u32()}%", t.note)
-    slider(mut v,s, .GradeLight(s.zone), "Luminance", r, t)
-    slider(mut v,s, .Blending, "Blending", r, t)
-    slider(mut v,s, .Balance, "Balance", r, t)
-    select_button(mut v, "Reset grading", false, .ResetGrade, t)
-}
-
-priv fn presets_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.text("head", "Presets", t.title)
-    let palettes = [
-        [0x253e37u32,0x558866,0xd1aa64,0xffe6bb], [0x583c3a,0xb86e4d,0xeab581,0xffedcf],
-        [0x374658,0x628499,0x9fbfc6,0xdce4e8], [0x08090a,0x55565a,0xadafb1,0xfafafa],
-        [0x67454c,0xb9827b,0xf1bda6,0xffe5d8], [0x143b55,0x3986a9,0x86a14b,0xf7d184],
-    ]
-    for i in 0..LOOKS.len() {
-        let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(HOVER)),radius: 6.0 })
-        v.row(LOOKS[i],ui.Box { h: fixed(32.0),gap: 10.0,align: .Center,pad: ui.Insets.xy(9.0,0.0),style }) { mut v =>
-            v.row("strip",ui.Box { w: .Hug }) { mut v =>
-                for j in 0..4u64 { v.rect("tone$j",ui.Box.fixed(12.0,16.0).with_style(fill(mut v,palettes[i][j]))) }
-            }
-            v.text("title",LOOKS[i],t.body)
-        }
-        v.on_click(.Preset(i))
-    }
-    rule(mut v, "line", t)
-    v.text("custom", "MY PRESETS", t.caption)
-    v.row("name", ui.Box { gap: 5.0 }) { mut v =>
-        field(mut v, s, 2, "New preset name", .SavePreset)
-        v.button_box("save", "Save", fixed(60.0), fixed(28.0), t.primary, .SavePreset)
-    }
-    for i in 0..s.presets.len() {
-        v.row_at("preset", i, ui.Box { gap: 5.0 }) { mut v =>
-            v.button_box("use", s.presets[i].name, .Fill, fixed(27.0), t.button, .Preset(i+LOOKS.len()))
-            hover_delete(mut v,s.presets[i].name,.DeletePreset(i))
-        }
+        v.describe(0,"${ZONES[zone]} hue ${std.f32.round(w.hue_deg).to_u32()}°, saturation ${std.f32.round(w.saturation).to_u32()}%")
+        v.text_box("name",ZONES[zone],.Fill,fixed(15.0),ink(mut v,if set { t.p.text } else { t.p.soft },11.0,ui.FACE_REGULAR,.Center))
+        let p = Param.GradeLight(zone)
+        let (lo,hi) = p.bounds()
+        let value = p.value(r)
+        slider_control(mut v,s,Slider.Global(p),p.label(),value,0.0,(lo,hi),p.step(),t,SliderLook {},76.0,16.0)
+        slider_readout(mut v,s,.Global(p),number_text(value,1.0,true),value,(hi-lo)/(76.0-THUMB),44.0,16.0,
+            if value != 0.0 { t.p.text } else { t.p.soft },t,[],.Center)
     }
 }
 
@@ -296,13 +264,13 @@ priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme, order: [ui.Id]
             v.text("head", if album { "Albums" } else { "Tags" }, t.title)
             v.row("name", ui.Box { gap: 5.0 }) { mut v =>
                 let add = Msg.Membership(album, true, s.fields[i].clone())
-                field(mut v, s, i, if album { "Add to album" } else { "Add tag" }, add.clone(), order)
+                field(mut v, s, i, if album { "Add to album" } else { "Add tag" }, add.clone(), t, order)
                 v.button_box("add", "Add", fixed(60.0), fixed(28.0), t.primary, move add)
             }
             for k in 0..list.len() {
-                let width = std.f32.min(244.0,v.measure_text(list[k],ui.Font.sized(12.0,ui.FACE_REGULAR))+2.0)
+                let width = std.f32.min(218.0,v.measure_text(list[k],ui.Font.sized(12.0,ui.FACE_REGULAR))+2.0)
                 v.row("chip$k",ui.Box { w: .Hug,h: fixed(26.0),pad: ui.Insets { left: 10.0,right: 2.0 },
-                    align: .Center,style: fill(mut v,CONTROL,8.0) }) { mut v =>
+                    align: .Center,style: fill(mut v,t.p.raise,8.0) }) { mut v =>
                     v.text_box("name",list[k],fixed(width),fixed(17.0),t.body)
                     v.button_box("remove","×",fixed(25.0),fixed(24.0),t.button,.Membership(album,false,list[k].clone()))
                     v.describe(0,"Remove ${list[k]}")
@@ -312,24 +280,6 @@ priv fn membership_panel(mut v: ui.View<Msg>, s: State, t: Theme, order: [ui.Id]
         rule(mut v, "line$i", t)
     }
     v.text("help", "Click × to remove a tag or album from this photo.", t.note)
-}
-
-priv fn optics_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
-    let r = s.record.state.recipe
-    v.text("head","Optics & Defringe",t.title)
-    v.row("correction",ui.Box { gap: 5.0 }) { mut v =>
-        select_button(mut v,"Lens Correction",r.optics.lens_correction,.Develop(.Lens),t)
-        select_button(mut v,"Remove CA",r.optics.remove_ca,.Develop(.Ca),t)
-    }
-    v.text("hint","Lens corrections apply in 1:1 RAW and Export.",t.note)
-    slider(mut v,s,.Purple,"Purple",r,t)
-    slider(mut v,s,.Green,"Green",r,t)
-    slider(mut v,s,.Distortion,"Distortion",r,t)
-    rule(mut v,"line",t)
-    v.text("perspective","Perspective",t.title)
-    slider(mut v,s,.Vertical,"Vertical",r,t)
-    slider(mut v,s,.Horizontal,"Horizontal",r,t)
-    select_button(mut v,"Crop & Straighten",false,.Crop,t)
 }
 
 priv fn paste_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
@@ -352,14 +302,14 @@ priv fn metadata_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     let order = [root.child("field6"),root.child("field7"),shift.child("field8"),shift.child("field9"),
         v.id_at("membership",0).child("name").child("field0"),v.id_at("membership",1).child("name").child("field1")]
     v.text("head","Metadata",t.title)
-    field(mut v,s,6,"Title",.Library(.Metadata),order)
-    field(mut v,s,7,"Caption",.Library(.Metadata),order)
+    field(mut v,s,6,"Title",.Library(.Metadata),t,order)
+    field(mut v,s,7,"Caption",.Library(.Metadata),t,order)
     select_button(mut v,"Save Title & Caption",false,.Library(.Metadata),t)
     v.text("time","Shift Capture Time",t.title)
     v.text_box("date",capture_label(s.record),.Fill,fixed(16.0),t.note)
     v.row("shift",ui.Box { gap: 4.0 }) { mut v =>
-        field(mut v,s,8,"± hours",.Library(.Shift),order)
-        field(mut v,s,9,"± minutes",.Library(.Shift),order)
+        field(mut v,s,8,"± hours",.Library(.Shift),t,order)
+        field(mut v,s,9,"± minutes",.Library(.Shift),t,order)
         let n = s.targets().len()
         v.button_box("apply",if n > 1 { "Shift $n" } else { "Shift" },fixed(68.0),fixed(28.0),t.button,.Library(.Shift))
     }
@@ -370,9 +320,10 @@ priv fn metadata_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
 priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     let root = v.scope_id()
     let options = root.child("options")
-    let order = [root.child("Quality").child("readout"),options.child("field4"),root.child("field5"),
+    let order = [root.child("Quality").child("head").child("readout"),options.child("field4"),root.child("field5"),
         root.child("edit-in").child("field13"),root.child("save-preset").child("field12")]
     v.text("head","Export with Edits",t.title)
+    if s.any_bypassed() { v.text("bypass","Tools switched off still apply on export.",ink(mut v,t.p.warn,11.5)) }
     for row in 0..2u64 {
         v.row_at("formats",row,ui.Box { gap: 4.0 }) { mut v =>
             let labels = ["JPEG","PNG","WebP","AVIF","JXL","TIFF (16-bit)"]
@@ -383,46 +334,46 @@ priv fn export_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
     slider_row(mut v,s,.Quality,"Quality",quality.to_f32(),92.0,(1.0,100.0),1.0,t,order)
     v.row("options",ui.Box { gap: 8.0,align: .Center }) { mut v =>
         v.text("edge","Maximum edge (px)",t.note)
-        field(mut v,s,4,"Full resolution",.Blur,order)
+        field(mut v,s,4,"Full resolution",.Blur,t,order)
     }
     v.row("destination",ui.Box { align: .Center }) { mut v =>
         v.text("dir", "Output directory", t.note)
         v.space()
         v.button_box("choose","Choose…",fixed(80.0),fixed(24.0),t.button,.Library(.Choose(.Destination)))
     }
-    field(mut v, s, 5, "Folder path", .Blur,order)
+    field(mut v, s, 5, "Folder path", .Blur,t,order)
     v.row("privacy",ui.Box { gap: 5.0 }) { mut v =>
         checkbox(mut v,"gps","Strip GPS",s.strip_gps,.Deliver(.Gps),t)
-        checkbox(mut v,"strip","Strip All Metadata",s.strip_metadata,.Deliver(.Strip),t)
+        checkbox(mut v,"strip","Strip metadata",s.strip_metadata,.Deliver(.Strip),t)
     }
     v.text_box("file",export_name(s.record.meta.filename,s.format),.Fill,fixed(17.0),t.note)
     rule(mut v,"line",t)
     v.text("editor","External Editor   ·   Full-size 16-bit TIFF",t.title)
     v.row("edit-in",ui.Box { gap: 5.0 }) { mut v =>
-        field(mut v,s,13,"System default",.Deliver(.EditIn),order)
+        field(mut v,s,13,"System default",.Deliver(.EditIn),t,order)
         v.button_box("open","Edit In…",fixed(78.0),fixed(28.0),t.button,.Deliver(.EditIn))
     }
     rule(mut v,"line2",t)
     v.text("presets","Export Presets",t.title)
     for i in 0..EXPORT_NAMES.len() { select_button(mut v,EXPORT_NAMES[i],false,.Deliver(.Preset(i)),t) }
     v.row("save-preset",ui.Box { gap: 5.0 }) { mut v =>
-        field(mut v,s,12,"New export preset name",.Deliver(.Save),order)
+        field(mut v,s,12,"New export preset name",.Deliver(.Save),t,order)
         v.button_box("save","Save",fixed(60.0),fixed(28.0),t.button,.Deliver(.Save))
     }
     for i in 0..s.export_presets.len() {
         v.row_at("custom",i,ui.Box { gap: 5.0 }) { mut v =>
             v.button_box("use",s.export_presets[i].name,.Fill,fixed(27.0),t.button,.Deliver(.Preset(i+EXPORT_NAMES.len())))
-            hover_delete(mut v,s.export_presets[i].name,.Deliver(.Delete(i)))
+            hover_delete(mut v,s.export_presets[i].name,.Deliver(.Delete(i)),t)
         }
     }
 }
 
 priv fn checkbox(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move msg: Msg, t: Theme) {
     v.row(key,ui.Box { h: fixed(27.0),gap: 7.0,align: .Center }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(hex(if checked { 0x4777ab } else { CANVAS })),
-            border_w: 1.0,border: .Some(hex(if checked { 0x659bd6 } else { 0x616978 })),radius: 4.0 })
+        let style = v.style(ui.Style { bg: .Some(hex(if checked { t.p.cta } else { t.p.well })),
+            border_w: 1.0,border: .Some(hex(if checked { t.p.cta } else { t.p.edge })),radius: 4.0 })
         v.row("box",ui.Box.fixed(16.0,16.0).with_style(style).with_align(.Center).with_justify(.Center)) { mut v =>
-            if checked { symbol(mut v,"check","checkmark",12.0,t.body) }
+            if checked { symbol(mut v,"check","checkmark",11.0,ink(mut v,t.p.cta_text,11.0)) }
         }
         v.text("label",label,t.body)
     }
@@ -430,9 +381,9 @@ priv fn checkbox(mut v: ui.View<Msg>, key: str, label: str, checked: bool, move 
     v.describe(if checked { ui.SELECTED } else { 0 },label)
 }
 
-priv fn hover_delete(mut v: ui.View<Msg>, name: str, move msg: Msg) {
-    let style = v.style(ui.Style { bg: .Some(hex(CONTROL)),hover_bg: .Some(hex(0x503034)),radius: 5.0,
-        color: .Some(hex(CORAL)),font: ui.Font.aligned(16.0,ui.FACE_MEDIUM,.Center),
+priv fn hover_delete(mut v: ui.View<Msg>, name: str, move msg: Msg, t: Theme) {
+    let style = v.style(ui.Style { bg: .Some(hex(t.p.raise)),hover_bg: .Some(hex(t.p.bad_well)),radius: 5.0,
+        color: .Some(hex(t.p.bad)),font: ui.Font.aligned(16.0,ui.FACE_MEDIUM,.Center),
         opacity: 0.0,hover_opacity: .Some(1.0),pressed_opacity: .Some(1.0),inherit_hover: true })
     v.button_box("delete","×",fixed(26.0),fixed(26.0),style,move msg)
     v.describe(0,"Delete $name")

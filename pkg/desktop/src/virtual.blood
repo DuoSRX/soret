@@ -4,8 +4,6 @@ namespace soret.desktop
 // pages intersecting the viewport and its prefetch margin are kept beside it.
 priv const PAGE_SIZE: u64 = 128
 priv const FILM_STEP: f32 = 85.0
-priv const GRID_GAP: f32 = 10.0
-priv const GRID_CHROME: f32 = 97.0
 
 priv struct Chunk {
     epoch: u64 = 0,
@@ -46,38 +44,32 @@ priv struct SelectionLoad {
     queued: Vec<QueuedEdit> = [],
 }
 
-pub fn Layout.tile_width(l: Layout) -> f32 {
-    std.f32.floor((l.w-44.0+GRID_GAP)/l.cols.to_f32()-GRID_GAP)
-}
-
-pub fn Layout.pitch(l: Layout) -> f32 { std.f32.round((l.tile_width()-16.0)*0.72)+56.0+GRID_GAP }
-
-pub fn Layout.grid_height(l: Layout) -> f32 { l.h-GRID_CHROME }
-
 pub fn State.grid_limit(s: State) -> f32 {
-    let rows = (s.total+s.bounds.cols-1)/s.bounds.cols
-    std.f32.max(0.0,rows.to_f32()*s.bounds.pitch()-s.bounds.grid_height())
+    let view = s.bounds.grid_height()
+    s.with_grid { g => g.limit(view) }
 }
 
 pub fn State.film_limit(s: State) -> f32 { std.f32.max(0.0,s.total.to_f32()*FILM_STEP-s.bounds.w) }
 
 pub fn State.reveal(mut s: State, pos: u64) {
-    let l = s.bounds
-    let y = (pos/l.cols).to_f32()*l.pitch()
-    s.scroll = std.f32.clamp(s.scroll,std.f32.max(0.0,y+l.pitch()-l.grid_height()),y)
-    s.scroll = std.f32.min(s.scroll,s.grid_limit())
-    s.film_scroll = std.f32.clamp((pos.to_f32()+0.5)*FILM_STEP-l.w/2.0,0.0,s.film_limit())
+    s.reveal_row(pos)
+    s.film_scroll = std.f32.clamp((pos.to_f32()+0.5)*FILM_STEP-s.bounds.w/2.0,0.0,s.film_limit())
 }
 
 pub fn State.window_span(s: State, margin: u64) -> Span {
     let grid = s.mode == .Grid
     if s.pair.active || !grid && !s.film { return Span { first: 0,end: 0 } }
-    let step = if grid { s.bounds.pitch() } else { FILM_STEP }
-    let pos = if grid { s.scroll } else { s.film_scroll }
-    let length = if grid { s.bounds.grid_height() } else { s.bounds.w }
-    let n = if grid { s.bounds.cols } else { 1u64 }
-    Span { first: (pos/step).to_u64().saturating_sub(margin)*n,
-        end: std.num.min(s.total,(std.f32.ceil((pos+length)/step).to_u64()+margin)*n) }
+    if grid {
+        let view = s.bounds.grid_height()
+        return s.with_grid { g =>
+            let rows = g.visible(s.scroll,view,margin)
+            if rows.first >= rows.end { return rows }
+            let last = g.rows[rows.end-1]
+            Span { first: g.rows[rows.first].first,end: last.first+last.count }
+        }
+    }
+    Span { first: (s.film_scroll/FILM_STEP).to_u64().saturating_sub(margin),
+        end: std.num.min(s.total,std.f32.ceil((s.film_scroll+s.bounds.w)/FILM_STEP).to_u64()+margin) }
 }
 
 pub fn State.photo_at(s: State, pos: u64) -> Option<soret.catalog.PhotoSummary> {
@@ -110,7 +102,9 @@ pub fn State.install_window(mut s: State, epoch: u64, move page: soret.catalog.P
     }
     for op in s.edits { overlay_items(mut page.items,op.photo_id,op.kind) }
     s.pages.retain { p => p.offset != page.offset }
+    s.learn_shapes(page.offset,page.items)
     s.pages.push(Chunk { epoch,offset: page.offset,items: move page.items })
+    s.arrange(false)
 }
 
 pub fn State.activate_page(mut s: State, pos: u64) -> bool {

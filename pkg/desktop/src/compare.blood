@@ -47,6 +47,7 @@ pub fn State.enter_pair(mut s: State) {
     else if s.offset+s.selected+1 >= s.total && s.selected > 0 { other = s.items[s.selected-1].id.clone() }
     if s.mode == .Grid { s.switch_mode(.Loupe) }
     s.leave_local()
+    s.clear_look_hover()
     s.before = false
     s.split = false
     s.eye = false
@@ -151,7 +152,7 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
     let zoom = s.mode == .Pixels
     let focused = s.pair.focus_peer == peer
     v.col(if peer { "peer" } else { "main" }, ui.Box { w: fixed(w), h: fixed(h) }) { mut v =>
-        let art = v.style(ui.Style { bg: .Some(hex(CANVAS)),clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(BLUE,0.86)) })
+        let art = v.style(ui.Style { bg: .Some(hex(t.p.mat)),clip_children: true, border_w: if focused { 2.0 } else { 0.0 }, border: .Some(hex(t.p.accent,0.86)) })
         v.row("art", ui.Box { h: .Fill, align: .Center, justify: .Center, style: art }) { mut v =>
             if r.meta.id != "" && !tex.handle.is_none() && (peer || s.shown == r.meta.id) {
                 let size = fit(tex,w-24.0,h-68.0,if zoom { s.bounds.scale } else { 0.0 })
@@ -165,7 +166,7 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
             }
         } else { v.on_click(.Pair(.Focus(peer))) }
         v.row("cull", ui.Box { h: fixed(44.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(12.0,0.0), style: t.panel }) { mut v =>
-            dot(mut v,"target",if focused { BLUE } else { LINE },8.0)
+            dot(mut v,"target",if focused { t.p.accent } else { t.p.edge },8.0)
             v.col("details",ui.Box { gap: 1.0 }) { mut v =>
                 v.text_box("name",if r.state.deleted { "Trash  ·  ${r.meta.filename}" } else { r.meta.filename.clone() },.Fill,fixed(17.0),t.title)
                 v.text_box("exposure",exif(r.meta,true,true),.Fill,fixed(15.0),t.note)
@@ -179,8 +180,8 @@ priv fn compare_pane(mut v: ui.View<Msg>, s: State, t: Theme, peer: bool, w: f32
                     flag_style(r.state.flag,flags[i],t),.Pair(.Flag(peer,flags[i])))
             }
             for i in 0..6u64 {
-                let color = if i > 0 && i <= r.state.rating.to_u64() { GOLD } else { MUTED }
-                let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hex(CONTROL)), radius: 4.0,
+                let color = if i > 0 && i <= r.state.rating.to_u64() { t.p.star } else { t.p.faint }
+                let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hex(t.p.hover)), radius: 4.0,
                     color: .Some(hex(color)), font: ui.Font.aligned(16.0,ui.FACE_REGULAR,.Center), pad: ui.Insets.zero() })
                 v.button_box("star$i",if i == 0 { "0" } else { "★" },fixed(21.0),fixed(26.0),
                     style,.Pair(.Rate(peer,i.to_u8())))
@@ -202,15 +203,15 @@ priv fn compare_view(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, h: f32) {
             else { "$side active   ·   Click to focus   ·   Z for Fit / 1:1   ·   Drag to pan" }
         v.text_box("status",status,.Fill,fixed(18.0),t.body)
         cancel_button(mut v,s,t)
-        tool_button(mut v,"prev","‹ Prev",62.0,28.0,t.button,.Move(-1),s.candidate(-1) is .Some)
+        tool_button(mut v,"prev","‹ Prev",62.0,25.0,t.button,.Move(-1),s.candidate(-1) is .Some,t)
         let counter = if s.pair.outside { "Pinned" } else { "${s.pair.position+1} / ${s.total}" }
         v.text("candidate","Candidate  $counter",t.number)
-        tool_button(mut v,"next","Next ›",62.0,28.0,t.button,.Move(1),s.candidate(1) is .Some)
-        v.button_box("swap","Swap",fixed(70.0),fixed(28.0),t.button,.Pair(.Swap))
-        v.button_box("lock",if s.pair.locked { "Pan locked" } else { "Pan unlocked" },fixed(110.0),fixed(28.0),
+        tool_button(mut v,"next","Next ›",62.0,25.0,t.button,.Move(1),s.candidate(1) is .Some,t)
+        v.button_box("swap","Swap",fixed(70.0),fixed(25.0),t.button,.Pair(.Swap))
+        v.button_box("lock",if s.pair.locked { "Pan locked" } else { "Pan unlocked" },fixed(110.0),fixed(25.0),
             if s.pair.locked { t.on } else { t.button },.Pair(.Lock))
-        v.button_box("clip","Clipping",fixed(80.0),fixed(28.0),if s.clipping { t.on } else { t.button },.Clipping)
-        v.button_box("done","Done",fixed(74.0),fixed(28.0),t.primary,.Pair(.Toggle))
+        v.button_box("clip","Clipping",fixed(80.0),fixed(25.0),if s.clipping { t.on } else { t.button },.Clipping)
+        v.button_box("done","Done",fixed(74.0),fixed(25.0),t.primary,.Pair(.Toggle))
     }
 }
 

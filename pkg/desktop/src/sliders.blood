@@ -1,0 +1,217 @@
+namespace soret.desktop
+
+@derive(Copy, Eq)
+pub enum Slider { Global(Param), Local(LocalParam), Quality, Amount, Strip, Wheel(u64) }
+
+priv const SLIDER_GAP: f32 = 0.0
+priv const SLIDER_W: f32 = 258.0
+// The thumb is 12 points wide. Its center reaches both ends of the rail.
+priv const THUMB: f32 = 12.0
+
+pub fn Slider.message(p: Slider, value: f32, drag: bool = false) -> Msg {
+    match p {
+        .Global(key) => if drag { .Slide(key,value) } else { .Set(key,value) },
+        .Local(key) => .Local(.Adjust(key,value,drag)),
+        .Quality => .Field(3,"${std.f32.round(std.f32.clamp(value,1.0,100.0)).to_u64()}"),
+        .Amount => .Drawer(.Amount(value,drag)),
+        .Strip => .Proof(.Amount(value,drag)),
+        .Wheel(zone) => .Cards(.ResetWheel(zone)),
+    }
+}
+
+// Only white balance, vibrance, saturation and hue controls carry a tint.
+// Every other rail is neutral.
+@derive(Copy, Eq)
+priv enum Track { Plain, Temp, Tint, Vibrance, Saturation, Hue(f32), Chroma(f32), Luma(f32), Spectrum }
+
+@derive(Copy)
+priv struct SliderLook {
+    w: f32 = SLIDER_W,
+    compact: bool = false,
+    track: Track = .Plain,
+}
+
+priv fn hsl_rgb(hue: f32, saturation: f32, lightness: f32) -> u32 {
+    let c = (1.0-std.f32.abs(2.0*lightness-1.0))*saturation
+    let h = hue-std.f32.floor(hue/360.0)*360.0
+    let sector = h/60.0
+    let x = c*(1.0-std.f32.abs(sector-std.f32.floor(sector/2.0)*2.0-1.0))
+    let rgb = if sector < 1.0 { [c,x,0.0f32] } else if sector < 2.0 { [x,c,0.0f32] } else if sector < 3.0 { [0.0f32,c,x] }
+        else if sector < 4.0 { [0.0f32,x,c] } else if sector < 5.0 { [x,0.0f32,c] } else { [c,0.0f32,x] }
+    let out = 0u32
+    for i in 0..3u64 {
+        out = out*256+std.f32.round(unit(rgb[i]+lightness-c/2.0)*255.0).to_u32()
+    }
+    out
+}
+
+priv fn Track.stops(track: Track) -> Vec<(f32,u32)> {
+    match track {
+        .Plain => [],
+        .Temp => [(0.0f32,0x5a6f88u32),(0.34,0x7c848d),(0.5,0x8c8c8c),(0.68,0xa08b6c),(1.0,0xb78a50)],
+        .Tint => [(0.0f32,0x5c8470u32),(0.32,0x7c8a82),(0.5,0x8c8c8c),(0.68,0x907f8c),(1.0,0x93698a)],
+        .Vibrance => [(0.0f32,0x4b4b4bu32),(0.3,0x6b6b6b),(0.48,0x6c7a84),(0.6,0x6e877a),(0.74,0x938d64),(0.87,0xa07a5c),(1.0,0x9a666d)],
+        .Saturation => [(0.0f32,0x4b4b4bu32),(0.26,0x686868),(0.44,0x617c92),(0.58,0x628c75),(0.72,0x9d945c),(0.86,0xab7a52),(1.0,0xa45f6d)],
+        .Hue(h) => [(0.0f32,hsl_rgb(h-32.0,0.36,0.5)),(0.5,hsl_rgb(h,0.36,0.5)),(1.0,hsl_rgb(h+32.0,0.36,0.5))],
+        .Chroma(h) => [(0.0f32,0x6a6a6au32),(0.5,hsl_rgb(h,0.2,0.47)),(1.0,hsl_rgb(h,0.36,0.5))],
+        .Luma(h) => [(0.0f32,hsl_rgb(h,0.22,0.2)),(0.5,hsl_rgb(h,0.28,0.44)),(1.0,hsl_rgb(h,0.3,0.74))],
+        .Spectrum => {
+            let stops: Vec<(f32,u32)> = []
+            for i in 0..7u64 { stops.push((i.to_f32()/6.0,hsl_rgb(180.0+60.0*i.to_f32(),0.36,0.5))) }
+            move stops
+        },
+    }
+}
+
+// Two-stop gradients meet on whole points, so the joins never show.
+priv fn tinted_rail(mut v: ui.View<Msg>, track: Track, length: f32) {
+    let stops = track.stops()
+    v.row("tint",ui.Box { h: fixed(4.0) }) { mut v =>
+        for i in 1..stops.len() {
+            let (from,a) = stops[i-1]
+            let (to,b) = stops[i]
+            let x = std.f32.round(length*from)
+            let w = std.f32.round(length*to)-x
+            let l = if i == 1 { 2.0f32 } else { 0.0 }
+            let r = if i+1 == stops.len() { 2.0f32 } else { 0.0 }
+            let style = v.style(ui.Style { gradient: .Some(ui.Gradient { from: hex(a),to: hex(b) }),bg: .Some(hex(a)),
+                radii: .Some(ui.CornerRadii.new(l,r,r,l)) })
+            v.rect("stop$i",ui.Box.fixed(w,4.0).with_style(style))
+        }
+    }
+}
+
+priv fn number_text(value: f32, step: f32, signed: bool) -> str {
+    let digits = if step < 0.1 { 2u64 } else if step < 1.0 { 1 } else { 0 }
+    let text = std.text.fmt_f64_fixed(std.f32.abs(value).to_f64(),digits)
+    let zero = (std.num.parse_f64(text) ?? 0.0) == 0.0
+    if zero { text } else if value < 0.0 { "−$text" } else if signed { "+$text" } else { text }
+}
+
+priv fn slider_control(mut v: ui.View<Msg>, s: State, p: Slider, label: str, value: f32, neutral: f32, bounds: (f32,f32), step: f32,
+    t: Theme, look: SliderLook, w: f32, h: f32) {
+    let (lo,hi) = bounds
+    let travel = w-THUMB
+    // Half points stay crisp on Retina displays without visible stepping.
+    let x = std.f32.round(travel*2.0*unit((value-lo)/(hi-lo)))/2.0
+    let zero = std.f32.round(travel*2.0*unit((neutral-lo)/(hi-lo)))/2.0
+    let set = value != neutral
+    v.stack("control", ui.Box.fixed(w, h)) { mut v =>
+        let id = v.scope_id().child("hit")
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0) })
+        v.button_box("hit", label, .Fill, .Fill, clear, p.message(value + step))
+        let fine = s.fine is .Some((key,_,_)) && key == p
+        // A consumed second Down captures its Up, bypassing both the
+        // drag start and the button's keyboard activation message.
+        v.on_input { move ev =>
+            if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 {
+                return .Send(Msg.SliderReset(p,neutral))
+            }
+            if ev.kind is .Down { button: .Left,.. } && ev.mods.opt { return .Send(Msg.FineStart(p,ev.x,value)) }
+            if fine && ev.kind is .Move { return .Send(Msg.FineMove(ev.x,(hi-lo)/travel)) }
+            if fine && (ev.kind is .Up | .Cancel) { return .Send(Msg.SliderEnd) }
+            .Pass
+        }
+        v.on_drag { ev =>
+            if ev.kind is .End | .Cancel { return .Some(Msg.SliderEnd) }
+            let ratio = unit((ev.x - ev.rect.x - THUMB/2.0) / travel)
+            .Some(Msg.SliderSample(p,lo + (hi - lo) * ratio))
+        }
+        v.on_key(.Left, ui.Mods {}, p.message(value - step))
+        v.on_key(.Right, ui.Mods {}, p.message(value + step))
+        v.on_key(.Left,ui.Mods { shift: true },p.message(value-step*10.0))
+        v.on_key(.Right,ui.Mods { shift: true },p.message(value+step*10.0))
+        v.on_key(.Backspace, ui.Mods {}, p.message(neutral))
+        v.stack("track", ui.Box.fill()) { mut v =>
+            v.decorative()
+            let c = t.p
+            let mid = h/2.0
+            v.col("base", at(THUMB/2.0, mid-2.0)) { mut v =>
+                if look.track == .Plain { v.rect("line", ui.Box.fixed(travel, 4.0).with_style(fill(mut v, c.rail, 2.0))) }
+                else { tinted_rail(mut v,look.track,travel) }
+            }
+            if set && look.track == .Plain {
+                let from = std.f32.min(x,zero)
+                let length = std.f32.abs(x-zero)
+                // The thumb hides one end. Round the other at the rail's own ends.
+                let l = if from == 0.0 { 2.0f32 } else { 0.5 }
+                let r = if from+length >= travel { 2.0f32 } else { 0.5 }
+                let live = v.style(ui.Style { bg: .Some(hex(c.fill)),radii: .Some(ui.CornerRadii.new(l,r,r,l)) })
+                v.col("amount", at(THUMB/2.0+from, mid-2.0)) { mut v => v.rect("line", ui.Box.fixed(length, 4.0).with_style(live)) }
+            }
+            if set && neutral > lo && neutral < hi {
+                v.col("neutral",at(THUMB/2.0-0.5+zero,mid-4.5)) { mut v =>
+                    v.rect("tick",ui.Box.fixed(1.0,9.0).with_style(fill(mut v,c.notch,0.5)))
+                }
+            }
+            let knob = v.style(ui.Style { bg: .Some(hex(if set { c.thumb } else { c.rest })),
+                border_w: 0.5,border: .Some(hex(c.halo,if c.dark { 0.5 } else { 0.6 })),
+                shadow_blur: 2.5,shadow_dy: 0.5,shadow_alpha: if c.dark { 0.45 } else { 0.22 },
+                corners: .Circle, focus_for: id })
+            v.col("handle", at(x, mid-THUMB/2.0)) { mut v => v.rect("thumb", ui.Box.fixed(THUMB, THUMB).with_style(knob)) }
+        }
+    }
+}
+
+priv fn slider_label(mut v: ui.View<Msg>, label: str, p: Slider, neutral: f32, w: ui.Sizing, h: f32, style: ui.StyleId) {
+    v.text_box("label", label, w, fixed(h), style)
+    v.on_input { move ev =>
+        if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 { return .Send(p.message(neutral)) }
+        .Pass
+    }
+}
+
+priv fn slider_readout(mut v: ui.View<Msg>, s: State, p: Slider, text: str, value: f32, per_point: f32, w: f32, h: f32,
+    color: u32, t: Theme, order: [ui.Id], align: ui.TextAlign = .Right) {
+    let active = s.number == .Some(p)
+    let style = v.style(ui.Style { color: .Some(hex(if active { t.p.text } else { color })),
+        bg: .Some(if active { hex(t.p.well) } else { ui.Color.clear() }),hover_bg: .Some(hex(t.p.hover,if active { 0.0 } else { 0.6 })),
+        font: numeric_font(align),pad: ui.Insets.xy(4.0,(h-15.0)/2.0),radius: 4.0 })
+    v.field("readout",text,if active { s.number_text.clone() } else { "" },
+        ui.FieldSpec { w: fixed(w),h: fixed(h),style }) { move typed => Msg.NumberText(p,move typed) }
+    v.on_key(.Enter,ui.Mods {},.NumberDone(true))
+    v.on_key(.Escape,ui.Mods {},.NumberDone(false))
+    // Capture only an empty readout. Once typing begins, leave text
+    // selection to the field. A stationary release keeps it focused.
+    let scrub = s.fine is .Some((key,_,_)) && key == p
+    let start = if s.fine is .Some((_,x,_)) { x } else { 0.0f32 }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button: .Left,.. } if !active => .Send(Msg.FineStart(p,ev.x,value)),
+            .Move if scrub => if s.number is .None || std.f32.abs(ev.x-start) >= 3.0 { .Send(Msg.FineMove(ev.x,per_point)) } else { .Pass },
+            .Up | .Cancel if scrub => .Send(if s.dragging || s.number is .None { Msg.SliderEnd } else { Msg.ScrubEnd }),
+            .Focus => .Send(Msg.NumberFocus(p)),
+            .Blur => .Send(Msg.NumberBlur(p)),
+            _ => .Pass,
+        }
+    }
+    field_shortcuts(mut v,v.scope_id().child("readout"),order)
+}
+
+priv fn slider_row(mut v: ui.View<Msg>, s: State, p: Slider, label: str, value: f32, neutral: f32, bounds: (f32,f32), step: f32,
+    t: Theme, order: [ui.Id] = [], look: SliderLook = SliderLook {}, title: str = "") {
+    let (lo,hi) = bounds
+    let name = if title == "" { label.clone() } else { title.clone() }
+    let ink_color = if value != neutral { t.p.text } else { t.p.soft }
+    let style = ink(mut v,ink_color,12.0)
+    let number = number_text(value,step,lo < 0.0)
+    let text = match p {
+        .Global(.Angle) | .Local(.Angle) => "$number°", .Amount => "$number%", _ => number,
+    }
+    if look.compact {
+        let bar = look.w-138.0
+        v.row(label, ui.Box { w: fixed(look.w),h: fixed(26.0), align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            slider_label(mut v,name,p,neutral,fixed(86.0),16.0,style)
+            slider_control(mut v,s,p,label,value,neutral,bounds,step,t,look,bar,26.0)
+            slider_readout(mut v,s,p,text,value,(hi-lo)/(bar-THUMB),46.0,20.0,ink_color,t,order)
+        }
+        return
+    }
+    v.col(label, ui.Box { w: fixed(look.w),h: fixed(36.0) }) { mut v =>
+        v.row("head",ui.Box { h: fixed(17.0),align: .Center,pad: ui.Insets { left: THUMB/2.0,right: 2.0 } }) { mut v =>
+            slider_label(mut v,name,p,neutral,.Fill,16.0,style)
+            slider_readout(mut v,s,p,text,value,(hi-lo)/(look.w-THUMB),64.0,17.0,ink_color,t,order)
+        }
+        slider_control(mut v,s,p,label,value,neutral,bounds,step,t,look,look.w,19.0)
+    }
+}

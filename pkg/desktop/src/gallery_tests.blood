@@ -1,0 +1,292 @@
+namespace soret.desktop
+
+priv fn shapes(n: u64) -> Vec<f32> {
+    let list: Vec<f32> = []
+    for i in 0..n { list.push(clamp_ratio([3.0f32,2.0,16.0,1.0,5.0,1.0,4.0][i%7],[2.0f32,3.0,9.0,1.0,1.0,4.0,3.0][i%7])) }
+    move list
+}
+
+test "justified rows keep every shape, fill the width and stay near the chosen size" {
+    let ratios = shapes(3000)
+    for r in ratios { assert r >= 0.55 && r <= 2.4 }
+    assert clamp_ratio(0.0,10.0) == PLAIN_RATIO && clamp_ratio(9000.0,100.0) == 2.4f32
+    for width in [600.0f32,918.0,1408.0,2538.0] {
+        for thumb in [90.0f32,140.0,230.0,360.0] {
+            let target = target_height(thumb)
+            let g = justify(ratios,3000,width,target)
+            let next = 0u64
+            let y = 0.0f32
+            for at in 0..g.rows.len() {
+                let row = g.rows[at]
+                assert row.first == next && row.count > 0 && row.y == y && row.h == std.f32.round(row.h)
+                next += row.count
+                y += row.h+GRID_GAP
+                let edges = row.edges(ratios)
+                let last = at+1 == g.rows.len()
+                let end = 0.0f32
+                for k in 0..edges.len() {
+                    let (x,w) = edges[k]
+                    // Nothing overlaps, and gaps never change.
+                    assert x == (if k == 0 { 0.0 } else { end+GRID_GAP }) && w >= 1.0
+                    end = x+w
+                    if row.count > 1 { assert std.f32.abs(w/row.h/ratios[row.first+k]-1.0) < 0.05 }
+                }
+                if last { assert end <= width+0.5 }
+                else {
+                    assert std.f32.abs(end-width) < 0.5
+                    assert row.h <= target*1.61 && row.h >= target*0.5
+                }
+            }
+            assert next == 3000 && g.height == y
+        }
+    }
+}
+
+test "only rows near the viewport are ever drawn and lookups agree with their rows" {
+    let ratios = shapes(40000)
+    let g = justify(ratios,40000,1408.0,target_height(230.0))
+    let y = 0.0f32
+    while y < g.height {
+        let span = g.visible(y,700.0,0)
+        assert span.end-span.first <= 8 && g.rows[span.first].y <= y
+        assert span.end == g.rows.len() || g.rows[span.end].y >= y+700.0-0.02
+        assert g.row_at(g.rows[span.first].y) == span.first
+        y += 7321.0
+    }
+    for pos in [0u64,1,77,1234,20011,39999] {
+        let row = g.rows[g.row_of(pos)]
+        assert row.first <= pos && pos < row.first+row.count
+    }
+    let none = justify([],0,900.0,180.0)
+    assert none.rows.is_empty() && none.visible(0.0,600.0,2).end == 0 && none.limit(600.0) == 0.0
+    // Pages that have not arrived yet use a common shape.
+    assert justify([],50,900.0,180.0).rows[0].count == 3
+}
+
+priv fn mixed_page(start: u64, limit: u64, total: u64) -> soret.catalog.Page {
+    let page = burst(start,limit,total)
+    for i in 0..page.items.len() {
+        let tall = (start+i)%4 == 1
+        page.items[i].width = if tall { 4000 } else { 6000 }
+        page.items[i].height = if tall { 6000 } else { 4000 }
+    }
+    move page
+}
+
+priv fn tile_rect(scene: ui.Scene<Msg>, s: State, pos: u64) -> ui.Rect {
+    let at = s.with_grid { g => g.row_of(pos) }
+    let id = window_root().child("root").child("body").child("center").child("grid").child("window").child("photos").child("row").index(at)
+    scene.rect_of(id.child("photo$pos")) ?? ui.Rect.zero()
+}
+
+test "the grid draws photos at their own shapes, follows Size and moves by neighbors" {
+    let s = State { reload: false,sync: false,collapse: false }
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    s.browse(mixed_page(0,PAGE_SIZE,2000))
+    s.receive_record(fixture("photo0"))
+    s.arrange()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let wide = tile_rect(scene,s,0)
+    let tall = tile_rect(scene,s,1)
+    assert std.f32.abs(wide.w/wide.h-1.5) < 0.05 && std.f32.abs(tall.w/tall.h-0.667) < 0.05
+    assert wide.h == tall.h && tall.x == wide.x+wide.w+GRID_GAP
+    // Far rows don't exist in the scene.
+    assert tile_rect(scene,s,PAGE_SIZE-1).w == 0.0
+    let first = s.grid.rows[0].count
+    s.thumb = 120
+    s.arrange()
+    frame(mut scene,s,mut shell)
+    assert s.grid.rows[0].count > first && tile_rect(scene,s,0).h < wide.h
+    // Down lands under the photo it left, and Up returns to it.
+    for start in [1u64,3,5] {
+        s.apply(.Choose(start,false,false,false))
+        s.key(.Down)
+        let below = s.offset+s.selected
+        let (a,b) = (tile_rect(scene,s,start),tile_rect(scene,s,below))
+        assert s.with_grid({ g => g.row_of(below) }) == 1
+        assert std.f32.abs(a.x+a.w/2.0-b.x-b.w/2.0) <= (a.w+b.w)/2.0
+    }
+    s.key(.Up)
+    assert s.with_grid({ g => g.row_of(s.offset+s.selected) }) == 0
+    // A resize keeps the photos on screen.
+    s.scroll = 2400.0
+    let top = s.with_grid { g => g.rows[g.row_at(s.scroll)].first }
+    s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
+    s.arrange(false)
+    let row = s.with_grid { g => g.rows[g.row_at(s.scroll)] }
+    assert row.first <= top && top < row.first+row.count+1
+}
+
+test "stacks and copies show slivers and a count that opens and closes them" {
+    let s = State { reload: false,sync: false,collapse: true }
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    let page = burst(0,6,6)
+    page.items[0].stack_id = .Some("one")
+    page.items[0].stack_count = 6
+    page.items[0].stack_cover = true
+    page.items[3].source_id = .Some("photo2")
+    s.browse(move page)
+    s.receive_record(fixture("photo0"))
+    s.arrange()
+    assert s.copy_counts().lookup("photo2") == .Some(1)
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let row = window_root().child("root").child("body").child("center").child("grid").child("window").child("photos").child("row").index(0)
+    for pos in [0u64,2] {
+        let tile = scene.rect_of(row.child("photo$pos")) ?? ui.Rect.zero()
+        let mat = scene.rect_of(row.child("photo$pos").child("photo").child("mat")) ?? ui.Rect.zero()
+        let sliver = scene.rect_of(row.child("photo$pos").child("photo").child("sliver").index(2).child("edge")) ?? ui.Rect.zero()
+        assert mat.w == tile.w-FAN_W && sliver.x > mat.x+mat.w && sliver.x+2.0 <= tile.x+tile.w
+    }
+    assert (scene.rect_of(row.child("photo1").child("photo").child("sliver").index(0)) ?? ui.Rect.zero()).w == 0.0
+    let badge = scene.rect_of(row.child("photo0").child("photo").child("stack").child("count")) ?? ui.Rect.zero()
+    clicks_at(mut scene,mut s,mut shell,badge,1)
+    assert s.query == "stack:one" && !s.collapse && s.unfolded_here()
+    s.apply(.Library(.Fold))
+    assert s.query == "" && s.collapse && !s.unfolded_here() && s.unfolded is .None
+    s.apply(.Library(.Copies("photo2")))
+    assert s.query == "source:photo2" && s.unfolded_here()
+    // Typing another search forgets the way back.
+    s.apply(.Search("raw:true"))
+    assert !s.unfolded_here()
+}
+
+test "the culling bar judges the selected photo and stays clear of the timeline" {
+    for (w,h) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
+        let s = sample_state()
+        s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+        let scene = ui.Scene.open<Msg>(4096,w,h)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        let center = ["cull","center","bar"]
+        let bar = panel_rect(scene,center)
+        let strip = panel_rect(scene,["root","body","center","strip"])
+        assert bar.w > 400.0 && bar.h == 42.0 && bar.y+bar.h < strip.y && strip.h >= 39.0
+        assert bar.x >= RAIL_W && bar.x+bar.w <= w-RACK_W
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["cull","center","bar","flags","pick"]),1)
+        assert s.items[0].flag == .Pick
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["cull","center","bar","flags","reject"]),1)
+        assert s.items[0].flag == .Reject
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["cull","center","bar","flags","reject"]),1)
+        assert s.items[0].flag == .None
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["cull","center","bar","stars","star4"]),1)
+        assert s.items[0].rating == 4
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["cull","center","bar","open","develop"]),1)
+        assert s.mode == .Loupe && !s.cull_shown()
+    }
+    let s = sample_state()
+    s.key(.Char { ch: 99 })
+    assert s.pair.active && !s.cull_shown()
+}
+
+test "the timeline counts months, keeps gaps and turns a drag into a date search" {
+    assert month_index("2024-03-05T10:00:00Z") == month_index("2024:03") && month_index("2024-13") is .None && month_index("") is .None
+    let s = sample_state()
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    s.dates = [soret.catalog.Facet { name: "2023-11",count: 4 },soret.catalog.Facet { name: "2024-02",count: 9 },soret.catalog.Facet { name: "bad",count: 1 }]
+    let line = timeline(s.dates)
+    assert line.counts == [4u64,0,0,9].to_vec() && month_key(line.first) == "2023-11"
+    let base = "stars:>=4"
+    for (a,b,want) in [(0u64,0u64,"stars:>=4 date:2023-11"),(1,3,"stars:>=4 date:2023-12..2024-02")] {
+        let text = date_query(base,line.first+a,line.first+b)
+        assert text == want && date_span(text) == .Some((line.first+a,line.first+b)) && without_dates(text) == base
+        assert date_query(text,line.first,line.first) == "stars:>=4 date:2023-11"
+    }
+    let year = month_index("2024-01") ?? 0
+    assert date_query("",year,year+11) == "date:2024" && date_span("date:2024") == .Some((year,year+11))
+    s.dates_for = ""
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let bars = panel_rect(scene,["root","body","center","strip","density"])
+    let size = panel_rect(scene,["root","body","center","strip","scale"])
+    assert bars.w > 300.0 && bars.x+bars.w <= size.x
+    pointer_drag(mut scene,mut s,mut shell,bars.x+bars.w*0.3,bars.y+8.0,bars.w*0.6,0.0)
+    assert s.query == "date:2023-12..2024-02" && s.time_drag is .None && s.reload
+    s.browse(sample_page(["a","b","c"],3))
+    assert !s.dates.is_empty()
+    s.apply(.Time(.Clear))
+    assert s.query == ""
+}
+
+priv fn overlaps(a: ui.Rect, b: ui.Rect) -> bool {
+    a.w > 0.0 && b.w > 0.0 && a.x < b.x+b.w && b.x < a.x+a.w && a.y < b.y+b.h && b.y < a.y+a.h
+}
+
+test "marks on a photo never overlap at any size and shrink before they are left out" {
+    let sizes = [MarkSizes { stack: [42.0,28.0,16.0],copies: [42.0,28.0,16.0],dot: 8.0,short: 18.0,full: 50.0 },
+        MarkSizes { stack: [44.0,41.0,28.0],copies: [28.0,24.0,22.0],dot: 8.0,short: 18.0,full: 50.0 },
+        MarkSizes { stack: [42.0,28.0,16.0],copies: [42.0,28.0,16.0] },MarkSizes { copies: [42.0,28.0,16.0],short: 18.0,full: 18.0 }]
+    for z in sizes {
+        for flag in [false,true] {
+            for w in 26..320u64 {
+                for h in [47.0f32,60.0,76.0,94.0,120.0,240.0] {
+                    let m = place_marks(w.to_f32(),h,z,flag)
+                    let list: Vec<ui.Rect> = []
+                    if m.stack is .Some(r) { list.push(r) }
+                    if m.copies is .Some(r) { list.push(r) }
+                    if m.label > 0.0 { list.push(ui.Rect.new(7.0,h-21.0,m.label,14.0)) }
+                    if flag { list.push(ui.Rect.new(6.0,6.0,20.0,20.0)) }
+                    for i in 0..list.len() {
+                        let r = list[i]
+                        assert r.x >= 4.0 && r.x+r.w <= w.to_f32() && r.y >= 4.0 && r.y+r.h <= h
+                        for j in 0..i { assert !overlaps(r,list[j]) }
+                    }
+                    // A portrait at the smallest Size still shows all of them.
+                    if w >= 50 && h >= 94.0 { assert m.stack is .Some == (z.stack[0] > 0.0) && m.copies is .Some && m.label >= z.dot+z.short }
+                }
+            }
+        }
+    }
+    // Wide photos look as they always did.
+    let m = place_marks(200.0,140.0,sizes[0],false)
+    assert m.size == 0 && m.stack == .Some(ui.Rect.new(153.0,115.0,42.0,20.0)) && m.copies == .Some(ui.Rect.new(107.0,115.0,42.0,20.0)) && m.all_stars
+}
+
+test "a small portrait with a stack, copies, a rating and a label keeps every mark apart" {
+    for (w,h) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
+        for flagged in [false,true] {
+            let s = State { reload: false,sync: false,collapse: true,thumb: 120 }
+            s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+            let page = mixed_page(0,60,60)
+            page.items[1].stack_id = .Some("one")
+            page.items[1].stack_count = 12
+            page.items[1].stack_cover = true
+            page.items[1].rating = 5
+            page.items[1].color_label = .Red
+            page.items[1].recipe_rev = 4
+            if flagged { page.items[1].flag = .Pick }
+            page.items[7].source_id = .Some("photo1")
+            s.browse(move page)
+            s.receive_record(fixture("photo0"))
+            s.arrange()
+            let scene = ui.Scene.open<Msg>(4096,w,h)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            frame(mut scene,s,mut shell)
+            let tile = window_root().child("root").child("body").child("center").child("grid").child("window").child("photos").child("row").index(0).child("photo1")
+            let photo = tile.child("photo")
+            let outer = scene.rect_of(tile) ?? ui.Rect.zero()
+            assert outer.w > 40.0 && outer.w < 80.0
+            let marks = photo.child("rating").child("marks")
+            let list: Vec<ui.Rect> = []
+            for id in [photo.child("stack").child("count"),photo.child("copies").child("count"),marks.child("color"),marks.child("stars")] {
+                let r = scene.rect_of(id) ?? ui.Rect.zero()
+                assert r.w > 0.0 && r.x >= outer.x && r.x+r.w <= outer.x+outer.w && r.y >= outer.y && r.y+r.h <= outer.y+outer.h
+                for other in list { assert !overlaps(r,other) }
+                list.push(r)
+            }
+            if flagged { for r in list { assert !overlaps(r,scene.rect_of(photo.child("flag").child("well")) ?? ui.Rect.zero()) } }
+            // Both badges still open what they count.
+            clicks_at(mut scene,mut s,mut shell,list[1],1)
+            assert s.query == "source:photo1"
+        }
+    }
+}

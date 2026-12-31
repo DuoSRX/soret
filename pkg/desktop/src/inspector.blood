@@ -1,57 +1,81 @@
 namespace soret.desktop
 
-priv fn histogram_channel(mut v: ui.View<Msg>, key: str, bins: [u64; 256], peak: f32, rgb: u32, luma: bool, height: f32) {
-    let w = 284.0f32
-    // One canvas per channel keeps each inside the 256-stroke drawing limit.
-    v.canvas(key, ui.Size { w, h: height }) { mut c, _time =>
-        let style = ui.canvas.StrokeStyle { width: if luma { 1.2 } else { 1.45 }, ink: hex(rgb, if luma { 0.86 } else { 0.5 }) }
-        let prev = ui.canvas.Pt.new(0.0, height-1.0)
+// Three opaque layers read as blended channels: the tallest channel alone,
+// then the mix of two, then all three. Each stays under 256 strokes.
+priv fn histogram_layer(mut v: ui.View<Msg>, key: str, bins: [[f32; 256]; 3], layer: u64, w: f32, height: f32, dark: bool) {
+    let single = if dark { [0xa84642u32,0x3f8a52,0x426ab5] } else { [0xf2aba6u32,0xaeddb9,0xb5c6f0] }
+    // Mixes are indexed by the channel that is missing.
+    let mix = if dark { [0x6fb3bcu32,0xa77fae,0xb39d72] } else { [0x9cc4cbu32,0xc7a5cc,0xc9bf95] }
+    let all = if dark { 0xc9c9cdu32 } else { 0x74747e }
+    v.canvas(key,ui.Size { w,h: height }) { mut c,_time =>
         for i in 0..256u64 {
-            let x = (i.to_f32() + 0.5) * w / 256.0
-            let y = height-1.0 - (height-4.0) * std.f32.sqrt(bins[i].to_f32() / peak)
-            let point = ui.canvas.Pt.new(x, y)
-            if luma { c.line(prev, point, style) }
-            else if bins[i] > 0 { c.line(ui.canvas.Pt.new(x, height-1.0), point, style) }
-            prev = point
+            let r = bins[0][i]
+            let g = bins[1][i]
+            let b = bins[2][i]
+            let hi = std.f32.max(r,std.f32.max(g,b))
+            let lo = std.f32.min(r,std.f32.min(g,b))
+            let mid = r+g+b-hi-lo
+            let y = if layer == 0 { hi } else if layer == 1 { mid } else { lo }
+            if y <= 0.0 { continue }
+            let rgb = if layer == 2 { all } else if layer == 0 { single[if hi == r { 0u64 } else if hi == g { 1 } else { 2 }] }
+                else { mix[if lo == r { 0u64 } else if lo == g { 1 } else { 2 }] }
+            let x = (i.to_f32()+0.5)*w/256.0
+            c.line(ui.canvas.Pt.new(x,height),ui.canvas.Pt.new(x,height-y*(height-4.0)),ui.canvas.StrokeStyle { width: w/256.0+0.6,ink: hex(rgb) })
         }
     }
 }
 
-priv fn histogram(mut v: ui.View<Msg>, hist: heme.develop.Histogram, t: Theme, clipping: bool, height: f32 = 86.0) {
-    let peak = 1u64
-    for i in 0..256u64 {
-        peak = std.num.max(peak, std.num.max(hist.r[i], hist.g[i]))
-        peak = std.num.max(peak, std.num.max(hist.b[i], hist.luma[i]))
-    }
-    v.row("title", ui.Box { h: fixed(24.0), align: .Center, gap: 6.0 }) { mut v =>
-        v.text("label", "Histogram", t.title)
-        v.button_box("clip","Clip J",fixed(45.0),fixed(22.0),if clipping { t.on } else { t.button },.Clipping)
-        v.space()
-        for shadow in [true,false] {
-            let label = if shadow { "Shadows" } else { "Highlights" }
-            let lit = if shadow { hist.clipped_shadows > 0 } else { hist.clipped_highlights > 0 }
-            let color = if shadow { 0x72a9ffu32 } else { CORAL }
-            v.row(label,ui.Box { w: .Hug,h: fixed(24.0),gap: 5.0,align: .Center }) { mut v =>
-                dot(mut v,"dot",if lit { color } else { 0x48505c },7.0)
-                v.text("label",label,t.note)
+priv fn smooth_bins(hist: heme.develop.Histogram) -> [[f32; 256]; 3] {
+    let out = [[0.0f32; 256]; 3]
+    let peak = 1.0f32
+    for c in 0..3u64 {
+        let bins = if c == 0 { hist.r } else if c == 1 { hist.g } else { hist.b }
+        for i in 0..256u64 {
+            let sum = 0.0f32
+            let weight = 0.0f32
+            for d in 0..7u64 {
+                let j = i.to_i64()+d.to_i64()-3
+                if j < 0 || j > 255 { continue }
+                let k = (if d < 3 { d+1 } else { 7-d }).to_f32()
+                sum += k*bins[j.to_u64()].to_f32()
+                weight += k
             }
-            v.on_click(.Clipping)
-            v.describe(0,"Toggle clipping warnings (J)")
+            out[c][i] = sum/weight
+            // Clipped ends have their own warnings and must not flatten the rest.
+            if i > 3 && i < 252 { peak = std.f32.max(peak,out[c][i]) }
         }
     }
-    v.stack("plot", ui.Box.fixed(284.0, height).with_style(fill(mut v, CANVAS, 4.0))) { mut v =>
-        v.canvas_static("guides", ui.Size { w: 284.0, h: height }) { mut c =>
-            let stroke = ui.canvas.StrokeStyle { width: 0.75, ink: hex(LINE) }
-            for i in 1..4u64 {
-                let x = i.to_f32() * 71.0
-                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, height), stroke)
+    for c in 0..3u64 { for i in 0..256u64 { out[c][i] = std.f32.min(1.0,std.f32.sqrt(out[c][i]/peak)) } }
+    out
+}
+
+priv fn histogram(mut v: ui.View<Msg>, hist: heme.develop.Histogram, t: Theme, clipping: bool, w: f32, height: f32) {
+    let bins = smooth_bins(hist)
+    let ground = v.style(ui.Style { bg: .Some(hex(if t.p.dark { t.p.well } else { t.p.tile })) })
+    v.stack("plot", ui.Box.fixed(w, height).with_style(ground)) { mut v =>
+        histogram_layer(mut v,"single",bins,0,w,height,t.p.dark)
+        histogram_layer(mut v,"double",bins,1,w,height,t.p.dark)
+        histogram_layer(mut v,"triple",bins,2,w,height,t.p.dark)
+        v.row("warnings",ui.Box { h: fixed(22.0),pad: ui.Insets.xy(3.0,2.0) }) { mut v =>
+            for shadow in [true,false] {
+                let label = if shadow { "Shadows" } else { "Highlights" }
+                let lit = if shadow { hist.clipped_shadows > 0 } else { hist.clipped_highlights > 0 }
+                let color = if lit { if shadow { t.p.shadow_clip } else { 0xe5484d } } else { t.p.faint }
+                let style = v.style(ui.Style { radius: 5.0,bg: .Some(if clipping { hex(t.p.on) } else { ui.Color.clear() }),hover_bg: .Some(hex(t.p.hover,0.8)) })
+                v.row(label,ui.Box { w: fixed(18.0),h: fixed(18.0),align: .Center,justify: .Center,style }) { mut v => dot(mut v,"dot",color,if lit { 7.0 } else { 5.0 }) }
+                v.on_click(.Clipping)
+                v.describe(if clipping { ui.SELECTED } else { 0 },if lit { "$label are clipped. Toggle warnings" } else { "Toggle clipping warnings" })
+                if shadow { v.space() }
             }
         }
-        histogram_channel(mut v, "red", hist.r, peak.to_f32(), 0xff535b, false,height)
-        histogram_channel(mut v, "green", hist.g, peak.to_f32(), 0x43cf84, false,height)
-        histogram_channel(mut v, "blue", hist.b, peak.to_f32(), 0x5f92ff, false,height)
-        histogram_channel(mut v, "luminance", hist.luma, peak.to_f32(), TEXT, true,height)
     }
+}
+
+pub fn State.current_histogram(s: State) -> heme.develop.Histogram {
+    if s.mode == .Grid && s.meter == s.meter_key() && s.grid_hist is .Some(hist) { return hist.clone() }
+    if s.mode == .Grid && s.selected < s.items.len() && s.tile(tile_key(s.items[s.selected])) is .Some(i) { return s.tiles[i].texture.hist.clone() }
+    if s.before && !s.original.handle.is_none() { return s.original.hist.clone() }
+    s.developed.hist.clone()
 }
 
 priv fn culling(mut v: ui.View<Msg>, s: State, t: Theme) {
@@ -61,22 +85,22 @@ priv fn culling(mut v: ui.View<Msg>, s: State, t: Theme) {
     let flag = if s.pinned != "" { state.flag } else if n < s.items.len() { s.items[n].flag } else { soret.catalog.Flag.None }
     let color = if s.pinned != "" { state.color_label } else if n < s.items.len() { s.items[n].color_label } else { soret.catalog.ColorLabel.None }
     v.col("culling", ui.Box { gap: 6.0 }) { mut v =>
-        v.row("rating", ui.Box { h: fixed(26.0), align: .Center, gap: 2.0 }) { mut v =>
+        v.row("rating", ui.Box { h: fixed(24.0), align: .Center, gap: 1.0 }) { mut v =>
             for i in 0..6u64 {
                 let style = v.style(ui.Style {
-                    bg: .Some(ui.Color.clear()), hover_bg: .Some(hex(CONTROL)), radius: 4.0,
-                    color: .Some(hex(if i == 0 { MUTED } else if i <= rating.to_u64() { GOLD } else { 0x656c79 })),
-                    font: ui.Font.aligned(if i == 0 { 13.0 } else { 17.0 }, ui.FACE_REGULAR, .Center), pad: ui.Insets.zero(),
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(hex(t.p.hover)), radius: 4.0,
+                    color: .Some(hex(if i == 0 { t.p.soft } else if i <= rating.to_u64() { t.p.star } else { t.p.faint })),
+                    font: ui.Font.aligned(if i == 0 { 12.0 } else { 15.0 }, ui.FACE_REGULAR, .Center), pad: ui.Insets.zero(),
                 })
-                v.button_box("star$i", if i == 0 { "0" } else { "★" }, fixed(21.0), fixed(25.0), style, .Rate(i.to_u8()))
+                v.button_box("star$i", if i == 0 { "0" } else { "★" }, fixed(20.0), fixed(24.0), style, .Rate(i.to_u8()))
             }
             v.space()
             for i in 0..COLORS.len() {
                 let c = COLORS[i]
                 let style = v.style(ui.Style { corners: .Circle, border_w: if color == c { 1.2 } else { 0.0 },
-                    border: .Some(hex(TEXT)), hover_bg: .Some(hex(LINE)) })
+                    border: .Some(hex(t.p.text)), hover_bg: .Some(hex(t.p.hover)) })
                 v.row_at("color", i, ui.Box.fixed(18.0, 18.0).with_align(.Center).with_justify(.Center).with_style(style)) { mut v =>
-                    if i == 0 { v.text("clear", "×", t.note) } else { dot(mut v, "dot", label_color(c), 11.0) }
+                    if i == 0 { v.text("clear", "×", t.note) } else { dot(mut v, "dot", label_color(c,t.p), 10.0) }
                 }
                 v.on_click(.Color(c))
                 v.describe(0,label_name(c))
@@ -93,232 +117,406 @@ priv fn culling(mut v: ui.View<Msg>, s: State, t: Theme) {
     }
 }
 
-@derive(Copy, Eq)
-pub enum Slider { Global(Param), Local(LocalParam), Quality }
-
-priv const SLIDER_GAP: f32 = 2.0
-
-pub fn Slider.message(p: Slider, value: f32, drag: bool = false) -> Msg {
+pub fn Param.label(p: Param) -> str {
     match p {
-        .Global(key) => if drag { .Slide(key,value) } else { .Set(key,value) },
-        .Local(key) => .Local(.Adjust(key,value,drag)),
-        .Quality => .Field(3,"${std.f32.round(std.f32.clamp(value,1.0,100.0)).to_u64()}"),
+        .Temp => "Temp", .Tint => "Tint", .Exposure => "Exposure", .Contrast => "Contrast", .Highlights => "Highlights",
+        .Shadows => "Shadows", .Whites => "Whites", .Blacks => "Blacks", .Vibrance => "Vibrance", .Saturation => "Saturation",
+        .Texture => "Texture", .Clarity => "Clarity", .Dehaze => "Dehaze", .Luma => "Luma Denoise", .LumaDetail => "Luma Detail",
+        .Chroma => "Chroma Denoise", .Sharpen => "Sharpen", .Radius => "Sharpen Radius", .Masking => "Sharpen Masking",
+        .Vignette => "Vignette", .Grain => "Film Grain", .Size => "Grain Size", .Roughness => "Grain Roughness",
+        .Purple => "Purple Defringe", .Green => "Green Defringe",
+        .Angle => "Straighten", .Vertical => "Vertical", .Horizontal => "Horizontal", .Distortion => "Distortion",
+        .Balance => "Balance", .Blending => "Blending",
+        .Hue(i) => "${BANDS[i]} Hue", .Sat(i) => "${BANDS[i]} Saturation", .Light(i) => "${BANDS[i]} Luminance",
+        .Mix(i) => "${BANDS[i]} Mix", .GradeLight(i) => "${ZONES[i]} Luminance",
     }
 }
 
-priv fn slider(mut v: ui.View<Msg>, s: State, p: Param, label: str, recipe: soret.catalog.Recipe, t: Theme) {
-    slider_row(mut v,s,.Global(p),label,p.value(recipe),p.value(soret.catalog.Recipe {}),p.bounds(),p.step(),t)
+// The one-line rows have room for about twelve letters.
+pub fn Param.short_label(p: Param) -> str {
+    match p {
+        .Luma => "Luma NR", .Chroma => "Chroma NR", .Radius => "Radius", .Masking => "Masking", .Roughness => "Roughness",
+        .Purple => "Purple Fringe", .Green => "Green Fringe",
+        .Hue(i) | .Sat(i) | .Light(i) | .Mix(i) => BANDS[i].clone(),
+        _ => p.label(),
+    }
 }
 
-priv fn slider_row(mut v: ui.View<Msg>, s: State, p: Slider, label: str, value: f32, neutral: f32, bounds: (f32,f32), step: f32, t: Theme, order: [ui.Id] = []) {
-    let (lo,hi) = bounds
-    let x = std.f32.round(144.0 * (value - lo) / (hi - lo))
-    let zero = std.f32.round(144.0 * (neutral - lo) / (hi - lo))
-    v.row(label, ui.Box { h: fixed(26.0), align: .Center }) { mut v =>
-        v.text_box("label", label, fixed(83.0), .Fill, t.body)
-        v.on_input { move ev =>
-            if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 { return .Send(p.message(neutral)) }
-            .Pass
+pub fn Param.track(p: Param) -> Track {
+    match p {
+        .Temp => .Temp, .Tint => .Tint, .Vibrance => .Vibrance, .Saturation => .Saturation,
+        .Hue(i) => .Hue(BAND_HUES[i]), .Sat(i) => .Chroma(BAND_HUES[i]), .Light(i) => .Luma(BAND_HUES[i]), _ => .Plain,
+    }
+}
+
+priv fn param_row(mut v: ui.View<Msg>, s: State, p: Param, r: soret.catalog.Recipe, t: Theme) {
+    let console = s.console_open()
+    let value = p.value(r)
+    let neutral = p.value(soret.catalog.Recipe {})
+    // The Edited view lists only what changed, plus the slider being used.
+    if s.edited_only && !console && !s.cropping && value == neutral && !s.holding(.Global(p)) { return }
+    let band = p is .Hue(_) | .Sat(_) | .Light(_) | .Mix(_)
+    let title = if console || band && !s.edited_only { p.short_label() } else { p.label() }
+    slider_row(mut v,s,.Global(p),p.label(),value,neutral,p.bounds(),p.step(),t,[],
+        SliderLook { w: if console { CONSOLE_ROW } else { SLIDER_W },compact: console,track: p.track() },title)
+}
+
+// Width of a slider row in one column of the two-column view.
+priv const CONSOLE_ROW: f32 = 264.0
+
+priv fn grip_dots(mut v: ui.View<Msg>, color: ui.Color) {
+    v.canvas("dots",ui.Size { w: 14.0,h: 32.0 }) { mut c,_time =>
+        for x in [4.5f32,8.5] {
+            for y in [11.5f32,16.0,20.5] {
+                c.line(ui.canvas.Pt.new(x-1.0,y),ui.canvas.Pt.new(x+1.0,y),ui.canvas.StrokeStyle { width: 2.0,ink: color })
+            }
         }
-        v.stack("control", ui.Box.fixed(155.0, 26.0)) { mut v =>
-            let id = v.scope_id().child("hit")
-            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0) })
-            v.button_box("hit", label, .Fill, .Fill, clear, p.message(value + step))
-            let fine = s.fine is .Some((key,_,_)) && key == p
-            // A consumed second Down captures its Up, bypassing both the
-            // drag start and the button's keyboard activation message.
-            v.on_input { move ev =>
-                if ev.kind is .Down { button: .Left,clicks } && clicks >= 2 {
-                    return .Send(Msg.SliderReset(p,neutral))
+    }
+    v.decorative()
+}
+
+priv fn card_switch(mut v: ui.View<Msg>, i: u64, off: bool, edited: bool, t: Theme) {
+    let p = t.p
+    let style = v.style(ui.Style { radius: 6.0 })
+    v.row("switch",ui.Box { w: fixed(34.0),h: fixed(32.0),align: .Center,justify: .End,pad: ui.Insets { right: 9.0 },style }) { mut v =>
+        let track = v.style(ui.Style { corners: .Capsule,bg: .Some(hex(if off { p.well } else if edited { p.enabled } else { p.disabled })),
+            border_w: if off { 1.0 } else { 0.0 },border: .Some(hex(p.edge)) })
+        v.stack("track",ui.Box.fixed(22.0,13.0).with_style(track)) { mut v =>
+            v.col("knob",at(if off { 2.0 } else { 11.0 },2.0)) { mut v =>
+                let face = if off { p.soft } else if edited { 0xffffffu32 } else if p.dark { 0xc9cad0 } else { 0xffffff }
+                v.rect("face",ui.Box.fixed(9.0,9.0).with_style(v.style(ui.Style { corners: .Circle,bg: .Some(hex(face)) })))
+            }
+        }
+    }
+    v.on_click(.Cards(.Bypass(i)))
+    v.describe(if off { 0 } else { ui.SELECTED },if off { "Turn ${CARD_NAMES[i]} on" } else { "Turn ${CARD_NAMES[i]} off" })
+}
+
+priv fn card_header(mut v: ui.View<Msg>, s: State, i: u64, edits: u64, off: bool, t: Theme) {
+    let console = s.console_open()
+    let edited = edits > 0
+    let open = s.card_open(i)
+    v.row("head",ui.Box { h: fixed(32.0),align: .Center,style: v.style(ui.Style { hover_bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        if console { v.spacer("inset",fixed(8.0),fixed(1.0)) }
+        else {
+            v.stack("grip",ui.Box { w: fixed(20.0),h: fixed(32.0),pad: ui.Insets { left: 4.0 } }) { mut v =>
+                let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()),pad: ui.Insets.zero(),font: ui.Font.sized(0.0,0) })
+                v.button_box("handle","Move ${CARD_NAMES[i]}",.Fill,.Fill,clear,.Cards(.Fold(i)))
+                v.on_drag { ev => .Some(Msg.Cards(.Grip(i,ev))) }
+                v.on_key(.Up,ui.Mods {},.Cards(.Step(i,false)))
+                v.on_key(.Down,ui.Mods {},.Cards(.Step(i,true)))
+                grip_dots(mut v,hex(t.p.soft,0.6))
+            }
+        }
+        v.row("name",ui.Box { h: fixed(32.0),align: .Center,gap: 6.0 }) { mut v =>
+            if !console { symbol(mut v,"chevron",if open { "chevron.down" } else { "chevron.right" },9.0,ink(mut v,t.p.soft,9.0)) }
+            let color = if off { t.p.soft } else if edited || console { t.p.text } else { t.p.soft }
+            v.text("title",CARD_NAMES[i],ink(mut v,color,12.5,if edited { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }))
+            if edited { dot(mut v,"dot",if off { t.p.faint } else { t.p.accent },5.0) }
+        }
+        if edited {
+            let style = v.style(ui.Style { radius: 5.0,hover_bg: .Some(hex(t.p.hover)),opacity: 0.0,hover_opacity: .Some(1.0),
+                pressed_opacity: .Some(1.0),inherit_hover: true,color: .Some(hex(t.p.soft)),hover_color: .Some(hex(t.p.text)),
+                font: ui.Font.aligned(14.0,ui.FACE_MEDIUM,.Center),pad: ui.Insets.xy(0.0,2.0) })
+            v.button_box("reset","↺",fixed(22.0),fixed(22.0),style,.Cards(.Reset(i)))
+            v.describe(0,"Reset ${CARD_NAMES[i]}")
+        }
+        card_switch(mut v,i,off,edited,t)
+    }
+    // The whole header takes the pointer, so Reset shows from any direction.
+    // In the two-column view every card stays open and a click does nothing.
+    v.on_click(.Cards(.Fold(i)))
+    v.describe(if open { ui.EXPANDED } else { 0 },if edited { "${CARD_NAMES[i]}, edited" } else { CARD_NAMES[i].clone() })
+}
+
+priv fn small_button(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, on: bool, move msg: Msg, t: Theme) {
+    let p = t.p
+    let style = v.style(ui.Style { bg: .Some(hex(if on { p.on } else { p.raise })),hover_bg: .Some(hex(if on { p.on_hover } else { p.hover })),
+        border_w: if on && !p.dark { 0.5 } else { 0.0 },border: .Some(hex(p.edge)),
+        color: .Some(hex(if on { p.text } else { p.soft })),hover_color: .Some(hex(p.text)),radius: 5.0,
+        font: ui.Font.aligned(11.5,if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },.Center),pad: ui.Insets.xy(0.0,4.0) })
+    v.button_box(key,label,w,fixed(24.0),style,move msg)
+    v.describe(if on { ui.SELECTED } else { 0 },label)
+}
+
+priv fn row_box(s: State) -> ui.Box {
+    ui.Box { w: fixed(if s.console_open() { CONSOLE_ROW } else { SLIDER_W }),h: fixed(30.0),gap: 4.0,align: .Center,pad: ui.Insets.xy(6.0,0.0) }
+}
+
+priv fn card_body(mut v: ui.View<Msg>, s: State, i: u64, t: Theme) {
+    let r = s.record.state.recipe
+    let audit = s.edited_only && !s.console_open()
+    match i {
+        LIGHT => {
+            for p in card_params(LIGHT) { param_row(mut v,s,p,r,t) }
+            if !audit { v.row("auto",row_box(s)) { mut v => small_button(mut v,"tone","Auto Tone",.Fill,false,.Auto(false),t) } }
+        },
+        COLOR => {
+            if !audit {
+                let at = wb_index(r.wb)
+                v.row("wb",row_box(s)) { mut v =>
+                    menu_button(mut v,"balance",if at == WB_NAMES.len() { "Custom" } else { WB_NAMES[at].clone() },.Fill,.Balance,t,24.0)
+                    small_button(mut v,"auto","Auto",fixed(46.0),false,.Auto(true),t)
+                    let style = v.style(ui.Style { radius: 5.0,bg: .Some(hex(if s.eye { t.p.on } else { t.p.raise })),hover_bg: .Some(hex(t.p.hover)) })
+                    v.row("eyedropper",ui.Box { w: fixed(42.0),h: fixed(24.0),align: .Center,justify: .Center,gap: 4.0,style }) { mut v =>
+                        symbol(mut v,"glyph","eyedropper",12.0,ink(mut v,if s.eye { t.p.accent_text } else { t.p.text },12.0))
+                        v.text("key","W",ink(mut v,t.p.soft,10.5))
+                    }
+                    v.on_click(.Eye)
+                    v.describe(if s.eye { ui.SELECTED } else { 0 },"White balance eyedropper")
                 }
-                if ev.kind is .Down { button: .Left,.. } && ev.mods.opt { return .Send(Msg.FineStart(p,ev.x,value)) }
-                if fine && ev.kind is .Move { return .Send(Msg.FineMove(ev.x,hi-lo)) }
-                if fine && (ev.kind is .Up | .Cancel) { return .Send(Msg.SliderEnd) }
-                .Pass
             }
-            v.on_drag { ev =>
-                if ev.kind is .End | .Cancel { return .Some(Msg.SliderEnd) }
-                let ratio = std.f32.clamp((ev.x - ev.rect.x - 5.5) / 144.0, 0.0, 1.0)
-                .Some(Msg.SliderSample(p,lo + (hi - lo) * ratio))
+            for p in card_params(COLOR) { param_row(mut v,s,p,r,t) }
+            let mono = r.color.bw || s.preview_bw
+            if !audit || mono { v.row("mono",row_box(s)) { mut v => small_button(mut v,"bw","B&W   V",.Fill,mono,.Develop(.Bw),t) } }
+            if mono { for band in 0..8u64 { param_row(mut v,s,.Mix(band),r,t) } }
+        },
+        CURVE => curve_body(mut v,s,t),
+        GRADING => {
+            v.row("wheels",ui.Box { h: .Hug,justify: .Center,pad: ui.Insets { top: 3.0,bottom: 3.0 } }) { mut v =>
+                for zone in 0..3u64 {
+                    if audit && !wheel_edited(wheel(r.color.grade,zone)) && !s.holding(.Wheel(zone)) && !s.holding(.Global(.GradeLight(zone))) { continue }
+                    grade_wheel(mut v,s,zone,t)
+                }
             }
-            v.on_key(.Left, ui.Mods {}, p.message(value - step))
-            v.on_key(.Right, ui.Mods {}, p.message(value + step))
-            v.on_key(.Left,ui.Mods { shift: true },p.message(value-step*10.0))
-            v.on_key(.Right,ui.Mods { shift: true },p.message(value+step*10.0))
-            v.on_key(.Backspace, ui.Mods {}, p.message(neutral))
-            v.stack("track", ui.Box.fill()) { mut v =>
-                v.decorative()
-                let track = fill(mut v, 0x383e49, 1.5)
-                let live = fill(mut v, BLUE, 1.5)
-                let knob = v.style(ui.Style { bg: .Some(hex(if value == neutral { 0xc8cdd5 } else { TEXT })),
-                    corners: .Circle, focus_for: id })
-                v.col("base", at(5.5, 11.5)) { mut v => v.rect("line", ui.Box.fixed(144.0, 3.0).with_style(track)) }
-                if x != zero {
-                    v.col("amount", at(5.5 + std.f32.min(x, zero), 11.5)) { mut v =>
-                        v.rect("line", ui.Box.fixed(std.f32.abs(x - zero), 3.0).with_style(live))
+            for p in card_params(GRADING) { param_row(mut v,s,p,r,t) }
+        },
+        MIXER => {
+            if audit { for p in card_params(MIXER) { param_row(mut v,s,p,r,t) }; return }
+            v.row("tabs",row_box(s)) { mut v =>
+                let well = fill(mut v,t.p.well,6.0)
+                v.row("group",ui.Box { h: fixed(24.0),pad: ui.Insets.all(2.0),gap: 1.0,style: well }) { mut v =>
+                    let names = ["Hue","Saturation","Luminance"]
+                    for tab in 0..3u64 {
+                        let style = v.style(ui.Style { radius: 4.5,bg: .Some(if s.mixer == tab { hex(t.p.on) } else { ui.Color.clear() }),
+                            hover_bg: .Some(hex(if s.mixer == tab { t.p.on_hover } else { t.p.hover })),
+                            color: .Some(hex(if s.mixer == tab { t.p.text } else { t.p.soft })),pad: ui.Insets.xy(0.0,2.0),
+                            font: ui.Font.aligned(11.0,ui.FACE_MEDIUM,.Center) })
+                        v.button_box(names[tab],names[tab],.Fill,fixed(20.0),style,.Cards(.Mixer(tab)))
+                        v.describe(if s.mixer == tab { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },names[tab])
                     }
                 }
-                v.col("neutral",at(5.0+zero,9.0)) { mut v =>
-                    v.rect("tick",ui.Box.fixed(1.0,8.0).with_style(fill(mut v,0x848d9a)))
+            }
+            for band in 0..8u64 { param_row(mut v,s,mixer_param(s.mixer,band),r,t) }
+        },
+        DETAIL => for p in card_params(DETAIL) { param_row(mut v,s,p,r,t) },
+        OPTICS => {
+            if !audit || !r.optics.lens_correction || !r.optics.remove_ca {
+                v.row("correction",row_box(s)) { mut v =>
+                    small_button(mut v,"lens","Lens Correction",.Fill,r.optics.lens_correction,.Develop(.Lens),t)
+                    small_button(mut v,"ca","Remove CA",.Fill,r.optics.remove_ca,.Develop(.Ca),t)
                 }
-                v.col("handle", at(x, 7.5)) { mut v => v.rect("thumb", ui.Box.fixed(11.0, 11.0).with_style(knob)) }
             }
-        }
-        let text = std.text.fmt_f64_fixed(value.to_f64(), if step < 0.1 { 2 } else if step < 1.0 { 1 } else { 0 })
-        let active = s.number == .Some(p)
-        let style = v.style(ui.Style { color: .Some(hex(TEXT)),bg: .Some(hex(if active { CANVAS } else { PANEL })),
-            font: numeric_font(.Right),pad: ui.Insets.xy(2.0,3.0),radius: 4.0 })
-        let hint = if p is .Global(.Angle) | .Local(.Angle) { "$text°" } else { text }
-        v.field("readout",hint,if active { s.number_text.clone() } else { "" },
-            ui.FieldSpec { h: fixed(23.0),style }) { move typed => Msg.NumberText(p,move typed) }
-        v.on_key(.Enter,ui.Mods {},.NumberDone(true))
-        v.on_key(.Escape,ui.Mods {},.NumberDone(false))
-        // Capture only an empty readout. Once typing begins, leave text
-        // selection to the field. A stationary release keeps it focused.
-        let scrub = s.fine is .Some((key,_,_)) && key == p
-        let start = if s.fine is .Some((_,x,_)) { x } else { 0.0f32 }
-        v.on_input { move ev =>
-            match ev.kind {
-                .Down { button: .Left,.. } if !active => .Send(Msg.FineStart(p,ev.x,value)),
-                .Move if scrub => if s.number is .None || std.f32.abs(ev.x-start) >= 3.0 { .Send(Msg.FineMove(ev.x,hi-lo)) } else { .Pass },
-                .Up | .Cancel if scrub => .Send(if s.dragging || s.number is .None { Msg.SliderEnd } else { Msg.ScrubEnd }),
-                .Focus => .Send(Msg.NumberFocus(p)),
-                .Blur => .Send(Msg.NumberBlur(p)),
-                _ => .Pass,
+            for p in card_params(OPTICS) { param_row(mut v,s,p,r,t) }
+        },
+        _ => {
+            let c = r.crop
+            v.row("crop",row_box(s)) { mut v =>
+                small_button(mut v,"start","Crop   C",.Fill,false,.Crop,t)
+                menu_button(mut v,"aspect","Aspect",fixed(78.0),.Aspect,t,24.0)
+                small_button(mut v,"swap",if photo_landscape(c,s.record.meta) { "To portrait" } else { "To landscape" },fixed(88.0),false,.SwapAspect,t)
             }
-        }
-        field_shortcuts(mut v,v.scope_id().child("readout"),order)
+            v.row("turns",row_box(s)) { mut v => frame_tools(mut v,c,t) }
+            for p in card_params(FRAME) { param_row(mut v,s,p,r,t) }
+        },
     }
 }
 
-priv fn module(mut v: ui.View<Msg>, title: str, start: u64, end: u64, s: State, t: Theme) {
-    v.col(title, ui.Box { gap: SLIDER_GAP }) { mut v =>
-        rule(mut v, "line", t)
-        v.row("head", ui.Box { h: fixed(32.0), align: .Center }) { mut v =>
-            v.text("title", title, t.title)
-            if start == 0 || start == 2 {
-                v.space()
-                v.button_box("auto", if start == 0 { "Auto WB" } else { "Auto" }, fixed(74.0), fixed(22.0), t.button, .Auto(start == 0))
-            }
-        }
-        if start == 0 {
-            let i = wb_index(s.record.state.recipe.wb)
-            let label = if i == WB_NAMES.len() { "Custom" } else { WB_NAMES[i].clone() }
-            v.row("wb",ui.Box { gap: 5.0, align: .Center, h: fixed(31.0) }) { mut v =>
-                menu_button(mut v,"balance",label,.Fill,.Balance,t)
-                select_button(mut v,"Eyedropper   W",s.eye,.Eye,t)
-            }
-        }
-        if start == 10 { slider(mut v,s,.Texture,"Texture",s.record.state.recipe,t) }
-        for i in start..end { slider(mut v,s, PARAMS[i], LABELS[i], s.record.state.recipe, t) }
+priv fn photo_landscape(c: soret.catalog.Crop, m: soret.catalog.PhotoMeta) -> bool {
+    let w = m.width.to_f32()
+    let h = m.height.to_f32()
+    if c.turns%2 == 0 { w*(c.right-c.left) >= h*(c.bottom-c.top) } else { h*(c.right-c.left) >= w*(c.bottom-c.top) }
+}
+
+priv fn tool_card(mut v: ui.View<Msg>, s: State, i: u64, t: Theme) {
+    let edits = card_edits(s.record.state.recipe,i)
+    let off = s.card_off(i)
+    let lifted = s.card_drag is .Some(d) && d.moved && d.card == i
+    let style = v.style(ui.Style { bg: .Some(hex(t.p.card)),radius: 9.0,border_w: t.pixel,border: .Some(hex(t.p.line)),
+        opacity: if lifted { 0.45 } else { 1.0 },clip_children: true })
+    v.col(CARD_KEYS[i],ui.Box { style }) { mut v =>
+        card_header(mut v,s,i,edits,off,t)
+        if !s.card_open(i) { return }
+        // A bypassed card keeps its values readable and its sliders live.
+        let body = v.style(ui.Style { opacity: if off { 0.45 } else { 1.0 } })
+        v.col("body",ui.Box { style: body,align: .Center,pad: ui.Insets { bottom: 7.0 } }) { mut v => card_body(mut v,s,i,t) }
     }
 }
 
-priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme) {
-    v.col("rack", ui.Box { w: fixed(RACK_W-t.pixel), h: .Fill, style: t.panel }) { mut v =>
+// The gap doubles as the drop marker, so cards never shift under the pointer.
+priv fn card_gap(mut v: ui.View<Msg>, key: str, marked: bool, t: Theme) {
+    v.row(key,ui.Box { h: fixed(5.0),align: .Center }) { mut v =>
+        if marked { v.rect("marker",ui.Box { h: fixed(2.0),style: fill(mut v,t.p.accent,1.0) }) }
+    }
+}
+
+priv fn card_stack(mut v: ui.View<Msg>, s: State, cards: [u64], t: Theme) {
+    let drag = s.card_drag ?? CardDrag { card: 8,y: 0.0 }
+    let seen = 0u64
+    for i in cards {
+        let own = drag.moved && drag.card == i
+        card_gap(mut v,"gap-${CARD_KEYS[i]}",drag.moved && !own && drag.slot == seen,t)
+        tool_card(mut v,s,i,t)
+        if !own { seen += 1 }
+    }
+    card_gap(mut v,"gap-end",drag.moved && drag.slot == seen,t)
+}
+
+priv fn edit_stack(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let cards = s.visible_cards()
+    if cards.is_empty() {
+        v.col("empty",ui.Box { align: .Center,gap: 6.0,pad: ui.Insets.xy(20.0,40.0) }) { mut v =>
+            v.text("title","Nothing edited yet",t.title)
+            v.text("hint","Every tool is waiting under All.",t.note)
+        }
+        return
+    }
+    if s.console_open() {
+        let (left,right) = console_columns(s.card_order)
+        v.row("columns",ui.Box { gap: 8.0 }) { mut v =>
+            v.col("left",ui.Box {}) { mut v => card_stack(mut v,s,left,t) }
+            v.col("right",ui.Box {}) { mut v => card_stack(mut v,s,right,t) }
+        }
+    } else { card_stack(mut v,s,cards,t) }
+    v.row("more",ui.Box { h: fixed(32.0),align: .Center,justify: .Center,gap: 4.0 }) { mut v =>
+        let ready = loaded(s)
+        tool_button(mut v,"selective","Paste…",64.0,24.0,t.quiet,.Panel(7),ready,t)
+        tool_button(mut v,"Reset","Reset All",74.0,24.0,t.quiet,.Reset,ready && !s.record.state.recipe.is_default(),t)
+    }
+}
+
+priv fn panel_tabs(mut v: ui.View<Msg>, s: State, t: Theme) {
+    v.col("panels",ui.Box { h: fixed(38.0),pad: ui.Insets.xy(8.0,5.0) }) { mut v =>
+        v.row("primary",ui.Box { gap: 1.0 }) { mut v =>
+            let names = ["Edit","Spots","Masks","Info","Export"]
+            let panels = [0u64,SPOTS,MASKS,5,6]
+            for i in 0..names.len() {
+                let active = if i == 0 { s.editing() } else { s.panel == panels[i] }
+                let msg: Msg = match i {
+                    1 => .Local(.Spots), 2 => .Local(.Masks), _ => .Panel(panels[i]),
+                }
+                let style = v.style(ui.Style { radius: 6.0,bg: .Some(if active { hex(t.p.raise) } else { ui.Color.clear() }),
+                    hover_bg: .Some(hex(t.p.hover,if active { 1.0 } else { 0.5 })),pad: ui.Insets.xy(0.0,6.0),
+                    color: .Some(hex(if active { t.p.text } else { t.p.soft })),hover_color: .Some(hex(t.p.text)),
+                    font: ui.Font.aligned(11.5,if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM },.Center) })
+                v.button_box(names[i],names[i],.Fill,fixed(28.0),style,move msg)
+            }
+        }
+    }
+}
+
+priv fn edited_filter(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let n = 0u64
+    for i in 0..8u64 { if card_edits(s.record.state.recipe,i) > 0 { n += 1 } }
+    v.row("filter",ui.Box { h: fixed(39.0),align: .Center,pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+        v.row("group",ui.Box { h: fixed(26.0),gap: 2.0,pad: ui.Insets.all(2.0),style: fill(mut v,t.p.well,7.0) }) { mut v =>
+            for edited in [false,true] {
+                let active = s.edited_only == edited
+                v.stack(if edited { "edited" } else { "all" },ui.Box { h: fixed(22.0) }) { mut v =>
+                    let label = if edited { "Edited ($n)" } else { "All" }
+                    let style = v.style(ui.Style { radius: 5.5,bg: .Some(if active { hex(t.p.on) } else { ui.Color.clear() }),
+                        hover_bg: .Some(hex(if active { t.p.on_hover } else { t.p.hover },if active { 1.0 } else { 0.5 })),
+                        color: .Some(hex(if active { t.p.text } else { t.p.soft })),hover_color: .Some(hex(t.p.text)),
+                        pad: ui.Insets.xy(0.0,3.0),font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Center) })
+                    v.button_box("tab",label,.Fill,.Fill,style,.Cards(.Edited(edited)))
+                    v.describe(if active { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },label)
+                    if active {
+                        v.col("underline",ui.Box { h: .Fill,align: .Center,justify: .End }) { mut v =>
+                            v.rect("line",ui.Box.fixed(16.0,1.5).with_style(fill(mut v,t.p.accent,0.75)))
+                        }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Copy, paste and the edit count share the strip's baseline with the photo's
+// own controls. They follow the photo when the inspector is hidden.
+priv fn edit_tools(mut v: ui.View<Msg>, s: State, t: Theme) {
+    let ready = loaded(s)
+    if s.panel == 6 {
+        let n = s.marked.len()
+        tool_button(mut v,"export",if n > 1 { "Export $n photos" } else { "Export" },0.0,26.0,t.primary,
+            .Export,s.exports.ids.is_empty() && ready,t)
+        return
+    }
+    if s.panel == MASKS {
+        menu_button(mut v,"new","+ New Mask",fixed(112.0),.NewMask,t,25.0)
+        v.space()
+        if s.local.mask < s.record.state.recipe.masks.len() {
+            icon_button(mut v,"duplicate","square.on.square","Duplicate mask",.Local(.Duplicate),t,false,true,14.0)
+            icon_button(mut v,"delete","trash","Delete mask",.Local(.DeleteMask),t,false,true,14.0)
+        }
+        return
+    }
+    v.row("count",ui.Box { w: .Hug,h: fixed(24.0),align: .Center,gap: 4.0 }) { mut v =>
+        v.text("edited","${edited_controls(s.record.state.recipe)}",t.number)
+        v.text("total","of $CONTROL_COUNT",t.note)
+    }
+    v.describe(0,"Edited controls")
+    v.space()
+    v.row("clipboard",ui.Box { w: .Hug,gap: 1.0 }) { mut v =>
+        tool_button(mut v,"copy","Copy",43.0,24.0,t.quiet,.Copy,ready,t)
+        tool_button(mut v,"paste","Paste",45.0,24.0,t.quiet,.Paste,ready && s.clipboard is .Some && s.paste_request is .None && !s.preparing_paste,t)
+    }
+    if s.darkroom() {
+        let on = s.console_open()
+        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()),hover_bg: .Some(hex(t.p.hover,0.7)),radius: 6.0 })
+        v.row("console",ui.Box { w: .Hug,h: fixed(24.0),align: .Center,gap: 5.0,pad: ui.Insets.xy(7.0,0.0),style }) { mut v =>
+            v.text("label",if on { "One column" } else { "Show all" },ink(mut v,t.p.text,12.0,ui.FACE_MEDIUM))
+            v.text("key","⇥",t.note)
+        }
+        v.on_click(.Cards(.Console))
+        v.describe(if on { ui.SELECTED } else { 0 },if on { "Show tools in one column" } else { "Show all tools in two columns" })
+    }
+}
+
+priv fn inspector(mut v: ui.View<Msg>, s: State, t: Theme, width: f32) {
+    let w = width-t.pixel
+    v.col("rack", ui.Box { w: fixed(w), h: .Fill, style: t.panel }) { mut v =>
         if s.cropping { crop_panel(mut v, s, t); return }
-        let editing = s.panel <= 4 || s.panel == 8
-        v.col("panels",ui.Box { pad: ui.Insets.xy(12.0,10.0),gap: 6.0 }) { mut v =>
-            let group = fill(mut v,CANVAS,9.0)
-            v.row("primary",ui.Box { style: group,pad: ui.Insets.xy(3.0,3.0),gap: 1.0 }) { mut v =>
-                let names = ["Edit","Spots","Masks","Info","Export"]
-                let panels = [0u64,SPOTS,MASKS,5,6]
-                for i in 0..names.len() {
-                    let active = if i == 0 { editing } else { s.panel == panels[i] }
-                    let msg: Msg = match i {
-                        1 => .Local(.Spots), 2 => .Local(.Masks), _ => .Panel(panels[i]),
-                    }
-                    v.button_box(names[i],names[i],.Fill,fixed(28.0),segment(mut v,active),move msg)
-                }
+        panel_tabs(mut v,s,t)
+        let console = s.console_open()
+        let editing = s.editing()
+        if editing || s.panel == MASKS {
+            let matte = s.panel == MASKS && s.local.mask < s.record.state.recipe.masks.len()
+            v.row("meter",ui.Box {}) { mut v =>
+                histogram(mut v,s.current_histogram(),t,s.clipping,if matte { w-MATTE_W } else { w },if console { 62.0 } else if s.panel == MASKS { MATTE_H } else { 84.0 })
+                if matte { matte_preview(mut v,s,t) }
             }
-            if editing {
-                v.row("edit",ui.Box { gap: 1.0 }) { mut v =>
-                    let labels = ["Basic","Curves","Mixer","Grade","Optics","Presets"]
-                    let tabs = [0u64,1,2,3,8,4]
-                    for i in 0..tabs.len() {
-                        let on = s.panel == tabs[i]
-                        let style = v.style(ui.Style { bg: .Some(hex(if on { CONTROL } else { PANEL })),
-                            color: .Some(hex(if on { TEXT } else { MUTED })),hover_bg: .Some(hex(HOVER)),
-                            radius: 5.0,pad: ui.Insets.xy(0.0,5.0),font: ui.Font.aligned(11.0,ui.FACE_MEDIUM,.Center) })
-                        v.button_box(labels[i],labels[i],.Fill,fixed(24.0),style,.Panel(tabs[i]))
+        }
+        if editing && !console { edited_filter(mut v,s,t) }
+        else if s.panel == MASKS { rule(mut v,"meter-line",t) }
+        if editing {
+            v.scroll("controls",ui.Box { h: .Fill,pad: ui.Insets { left: 8.0-t.pixel,right: 8.0,bottom: 6.0 } }) { mut v => edit_stack(mut v,s,t) }
+        } else {
+            v.scroll("panel${s.panel}",ui.Box {
+                h: .Fill,gap: if s.panel == MASKS { 5.0 } else if s.panel == SPOTS { 3.0 } else { 8.0 },
+                pad: ui.Insets { left: 16.0-t.pixel,right: 16.0,top: 10.0,bottom: 14.0 },
+            }) { mut v =>
+                if s.marked.len() > 1 && (s.panel == 5 || s.panel == 6) {
+                    v.row("selected",ui.Box { align: .Center,gap: 4.0 }) { mut v =>
+                        v.text_box("editing","Editing ${s.photo_name(s.id())}",.Fill,fixed(17.0),t.body)
+                        v.text("count","·  ${s.marked.len()} selected",ink(mut v,t.p.accent_text,12.0))
                     }
+                }
+                match s.panel {
+                    SPOTS => spot_panel(mut v,s,t),
+                    MASKS => mask_panel(mut v,s,t),
+                    5 => { culling(mut v,s,t); rule(mut v,"section",t); metadata_panel(mut v,s,t) },
+                    7 => paste_panel(mut v,s,t),
+                    _ => export_panel(mut v, s, t),
                 }
             }
         }
-        rule(mut v,"tab-line",t)
-        if s.panel == MASKS {
-            v.col("meter",ui.Box { pad: ui.Insets.xy(18.0,5.0),gap: 4.0 }) { mut v =>
-                histogram(mut v,s.developed.hist,t,s.clipping,56.0)
-            }
-            rule(mut v,"meter-line",t)
+        // Below the tools, so they stay put when the first edit opens the darkroom.
+        if editing && s.mode == .Grid {
+            rule(mut v,"cull-line",t)
+            v.col("cull",ui.Box { pad: ui.Insets.xy(14.0,8.0) }) { mut v => culling(mut v,s,t) }
         }
-        let gap = match s.panel { MASKS => 5.0f32, SPOTS | 2 | 3 | 8 => SLIDER_GAP, _ => 8.0f32 }
-        let top = if s.panel == 0 && v.vp().h < 800.0 { 15.0f32 } else { 10.0f32 }
-        v.scroll(if s.panel == 0 { "controls" } else { "panel${s.panel}" },ui.Box {
-            h: .Fill,gap,pad: ui.Insets { left: 18.0-t.pixel,right: 18.0,top,bottom: 14.0 },
-        }) { mut v =>
-            if s.panel == SPOTS { spot_panel(mut v,s,t); return }
-            if s.panel == MASKS { mask_panel(mut v,s,t); return }
-            if s.mode == .Grid && s.meter == s.meter_key() && s.grid_hist is .Some(hist) {
-                histogram(mut v,hist,t,s.clipping)
-            } else if s.mode == .Grid && s.selected < s.items.len() && s.tile(tile_key(s.items[s.selected])) is .Some(i) {
-                histogram(mut v, s.tiles[i].texture.hist, t, s.clipping)
-            } else if s.before && !s.original.handle.is_none() { histogram(mut v, s.original.hist, t, s.clipping) }
-            else { histogram(mut v, s.developed.hist, t, s.clipping) }
-            culling(mut v, s, t)
-            if s.marked.len() > 1 {
-                v.row("selected",ui.Box { align: .Center,gap: 4.0 }) { mut v =>
-                    v.text_box("editing","Editing ${s.photo_name(s.id())}",.Fill,fixed(17.0),t.body)
-                    v.text("count","·  ${s.marked.len()} selected",ink(mut v,BLUE,12.0))
-                }
-            }
-            rule(mut v, "section", t)
-            match s.panel {
-                0 => {
-                    v.row("geometry", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-                        v.text("label", "Geometry", t.title)
-                        v.space()
-                        v.button_box("crop", "Crop   C", fixed(90.0), fixed(26.0), t.button, .Crop)
-                    }
-                    geometry(mut v, s, t)
-                    module(mut v, "White Balance", 0, 2, s, t)
-                    module(mut v, "Tone", 2, 8, s, t)
-                    module(mut v, "Color", 8, 10, s, t)
-                    module(mut v, "Detail & Denoise", 10, 19, s, t)
-                    rule(mut v,"grain-line",t)
-                    v.col("grain",ui.Box { gap: SLIDER_GAP }) { mut v =>
-                        v.text("heading","Film Grain",t.title)
-                        slider(mut v,s,.Grain,"Amount",s.record.state.recipe,t)
-                        slider(mut v,s,.Size,"Size",s.record.state.recipe,t)
-                        slider(mut v,s,.Roughness,"Roughness",s.record.state.recipe,t)
-                    }
-                },
-                1 => curve_panel(mut v, s, t),
-                2 => mixer_panel(mut v, s, t),
-                3 => grade_panel(mut v, s, t),
-                4 => presets_panel(mut v, s, t),
-                5 => metadata_panel(mut v,s,t),
-                7 => paste_panel(mut v,s,t),
-                8 => optics_panel(mut v,s,t),
-                _ => export_panel(mut v, s, t),
-            }
-        }
-        if s.panel == 5 { return }
         rule(mut v,"actions-line",t)
-        v.col("actions",ui.Box { pad: ui.Insets.xy(12.0,8.0) }) { mut v =>
-            if s.panel == 6 {
-                let n = s.marked.len()
-                tool_button(mut v,"export",if n > 1 { "Export $n photos" } else { "Export" },0.0,30.0,t.primary,
-                    .Export,s.exports.ids.is_empty() && loaded(s))
-                return
-            }
-            v.row("clipboard",ui.Box { gap: 4.0 }) { mut v =>
-                tool_button(mut v,"copy","Copy",0.0,27.0,t.button,.Copy,loaded(s))
-                tool_button(mut v,"paste","Paste",0.0,27.0,t.button,.Paste,loaded(s) && s.clipboard is .Some && s.paste_request is .None && !s.preparing_paste)
-                v.button_box("selective","Paste…",fixed(55.0),fixed(27.0),if s.panel == 7 { t.on } else { t.button },.Panel(7))
-                tool_button(mut v,"Reset","Reset",0.0,27.0,t.button,.Reset,loaded(s) && !s.record.state.recipe.is_default())
-                v.button_box("virtual","Virtual Copy",fixed(82.0),fixed(27.0),t.button,.Library(.Virtual))
-            }
-        }
+        v.row("actions",ui.Box { h: fixed(STRIP_H-t.pixel),align: .Center,gap: 2.0,pad: ui.Insets { left: if s.panel == 6 { 8.0 } else { 14.0 },right: if s.panel == 6 { 8.0 } else { 5.0 } } }) { mut v => edit_tools(mut v,s,t) }
     }
 }

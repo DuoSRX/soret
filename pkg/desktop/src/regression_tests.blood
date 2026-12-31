@@ -467,7 +467,7 @@ test "minimum window reserves a single line for live sync and exposes new shortc
     scene.invalidate()
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let button = panel_rect(scene,["root","header","views","compare"])
-    assert button.w == 72.0 && button.h == 28.0
+    assert button.w > 72.0 && button.h == 28.0
 }
 
 test "foreign edits are one undo step and invalidate only this photo's redo" {

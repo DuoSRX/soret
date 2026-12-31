@@ -3,20 +3,23 @@ namespace soret.desktop
 @derive(Copy, Show)
 priv struct Survey {
     deviation: f64,
-    dark_per_mille: u64,
-    header_red: u64,
+    // Share of the header painted in the theme's own chrome color.
+    chrome_per_mille: u64,
+    // Labels, icons and buttons on it.
+    header_ink: u64,
 }
 
-priv fn survey(img: heme.core.RasterImage) -> Survey {
+// Check the header against the active theme. It is present in every view,
+// while the photo below may be black, white or missing entirely.
+priv fn survey(img: heme.core.RasterImage, p: Palette) -> Survey {
     let n = img.meta.bounds().area()
     let data = img.tile.u8_data.view_of()
     let sum = 0u64
     let squares = 0u64
-    let dark = 0u64
-    // The fixed-size aperture provides a scene marker even in Compare,
-    // which has no Export button. Its pixel count is independent of window area.
     let header_end = img.meta.width.to_u64()*(HEADER_H*2.0).to_u64()
-    let red = 0u64
+    let base = [((p.chrome/65536)%256).to_i64(),((p.chrome/256)%256).to_i64(),(p.chrome%256).to_i64()]
+    let chrome = 0u64
+    let marks = 0u64
     for i in 0..n {
         let r = data[3*i].to_u64()
         let g = data[3*i+1].to_u64()
@@ -24,18 +27,23 @@ priv fn survey(img: heme.core.RasterImage) -> Survey {
         let y = (54*r + 183*g + 19*b) / 256
         sum += y
         squares += y*y
-        if r < 32 && g < 32 && b < 36 { dark += 1 }
-        if i < header_end && r > 150 && g < 110 && b < 120 { red += 1 }
+        if i >= header_end { continue }
+        let far = 0i64
+        for c in 0..3u64 {
+            let d = data[3*i+c].to_i64()-base[c]
+            far = std.num.max(far,if d < 0 { -d } else { d })
+        }
+        if far <= 3 { chrome += 1 } else if far >= 90 { marks += 1 }
     }
     let mean = sum.to_f64() / n.to_f64()
     Survey {
         deviation: std.f64.sqrt(std.f64.max(0.0, squares.to_f64()/n.to_f64() - mean*mean)),
-        dark_per_mille: dark * 1000 / n, header_red: red,
+        chrome_per_mille: chrome*1000/std.num.max(1u64,std.num.min(n,header_end)), header_ink: marks,
     }
 }
 
 priv fn Survey.is_sound(s: Survey) -> bool {
-    s.deviation > 8.0 && s.dark_per_mille > 50 && s.header_red >= 100
+    s.deviation > 2.0 && s.chrome_per_mille > 500 && s.header_ink >= 400
 }
 
 // Supply an example only for offscreen verification. Render directly from
@@ -60,7 +68,8 @@ priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: st
         s.local.mask = r.masks.len()-1
     }
     s.record.state.recipe = move r
-    let pic = slot.render(s.mode,s.viewport,s.record.state.recipe,RenderFlags {},s.ruby_index())?
+    s.local.mattes_for = .None
+    let pic = slot.render(s.mode,s.viewport,s.record.state.recipe,s.render_flags(),s.ruby_index())?
     s.settle(mut win,Result { generation: s.generation,value: .Ok(.Picture(s.id(),s.mode,move pic)) },now_ms())
     if s.notice != "" { fail bad(s.notice.clone()) }
     if s.ruby_index() is .Some && s.overlay.handle.is_none() { fail bad("No ruby texture") }
@@ -70,7 +79,7 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     needs { soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error, Transient } {
     let mode: ui.SurfaceMode = .Headless { scale: .Retina2x, min_w_pt: 0.0, min_h_pt: 0.0 }
-    let win = ui.Window.open(size_pt.w, size_pt.h, "Soret", .Dark, mode)
+    let win = ui.Window.open(size_pt.w, size_pt.h, "Soret", if s.dark { .Dark } else { .Light }, mode)
     defer win.close()
     if !win.is_open() { fail bad("No GPU surface for offscreen rendering") }
     s.prepare_wheel(mut win)
@@ -88,7 +97,16 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     }
     if s.items.is_empty() && s.mode != .Grid { fail bad("No photos in the catalog") }
     if (view == "compare" || view == "compare1to1") && !s.pair.active { fail bad("Compare did not open") }
-    if s.local_mode() { preview_local(mut s,mut slot,mut win,view)? }
+    if view == "strip" && !s.proof_ready() { fail bad("Test strip did not open") }
+    if s.local_mode() {
+        preview_local(mut s,mut slot,mut win,view)?
+        // The mattes follow the sample mask.
+        while s.take_work(now_ms()) is .Some(work) {
+            let result = dispatch(mut slot,mut peer,work,stop)
+            s.settle(mut win,move result,now_ms())
+            if s.notice != "" { fail bad(s.notice.clone()) }
+        }
+    }
     if s.mode == .Grid {
         for tile in s.tiles { if tile.texture.handle.is_none() { fail bad("Missing thumbnail texture") } }
         if !s.tiles_ready() { fail bad("Incomplete grid") }
@@ -100,6 +118,15 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     s.live = s.server != ""
     let scene = ui.Scene.open<Msg>(4096, size_pt.w, size_pt.h)
     let kind = scene.step_host_with(s, mut win) { s, mut v => draw(s, mut v) }
+    // The live loop settles these over its first frames: the command field's
+    // place, then the scroll that brings a requested card into view.
+    for step in 0..12u64 {
+        let moved = s.track_line(scene)
+        if s.track_rack(mut scene,step*16000000) { moved = true }
+        if !moved && s.card_scroll is .None { break }
+        scene.invalidate()
+        kind = scene.step_host_with(s, mut win) { s, mut v => draw(s, mut v) }
+    }
     let _ = win.present_offscreen(mut scene, kind, true)
     let size = win.pixel_size()
     let pixels = Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4, 0)
@@ -111,7 +138,7 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
         rgb.push(pixels[4*i])
     }
     let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(size.w, size.h)?, move rgb)?
-    let look = survey(img)
+    let look = survey(img,s.palette())
     if !look.is_sound() { fail bad("Blank GPU frame: $look") }
     let png = heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
     std.sys.Fs.write_atomic(out, png)?

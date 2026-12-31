@@ -26,6 +26,8 @@ priv struct Action {
 priv struct Toast {
     text: str = "",
     undo: bool = false,
+    // Applied by an assistant rather than by hand.
+    agent: bool = false,
     reveal: str = "",
     until: u64 = 0,
 }
@@ -142,7 +144,7 @@ pub fn State.cancel_pending_edit(mut s: State) -> bool {
     if !s.batches.is_empty() { latest = std.num.max(latest,s.batches[s.batches.len()-1].seq) }
     if s.paste_request is .Some(req) { latest = std.num.max(latest,req.seq) }
     if s.shift is .Some(req) { latest = std.num.max(latest,req.seq) }
-    if s.copy_source is .Some((seq,_)) { latest = std.num.max(latest,seq) }
+    if s.copy_source is .Some(req) { latest = std.num.max(latest,req.seq) }
     if s.unstack is .Some((seq,_)) { latest = std.num.max(latest,seq) }
     if latest == 0 || !s.past.is_empty() && latest <= s.past[s.past.len()-1].seq { return false }
 
@@ -167,7 +169,7 @@ pub fn State.cancel_pending_edit(mut s: State) -> bool {
     } else if s.shift is .Some(req) && latest == req.seq {
         s.shift = .None
         name = "capture time shift"
-    } else if s.copy_source is .Some((seq,_)) && latest == seq { s.copy_source = .None }
+    } else if s.copy_source is .Some(req) && latest == req.seq { s.copy_source = .None }
     else if s.unstack is .Some((seq,_)) && latest == seq { s.unstack = .None }
     else if latest == s.stacking_seq { s.stacking_seq = 0 }
     else {
@@ -277,6 +279,9 @@ priv fn State.replay_preset(mut s: State, change: PresetChange, redo: bool) {
             let next = if redo { after } else { before }
             if next is .Some(item) { s.presets.insert(std.num.min(i,s.presets.len()),item.clone()) ?? return }
             let _ = s.preset_changes.insert(p.name.clone())
+            // Same name, new settings. Thumbnails compare versions.
+            s.look_version += 1
+            s.clear_look_hover()
         },
         .Export(i,before,after) => {
             let p = before ?? (after ?? return)
@@ -312,7 +317,9 @@ pub fn State.undo(mut s: State, redo: bool) {
             if op is .SetTitle(title) { s.fields[6] = title.clone() }
             if op is .SetCaption(caption) { s.fields[7] = caption.clone() }
         }
+        let recipe = change.id == s.record.meta.id && op is .SetRecipe | .ResetRecipe
         s.enqueue(change.id,move op)
+        if recipe { s.recall_look() }
         if !redo && change.restore_cover { s.enqueue(change.id,.SetStackCover(true)) }
     }
     s.slider_edit = .None

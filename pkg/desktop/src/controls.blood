@@ -48,11 +48,6 @@ priv const PARAMS: [Param; 19] = [
     .Saturation, .Clarity, .Dehaze, .Sharpen, .Radius, .Masking, .Luma, .LumaDetail, .Chroma, .Vignette,
 ]
 
-priv const LABELS: [str; 19] = [
-    "Temp", "Tint", "Exposure EV", "Contrast", "Highlights", "Shadows", "Whites", "Blacks", "Vibrance",
-    "Saturation", "Clarity", "Dehaze", "Sharpen", "Radius", "Masking", "Luma NR", "Luma Detail", "Chroma NR", "Vignette",
-]
-
 pub fn Param.bounds(p: Param) -> (f32, f32) {
     match p {
         .Exposure => (-5.0, 5.0),
@@ -139,8 +134,8 @@ priv const FILTERS: [str; 6] = ["", "flag:pick", "flag:reject", "raw:true", "sta
 priv const FILTER_NAMES: [str; 6] = ["All Photos", "Picks", "Rejects", "RAW Only", "4★ +", "Trash"]
 
 priv enum Msg {
-    Local(LocalAction),
-    Library(LibraryAction), Pair(PairAction), Develop(Adjustment), Deliver(Delivery),
+    Local(LocalAction), Theme(ThemeAction), Cards(CardAction), Drawer(DrawerAction),
+    Library(LibraryAction), Time(TimeAction), Line(LineAction), Pair(PairAction), Proof(ProofAction), Develop(Adjustment), Deliver(Delivery),
     FieldShortcut, FieldTab(ui.Id), Info, Clipping, Advance, Eye, Sample(f32, f32), Module(u64), Selective,
     Typing(bool), MetadataBlur, DiscardMetadata(u64), Find, NumberFocus(Slider), NumberText(Slider,str), NumberDone(bool), NumberBlur(Slider),
     FineStart(Slider,f32,f32), FineMove(f32,f32), ScrubEnd, SliderEnd,
@@ -152,8 +147,7 @@ priv enum Msg {
     Key(ui.KeyIn), Drag(bool, f32, f32), Compare, Blur, Slide(Param, f32), Set(Param, f32), Geometry(Transform),
     Mark(u64, bool), MarkAll, Undo(bool), Copy, Paste, Split, Wipe(f32), Film,
     Crop, CancelCrop, ApplyCrop, ResetCrop, SwapAspect, Aspect(u64), CropDrag(ui.DragEvent),
-    Channel(u64), Curve(ui.DragEvent), DeletePoint, ResetCurve, Band(u64), ResetHsl,
-    Zone(u64), Wheel(f32, f32), ResetGrade,
+    Channel(u64), Curve(ui.DragEvent), DeletePoint, ResetCurve, Wheel(u64, f32, f32),
     Panel(u64), Field(u64, str), Membership(bool, bool, str), Preset(u64), SavePreset, DeletePreset(u64),
     Format(u64), Reveal,
     Rate(u8), Flag(soret.catalog.Flag), Color(soret.catalog.ColorLabel), Delete, Reset, Export,

@@ -10,11 +10,33 @@ priv fn tile_options(area: Region) -> heme.develop.RenderOptions {
     }
 }
 
-priv fn fit_overlay(img: heme.core.RasterImage, recipe: soret.catalog.Recipe, index: u64, edge: u32)
-    -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
-    let (w,h,rgba) = soret.ingest.render_mask_overlay_rgba_parallel(img,recipe,index,edge)
-        ?? fail .InvalidParameter { detail: "Could not render mask overlay" }
+// Ruby tints the covered area. A matte replaces the photo with coverage.
+priv fn paint_coverage(alpha: heme.core.RasterImage, matte: bool) -> Pixels needs { std.tasks.Tasks } {
+    let w = alpha.meta.width
+    let h = alpha.meta.height
+    let channels = alpha.meta.channels().to_u64()
+    let rgba = Vec.filled<u8>(w.to_u64()*h.to_u64()*4,255)
+    std.tasks.par_for_chunks_mut(mut rgba.view_of_mut(),w.to_u64()*4) { y,mut row =>
+        for x in 0..w.to_u64() {
+            let a = unit(alpha.tile.f32_data[y*alpha.tile.stride_elems+x*channels])
+            if matte {
+                let level = std.f32.round(a*255.0).to_u8()
+                for c in 0..3u64 { row[x*4+c] = level }
+                continue
+            }
+            row[x*4] = 225
+            row[x*4+1] = 45
+            row[x*4+2] = 55
+            row[x*4+3] = std.f32.round(a*165.0).to_u8()
+        }
+    }
     Pixels { w,h,rgba: move rgba,histogram: heme.develop.Histogram {} }
+}
+
+priv fn fit_overlay(img: heme.core.RasterImage, recipe: soret.catalog.Recipe, index: u64, edge: u32, matte: bool = false)
+    -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    paint_coverage(heme.develop.render_mask_overlay_parallel(img,soret.ingest.edits(recipe),index,
+        heme.develop.RenderOptions { max_edge: edge })?,matte)
 }
 
 // As in develop_window, finish the local pass on the expanded source, then
@@ -33,9 +55,8 @@ priv fn warp_alpha(alpha: heme.core.RasterImage, window: heme.core.TileRect, cro
     move out.image
 }
 
-// The ingest RGBA wrapper assumes a complete frame. Heme's parallel variant
-// additionally accepts the same source UVs and full aspect as Slot.render.
-priv fn tile_overlay(img: heme.core.RasterImage, r: heme.develop.Recipe, area: Region, index: u64)
+// Pass the same source UVs and full aspect as Slot.render.
+priv fn tile_overlay(img: heme.core.RasterImage, r: heme.develop.Recipe, area: Region, index: u64, matte: bool = false)
     -> Pixels needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let alpha = if area.warp_window is .Some(window) {
         let local = r.clone()
@@ -43,20 +64,7 @@ priv fn tile_overlay(img: heme.core.RasterImage, r: heme.develop.Recipe, area: R
         let raw = heme.develop.render_mask_overlay_parallel(img,local,index,tile_options(area))?
         warp_alpha(raw,window,r.crop)?
     } else { heme.develop.render_mask_overlay_parallel(img,r,index,tile_options(area))? }
-    let w = alpha.meta.width
-    let h = alpha.meta.height
-    let channels = alpha.meta.channels().to_u64()
-    let rgba = Vec.filled<u8>(w.to_u64()*h.to_u64()*4,0)
-    std.tasks.par_for_chunks_mut(mut rgba.view_of_mut(),w.to_u64()*4) { y,mut row =>
-        for x in 0..w.to_u64() {
-            let a = alpha.tile.f32_data[y*alpha.tile.stride_elems+x*channels]
-            row[x*4] = 225
-            row[x*4+1] = 45
-            row[x*4+2] = 55
-            row[x*4+3] = std.f32.round(unit(a)*165.0).to_u8()
-        }
-    }
-    Pixels { w,h,rgba: move rgba,histogram: heme.develop.Histogram {} }
+    paint_coverage(alpha,matte)
 }
 
 priv fn suggest(img: heme.core.RasterImage, r: soret.catalog.Recipe, x: f32, y: f32, radius: f32)
@@ -145,7 +153,7 @@ pub fn Slot.pick(slot: Slot, mode: Mode, area: Region, base: soret.catalog.Recip
         }
         fail bad("Load the Fit preview to find a spot source")
     }
-    if mode == .Pixels && slot.tile is .Some(tile) && tile.rect.contains_rect(area.source) && tile.optics == base.optics {
+    if mode == .Pixels && slot.tile is .Some(tile) && tile.rect.contains_rect(area.source) && tile.optics == area.optics {
         if tile.rect != area.source {
             let img = raster_tile(tile.image,source_rect(tile,area.source)) ?? fail bad("Could not read the local patch")
             return sample_image(img,area,base,pick)?

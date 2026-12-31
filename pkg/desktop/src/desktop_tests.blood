@@ -482,7 +482,7 @@ test "native slider pointer changes the recipe and 1:1 dragging pans in device p
     let s = sample_state()
     let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
     let id = window_root()
-    for name in ["root","body","rack","controls","Tone","Exposure EV","control","hit"] { id = id.child(name) }
+    for name in ["root","body","rack","controls","light","body","Exposure","control","hit"] { id = id.child(name) }
     let rect = scene.rect_of(id) ?? ui.Rect.zero()
     assert rect.w > 100.0
     let x = rect.x + rect.w * 0.75

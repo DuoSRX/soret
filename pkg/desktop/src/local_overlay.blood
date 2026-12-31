@@ -51,7 +51,7 @@ priv fn ring(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, rgb: u32) 
 }
 
 priv fn handle_dot(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, rgb: u32) {
-    c.arc(at,3.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 6.0,ink: hex(CANVAS) })
+    c.arc(at,3.0,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 6.0,ink: hex(GUIDE) })
     c.arc(at,2.2,0.0,std.f32.TAU,ui.canvas.StrokeStyle { width: 4.4,ink: hex(rgb) })
 }
 

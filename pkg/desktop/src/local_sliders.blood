@@ -123,7 +123,9 @@ pub fn State.adjust_local(mut s: State, p: LocalParam, raw: f32) {
 }
 
 priv fn local_slider(mut v: ui.View<Msg>, s: State, p: LocalParam, label: str, value: f32, neutral: f32, t: Theme) {
-    slider_row(mut v,s,.Local(p),label,value,neutral,p.bounds(),p.step(),t)
+    let track: Track = match p { .Temp => .Temp, .Tint => .Tint, .Saturation => .Saturation, .Hue => .Spectrum, _ => .Plain }
+    // Masks stack many controls, so their rows stay on one line.
+    slider_row(mut v,s,.Local(p),label,value,neutral,p.bounds(),p.step(),t,[],SliderLook { compact: s.panel == MASKS,track })
 }
 
 priv fn local_sliders(mut v: ui.View<Msg>, s: State, a: soret.catalog.MaskAdjustments, t: Theme) {

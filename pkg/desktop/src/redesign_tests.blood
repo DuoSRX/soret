@@ -1,0 +1,764 @@
+namespace soret.desktop
+
+priv fn frame(mut scene: ui.Scene<Msg>, s: State, mut shell: ui.FakeShell) {
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
+}
+
+priv fn card_rect(scene: ui.Scene<Msg>, card: u64, path: [str] = []) -> ui.Rect {
+    let id = rack_id().child("controls").child(CARD_KEYS[card])
+    for name in path { id = id.child(name) }
+    scene.rect_of(id) ?? ui.Rect.zero()
+}
+
+priv fn row_height(scene: ui.Scene<Msg>, card: u64, row: str) -> f32 { card_rect(scene,card,["body",row.clone()]).h }
+
+// Some buttons only accept a click once the pointer has revealed them.
+priv fn tap(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, rect: ui.Rect) {
+    route(mut scene,mut s,mut shell,.Move { x: rect.x+rect.w*0.72,y: rect.y+rect.h*0.5 })
+    clicks_at(mut scene,mut s,mut shell,rect,1)
+}
+
+// The live loop copies card positions from the scene between frames.
+priv fn settle_rack(mut scene: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell) {
+    for i in 0..12u64 {
+        let _ = s.track_rack(mut scene,i*16000000)
+        frame(mut scene,s,mut shell)
+    }
+}
+
+test "theme, accent and photo mat switch live and survive a restart" {
+    provide { std.sys.MemFs() } {
+        let s = local_state()
+        s.cache = "prefs"
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        let mat = ["root","body","center","strip","mat"]
+        assert s.dark && s.blood_accent && !s.dark_mat && panel_rect(scene,mat).w == 0.0
+        assert s.palette().chrome == 0x111113 && s.palette().text == 0xeceef2 && s.palette().line == 0x2a2a30
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","theme"]),1)
+        assert !s.dark && s.palette().chrome == 0xf3f3f5 && s.palette().card == 0xffffff && s.palette().mat == 0xe6e6eb
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,mat),1)
+        assert s.dark_mat && s.palette().mat == 0x1a1a1a && s.palette().chrome == 0xf3f3f5
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","accent","Neutral"]),1)
+        assert !s.blood_accent
+        s.checkpoint(1)?
+        let b = State {}
+        b.restore("prefs")
+        assert !b.dark && !b.blood_accent && b.dark_mat && b.palette() == s.palette()
+        for mods in [ui.Mods { cmd: true,shift: true },ui.Mods { ctrl: true,shift: true }] {
+            for ch in [76u32,108] {
+                let before = s.dark
+                route(mut scene,mut s,mut shell,.Key { key: .Char { ch },mods })
+                assert s.dark != before
+            }
+        }
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","accent","Blood"]),1)
+        assert s.blood_accent
+        // Unknown or damaged values fall back one by one.
+        std.sys.Fs.write_atomic(soret.catalog.join_path("prefs","preferences.json"),
+            b"{\"dark\":\"no\",\"blood_accent\":false,\"card_order\":[0,1,2,3,4,5,6,6],\"cards_open\":[true],\"console\":true}")?
+        let c = State {}
+        c.restore("prefs")
+        assert c.dark && !c.blood_accent && c.card_order == CARD_ORDER && c.opened == (State {}).opened && c.console
+    }
+}
+
+// A column of accented switches would drown the photo. Only an edit earns it.
+test "untouched controls stay gray in both accents while edits use the accent" {
+    for dark in [true,false] {
+        for blood in [true,false] {
+            let p = palette(dark,blood)
+            for color in [p.disabled,p.rail,p.fill,p.on,p.raise] {
+                let r = ((color/65536)%256).to_i64()
+                let b = (color%256).to_i64()
+                assert r-b <= 4 && b-r <= 16
+            }
+            for color in [p.enabled,p.accent,p.cta] {
+                let r = ((color/65536)%256).to_i64()
+                let b = (color%256).to_i64()
+                assert (r-b > 90) == blood
+            }
+        }
+    }
+}
+
+test "dragging a grip reorders the tools for every photo and the order persists" {
+    provide { std.sys.MemFs() } {
+        let s = local_state()
+        s.cache = "prefs"
+        s.opened = [false; 8]
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        let _ = s.track_rack(mut scene,1)
+        let grip = card_rect(scene,DETAIL,["head","grip","handle"])
+        let target = card_rect(scene,COLOR)
+        assert grip.w > 10.0 && target.y < grip.y
+        route(mut scene,mut s,mut shell,.Down { x: grip.x+8.0,y: grip.y+16.0 })
+        route(mut scene,mut s,mut shell,.Move { x: grip.x+8.0,y: target.y+4.0 })
+        assert s.card_drag is .Some(d) && d.card == DETAIL && d.slot == 1 && s.card_order == CARD_ORDER
+        assert card_rect(scene,COLOR).y == target.y
+        assert panel_rect(scene,["root","body","rack","controls","gap-color","marker"]).w > 200.0
+        route(mut scene,mut s,mut shell,.Up { x: grip.x+8.0,y: target.y+4.0 })
+        assert s.card_drag is .None && s.card_order == [LIGHT,DETAIL,COLOR,CURVE,GRADING,MIXER,OPTICS,FRAME]
+        assert card_rect(scene,DETAIL).y == target.y && !s.opened[DETAIL] && s.past.is_empty()
+        s.apply(.Move(1))
+        assert s.id() == "b" && s.card_order[1] == DETAIL
+        s.apply(.Cards(.Fold(FRAME)))
+        s.checkpoint(1)?
+        let b = State {}
+        b.restore("prefs")
+        assert b.card_order == s.card_order && b.opened[FRAME] && !b.opened[LIGHT]
+        // Escape leaves the order alone, and a plain click folds the card.
+        frame(mut scene,s,mut shell)
+        let _ = s.track_rack(mut scene,2)
+        let first = card_rect(scene,LIGHT,["head","grip","handle"])
+        route(mut scene,mut s,mut shell,.Down { x: first.x+8.0,y: first.y+16.0 })
+        route(mut scene,mut s,mut shell,.Move { x: first.x+8.0,y: first.y+190.0 })
+        assert s.card_drag is .Some
+        route(mut scene,mut s,mut shell,.Key { key: .Escape })
+        route(mut scene,mut s,mut shell,.Up { x: first.x+8.0,y: first.y+190.0 })
+        assert s.card_drag is .None && s.card_order == b.card_order
+        clicks_at(mut scene,mut s,mut shell,first,1)
+        assert s.opened[LIGHT] && s.card_order == b.card_order
+        // The keyboard moves cards as well.
+        s.apply(.Cards(.Step(LIGHT,true)))
+        assert s.card_order[0] == DETAIL && s.card_order[1] == LIGHT
+    }
+}
+
+test "reordering within Edited keeps hidden cards in place" {
+    let s = local_state()
+    s.record.state.recipe.tone.contrast = 5.0
+    s.record.state.recipe.detail.clarity = 5.0
+    s.record.state.recipe.crop.turns = 1
+    s.apply(.Cards(.Edited(true)))
+    assert s.visible_cards() == [LIGHT,DETAIL,FRAME].to_vec()
+    s.move_card(FRAME,0)
+    assert s.card_order == [FRAME,LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS]
+    s.move_card(LIGHT,2)
+    assert s.card_order == [FRAME,COLOR,CURVE,GRADING,MIXER,DETAIL,LIGHT,OPTICS]
+}
+
+test "switching a card off changes the picture but not the recipe, and its sliders switch it back on" {
+    provide { std.tasks.PoolTasks,std.sys.Clock.Live } {
+        let s = local_state()
+        s.record.state.recipe.tone.exposure_ev = -1.5
+        s.record.state.recipe.color.saturation = -40.0
+        let stored = s.record.state.recipe.clone()
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        s.render = false
+        clicks_at(mut scene,mut s,mut shell,card_rect(scene,LIGHT,["head","switch"]),1)
+        assert s.card_off(LIGHT) && s.render && s.record.state.recipe == stored
+        assert s.past.is_empty() && s.edits.is_empty() && s.any_bypassed()
+        let shown = s.render_record().state.recipe
+        assert shown.tone == soret.catalog.Tone {} && shown.color.saturation == -40.0
+
+        let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(24,16)?)?
+        for i in 0..img.tile.u8_data.len() { img.tile.u8_data[i] = if i%3 == 0 { 190 } else { 90 } }
+        let slot = Slot { id: "a",preview: .Some(move img) }
+        defer slot.close()
+        let view = Viewport { w: 24,h: 16 }
+        let off = slot.render(.Loupe,view,shown)?
+        let without = stored.clone()
+        without.tone = soret.catalog.Tone {}
+        assert off.developed.rgba == slot.render(.Loupe,view,without)?.developed.rgba
+        assert off.developed.rgba != slot.render(.Loupe,view,stored)?.developed.rgba
+
+        // Other photos are unaffected, and coming back keeps the switch.
+        s.apply(.Move(1))
+        s.receive_record(fixture("b"))
+        assert !s.card_off(LIGHT)
+        s.apply(.Move(-1))
+        let again = fixture("a")
+        again.state.recipe = stored.clone()
+        s.receive_record(move again)
+        assert s.card_off(LIGHT)
+        s.shown = "a"
+        frame(mut scene,s,mut shell)
+        let hit = card_rect(scene,LIGHT,["body","Contrast","control","hit"])
+        pointer_drag(mut scene,mut s,mut shell,hit.x+129.0,hit.y+9.0,40.0,0.0)
+        assert !s.card_off(LIGHT) && s.record.state.recipe.tone.contrast > 0.0
+        assert s.render_record().state.recipe == s.record.state.recipe && s.past.len() == 1
+        // Undo restores the old values without switching the card off again.
+        s.undo(false)
+        assert s.record.state.recipe == stored && !s.card_off(LIGHT)
+    }
+}
+
+test "crop mode always shows the real frame and export ignores switched-off tools" {
+    let s = local_state()
+    s.record.state.recipe.crop.left = 0.25
+    s.record.state.recipe.detail.clarity = 30.0
+    s.apply(.Cards(.Bypass(FRAME)))
+    s.apply(.Cards(.Bypass(DETAIL)))
+    let shown = s.render_record().state.recipe
+    assert shown.crop == soret.catalog.Crop {} && shown.detail.clarity == 0.0
+    s.fields[5] = "out"
+    s.apply(.Export)
+    let .Export(_,record,_) = next_export(mut s.exports) else { fail bad("Expected an export") }
+    assert record is .None || record is .Some(r) && r.state.recipe == s.record.state.recipe
+    s.apply(.Crop)
+    assert !s.card_off(FRAME) && s.card_off(DETAIL) && s.draft.box.left == 0.25
+    s.apply(.CancelCrop)
+    s.apply(.Reset)
+    assert !s.card_off(DETAIL) && s.record.state.recipe.is_default()
+}
+
+test "Edited lists only changed cards and rows and keeps the slider in use" {
+    let s = local_state()
+    s.record.state.recipe.tone.highlights = -40.0
+    s.record.state.recipe.wb.temp = 12.0
+    s.record.state.recipe.color.hsl.blue.saturation = 20.0
+    s.record.state.recipe.color.grade.midtones = soret.catalog.GradeWheel { hue_deg: 40.0,saturation: 20.0 }
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    for i in 0..8u64 { assert card_rect(scene,i).h > 0.0 }
+    assert row_height(scene,LIGHT,"Exposure") > 0.0 && card_rect(scene,MIXER,["body"]).h == 0.0
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","rack","filter","group","edited","tab"]),1)
+    assert s.edited_only
+    for i in 0..8u64 { assert (card_rect(scene,i).h > 0.0) == (i == LIGHT || i == COLOR || i == GRADING || i == MIXER) }
+    assert row_height(scene,LIGHT,"Highlights") > 0.0 && row_height(scene,LIGHT,"Exposure") == 0.0
+    assert row_height(scene,COLOR,"Temp") > 0.0 && row_height(scene,COLOR,"Vibrance") == 0.0 && row_height(scene,COLOR,"wb") == 0.0
+    assert row_height(scene,MIXER,"Blue Saturation") > 0.0 && row_height(scene,MIXER,"Red Hue") == 0.0
+    assert card_rect(scene,GRADING,["body","wheels","Midtones"]).h > 0.0 && card_rect(scene,GRADING,["body","wheels","Shadows"]).h == 0.0
+    // A drag across zero must not pull the slider out from under the pointer.
+    let hit = card_rect(scene,COLOR,["body","Temp","control","hit"])
+    route(mut scene,mut s,mut shell,.Down { x: hit.x+160.0,y: hit.y+9.0 })
+    route(mut scene,mut s,mut shell,.Move { x: hit.x+129.0,y: hit.y+9.0 })
+    assert s.record.state.recipe.wb.temp == 0.0 && row_height(scene,COLOR,"Temp") > 0.0
+    route(mut scene,mut s,mut shell,.Move { x: hit.x+100.0,y: hit.y+9.0 })
+    assert s.record.state.recipe.wb.temp < 0.0
+    route(mut scene,mut s,mut shell,.Move { x: hit.x+129.0,y: hit.y+9.0 })
+    route(mut scene,mut s,mut shell,.Up { x: hit.x+129.0,y: hit.y+9.0 })
+    s.apply(.Cards(.Edited(true)))
+    frame(mut scene,s,mut shell)
+    assert card_rect(scene,COLOR).h == 0.0 && s.past.len() == 1
+    // Folding here leaves the full list as it was.
+    let opened = s.opened
+    s.apply(.Cards(.Fold(LIGHT)))
+    assert !s.card_open(LIGHT) && s.opened == opened
+    s.apply(.Cards(.Edited(false)))
+    assert s.card_open(LIGHT) && s.visible_cards().len() == 8
+}
+
+test "resetting one card is a single Undo step and leaves the others" {
+    for card in 0..8u64 {
+        let s = local_state()
+        s.record.state.recipe = look(2)
+        let r = s.record.state.recipe.clone()
+        r.color.hsl.red.hue = 9.0
+        r.color.defringe_green = 20.0
+        r.optics.remove_ca = false
+        r.denoise.luma = 12.0
+        r.crop = soret.catalog.Crop { left: 0.1,turns: 1,angle_deg: 2.0 }
+        r.spots = [soret.catalog.Spot { x: 0.4,y: 0.4,src_x: 0.5,src_y: 0.4,radius: 0.02 }]
+        s.record.state.recipe = r.clone()
+        for i in 0..8u64 { assert card_edits(r,i) > 0 }
+        s.opened = [false; 8]
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        assert card_rect(scene,card,["head","name","dot"]).w > 0.0
+        tap(mut scene,mut s,mut shell,card_rect(scene,card,["head","reset"]))
+        let now = s.record.state.recipe
+        for i in 0..8u64 { assert (card_edits(now,i) == 0) == (i == card) && same_card(now,r,i) == (i != card) }
+        assert now.spots == r.spots && s.past.len() == 1 && s.edits.len() == 1 && s.toast.undo
+        frame(mut scene,s,mut shell)
+        assert card_rect(scene,card,["head","reset"]).w == 0.0 && card_rect(scene,card,["head","name","dot"]).w == 0.0
+        s.undo(false)
+        assert s.record.state.recipe == r && s.past.is_empty()
+    }
+}
+
+test "Tab opens every tool in two columns and side panels keep their own shortcuts" {
+    for (w,h) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
+        let s = local_state()
+        s.rail = false
+        s.card_order = [FRAME,LIGHT,COLOR,CURVE,GRADING,MIXER,DETAIL,OPTICS]
+        s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+        let scene = ui.Scene.open<Msg>(4096,w,h)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        route(mut scene,mut s,mut shell,.Key { key: .Tab })
+        assert s.console_open() && s.inspector && s.bounds.w == w-CONSOLE_W && s.viewport.w == ((w-CONSOLE_W)*2.0).to_u32()
+        assert panel_rect(scene,["root","body","rack"]).w >= CONSOLE_W-1.0
+        let (left,right) = console_columns(s.card_order)
+        assert left.len()+right.len() == 8 && left[0] == FRAME && right[0] == LIGHT
+        for i in 0..8u64 {
+            let card = scene.rect_of(s.card_id(i)) ?? fail bad("Missing card")
+            assert card.w > 270.0 && card.h > 100.0
+        }
+        s.apply(.Drawer(.Toggle))
+        frame(mut scene,s,mut shell)
+        assert panel_rect(scene,["root","body","center"]).w == w-CONSOLE_W-DRAWER_W
+        for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
+            assert !(f.rule is .CanvasOverflow | .ClipSlice | .SiblingOverlap | .ContentOverflow | .DuplicateSiblingKey)
+        }
+        s.apply(.Drawer(.Toggle))
+        frame(mut scene,s,mut shell)
+        let mods = ui.Mods { cmd: true }
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 92 },mods })
+        assert !s.inspector && !s.rail && s.bounds.w == w
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 92 },mods })
+        assert s.inspector && s.console_open()
+        route(mut scene,mut s,mut shell,.Key { key: .Tab })
+        assert !s.console && s.bounds.w == w-RACK_W
+        // With the inspector hidden, Tab brings the tools back in full.
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 93 },mods })
+        route(mut scene,mut s,mut shell,.Key { key: .Tab })
+        assert s.inspector && s.console_open()
+        for masks in [true,false] {
+            s.apply(.Local(if masks { .Masks } else { .Spots }))
+            assert !s.console_open() && s.bounds.w == w-RACK_W-TOOLS_W
+            s.apply(.Key(.Escape))
+            assert s.console_open() && s.bounds.w == w-CONSOLE_W
+        }
+        s.apply(.Crop)
+        assert !s.console_open() && s.bounds.w == w-RACK_W
+        s.apply(.CancelCrop)
+        assert s.console_open() && s.bounds.w == w-CONSOLE_W
+    }
+}
+
+test "panel names used by automation open and reveal the matching card" {
+    for (name,card) in [("basic",LIGHT),("curves",CURVE),("color",MIXER),("grade",GRADING),("optics",OPTICS)] {
+        let s = local_state()
+        s.opened = [false; 8]
+        s.edited_only = true
+        s.record.state.recipe.detail.clarity = 4.0
+        s.resize(ui.WindowInfo { w: 1180.0,h: 720.0,scale: 2.0 })
+        let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        navigate_view(mut s,UiArgs { panel: name.clone() })
+        assert PANEL_NAMES[s.panel] == name && s.opened[card] && !s.edited_only && s.editing()
+        // Fill the stack so the card starts below the fold.
+        s.opened = [true; 8]
+        frame(mut scene,s,mut shell)
+        settle_rack(mut scene,mut s,mut shell)
+        let view = panel_rect(scene,["root","body","rack","controls"])
+        let rect = card_rect(scene,card)
+        assert s.card_scroll is .None && rect.y >= view.y-1.0 && rect.y+32.0 <= view.y+view.h
+    }
+    let s = local_state()
+    s.record.state.recipe.color.bw = true
+    navigate_view(mut s,UiArgs { panel: "color" })
+    assert s.card_scroll is .Some((card,_)) && card == COLOR
+    navigate_view(mut s,UiArgs { panel: "presets" })
+    assert s.drawer_open() && s.editing() && PANEL_NAMES[s.panel] == "presets"
+    s.apply(.Drawer(.Toggle))
+    assert !s.drawer_open() && s.panel == 0
+}
+
+test "the darkroom starts without the library and remembers each view's choice" {
+    provide { std.sys.MemFs() } {
+        let s = sample_state()
+        s.cache = "prefs"
+        assert s.rail
+        s.apply(.Mode(.Loupe))
+        assert !s.rail && s.bounds.w == WINDOW_W-RACK_W
+        s.apply(.ToggleRail)
+        s.apply(.Mode(.Pixels))
+        assert s.rail
+        s.apply(.Mode(.Grid))
+        s.apply(.ToggleRail)
+        assert !s.rail
+        s.checkpoint(1)?
+        let b = State {}
+        b.restore("prefs")
+        assert !b.rail && b.other_rail
+        b.swap_rail()
+        assert b.rail
+    }
+}
+
+test "moving over a preset previews it without history and clicking applies it once" {
+    let s = local_state()
+    s.rail = false
+    let base = soret.catalog.Recipe {}
+    base.crop = soret.catalog.Crop { left: 0.1,angle_deg: 1.5 }
+    base.optics.lens_correction = false
+    base.color.defringe_purple = 30.0
+    base.denoise.luma = 25.0
+    base.spots = [soret.catalog.Spot { x: 0.3,y: 0.4,src_x: 0.5,src_y: 0.4,radius: 0.02 }]
+    base.masks = [soret.catalog.Mask { name: "Sky" }]
+    base.tone.exposure_ev = 1.0
+    s.record.state.recipe = base.clone()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    // P picks. It never opens the drawer.
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 112 } })
+    assert s.record.state.flag == .Pick && !s.drawer
+    let depth = s.past.len()
+    route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 80 },mods: ui.Mods { shift: true } })
+    assert s.drawer_open() && s.record.state.flag == .Pick && s.past.len() == depth
+    assert panel_rect(scene,["root","body","drawer"]).w > 230.0 && panel_rect(scene,["root","body","rack"]).w > 280.0
+    let grid = window_root().child("root").child("body").child("drawer").child("looks").child("built-in")
+    let card = scene.rect_of(grid.child("row").index(1).child("look").index(2)) ?? fail bad("Missing preset")
+    s.render = false
+    route(mut scene,mut s,mut shell,.Move { x: card.x+40.0,y: card.y+30.0 })
+    assert s.look_hover == .Some(2) && s.render && s.record.state.recipe == base
+    let shown = s.render_record().state.recipe
+    assert shown.tone == look(2).tone && shown.crop == base.crop && shown.spots == base.spots
+    assert s.past.len() == depth && s.edits.len() == 1
+    s.render = false
+    route(mut scene,mut s,mut shell,.Move { x: 700.0,y: 400.0 })
+    assert s.look_hover is .None && s.render && s.render_record().state.recipe == base && s.past.len() == depth
+    clicks_at(mut scene,mut s,mut shell,card,1)
+    let r = s.record.state.recipe.clone()
+    assert s.past.len() == depth+1 && s.look_name() == LOOKS[2] && s.look_strength() == 1.0
+    assert r.tone == look(2).tone && r.curves == look(2).curves && r.color.hsl == look(2).color.hsl
+    assert r.crop == base.crop && r.optics == base.optics && r.denoise == base.denoise && r.color.defringe_purple == 30.0
+    assert r.spots == base.spots && r.masks == base.masks
+    s.undo(false)
+    assert s.record.state.recipe == base && s.look_name() == ""
+    s.undo(true)
+    assert s.record.state.recipe == r && s.look_name() == LOOKS[2]
+}
+
+test "preset Amount scales from the applied look, joins one Undo step and resets to 100%" {
+    let s = local_state()
+    s.rail = false
+    s.drawer = true
+    s.reflow()
+    s.apply(.Preset(1))
+    let full = s.record.state.recipe.clone()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let hit = panel_rect(scene,["root","body","drawer","strength","Amount","control","hit"])
+    let mid = hit.x+hit.w/2.0
+    pointer_drag(mut scene,mut s,mut shell,mid,hit.y+9.0,-(hit.w-THUMB)/4.0,0.0)
+    assert std.f32.abs(s.look_strength()-0.5) < 0.011 && s.past.len() == 2
+    let half = s.record.state.recipe.clone()
+    assert half.tone.highlights == -32.0 && std.f32.abs(half.tone.exposure_ev-0.175) < 0.03 && half.wb.temp >= 4.0 && half.wb.temp <= 5.0
+    assert half.color.grade.highlights.hue_deg == full.color.grade.highlights.hue_deg && half.color.grade.highlights.saturation == 11.0
+    s.undo(false)
+    assert s.record.state.recipe == full && s.look_strength() == 1.0
+    s.undo(true)
+    assert s.record.state.recipe == half && std.f32.abs(s.look_strength()-0.5) < 0.011
+    clicks_at(mut scene,mut s,mut shell,hit,2)
+    assert s.record.state.recipe == full && s.look_strength() == 1.0
+    s.apply(.Drawer(.Amount(200.0,false)))
+    assert s.record.state.recipe.tone.highlights == -100.0 && s.record.state.recipe.tone.shadows == 56.0
+    // Overshooting a slider's range loses nothing on the way back.
+    s.apply(.Drawer(.Amount(100.0,false)))
+    assert s.record.state.recipe == full
+    s.apply(.Drawer(.Amount(0.0,false)))
+    assert s.record.state.recipe.is_default()
+    s.apply(.Drawer(.Amount(100.0,false)))
+    assert s.record.state.recipe == full
+    // Sliders moved after the preset keep their distance from it.
+    s.apply(.Set(.Contrast,30.0))
+    s.apply(.Drawer(.Amount(50.0,false)))
+    assert s.record.state.recipe.tone.contrast == 26.0 && s.record.state.recipe.tone.highlights == -32.0
+}
+
+test "saved presets keep looks only, and saving and deleting can be undone" {
+    provide { std.sys.MemFs() } {
+        let s = local_state()
+        s.restore("cache")
+        s.rail = false
+        s.drawer = true
+        s.reflow()
+        s.record.state.recipe = look(4)
+        s.record.state.recipe.crop.turns = 1
+        s.record.state.recipe.denoise.luma = 40.0
+        s.record.state.recipe.masks = [soret.catalog.Mask { name: "Sky" }]
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","drawer","looks","mine-title","save"]),1)
+        assert s.naming
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","drawer","looks","name","field2"]),1)
+        route(mut scene,mut s,mut shell,.Commit { text: "Harbor" })
+        route(mut scene,mut s,mut shell,.Key { key: .Enter })
+        assert !s.naming && s.presets.len() == 1 && s.presets[0].name == "Harbor" && s.presets[0].recipe == look(4)
+        assert s.look_name() == "Harbor" && s.marked_look() == .Some(LOOKS.len())
+        s.checkpoint(1)?
+        let b = State {}
+        b.restore("cache")
+        assert b.presets == s.presets
+        frame(mut scene,s,mut shell)
+        let mine = window_root().child("root").child("body").child("drawer").child("looks").child("mine").child("row").index(0).child("look").index(LOOKS.len())
+        let remove = scene.rect_of(mine.child("frame").child("tools").child("delete")) ?? fail bad("Missing delete button")
+        let recipe = s.record.state.recipe.clone()
+        tap(mut scene,mut s,mut shell,remove)
+        assert s.presets.is_empty() && s.toast.undo && s.record.state.recipe == recipe && s.look_name() == ""
+        s.checkpoint(2)?
+        s.undo(false)
+        assert s.presets == b.presets
+        s.undo(false)
+        assert s.presets.is_empty()
+        // An empty name picks the next free number.
+        s.apply(.SavePreset)
+        s.apply(.SavePreset)
+        assert s.presets.len() == 2 && s.presets[0].name == "Preset 1" && s.presets[1].name == "Preset 2"
+    }
+}
+
+test "preset thumbnails render on the worker, follow the crop and are released with the drawer" {
+    provide { soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(60,40)?)?
+            for i in 0..img.tile.u8_data.len() { img.tile.u8_data[i] = if i%3 == 0 { 180 } else { 80 } }
+            let slot = Slot { id: "a",preview: .Some(move img) }
+            defer slot.close()
+            let s = local_state()
+            s.render = false
+            assert next_job(mut s,1) is .None
+            s.drawer = true
+            s.dragging = true
+            assert next_job(mut s,1) is .None
+            s.dragging = false
+            let version = 0u64
+            for i in 0..LOOKS.len() {
+                let work = s.take_work(1) ?? fail bad("Missing thumbnail job")
+                assert work.job is .Look(item,recipe,key,_) && item.id == "a" && key == look_key(i,LOOKS[i]) && recipe == look(i)
+                let done = run_job(mut slot,work,stop.token())
+                let .Ok(.Look(photo,key,n,pixels)) = done.value else { fail bad("Expected a thumbnail") }
+                assert photo == "a" && pixels is .Some(px) && px.w == 60 && px.h == 40
+                version = n
+                s.install_look(mut win,photo,key.clone(),n,.None)
+                s.busy = false
+            }
+            assert s.look_tiles.len() == LOOKS.len() && next_job(mut s,2) is .None
+            s.record.state.recipe.tone.exposure_ev = 1.0
+            assert next_job(mut s,3) is .None
+            s.record.state.recipe.crop.left = 0.2
+            assert next_job(mut s,4) is .Some(.Look(_,r,_,n)) && n > version && r.crop.left == 0.2
+            // Results for an older crop or another photo are dropped.
+            let count = s.look_tiles.len()
+            s.install_look(mut win,"a","built-in/Old",version,.None)
+            s.install_look(mut win,"b","built-in/Old",version+1,.None)
+            assert s.look_tiles.len() == count
+            s.apply(.Drawer(.Toggle))
+            s.prune(mut win)
+            assert s.look_tiles.is_empty()
+        }
+    }
+}
+
+test "grading wheels are hollow rings and a double click clears only the hue" {
+    provide { ui.WindowHost } {
+        let s = local_state()
+        s.opened = [false,false,false,true,false,false,false,false]
+        let win = ui.Window.headless(.Dark)
+        s.prepare_wheel(mut win)
+        assert s.disk_px == (WHEEL*2.0).to_u64()
+        for degrees in 0..360u64 {
+            let a = wheel_rgb(degrees.to_f32(),0.62)
+            let b = wheel_rgb(((degrees+1)%360).to_f32(),0.62)
+            for c in 0..3u64 { assert std.f32.abs(a[c]-b[c]) < 0.02 }
+        }
+        let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        for zone in 0..3u64 { assert card_rect(scene,GRADING,["body","wheels",ZONES[zone],"control","hit"]).w == 76.0 }
+        let ring = card_rect(scene,GRADING,["body","wheels","Highlights","wheel"])
+        let slider = card_rect(scene,GRADING,["body","wheels","Highlights","control","hit"])
+        clicks_at(mut scene,mut s,mut shell,slider,1)
+        s.commit_slider()
+        let light = s.record.state.recipe.color.grade.highlights.luminance
+        assert light > 30.0 && s.past.len() == 1
+        pointer_drag(mut scene,mut s,mut shell,ring.x+34.0,ring.y+34.0,20.0,0.0)
+        let w = s.record.state.recipe.color.grade.highlights
+        assert w.saturation > 50.0 && w.luminance == light && s.past.len() == 2
+        clicks_at(mut scene,mut s,mut shell,ring,2)
+        let after = s.record.state.recipe.color.grade.highlights
+        assert after.saturation == 0.0 && after.luminance == light && s.past.len() == 3
+        s.undo(false)
+        assert s.record.state.recipe.color.grade.highlights == w
+    }
+}
+
+test "the redesigned views keep their layout at every supported size" {
+    for (w,h) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
+        for view in 0..6u64 {
+            let s = local_state()
+            s.rail = false
+            s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+            s.record.state.recipe = look(7)
+            s.record.state.recipe.crop.left = 0.1
+            s.opened = [true; 8]
+            s.dark = view%2 == 0
+            s.presets = [Preset { name: "A long name for a saved preset that cannot fit",recipe: look(1) }]
+            match view {
+                0 | 1 => {},
+                2 => { s.apply(.Drawer(.Toggle)); s.apply(.Drawer(.Name(true))) },
+                3 => { s.apply(.Drawer(.Toggle)); s.apply(.Preset(2)); s.apply(.Cards(.Edited(true))) },
+                4 => s.apply(.Cards(.Edited(true))),
+                _ => { s.apply(.Drawer(.Toggle)); s.apply(.Cards(.Console)); s.apply(.Cards(.Bypass(LIGHT))) },
+            }
+            let scene = ui.Scene.open<Msg>(4096,w,h)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            frame(mut scene,s,mut shell)
+            for f in ui.lint_layout(scene,ui.LayoutLintConfig {}) {
+                let known = f.rule is .RowAlignmentDrift | .PillPadAsymmetry
+                let note = if known { "" } else { "$w view $view: ${f.rule.slug()} ${f.detail} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}" }
+                assert note == ""
+            }
+        }
+    }
+}
+
+priv fn hover_portra(mut s: State) {
+    s.drawer = true
+    s.reflow()
+    s.apply(.Drawer(.Hover(2)))
+    assert s.look_hover == .Some(2) && s.render_record().state.recipe != s.record.state.recipe
+    s.render = false
+}
+
+test "a preset preview ends in every view that hides or leaves the drawer" {
+    // Portra Warm under the pointer, M, off the photo, Escape.
+    let s = local_state()
+    s.rail = false
+    s.record.state.recipe.tone.exposure_ev = 0.5
+    let saved = s.record.state.recipe.clone()
+    assert LOOKS[2] == "Portra Warm"
+    hover_portra(mut s)
+    s.key(.Char { ch: 109 })
+    // Masks draws the saved edit again at once.
+    assert s.panel == MASKS && s.look_hover is .None && s.render && s.render_record().state.recipe == saved
+    s.apply(.Drawer(.Leave(2)))
+    s.key(.Escape)
+    assert s.drawer_open() && s.look_hover is .None && s.render_record().state.recipe == saved && s.record.state.recipe == saved
+    for step in 0..9u64 {
+        let s = local_state()
+        s.rail = false
+        hover_portra(mut s)
+        match step {
+            0 => s.apply(.Local(.Spots)), 1 => s.apply(.Pair(.Toggle)), 2 => s.apply(.Mode(.Grid)), 3 => s.apply(.Proof(.Toggle)),
+            4 => s.apply(.Crop), 5 => s.apply(.Move(1)), 6 => s.apply(.Drawer(.Toggle)), 7 => s.apply(.Search("raw:true")), _ => s.apply(.Mode(.Pixels)),
+        }
+        assert s.look_hover is .None
+        if step != 2 && step != 5 && step != 7 { assert s.render && s.render_record().state.recipe.tone == s.record.state.recipe.tone }
+    }
+}
+
+test "presets made only of a wheel, a curve or a weak slider are recognized at any strength" {
+    let tinted = soret.catalog.Recipe {}
+    set_wheel(mut tinted.color.grade,0,soret.catalog.GradeWheel { hue_deg: 215.0,saturation: 40.0 })
+    let lifted = soret.catalog.Recipe {}
+    lifted.color.grade.shadows.luminance = 24.0
+    let bent = soret.catalog.Recipe {}
+    bent.curves.master = curve([(0.0,0.02),(0.5,0.53),(1.0,1.0)])
+    let mixed = tinted.clone()
+    // One step of contrast says little about the strength. The wheel does.
+    mixed.tone.contrast = 1.0
+    for preset in [tinted,lifted,bent,mixed] {
+        let s = local_state()
+        s.rail = false
+        s.drawer = true
+        s.reflow()
+        s.presets = [Preset { name: "Mine",recipe: preset.clone() }]
+        s.apply(.Preset(LOOKS.len()))
+        for percent in [150.0f32,70.0,135.0,100.0,150.0] {
+            s.apply(.Drawer(.Amount(percent,false)))
+            let r = s.record.state.recipe.clone()
+            s.look = .None
+            s.recall_look()
+            // Whole steps can make neighboring strengths identical. The one
+            // found always redraws this exact edit.
+            assert s.look_name() == "Mine" && std.f32.abs(s.look_strength()*100.0-percent) <= 2.0
+            assert apply_look(soret.catalog.Recipe {},preset,s.look_strength()) == r
+            if percent == 150.0 || percent == 100.0 { assert std.f32.abs(s.look_strength()*100.0-percent) < 0.5 }
+        }
+        // Any other edit is not that preset.
+        s.record.state.recipe.tone.shadows = 12.0
+        s.recall_look()
+        assert s.look_name() == ""
+    }
+    // Built-in looks keep their names at any strength as well.
+    for i in 0..LOOKS.len() {
+        for percent in [40.0f32,85.0,100.0,160.0] {
+            let s = local_state()
+            s.record.state.recipe = apply_look(soret.catalog.Recipe {},look(i),percent/100.0)
+            s.recall_look()
+            assert s.look_name() == LOOKS[i] && std.f32.abs(s.look_strength()*100.0-percent) <= 2.0
+        }
+    }
+}
+
+// Relative luminance contrast as WCAG defines it.
+priv fn contrast(a: u32, b: u32) -> f32 {
+    let light: [f32; 2] = [0.0,0.0]
+    let colors = [a,b]
+    for i in 0..2u64 {
+        let shares = [0.2126f32,0.7152,0.0722]
+        for c in 0..3u64 {
+            let raw = ((colors[i]/[65536u32,256,1][c])%256).to_f32()/255.0
+            light[i] += shares[c]*(if raw <= 0.04045 { raw/12.92 } else { std.f32.pow((raw+0.055)/1.055,2.4) })
+        }
+    }
+    (std.f32.max(light[0],light[1])+0.05)/(std.f32.min(light[0],light[1])+0.05)
+}
+
+test "the quiet ink stays readable on every surface that carries a label" {
+    for dark in [true,false] {
+        let p = palette(dark)
+        for surface in [p.chrome,p.card,p.tile,p.raise,p.well] { assert contrast(p.soft,surface) >= 4.5 && contrast(p.text,surface) >= 4.5 }
+    }
+}
+
+test "a narrow footer drops whole facts and keeps the rest in a tooltip" {
+    for (w,h) in [(1180.0f32,720.0f32),(1440.0,900.0)] {
+        for (drawer,console) in [(false,false),(true,false),(false,true),(true,true)] {
+            let s = local_state()
+            s.rail = false
+            s.drawer = drawer
+            s.console = console
+            let m = s.record.meta.clone()
+            m.filename = "DSC04821.ARW"
+            m.make = "Sony"
+            m.model = "ILCE-7M4"
+            m.lens = "FE 35mm F1.4 GM"
+            m.focal_length_mm = .Some(35.0)
+            m.f_number = .Some(2.8)
+            m.exposure_num = .Some(1)
+            m.exposure_den = .Some(250)
+            m.iso = .Some(100)
+            m.byte_size = 49400000
+            s.record.meta = move m
+            s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+            let scene = ui.Scene.open<Msg>(4096,w,h)
+            defer scene.close()
+            let shell = ui.FakeShell {}
+            frame(mut scene,s,mut shell)
+            let strip = ["root","body","center","strip"]
+            let info = panel_rect(scene,["root","body","center","strip","info"])
+            // Room for the name and the first facts, beside Fit and 1:1.
+            assert info.w >= 120.0 && panel_rect(scene,["root","body","center","strip","zoom"]).w == 118.0
+            let copy = panel_rect(scene,["root","body","center","strip","virtual"])
+            if copy.w > 0.0 { assert info.x+info.w <= copy.x } else { assert drawer && console && w < 1200.0 }
+            assert panel_rect(scene,strip).w >= 300.0
+            route(mut scene,mut s,mut shell,.Move { x: info.x+10.0,y: info.y+8.0 })
+            let tip = hover_info(scene,scene.hovered(),0,s.record.meta)
+            for part in ["DSC04821.ARW","Sony ILCE-7M4","FE 35mm F1.4 GM","35 mm","f/2.8","1/250","ISO 100","640 × 480","47.1 MB"] { assert tip.title.contains(part) }
+        }
+    }
+}

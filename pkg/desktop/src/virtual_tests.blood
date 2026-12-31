@@ -18,7 +18,7 @@ test "continuous scrolling, thumb size, scrollbar and filmstrip reach the last p
         defer scene.close()
         let shell = ui.FakeShell {}
         let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-        let slider = panel_rect(scene,["root","body","center","grid","overview","size","slider"])
+        let slider = panel_rect(scene,["root","body","center","strip","scale","size","slider"])
         assert slider.w == 112.0
         pointer_drag(mut scene,mut s,mut shell,slider.x+50.0,slider.y+8.0,-48.0,0.0)
         assert s.thumb == 120 && s.bounds.cols >= 6

@@ -1,13 +1,40 @@
 namespace soret.desktop
 
-@derive(Copy,Eq,std.Json)
+@derive(Eq,std.Json)
 priv struct Preferences {
     width: u64, height: u64, rail: bool, inspector: bool, sort: u64, panel: u64, thumb: u64,
+    darkroom_rail: bool, dark: bool, blood_accent: bool, dark_mat: bool,
+    card_order: Vec<u64>, cards_open: Vec<bool>, console: bool, drawer: bool,
 }
 
 pub fn State.preferences(s: State) -> Preferences {
+    let grid = s.mode == .Grid
     Preferences { width: std.f32.round(s.window.w).to_u64(),height: std.f32.round(s.window.h).to_u64(),
-        rail: s.rail,inspector: s.inspector,sort: s.sort,panel: s.panel,thumb: s.thumb }
+        rail: if grid { s.rail } else { s.other_rail },darkroom_rail: if grid { s.other_rail } else { s.rail },
+        inspector: s.inspector,sort: s.sort,panel: if s.panel == 4 { 0 } else { s.panel },thumb: s.thumb,
+        dark: s.dark,blood_accent: s.blood_accent,dark_mat: s.dark_mat,
+        card_order: s.card_order.to_vec(),cards_open: s.opened.to_vec(),console: s.console,drawer: s.drawer }
+}
+
+priv fn saved_flag(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    if obj.get_view(key) is .Some(v) && v.as_bool() is .Some(b) { return b }
+    fallback
+}
+
+// Every tool must appear exactly once. Anything else keeps the old order.
+priv fn saved_order(obj: std.json.Value, fallback: [u64; 8]) -> [u64; 8] {
+    let list = obj.get_view("card_order") ?? return fallback
+    let out = fallback
+    let seen = [false; 8]
+    if list.len() != 8 { return fallback }
+    for i in 0..8u64 {
+        let item = list.at_view(i) ?? return fallback
+        let n = item.as_u64() ?? return fallback
+        if n >= 8 || seen[n] { return fallback }
+        seen[n] = true
+        out[i] = n
+    }
+    out
 }
 
 // Validate fields independently. An unknown panel or corrupt dimension
@@ -19,11 +46,28 @@ pub fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
     if obj.get_view("width") is .Some(v) && v.as_u64() is .Some(n) && n >= 1180 && n <= 16384 { s.window.w = n.to_f32() }
     if obj.get_view("height") is .Some(v) && v.as_u64() is .Some(n) && n >= 720 && n <= 16384 { s.window.h = n.to_f32() }
     if obj.get_view("sort") is .Some(v) && v.as_u64() is .Some(n) && n < SORTS.len() { s.sort = n }
-    if obj.get_view("panel") is .Some(v) && v.as_u64() is .Some(n) && n < PANEL_NAMES.len() { s.panel = n }
-    if obj.get_view("rail") is .Some(v) && v.as_bool() is .Some(b) { s.rail = b }
-    if obj.get_view("inspector") is .Some(v) && v.as_bool() is .Some(b) { s.inspector = b }
+    if obj.get_view("panel") is .Some(v) && v.as_u64() is .Some(n) && n < PANEL_NAMES.len() {
+        // Presets used to be an inspector panel. They have their own drawer now.
+        s.panel = if n == 4 { 0 } else { n }
+        s.drawer = n == 4
+    }
+    let grid = s.mode == .Grid
+    let library = saved_flag(obj,"rail",if grid { s.rail } else { s.other_rail })
+    let darkroom = saved_flag(obj,"darkroom_rail",if grid { s.other_rail } else { s.rail })
+    s.rail = if grid { library } else { darkroom }
+    s.other_rail = if grid { darkroom } else { library }
+    s.inspector = saved_flag(obj,"inspector",s.inspector)
+    s.dark = saved_flag(obj,"dark",s.dark)
+    s.blood_accent = saved_flag(obj,"blood_accent",s.blood_accent)
+    s.dark_mat = saved_flag(obj,"dark_mat",s.dark_mat)
+    s.console = saved_flag(obj,"console",s.console)
+    s.drawer = saved_flag(obj,"drawer",s.drawer)
+    s.card_order = saved_order(obj,s.card_order)
+    if obj.get_view("cards_open") is .Some(list) && list.len() == 8 {
+        for i in 0..8u64 { if list.at_view(i) is .Some(v) && v.as_bool() is .Some(b) { s.opened[i] = b } }
+    }
     if obj.get_view("thumb") is .Some(v) && v.as_u64() is .Some(n) && n >= 120 && n <= 320 { s.thumb = n }
-    s.bounds = layout(s.window.w,s.window.h,s.window.scale,s.rail,s.inspector,s.thumb)
+    s.bounds = s.frame(s.window.w,s.window.h,s.window.scale,s.inspector)
     s.saved_preferences = .Some(s.preferences())
 }
 
@@ -39,7 +83,7 @@ pub fn State.preferences_due(mut s: State, ms: u64) -> bool {
 
 pub fn State.save_preferences(mut s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     let prefs = s.preferences()
-    if s.cache == "" || s.saved_preferences == .Some(prefs) || prefs.width < 1180 || prefs.height < 720 { return }
+    if s.cache == "" || s.saved_preferences == .Some(prefs.clone()) || prefs.width < 1180 || prefs.height < 720 { return }
     std.sys.Fs.make_dir_all(s.cache)?
     let path = soret.catalog.join_path(s.cache,"preferences.json")
     std.sys.Fs.write_atomic(path,std.json.encode(prefs))?

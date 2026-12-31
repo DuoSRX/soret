@@ -102,8 +102,8 @@ test "mouse slider release returns arrows and Backspace to photo commands and pr
         defer scene.close()
         let shell = ui.FakeShell {}
         let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-        let hit = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","control","hit"])
-        pointer_drag(mut scene,mut s,mut shell,hit.x+90.0,hit.y+10.0,20.0,0.0)
+        let hit = panel_rect(scene,["root","body","rack","controls","light","body","Exposure","control","hit"])
+        pointer_drag(mut scene,mut s,mut shell,hit.x+150.0,hit.y+10.0,20.0,0.0)
         assert scene.focused().is_none() && s.toast.text == "" && s.record.state.recipe.tone.exposure_ev > 0.0
         route(mut scene,mut s,mut shell,.Key { key })
         if key == .Right { assert s.id() == "b" }
@@ -117,7 +117,7 @@ test "numeric readout click accepts decimal comma and horizontal scrub groups hi
     defer scene.close()
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-    let box = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","readout"])
+    let box = panel_rect(scene,["root","body","rack","controls","light","body","Exposure","head","readout"])
     clicks_at(mut scene,mut s,mut shell,box,1)
     route(mut scene,mut s,mut shell,.Commit { text: "1,5" })
     route(mut scene,mut s,mut shell,.Key { key: .Enter })
@@ -135,12 +135,16 @@ test "disabled controls retain the enabled button geometry and label box" {
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let copy = panel_rect(scene,["root","body","rack","actions","clipboard","copy"])
-    for key in ["paste","Reset"] {
-        let button = panel_rect(scene,["root","body","rack","actions","clipboard",key.clone()])
-        let label = panel_rect(scene,["root","body","rack","actions","clipboard",key.clone(),"label"])
-        assert button.w > 0.0 && button.h == copy.h && button.y == copy.y
-        assert label.h == button.h && label.y == button.y
-    }
+    let paste = panel_rect(scene,["root","body","rack","actions","clipboard","paste"])
+    let label = panel_rect(scene,["root","body","rack","actions","clipboard","paste","label"])
+    assert paste.w > 0.0 && paste.h == copy.h && paste.y == copy.y
+    assert label.h == paste.h && label.y == paste.y
+    let some = panel_rect(scene,["root","body","rack","controls","more","selective"])
+    let all = panel_rect(scene,["root","body","rack","controls","more","Reset"])
+    assert all.w > 0.0 && all.h == some.h && all.y == some.y
+    s.apply(.Mode(.Loupe))
+    scene.invalidate()
+    let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let back = panel_rect(scene,["root","body","center","strip","navigation","previous"])
     let next = panel_rect(scene,["root","body","center","strip","navigation","next"])
     assert back.h == next.h && back.w == next.w && back.y == next.y
@@ -162,13 +166,13 @@ test "labels use display names and transient feedback stays above Filmstrip with
     let film = panel_rect(scene,["root","body","center","film"])
     let toast = panel_rect(scene,["feedback","toast"])
     assert toast.h > 0.0 && toast.y+toast.h < film.y
-    let button = panel_rect(scene,["root","body","center","strip","info"])
+    let button = panel_rect(scene,["root","body","center","strip","zoom"])
     s.apply(.Copy)
     assert s.notice == "" && s.toast.text == "Recipe copied" && !s.expire_toast(100)
     scene.invalidate()
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-    assert panel_rect(scene,["root","body","center","strip","metadata","top","file"]).w > 0.0
-    assert panel_rect(scene,["root","body","center","strip","info"]).y == button.y
+    assert panel_rect(scene,["root","body","center","strip","info"]).w > 0.0
+    assert button.w > 0.0 && panel_rect(scene,["root","body","center","strip","zoom"]).y == button.y
     assert s.expire_toast(4500)
     s.apply(.Set(.Exposure,1.0))
     assert s.toast.text == ""

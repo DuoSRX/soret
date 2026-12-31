@@ -60,6 +60,8 @@ priv struct TextRow {
     title: str,
     caption: str,
     stack: str,
+    // The original's ID, for an original and all of its virtual copies.
+    source: str,
     cover: Option<CoverStamp>,
     tags: Vec<u32> = [],
     albums: Vec<u32> = [],
@@ -130,7 +132,7 @@ priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord, move cover: Opt
         name: r.meta.filename.lower(), make: r.meta.make.lower(), model: r.meta.model.lower(),
         date: move date, month: intern(mut idx.names, month),
         title: r.state.title.lower(), caption: r.state.caption.lower(),
-        stack: r.state.stack_id.clone() ?? "", cover: move cover,
+        stack: r.state.stack_id.clone() ?? "", source: r.meta.source_id.clone() ?? r.meta.id.clone(), cover: move cover,
     }
     for tag in r.state.tags { text.tags.push(intern(mut idx.names, tag)) }
     for album in r.state.albums { text.albums.push(intern(mut idx.names, album)) }
@@ -163,6 +165,7 @@ priv fn matches_text(names: Names, row: Row, text: TextRow, term: Term) -> bool 
         .Title(v) => text.title.contains(v),
         .Caption(v) => text.caption.contains(v),
         .Stack(v) => text.stack == v,
+        .Source(v) => text.source == v,
         .Camera(v) => names.folded[row.camera.to_u64()].contains(v),
         .Make(v) => text.make.contains(v),
         .Model(v) => text.model.contains(v),

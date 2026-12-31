@@ -1,0 +1,438 @@
+namespace soret.desktop
+
+priv const FAN_W: f32 = 9.0
+
+// Marks printed on a photo keep fixed inks in every theme.
+priv const PHOTO_INK: u32 = 0xf6f6f8
+
+// Where a stack or a set of virtual copies was opened from.
+priv struct Unfolded { query: str, collapse: bool, id: str, shown: str }
+
+pub fn State.unfolded_here(s: State) -> bool { s.unfolded is .Some(u) && s.query == u.shown }
+
+pub fn State.unfold(mut s: State, move query: str, id: str) {
+    let origin = if s.unfolded_here() { std.mem.replace(mut s.unfolded,.None) } else { Option<Unfolded>.None }
+    s.unfolded = .Some(if move origin is .Some(u) { Unfolded { shown: query.clone(),..move u } }
+        else { Unfolded { query: s.query.clone(),collapse: s.collapse,id: id.clone(),shown: query.clone() } })
+    s.search(move query,false)
+}
+
+// Return to the results the stack was opened from, with its cover in view.
+pub fn State.fold(mut s: State) {
+    let u = std.mem.replace(mut s.unfolded,.None) ?? return
+    s.search(move u.query,u.collapse)
+    s.history_focus = move u.id
+}
+
+// A photo and its virtual copies. Other photos may share the file name.
+priv fn copies_query(root: str) -> str { "source:$root" }
+
+// Masters among the loaded photos, with how many copies each one has.
+pub fn State.copy_counts(s: State) -> Map<str,u64> {
+    let counts = Map.new<str,u64>()
+    count_copies(mut counts,s.items)
+    for page in s.pages { count_copies(mut counts,page.items) }
+    move counts
+}
+
+priv fn count_copies(mut counts: Map<str,u64>, items: [soret.catalog.PhotoSummary]) {
+    for p in items { if p.source_id is .Some(id) { counts.insert(id.clone(),(counts.lookup(id) ?? 0)+1) } }
+}
+
+// A photo under edit can be a hair off its row's shape. Cover small
+// differences and only letterbox shapes the row had to clamp.
+priv fn cover(texture: Texture, w: f32, h: f32) -> ui.Size {
+    let tw = texture.w.to_f32()
+    let th = texture.h.to_f32()
+    let off = (tw/th)/(w/h)
+    if off < 0.8 || off > 1.25 { return fit(texture,w,h,0.0) }
+    let k = std.f32.max(w/tw,h/th)
+    ui.Size { w: tw*k,h: th*k }
+}
+
+// Widths of what a photo carries along its bottom edge. A badge has three:
+// roomy, compact, and its text alone. Zero means the photo has none.
+@derive(Copy)
+priv struct MarkSizes { stack: [f32; 3] = [0.0,0.0,0.0], copies: [f32; 3] = [0.0,0.0,0.0], dot: f32 = 0.0, short: f32 = 0.0, full: f32 = 0.0 }
+
+// Where those marks go. What cannot fit is left out, never drawn on top.
+@derive(Copy)
+priv struct TileMarks {
+    size: u64 = 0,
+    stack: Option<ui.Rect> = .None, copies: Option<ui.Rect> = .None,
+    label: f32 = 0.0, stars: bool = false, all_stars: bool = false,
+    // The left end of the badges beside the rating.
+    right: f32 = 0.0,
+}
+
+// Badges share the bottom row with the rating while there is room. On a
+// narrow photo they shrink and move up, one row at a time, below the flag.
+priv fn place_marks(w: f32, h: f32, z: MarkSizes, flag: bool) -> TileMarks {
+    let out = TileMarks {}
+    let lead = if z.dot > 0.0 && z.short > 0.0 { z.dot+4.0 } else { z.dot }
+    let stars = z.short > 0.0 && 7.0+lead+z.short+5.0 <= w
+    for size in 0..3u64 {
+        out = TileMarks { size,stars,label: if stars { lead+z.short } else { z.dot },right: w-5.0 }
+        let tall = if size == 0 { 20.0f32 } else { 18.0 }
+        let y = h-(if size == 0 { 25.0 } else { 23.0 })
+        let right = w-5.0
+        let left = if out.label > 0.0 { 7.0+out.label+4.0 } else { 5.0 }
+        let fits = true
+        for i in 0..2u64 {
+            let bw = if i == 0 { z.stack[size] } else { z.copies[size] }
+            if bw == 0.0 { continue }
+            let placed = false
+            while !placed && y >= 4.0 {
+                let from = if flag && y < 28.0 { std.f32.max(left,30.0) } else { left }
+                if right-bw >= from {
+                    let place = ui.Rect.new(right-bw,y,bw,tall)
+                    if i == 0 { out.stack = .Some(place) } else { out.copies = .Some(place) }
+                    right -= bw+4.0
+                    if y > h-26.0 { out.right = right }
+                    placed = true
+                    continue
+                }
+                // Roomy badges only ever sit beside the rating.
+                if size == 0 { break }
+                y -= 20.0
+                right = w-5.0
+                left = 5.0
+            }
+            if !placed { fits = false }
+        }
+        if fits { break }
+    }
+    out.all_stars = out.stars && 7.0+lead+z.full <= out.right
+    if out.all_stars { out.label = lead+z.full }
+    out
+}
+
+priv fn mark_sizes(mut v: ui.View<Msg>, p: soret.catalog.PhotoSummary, stacked: bool, copies: u64) -> MarkSizes {
+    let bold = ui.Font.sized(11.0,ui.FACE_SEMIBOLD)
+    let plain = ui.Font.sized(11.0,ui.FACE_REGULAR)
+    let z = MarkSizes {}
+    if stacked {
+        let n = std.f32.ceil(v.measure_text("${p.stack_count}",bold))
+        z.stack = [std.f32.max(42.0,n+24.0),n+21.0,std.f32.max(16.0,n+8.0)]
+    }
+    if p.source_id is .Some {
+        let n = std.f32.ceil(v.measure_text("VC",bold))
+        z.copies = [std.f32.max(28.0,n+8.0),n+8.0,n+6.0]
+    } else if copies > 0 {
+        let n = std.f32.ceil(v.measure_text("${copies+1}",bold))
+        z.copies = [std.f32.max(42.0,n+24.0),n+21.0,std.f32.max(16.0,n+8.0)]
+    }
+    if p.color_label != .None { z.dot = 8.0 }
+    if p.rating > 0 {
+        z.short = std.f32.ceil(v.measure_text("★${p.rating}",plain))
+        z.full = std.f32.ceil(v.measure_text(std.text.repeat("★",p.rating.to_u64()),plain))
+    }
+    z
+}
+
+priv fn photo_badge(mut v: ui.View<Msg>, key: str, icon: str, text: str, r: ui.Rect, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(hex(0x0b0b0d,0.72)),hover_bg: .Some(hex(0x0b0b0d,0.95)),radius: 5.0 })
+    v.row(key,ui.Box { w: fixed(r.w),h: fixed(r.h),align: .Center,justify: .Center,gap: if r.h < 20.0 { 3.0 } else { 4.0 },style }) { mut v =>
+        if icon != "" { symbol(mut v,"glyph",icon,10.0,ink(mut v,PHOTO_INK,10.0)) }
+        v.text("label",text,ink(mut v,PHOTO_INK,11.0,ui.FACE_SEMIBOLD))
+    }
+    v.on_click(move msg)
+    v.describe(0,label)
+}
+
+priv fn grid_tile(mut v: ui.View<Msg>, i: u64, p: soret.catalog.PhotoSummary, s: State, t: Theme, w: f32, h: f32, copies: u64) {
+    let active = p.id == s.id()
+    let on = active || s.marked.contains(p.id)
+    let opened = s.unfolded_here()
+    let stack = if p.stack_count > 1 && (s.collapse || opened || p.stack_cover) { p.stack_id.clone() } else { Option<str>.None }
+    // Slivers mean photos are tucked behind this one.
+    let fan = w >= 60.0 && (stack is .Some && s.collapse || copies > 0 && !opened)
+    let iw = if fan { w-FAN_W } else { w }
+    let small = w < 96.0
+    v.stack(p.id,ui.Box.fixed(w,h)) { mut v =>
+        v.stack("photo",ui.Box.fixed(w,h)) { mut v =>
+            let mat = v.style(ui.Style { bg: .Some(hex(t.p.tile)),radius: 3.0,clip_children: true })
+            v.row("mat",ui.Box { w: fixed(iw),h: .Fill,align: .Center,justify: .Center,style: mat }) { mut v =>
+                if s.tile(tile_key(p)) is .Some(index) {
+                    let tex = s.tiles[index].texture
+                    if !tex.handle.is_none() {
+                        let shade = v.style(ui.Style { opacity: if p.flag == .Reject { 0.32 } else { 1.0 } })
+                        v.image_styled("image",cover(tex,iw,h),tex.handle,shade)
+                    } else if !small { v.text("failed","Preview unavailable",t.note) }
+                }
+            }
+            if fan {
+                for k in 0..3u64 {
+                    let inset = 4.0+5.0*k.to_f32()
+                    let color = if t.p.dark { [0x8a8b93u32,0x64656c,0x45464d] } else { [0x9a9ba4u32,0xb4b5bd,0xcfd0d7] }
+                    v.col_at("sliver",k,at(iw+1.0+3.0*k.to_f32(),inset)) { mut v =>
+                        v.rect("edge",ui.Box.fixed(2.0,std.f32.max(2.0,h-2.0*inset)).with_style(fill(mut v,color[k],1.0)))
+                    }
+                }
+            }
+            let edited = p.recipe_rev > 0 && !small
+            let copy = p.source_id is .Some
+            if p.rating > 0 || p.color_label != .None || edited || copy || stack is .Some || copies > 0 {
+                v.col("shade",at(0.0,h-34.0)) { mut v =>
+                    let style = v.style(ui.Style { gradient: .Some(ui.Gradient { from: hex(0x000000,0.0),to: hex(0x000000,0.62),vertical: true }),
+                        bg: .Some(hex(0x000000,0.0)),radii: .Some(ui.CornerRadii.new(0.0,0.0,3.0,3.0)) })
+                    v.rect("fade",ui.Box.fixed(iw,34.0).with_style(style))
+                }
+            }
+            let marks = place_marks(iw,h,mark_sizes(mut v,p,stack is .Some,copies),p.flag != .None)
+            if stack is .Some(id) && marks.stack is .Some(place) {
+                v.col("stack",at(place.x,place.y)) { mut v =>
+                    photo_badge(mut v,"count",if marks.size == 2 { "" } else { "square.on.square" },"${p.stack_count}",place,
+                        if opened { "Collapse stack of ${p.stack_count} photos" } else { "Show stack of ${p.stack_count} photos" },
+                        if opened { Msg.Library(.Fold) } else { Msg.Library(.Expand(id.clone())) })
+                }
+            }
+            if marks.copies is .Some(place) {
+                v.col("copies",at(place.x,place.y)) { mut v =>
+                    photo_badge(mut v,"count",if copy || marks.size == 2 { "" } else { "rectangle.on.rectangle" },if copy { "VC" } else { "${copies+1}" },place,
+                        if opened { "Collapse virtual copies" } else if copy { "Virtual copy. Show every version" } else { "Show ${copies+1} versions of this photo" },
+                        if opened { Msg.Library(.Fold) } else { Msg.Library(.Copies(p.source_id.clone() ?? p.id.clone())) })
+                }
+            }
+            if edited && marks.right-14.0 >= 7.0+marks.label+4.0 {
+                v.col("edited",at(marks.right-14.0,h-20.0)) { mut v => symbol(mut v,"mark","slider.horizontal.3",11.0,ink(mut v,PHOTO_INK,11.0)) }
+            }
+            if marks.label > 0.0 {
+                v.col("rating",at(7.0,h-21.0)) { mut v =>
+                    v.row("marks",ui.Box { w: .Hug,h: fixed(14.0),align: .Center,gap: 4.0 }) { mut v =>
+                        if p.color_label != .None { dot(mut v,"color",label_color(p.color_label,t.p),8.0) }
+                        if marks.stars {
+                            let stars = if marks.all_stars { std.text.repeat("★",p.rating.to_u64()) } else { "★${p.rating}" }
+                            v.text("stars",stars,ink(mut v,PHOTO_INK,11.0))
+                        }
+                    }
+                    v.describe(0,"${p.rating} stars")
+                }
+            }
+            if p.flag != .None {
+                v.col("flag",at(6.0,6.0)) { mut v =>
+                    let pick = p.flag == .Pick
+                    let well = v.style(ui.Style { bg: .Some(hex(0x0b0b0d,0.66)),corners: .Circle })
+                    v.row("well",ui.Box.fixed(20.0,20.0).with_style(well).with_align(.Center).with_justify(.Center)) { mut v =>
+                        symbol(mut v,"mark",if pick { "flag.fill" } else { "xmark" },if pick { 11.0 } else { 9.0 },ink(mut v,if pick { 0x58cf9c } else { 0xff7a78 },11.0,ui.FACE_SEMIBOLD))
+                    }
+                }
+            }
+            // A hairline inside the ring keeps it visible on any photo.
+            let ring = v.style(ui.Style { radius: 3.0,border_w: if on { 2.5 } else { 0.0 },border: .Some(hex(if active { t.p.accent } else { t.p.soft })),
+                hover_border: .Some(hex(if active { t.p.accent } else { t.p.soft })) })
+            v.row("ring",ui.Box { w: fixed(iw),h: .Fill,style: ring,pad: ui.Insets.all(2.5) }) { mut v =>
+                if on { v.rect("line",ui.Box.fill().with_style(v.style(ui.Style { radius: 1.0,border_w: 1.0,border: .Some(hex(0x000000,0.55)) }))) }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        match ev.kind {
+            .Down { button: .Left, clicks } => {
+                .Send(Msg.Choose(i,clicks >= 2,ev.mods.cmd || ev.mods.ctrl,ev.mods.shift))
+            },
+            _ => .Pass,
+        }
+    }
+    v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },p.filename)
+}
+
+priv fn grid_filters(mut v: ui.View<Msg>, s: State, t: Theme, w: f32, titled: bool) {
+    let terms = query_terms(s.query)
+    let widths = [55.0f32,48.0,60.0,60.0,50.0]
+    let wide = w >= 860.0
+    v.row("filters",ui.Box { h: fixed(30.0),align: .Center,gap: 4.0 }) { mut v =>
+        if titled {
+            let tools = if wide { 206.0f32 } else { 60.0 }
+            let room = w-293.0-tools-24.0
+            let count = if s.selection is .Some { "Selecting…" } else if s.total == 1 { "1 photo" }
+                else if s.id() == "" || s.pinned != "" { "${s.total} photos" } else { "${s.position()} of ${s.total}" }
+            let font = ui.Font.sized(12.5,ui.FACE_SEMIBOLD)
+            let count_w = v.measure_text(count,ui.Font.sized(11.5,ui.FACE_REGULAR))
+            let title = short_text(mut v,scope_title(s),font,room-count_w-8.0)
+            v.row("scope",ui.Box { h: .Fill,align: .Center,gap: 8.0,pad: ui.Insets { left: 2.0 } }) { mut v =>
+                v.text("title",title,t.title)
+                v.text("count",count,t.note)
+            }
+        }
+        for i in 0..QUICK.len() {
+            let on = false
+            for term in terms { if term.lower() == QUICK[i] { on = true } }
+            let bg = if !on { t.p.raise } else if i == 0 { t.p.good_well } else { t.p.on }
+            let style = v.style(ui.Style { radius: 12.0,bg: .Some(hex(bg)),hover_bg: .Some(hex(t.p.hover)),
+                border_w: if on && !t.p.dark { 0.5 } else { 0.0 },border: .Some(hex(t.p.edge)),
+                color: .Some(hex(if i == 0 && on { t.p.good } else if on { t.p.text } else { t.p.soft })),
+                font: ui.Font.aligned(11.5,ui.FACE_MEDIUM,.Center),pad: ui.Insets.xy(0.0,4.5) })
+            v.button_box(QUICK_LABELS[i],QUICK_LABELS[i],fixed(widths[i]),fixed(23.0),style,.Search(toggle_term(terms,QUICK[i])))
+            v.describe(if on { ui.SELECTED } else { 0 },QUICK_LABELS[i])
+        }
+        if !titled { v.space() }
+        if wide {
+            v.button_box("collapse",if s.collapse { "Expand Stacks" } else { "Collapse Stacks" },fixed(108.0),fixed(24.0),if s.collapse { t.on } else { t.quiet },.Library(.Collapse))
+            v.button_box("auto-stack","Auto-Stack",fixed(84.0),fixed(24.0),t.quiet,.Library(.AutoStack))
+        } else {
+            icon_button(mut v,"collapse","square.stack.3d.up",if s.collapse { "Expand stacks" } else { "Collapse stacks" },.Library(.Collapse),t,s.collapse,true,14.0)
+            icon_button(mut v,"auto-stack","wand.and.stars","Stack bursts automatically",.Library(.AutoStack),t,false,true,14.0)
+        }
+    }
+}
+
+priv fn grid_window(mut v: ui.View<Msg>, s: State, g: Justified, l: Layout, t: Theme) {
+    let height = l.grid_height()
+    let span = g.visible(s.scroll,height,0)
+    let top = if span.first < g.rows.len() { g.rows[span.first].y-s.scroll } else { 0.0f32 }
+    let visible = ui.ListAt { first: span.first,end: span.end,anchor: span.first,top,count: g.rows.len(),sticky: .None }
+    let clip = v.style(ui.Style { clip_children: true })
+    let copies = s.copy_counts()
+    v.row("window",ui.Box { h: .Fill }) { mut v =>
+        v.list("photos",ui.Box { h: .Fill,style: clip },visible) { mut v =>
+            for at in span.first..span.end {
+                let row = g.rows[at]
+                let edges = row.edges(s.ratios)
+                v.row_at("row",at,ui.Box { h: fixed(row.h+GRID_GAP),gap: GRID_GAP }) { mut v =>
+                    for k in 0..row.count {
+                        let (_,w) = edges[k]
+                        if s.photo_at(row.first+k) is .Some(item) {
+                            grid_tile(mut v,row.first+k,item,s,t,w,row.h,if item.source_id is .None { copies.lookup(item.id) ?? 0 } else { 0 })
+                        } else {
+                            let blank = v.style(ui.Style { bg: .Some(hex(t.p.tile)),radius: 3.0 })
+                            v.rect("loading$k",ui.Box.fixed(w,row.h).with_style(blank))
+                        }
+                    }
+                }
+            }
+        }
+        let limit = g.limit(height)
+        let length = std.f32.max(28.0,height*height/(height+limit))
+        let travel = height-length
+        let y = if limit > 0.0 { s.scroll/limit*travel } else { 0.0f32 }
+        v.col("scrollbar",ui.Box { w: fixed(12.0),h: .Fill,pad: ui.Insets { top: y,left: 4.0 } }) { mut v =>
+            if limit > 0.0 {
+                v.rect("grip",ui.Box.fixed(5.0,length).with_style(fill(mut v,t.p.edge,2.5)))
+            }
+        }
+        v.on_drag { ev =>
+            if ev.kind is .End | .Cancel { return .None }
+            .Some(Msg.Bar(ev.kind == .Start,ev.y-ev.rect.y,travel,length))
+        }
+    }
+}
+
+priv fn grid(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
+    v.col("grid",ui.Box { h: fixed(l.grid_height()+GRID_TOP),pad: ui.Insets { left: GRID_PAD,top: 8.0 },gap: 10.0 }) { mut v =>
+        grid_filters(mut v,s,t,l.w-GRID_PAD-12.0,true)
+        if s.grid_fits() { grid_window(mut v,s,s.grid,l,t) }
+        else {
+            let fresh = s.build_grid()
+            grid_window(mut v,s,fresh,l,t)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind {
+            .Wheel { dy, precise, .. } => .Send(Msg.Scroll(if precise { dy } else { dy * 60.0 })),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn bar_split(mut v: ui.View<Msg>, key: str, t: Theme) {
+    v.rect(key,ui.Box.fixed(t.pixel,18.0).with_style(fill(mut v,t.p.edge)))
+}
+
+// A label with its shortcut, in one quiet button.
+priv fn key_button(mut v: ui.View<Msg>, key: str, label: str, hint: str, color: u32, on: bool, move msg: Msg, t: Theme) {
+    let style = v.style(ui.Style { radius: 7.0,bg: .Some(if on { hex(if t.p.dark { t.p.on } else { t.p.raise }) } else { ui.Color.clear() }),hover_bg: .Some(hex(t.p.hover,if on { 1.0 } else { 0.8 })) })
+    v.row(key,ui.Box { w: .Hug,h: fixed(28.0),align: .Center,gap: 5.0,pad: ui.Insets.xy(8.0,0.0),style }) { mut v =>
+        v.text("label",label,ink(mut v,color,12.0,ui.FACE_MEDIUM))
+        if hint != "" { v.text("key",hint,ink(mut v,t.p.soft,11.0)) }
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTED } else { 0 },label)
+}
+
+pub fn State.cull_shown(s: State) -> bool {
+    s.mode == .Grid && !s.pair.active && !s.items.is_empty() && s.id() != ""
+}
+
+// Everything needed to judge the selection, floating over the grid.
+priv fn cull_bar(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
+    let picked = s.items[s.selected]
+    let many = s.marked.len() >= 2
+    let vp = v.vp()
+    let left = if s.rail { RAIL_W } else { 0.0f32 }
+    let loaded = s.record.meta.id == picked.id
+    let bold = ui.Font.sized(12.5,ui.FACE_SEMIBOLD)
+    let plain = ui.Font.sized(12.0,ui.FACE_REGULAR)
+    let stacked = picked.stack_id is .Some
+    let tools = if many { 146.0f32 } else if stacked { if picked.stack_cover { 74.0 } else { 134.0 } } else { 0.0 }
+    let room = l.w-28.0-458.0-tools
+    let compare = room >= 178.0 && !many
+    let dots = room >= 84.0
+    if dots { room -= 92.0 }
+    if compare { room -= 88.0 }
+    let name = short_text(mut v,if many { "${s.marked.len()} selected" } else { picked.filename.clone() },bold,std.f32.min(200.0,std.f32.max(60.0,room+96.0)))
+    let info = if loaded && !many { exif(s.record.meta,true,true).replace("  ·  "," · ") } else { "" }
+    let detail = info != "" && room+96.0-v.measure_text(name,bold)-10.0 >= v.measure_text(info,plain)
+    v.col("cull",ui.Box { h: .Fill,justify: .End,pad: ui.Insets { left,right: std.f32.max(0.0,vp.w-l.w-left),bottom: BAR_H+13.0 } }) { mut v =>
+        v.row("center",ui.Box { h: fixed(44.0),justify: .Center,align: .Center }) { mut v =>
+            let face = v.style(ui.Style { bg: .Some(hex(if t.p.dark { 0x222226 } else { 0xffffff },0.985)),radius: 13.0,border_w: 1.0,border: .Some(hex(t.p.edge,if t.p.dark { 0.9 } else { 0.7 })),
+                shadow_blur: 22.0,shadow_dy: 7.0,shadow_alpha: if t.p.dark { 0.5 } else { 0.2 } })
+            v.row("bar",ui.Box { w: .Hug,h: fixed(42.0),align: .Center,gap: 7.0,pad: ui.Insets { left: 14.0,right: 7.0 },style: face }) { mut v =>
+                v.text("name",name,ink(mut v,t.p.text,12.5,ui.FACE_SEMIBOLD))
+                if detail { v.text("exposure",info,ink(mut v,t.p.soft,12.0)) }
+                bar_split(mut v,"stars-line",t)
+                v.row("stars",ui.Box { w: .Hug,align: .Center }) { mut v =>
+                    for n in 1..6u8 {
+                        let lit = n <= picked.rating
+                        let style = v.style(ui.Style { bg: .Some(ui.Color.clear()),color: .Some(hex(if lit { t.p.star } else { t.p.faint })),hover_color: .Some(hex(t.p.star)),
+                            font: ui.Font.aligned(15.0,ui.FACE_REGULAR,.Center),pad: ui.Insets.zero(),radius: 4.0 })
+                        v.button_box("star$n","★",fixed(18.0),fixed(24.0),style,.Rate(if n == picked.rating { 0 } else { n }))
+                        v.describe(if lit { ui.SELECTED } else { 0 },"$n stars")
+                    }
+                }
+                bar_split(mut v,"flags-line",t)
+                v.row("flags",ui.Box { w: .Hug,align: .Center }) { mut v =>
+                    let pick = picked.flag == .Pick
+                    let reject = picked.flag == .Reject
+                    key_button(mut v,"pick","Pick","P",if pick { t.p.good } else { t.p.text },pick,.Flag(if pick { .None } else { .Pick }),t)
+                    key_button(mut v,"reject","Reject","X",if reject { t.p.bad } else { t.p.text },reject,.Flag(if reject { .None } else { .Reject }),t)
+                }
+                if dots {
+                    bar_split(mut v,"labels-line",t)
+                    v.row("labels",ui.Box { w: .Hug,align: .Center }) { mut v =>
+                        for i in 1..6u64 {
+                            let on = picked.color_label == COLORS[i]
+                            let halo = v.style(ui.Style { corners: .Circle,border_w: if on { 1.5 } else { 0.0 },border: .Some(hex(t.p.text)),hover_bg: .Some(hex(t.p.hover)) })
+                            v.row_at("label",i,ui.Box.fixed(17.0,17.0).with_style(halo).with_align(.Center).with_justify(.Center)) { mut v =>
+                                dot(mut v,"dot",label_color(COLORS[i],t.p),9.0)
+                            }
+                            v.on_click(.Color(if on { .None } else { COLORS[i] }))
+                            v.describe(if on { ui.SELECTED } else { 0 },label_name(COLORS[i]))
+                        }
+                    }
+                }
+                if many || stacked {
+                    bar_split(mut v,"stack-line",t)
+                    v.row("stacks",ui.Box { w: .Hug,align: .Center }) { mut v =>
+                        if many { key_button(mut v,"stack","Stack","",t.p.text,false,.Library(.Stack),t) }
+                        else if !picked.stack_cover { key_button(mut v,"cover","Cover","",t.p.text,false,.Library(.Cover),t) }
+                        key_button(mut v,"unstack","Unstack","",t.p.text,false,.Library(.Unstack),t)
+                    }
+                }
+                bar_split(mut v,"open-line",t)
+                v.row("open",ui.Box { w: .Hug,align: .Center,gap: 3.0 }) { mut v =>
+                    if compare { key_button(mut v,"compare","Compare","C",t.p.text,false,.Pair(.Toggle),t) }
+                    let cta = v.style(ui.Style { radius: 8.0,bg: .Some(hex(t.p.raise)),hover_bg: .Some(hex(t.p.hover)) })
+                    v.row("develop",ui.Box { w: .Hug,h: fixed(28.0),align: .Center,gap: 6.0,pad: ui.Insets.xy(11.0,0.0),style: cta }) { mut v =>
+                        v.text("label","Develop",ink(mut v,t.p.text,12.0,ui.FACE_SEMIBOLD))
+                        v.text("key","↵",ink(mut v,t.p.soft,12.0))
+                    }
+                    v.on_click(.Mode(.Loupe))
+                    v.describe(0,"Develop")
+                }
+            }
+            // A miss between two buttons must not select the photo below.
+            v.on_input_masked(ui.InputMask.of(.Down)) { move _ev => .Take }
+        }
+    }
+}

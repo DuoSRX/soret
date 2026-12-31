@@ -26,7 +26,7 @@ priv fn smart_dates(mut v: ui.View<Msg>, s: State, t: Theme) {
             let item = s.facets.smart_albums[i]
             v.row_at("smart",i,ui.Box { gap: 4.0, align: .Center }) { mut v =>
                 filter(mut v,"apply",item.name,"",s.query == item.query,item.query,"",t)
-                hover_delete(mut v,item.name,.Library(.Remove(item.name.clone())))
+                hover_delete(mut v,item.name,.Library(.Remove(item.name.clone())),t)
             }
         }
     }
@@ -59,7 +59,7 @@ priv fn smart_dates(mut v: ui.View<Msg>, s: State, t: Theme) {
 priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
     if s.import_bar {
         v.row("import",ui.Box { w: fixed(470.0),gap: 5.0, align: .Center }) { mut v =>
-            field(mut v,s,11,if s.server == "" { "File or folder path" } else { "Server folder or local file path" },.Library(.Import(false)))
+            field(mut v,s,11,if s.server == "" { "File or folder path" } else { "Server folder or local file path" },.Library(.Import(false)),t)
             v.button_box("go",if s.server == "" { "Import" } else { "Server Folder" },fixed(94.0),fixed(28.0),t.primary,.Library(.Import(false)))
             if s.server == "" {
                 v.button_box("file","File…",fixed(52.0),fixed(28.0),t.button,.Library(.Choose(.File)))
@@ -72,26 +72,16 @@ priv fn search_bar(mut v: ui.View<Msg>, s: State, t: Theme) {
     }
     if s.save_bar {
         v.row("save",ui.Box { w: fixed(270.0),gap: 5.0, align: .Center }) { mut v =>
-            field(mut v,s,10,"Smart album name",.Library(.Save))
+            field(mut v,s,10,"Smart album name",.Library(.Save),t)
             v.button_box("save","Save",fixed(56.0),fixed(28.0),t.primary,.Library(.Save))
         }
         return
     }
-    let search = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 8.0, border_w: t.pixel, border: .Some(hex(LINE)) })
-    v.row("search", ui.Box { w: fixed(if v.vp().w >= 1300.0 { 238.0 } else { 166.0 }), h: fixed(29.0), style: search, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-        symbol(mut v, "icon", "magnifyingglass", 13.0, t.note)
-        let style = v.style(ui.Style { bg: .Some(hex(CANVAS)), color: .Some(hex(TEXT)),
-            pad: ui.Insets.xy(3.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
-        v.field("query", "Search photos", s.query,
-            ui.FieldSpec { h: fixed(26.0), style }) { move text => Msg.Search(move text) }
-        field_focus(mut v)
-        field_shortcuts(mut v)
-        v.on_key(.Enter, ui.Mods {}, .Blur)
-        v.on_key(.Escape, ui.Mods {}, if s.query == "" { Msg.Blur } else { Msg.Search("") })
-    }
+    search_field(mut v,s,t)
 }
 
 priv const MONTHS: [str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+priv const SHORT_MONTHS: [str; 12] = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
 priv const QUICK: [str; 5] = ["flag:pick","stars:>=4","edited:true","virtual:true","raw:true"]
 priv const QUICK_LABELS: [str; 5] = ["Picks","4★+","Edited","Virtual","RAW"]
 
@@ -143,6 +133,7 @@ priv fn scope_title(s: State) -> str {
             match pair.before {
                 "tag" => name = "Tag: $text",
                 "album" => name = "Album: $text",
+                "source" => name = "Virtual copies",
                 "lens" => name = "Lens: $text",
                 "camera" => name = "Camera: $text",
                 "date" => {
@@ -162,26 +153,6 @@ priv fn scope_title(s: State) -> str {
     std.text.join(labels," · ")
 }
 
-priv fn grid_filters(mut v: ui.View<Msg>, s: State, t: Theme) {
-    let terms = query_terms(s.query)
-    let widths = [55.0f32,48.0,60.0,60.0,50.0]
-    v.row("filters",ui.Box { h: fixed(27.0),align: .Center,gap: 5.0 }) { mut v =>
-        for i in 0..QUICK.len() {
-            let on = false
-            for term in terms { if term.lower() == QUICK[i] { on = true } }
-            let bg = if !on { CONTROL } else if i == 0 { 0x193b31 } else { 0x364658 }
-            let style = v.style(ui.Style { radius: 13.0,bg: .Some(hex(bg)),hover_bg: .Some(hex(HOVER)),
-                color: .Some(hex(if i == 0 && on { GREEN } else if on { TEXT } else { MUTED })),
-                font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Center),pad: ui.Insets.xy(0.0,5.0) })
-            v.button_box(QUICK_LABELS[i],QUICK_LABELS[i],fixed(widths[i]),fixed(25.0),style,.Search(toggle_term(terms,QUICK[i])))
-            v.describe(if on { ui.SELECTED } else { 0 },QUICK_LABELS[i])
-        }
-        v.space()
-        v.button_box("collapse",if s.collapse { "Expand Stacks" } else { "Collapse Stacks" },fixed(110.0),fixed(26.0),if s.collapse { t.on } else { t.button },.Library(.Collapse))
-        v.button_box("auto-stack","Auto-Stack",fixed(86.0),fixed(26.0),t.button,.Library(.AutoStack))
-    }
-}
-
 priv fn capture_label(r: soret.catalog.PhotoRecord) -> str {
     let date = soret.catalog.effective_capture(r) ?? return "No capture date"
     let pair = date.replace("T"," ").split_once(" ") ?? return date.clone()
@@ -191,21 +162,25 @@ priv fn capture_label(r: soret.catalog.PhotoRecord) -> str {
     "$day ${time[0]}:${time[1]}"
 }
 
-priv fn info_overlay(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
+priv fn info_overlay(mut v: ui.View<Msg>, s: State, l: Layout) {
     let m = s.record.meta
     let title = s.record.state.title
     let date = capture_label(s.record)
     let style = v.style(ui.Style { bg: .Some(hex(0x0a0b0d,0.79)), radius: 7.0, clip_children: true })
+    // The panel sits on the photo, so its inks don't follow the theme.
+    let title_ink = ink(mut v,0xf0f1f4,13.0,ui.FACE_SEMIBOLD)
+    let body_ink = ink(mut v,0xe2e4e9,12.0)
+    let note_ink = ink(mut v,0xaeb3bd,11.5)
     let size = fit(s.developed,l.w-36.0,l.h-36.0,if s.mode == .Pixels { l.scale } else { 0.0 })
     let x = std.f32.min((l.w-size.w)/2.0+12.0,l.w-470.0)
     let y = std.f32.max(16.0,(l.h+size.h)/2.0-140.0)
     v.col("info",at(std.f32.max(16.0,x),y)) { mut v =>
         v.col("panel",ui.Box { w: fixed(std.f32.min(454.0,l.w-32.0)), gap: 5.0, pad: ui.Insets.xy(14.0,10.0), style }) { mut v =>
-            v.text_box("file",m.filename,.Fill,fixed(17.0),t.title)
-            if title != "" { v.text_box("title",title,.Fill,fixed(16.0),t.body) }
-            v.text_box("camera","${m.make} ${m.model}     ${m.lens}",.Fill,fixed(16.0),t.body)
-            v.text_box("exposure",exif(m,true),.Fill,fixed(16.0),t.number)
-            v.text_box("date",date,.Fill,fixed(16.0),t.note)
+            v.text_box("file",m.filename,.Fill,fixed(17.0),title_ink)
+            if title != "" { v.text_box("title",title,.Fill,fixed(16.0),body_ink) }
+            v.text_box("camera","${m.make} ${m.model}     ${m.lens}",.Fill,fixed(16.0),body_ink)
+            v.text_box("exposure",exif(m,true),.Fill,fixed(16.0),body_ink)
+            v.text_box("date",date,.Fill,fixed(16.0),note_ink)
         }
     }
 }
@@ -216,13 +191,14 @@ priv fn thumbnail_slider(mut v: ui.View<Msg>, size: u64, t: Theme) {
         symbol(mut v,"small","square.grid.3x3",12.0,t.note)
         v.stack("slider",ui.Box.fixed(112.0,26.0)) { mut v =>
             v.col("base",at(6.0,11.5)) { mut v =>
-                v.rect("rail",ui.Box.fixed(100.0,3.0).with_style(fill(mut v,LINE,1.5)))
+                v.rect("rail",ui.Box.fixed(100.0,3.0).with_style(fill(mut v,t.p.rail,1.5)))
             }
             v.col("value",at(6.0,11.5)) { mut v =>
-                v.rect("amount",ui.Box.fixed(x,3.0).with_style(fill(mut v,BLUE,1.5)))
+                v.rect("amount",ui.Box.fixed(x,3.0).with_style(fill(mut v,t.p.fill,1.5)))
             }
             v.col("knob",at(x,7.0)) { mut v =>
-                v.rect("thumb",ui.Box.fixed(12.0,12.0).with_style(fill(mut v,TEXT,6.0)))
+                let knob = v.style(ui.Style { corners: .Circle,bg: .Some(hex(t.p.thumb)),border_w: 0.5,border: .Some(hex(t.p.halo,0.5)) })
+                v.rect("thumb",ui.Box.fixed(12.0,12.0).with_style(knob))
             }
         }
         v.on_drag { ev =>
@@ -231,44 +207,5 @@ priv fn thumbnail_slider(mut v: ui.View<Msg>, size: u64, t: Theme) {
         }
         v.describe(0,"Thumbnail size · $size pt")
         symbol(mut v,"large","square.grid.2x2",15.0,t.note)
-    }
-}
-
-priv fn grid_window(mut v: ui.View<Msg>, s: State, l: Layout, t: Theme) {
-    let pitch = l.pitch()
-    let rows = (s.total+l.cols-1)/l.cols
-    let height = l.grid_height()
-    let first = (s.scroll/pitch).to_u64()
-    let end = std.num.min(rows,std.f32.ceil((s.scroll+height)/pitch).to_u64())
-    let visible = ui.ListAt { first,end,anchor: first,top: first.to_f32()*pitch-s.scroll,count: rows,sticky: .None }
-    let clip = v.style(ui.Style { clip_children: true })
-    v.row("window",ui.Box { h: .Fill }) { mut v =>
-        v.list("photos",ui.Box { h: .Fill,style: clip },visible) { mut v =>
-            for row in first..end {
-                v.row_at("row",row,ui.Box { h: fixed(pitch),gap: GRID_GAP }) { mut v =>
-                    for col in 0..l.cols {
-                        let pos = row*l.cols+col
-                        if pos >= s.total { break }
-                        if s.photo_at(pos) is .Some(item) {
-                            grid_tile(mut v,pos,item,s,t,l.tile_width(),pitch-GRID_GAP)
-                        } else {
-                            v.rect("loading$col",ui.Box.fixed(l.tile_width(),pitch-GRID_GAP).with_style(t.panel))
-                        }
-                    }
-                }
-            }
-        }
-        let length = std.f32.max(28.0,height*height/(height+s.grid_limit()))
-        let travel = height-length
-        let y = if travel > 0.0 { s.scroll/s.grid_limit()*travel } else { 0.0f32 }
-        v.col("scrollbar",ui.Box { w: fixed(12.0),h: .Fill,pad: ui.Insets { top: y,left: 5.0 } }) { mut v =>
-            if travel > 0.0 {
-                v.rect("grip",ui.Box.fixed(7.0,length).with_style(fill(mut v,MUTED,3.5)))
-            }
-        }
-        v.on_drag { ev =>
-            if ev.kind is .End | .Cancel { return .None }
-            .Some(Msg.Bar(ev.kind == .Start,ev.y-ev.rect.y,travel,length))
-        }
     }
 }

@@ -62,7 +62,10 @@ pub fn State.install_commit(mut s: State, id: str, input: soret.automation.Condi
         || !s.edits.is_empty() { return }
     // The commit already won CAS. Reuse the native edit/Undo path while
     // suppressing the second, unconditional save of this very same recipe.
+    let before = s.record.state.recipe.clone()
     s.edit(.SetRecipe(input.recipe.clone()),true)
+    s.recall_look()
+    if before != input.recipe { s.toast = Toast { text: shift_summary(before,input.recipe),undo: true,agent: true } }
     s.record.state.recipe_rev = result.current_recipe_rev
     s.record.state.updated_at_ms = result.updated_at_ms
 }

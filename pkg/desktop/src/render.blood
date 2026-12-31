@@ -26,6 +26,8 @@ priv struct Region {
     y: i64 = 0,
     max_x: i64 = 0,
     max_y: i64 = 0,
+    // Lens corrections the pixels were read with.
+    optics: soret.catalog.Optics = soret.catalog.Optics {},
 }
 
 priv fn extent(n: u32, lo: f32, hi: f32) -> (i64, i64) {
@@ -413,6 +415,7 @@ pub fn Slot.load(mut s: Slot, item: soret.catalog.PhotoSummary, mode: Mode, epoc
 priv struct Picture {
     warm: bool = false,
     overlay: Option<(u64,Pixels)> = .None,
+    matte: bool = false,
     split: bool = false,
     interactive: bool = false,
     developed: Pixels,
@@ -427,22 +430,23 @@ priv struct RenderFlags {
     split: bool = false,
     need_before: bool = false,
     interactive: bool = false,
+    matte: bool = false,
 }
 
 pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.Recipe,
     flags: RenderFlags = RenderFlags {}, ruby: Option<u64> = .None) -> Picture
     needs { std.tasks.Tasks, std.sys.Clock } fails { heme.core.HemeError } {
     let start = std.sys.Clock.now()
-    let RenderFlags { split, need_before, interactive } = flags
+    let RenderFlags { split, need_before, interactive, matte } = flags
     if mode == .Loupe && s.preview is .Some(img) {
         let edge = std.num.max(v.w, v.h)
         let developed = develop(img, recipe, edge)?
         let elapsed = std.sys.Clock.now() - start
         let neutral = if split { soret.catalog.Recipe { crop: recipe.crop } } else { soret.catalog.Recipe {} }
         let original: Option<Pixels> = if (!need_before && !split) || recipe == neutral { .None } else { .Some(develop(img, neutral, edge)?) }
-        let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) { .Some((i,fit_overlay(img,recipe,i,edge)?)) } else { .None }
-        let area = Region { full: img.meta.bounds(),crop: recipe.crop }
-        return Picture { split, overlay: move overlay, developed: move developed, original: move original, area,
+        let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) { .Some((i,fit_overlay(img,recipe,i,edge,matte)?)) } else { .None }
+        let area = Region { full: img.meta.bounds(),crop: recipe.crop,optics: recipe.optics }
+        return Picture { split, matte, overlay: move overlay, developed: move developed, original: move original, area,
             engine: if s.hdr { "HSP1" } else { "JPEG" }, elapsed }
     }
 
@@ -450,6 +454,7 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     let .Some(source) = s.source else { fail .InvalidParameter { detail: "No source" } }
     let raw = source.with { src => src is .Raw }
     let area = source.with { src => src.region(c,v) }
+    area.optics = recipe.optics
     let odd = c.turns % 2 == 1
     let visible = heme.core.TileRect { x: area.x,y: area.y,
         w: if odd { area.source.h } else { area.source.w }, h: if odd { area.source.w } else { area.source.h } }
@@ -505,8 +510,8 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     }
     r.crop = soret.ingest.develop_crop(area.crop)
     let overlay: Option<(u64,Pixels)> = if ruby is .Some(i) {
-        let px = if tile.rect == area.source { tile_overlay(tile.image,r,area,i)? }
-            else { tile_overlay(raster_tile(tile.image,source_rect(tile,area.source))?,r,area,i)? }
+        let px = if tile.rect == area.source { tile_overlay(tile.image,r,area,i,matte)? }
+            else { tile_overlay(raster_tile(tile.image,source_rect(tile,area.source))?,r,area,i,matte)? }
         .Some((i,move px))
     } else { .None }
     let original: Option<Pixels> = .None
@@ -529,6 +534,6 @@ pub fn Slot.render(mut s: Slot, mode: Mode, v: Viewport, recipe: soret.catalog.R
     }
     let engine = if !raw { "1:1 RGB" } else if tile.method == .Bilinear { "1:1 RAW draft" }
         else if hit { "1:1 RAW cached" } else { "1:1 RAW" }
-    Picture { split, interactive, warm: s.warm is .Some, overlay: move overlay, developed: move developed, original: move original, area,
+    Picture { split, interactive, matte, warm: s.warm is .Some, overlay: move overlay, developed: move developed, original: move original, area,
         engine: move engine, elapsed: std.sys.Clock.now()-start }
 }

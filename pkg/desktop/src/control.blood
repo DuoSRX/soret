@@ -35,6 +35,7 @@ priv fn settled(s: State) -> bool {
         || s.clipping_retry || s.pair.pending || s.id() != s.record.meta.id { return false }
     if s.id() == "" { return true }
     if s.mode != .Grid && (s.render || s.shown != s.id() || s.developed.handle.is_none()) { return false }
+    if s.proof.active && !s.proof_ready() { return false }
     if s.pair.active && (s.pair.record.meta.id == "" || s.pair.texture.handle.is_none()) { return false }
     if !s.pair.active && (s.mode == .Grid || s.film) {
         if !s.tiles_ready() || s.grid_pending() { return false }
@@ -47,7 +48,7 @@ priv fn inspect(s: State) -> Inspection {
     let mode = match s.mode { .Grid => "grid", .Loupe => "loupe", .Pixels => "pixels" }
     let tool = if s.cropping { "crop" } else if s.eye { "wb" }
         else if s.local_mode() { PANEL_NAMES[s.panel].clone() } else { "none" }
-    Inspection { mode: if s.pair.active { "compare" } else { move mode }, photo_id: id.clone(), loaded: loaded(s),
+    Inspection { mode: if s.pair.active { "compare" } else if s.proof.active { "strip" } else { move mode }, photo_id: id.clone(), loaded: loaded(s),
         compare_photo_id: if s.pair.active { s.pair.requested.clone() } else { "" }, marked_ids: s.marked.clone(),
         panel: PANEL_NAMES[s.panel].clone(), tool: move tool, query: s.query.clone(), sort: SORTS[s.sort].clone(),
         collapse_stacks: s.collapse, rail: s.rail, inspector: s.inspector, before: s.before, split: s.split,
@@ -71,6 +72,7 @@ priv fn validate_view(a: UiArgs) fails { soret.catalog.Error } {
 }
 
 priv fn navigate_view(mut s: State, a: UiArgs) {
+    s.leave_proof()
     if s.pair.active && (a.mode != "" || a.compare_photo_id != "" || a.tool != "") { s.leave_pair() }
     match a.mode {
         "grid" => s.apply(.Mode(.Grid)), "pixels" => s.apply(.Mode(.Pixels)),
@@ -86,6 +88,7 @@ priv fn navigate_view(mut s: State, a: UiArgs) {
     let tool = if a.panel == "spots" || a.panel == "masks" { a.panel.clone() } else { a.tool.clone() }
     if a.panel != "" && a.panel != "spots" && a.panel != "masks" {
         for i in 0..PANEL_NAMES.len() { if PANEL_NAMES[i] == a.panel { s.apply(.Panel(i)) } }
+        if a.panel == "basic" { s.show_card(LIGHT) }
     }
     match tool {
         "none" => { s.leave_local(); s.eye = false },

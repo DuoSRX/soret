@@ -1,0 +1,144 @@
+namespace soret.desktop
+
+priv fn mask_state(w: f32 = 1440.0, h: f32 = 900.0) -> State {
+    let s = local_state()
+    s.resize(ui.WindowInfo { w,h,scale: 2.0 })
+    s.apply(.Local(.Masks))
+    move s
+}
+
+test "the left tool rail starts each shape, switches to spots and leaves room for the photo" {
+    let s = mask_state()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    assert s.tools_shown() && s.bounds.w == 1440.0-(if s.rail { RAIL_W } else { 0.0 })-RACK_W-TOOLS_W
+    frame(mut scene,s,mut shell)
+    let rail = panel_rect(scene,["root","body","tools"])
+    let center = panel_rect(scene,["root","body","center"])
+    assert rail.w > 51.0 && rail.w <= TOOLS_W && rail.x+rail.w <= center.x && rail.h > 700.0
+    for i in 0..SHAPES.len() {
+        frame(mut scene,s,mut shell)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","tools",SHAPE_WORDS[i].clone()]),1)
+        assert s.panel == MASKS && s.held_shape() == .Some(SHAPES[i])
+        // An unused brush leaves its empty mask for the next shape.
+        let masks = s.record.state.recipe.masks
+        if SHAPES[i] != .Brush { assert shape_kind(masks[s.local.mask].components[0].shape) == SHAPES[i] }
+    }
+    assert s.record.state.recipe.masks.len() == 4
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","tools","Clone"]),1)
+    assert s.panel == SPOTS && s.current_spot().mode == .Clone && s.held_shape() is .None
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","tools","Heal"]),1)
+    assert s.current_spot().mode == .Heal
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","center","strip","done"]),1)
+    assert !s.local_mode() && !s.tools_shown() && s.mode == .Loupe
+    frame(mut scene,s,mut shell)
+    assert panel_rect(scene,["root","body","tools"]).w == 0.0 && s.bounds.w == 1440.0-(if s.rail { RAIL_W } else { 0.0 })-RACK_W
+}
+
+test "Ruby, Matte and Off switch from the footer, the preview and the keyboard" {
+    let s = mask_state(1180.0,720.0)
+    s.apply(.Local(.Create(.Linear)))
+    let scene = ui.Scene.open<Msg>(4096,1180.0,720.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let strip = ["root","body","center","strip","overlay"]
+    frame(mut scene,s,mut shell)
+    assert s.local.cover == .Ruby && s.render_flags().matte == false
+    for (label,cover) in [("Matte",Cover.Matte),("Off",.Off),("Ruby",.Ruby),("Matte",.Matte)] {
+        let generation = s.generation
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","body","center","strip","overlay",label.clone()]),1)
+        assert s.local.cover == cover
+        // Hiding the overlay needs no new render.
+        assert (s.generation != generation) == (cover != .Off)
+        assert s.render_flags().matte == (cover == .Matte)
+    }
+    assert panel_rect(scene,strip).h <= STRIP_H
+    // O hides the overlay and brings back the one that was showing.
+    s.key(.Char { ch: 111 })
+    assert s.local.cover == .Off
+    s.key(.Char { ch: 111 })
+    assert s.local.cover == .Matte
+    frame(mut scene,s,mut shell)
+    let preview = panel_rect(scene,["root","body","rack","meter","matte"])
+    assert preview.w == MATTE_W && preview.h == MATTE_H
+    clicks_at(mut scene,mut s,mut shell,preview,1)
+    assert s.local.cover == .Ruby
+    // Looking at a mask never edits the photo.
+    assert s.past.len() == 1
+}
+
+// A byte offset in the middle row of the 80 by 60 test image.
+priv fn mid_pixel(x: u64) -> u64 { (30*80+x)*4 }
+
+test "a matte is opaque black and white while ruby is a red tint of the same mask" {
+    provide { std.tasks.PoolTasks } {
+        let img = test_linear()?
+        let r = soret.catalog.Recipe { masks: [soret.catalog.Mask { opacity: 40.0,components: [
+            soret.catalog.MaskComponent { shape: .Linear { x0: 0.1,y0: 0.5,x1: 0.9,y1: 0.5 } }] }] }
+        let ruby = fit_overlay(img,r,0,80)?
+        let matte = fit_overlay(img,r,0,80,true)?
+        assert (matte.w,matte.h) == (80,60) && (ruby.w,ruby.h) == (80,60)
+        for x in [2u64,40,77] {
+            let i = mid_pixel(x)
+            let level = matte.rgba[i]
+            assert matte.rgba[i+1] == level && matte.rgba[i+2] == level && matte.rgba[i+3] == 255
+        }
+        assert matte.rgba[mid_pixel(2)] > 95 && matte.rgba[mid_pixel(77)] < 5
+        assert ruby.rgba[mid_pixel(2)+3] > ruby.rgba[mid_pixel(40)+3] && ruby.rgba[mid_pixel(77)+3] <= 3 && ruby.rgba[mid_pixel(2)] > ruby.rgba[mid_pixel(2)+1]
+        // Thumbnails show the shape at full strength.
+        let (small,covers) = render_matte(img,matte_recipe(r,r.masks[0]))?
+        assert small.w == 80 && small.rgba[mid_pixel(2)] >= 250 && std.f32.abs(covers-0.5) < 0.03
+        r.masks[0].invert = true
+        let (other,rest) = render_matte(img,matte_recipe(r,r.masks[0]))?
+        assert other.rgba[mid_pixel(2)] <= 5 && std.f32.abs(rest+covers-1.0) < 0.01
+        // A component ignores how it is combined with the others.
+        r.masks[0].components[0].op = .Subtract
+        let (part,_) = render_matte(img,matte_recipe(r,r.masks[0],.Some(0)))?
+        assert part.rgba[mid_pixel(2)] >= 250
+    }
+}
+
+test "matte thumbnails render for the mask, its parts and its neighbors, and only again when shapes change" {
+    provide { soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks,ui.WindowHost } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let win = ui.Window.headless(.Dark)
+            let slot = Slot { id: "a",preview: .Some(test_linear()?) }
+            defer slot.close()
+            let s = mask_state()
+            s.apply(.Local(.Create(.Linear)))
+            s.apply(.Local(.Create(.Radial)))
+            s.apply(.Local(.Append(.Luma)))
+            let masks = s.record.state.recipe.masks.clone()
+            assert masks.len() == 2 && masks[1].components.len() == 2 && s.local.mask == 1
+            let seen: Vec<str> = []
+            for step in 0..12u64 {
+                s.render = false
+                let job = s.matte_job() ?? break
+                let done = run_job(mut slot,Work { generation: s.generation,epoch: "",job: move job },stop.token())
+                assert done.value is .Ok(.Matte(photo,key,_,_,_)) && photo == "a"
+                if done.value is .Ok(.Matte(_,key,_,_,_)) { seen.push(key.clone()) }
+                s.settle(mut win,move done,step)
+                // The test window has no GPU to upload to.
+                let i = s.mattes.len()-1
+                pretend_drawn(mut s.mattes[i].state,mut s.mattes[i].texture)
+            }
+            assert seen == ["mask/1","part/0","part/1","mask/0"].to_vec() && s.mattes.len() == 4
+            assert s.matte_at("mask/1") is .Some(i) && s.mattes[i].covers > 0.0 && s.mattes[i].covers < 1.0 && s.matte_job() is .None
+            // Strength and sliders don't change a shape.
+            s.apply(.Local(.Adjust(.Opacity,50.0,false)))
+            assert s.matte_job() is .None
+            s.apply(.Local(.Reverse(0)))
+            assert s.matte_job() is .Some(.Matte(_,_,key)) && key == "mask/1"
+            s.settle(mut win,Result { generation: s.generation,value: .Ok(.Matte("b","mask/1",matte_recipe(s.record.state.recipe,masks[1]),0.2,.None)) },20)
+            assert s.matte_job() is .Some(.Matte(_,_,again)) && again == "mask/1"
+            s.leave_local()
+            assert s.matte_job() is .None
+            s.prune_mattes(mut win)
+            assert s.mattes.is_empty()
+        }
+    }
+}

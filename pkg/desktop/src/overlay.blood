@@ -11,7 +11,7 @@ priv fn shade(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32) {
     c.tri_solid(b,e,d,ink,0)
 }
 
-priv fn crop_overlay(mut v: ui.View<Msg>, box: soret.catalog.Crop, size: ui.Size) {
+priv fn crop_overlay(mut v: ui.View<Msg>, box: soret.catalog.Crop, size: ui.Size, mat: u32) {
     let w = size.w
     let h = size.h
     v.stack("crop", ui.Box.fixed(w,h).with_style(v.style(ui.Style { clip_children: true }))) { mut v =>
@@ -25,8 +25,8 @@ priv fn crop_overlay(mut v: ui.View<Msg>, box: soret.catalog.Crop, size: ui.Size
                     let b = corners[(i+1)%4].rotate(center,angle)
                     let d = ui.canvas.Pt.new(a.x+2.0*(a.x-center.x),a.y+2.0*(a.y-center.y))
                     let e = ui.canvas.Pt.new(b.x+2.0*(b.x-center.x),b.y+2.0*(b.y-center.y))
-                    c.tri_solid(a,b,d,hex(CANVAS),0)
-                    c.tri_solid(b,e,d,hex(CANVAS),0)
+                    c.tri_solid(a,b,d,hex(mat),0)
+                    c.tri_solid(b,e,d,hex(mat),0)
                 }
             }
             let x = box.left*w
@@ -52,7 +52,7 @@ priv fn crop_overlay(mut v: ui.View<Msg>, box: soret.catalog.Crop, size: ui.Size
                     let cy = std.f32.clamp(t,5.0,h-5.0)
                     let a = ui.canvas.Pt.new(cx-2.0,cy)
                     let d = ui.canvas.Pt.new(cx+2.0,cy)
-                    c.line(a,d,ui.canvas.StrokeStyle { width: 7.0,ink: hex(CANVAS,0.72) })
+                    c.line(a,d,ui.canvas.StrokeStyle { width: 7.0,ink: hex(GUIDE,0.72) })
                     c.line(a,d,ui.canvas.StrokeStyle { width: 5.0,ink: hex(0xffffff) })
                 }
             }
@@ -77,7 +77,7 @@ priv fn split_overlay(mut v: ui.View<Msg>, s: State, size: ui.Size) {
         let line = ui.canvas.StrokeStyle { ink: hex(0xffffff), width: 1.5 }
         c.line(ui.canvas.Pt.new(w,0.0),ui.canvas.Pt.new(w,size.h),line)
         let pos = ui.canvas.Pt.new(w,size.h/2.0)
-        c.arc(pos, 8.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(CANVAS), width: 15.0 })
+        c.arc(pos, 8.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { ink: hex(GUIDE), width: 15.0 })
         c.arc(pos, 14.0, 0.0, std.f32.TAU, line)
         for i in [-3.0f32,3.0] {
             c.line(ui.canvas.Pt.new(w+i,pos.y-5.0),ui.canvas.Pt.new(w+i,pos.y+5.0),line)
@@ -92,7 +92,7 @@ priv fn split_overlay(mut v: ui.View<Msg>, s: State, size: ui.Size) {
 priv fn filmstrip(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
     let span = s.window_span(0)
     let shift = s.film_scroll-span.first.to_f32()*FILM_STEP
-    let style = v.style(ui.Style { bg: .Some(hex(PANEL)),clip_children: true })
+    let style = v.style(ui.Style { bg: .Some(hex(t.p.chrome)),clip_children: true })
     v.row("film",ui.Box { h: fixed(74.0),align: .Center,style,
         justify: if s.total.to_f32()*FILM_STEP < w { .Center } else { .Start } }) { mut v =>
         for i in span.first..span.end {
@@ -101,8 +101,8 @@ priv fn filmstrip(mut v: ui.View<Msg>, s: State, t: Theme, w: f32) {
             v.row_at("cell",i,ui.Box { w: fixed(width),justify: .End,align: .Center }) { mut v =>
                 let p = s.photo_at(i) ?? return
                 let selected = p.id == s.id()
-                let st = v.style(ui.Style { bg: .Some(hex(CANVAS)), radius: 4.0, border_w: if selected { 3.0 } else { 1.5 },
-                    border: .Some(hex(if selected { BLUE } else if s.marked.contains(p.id) { 0x496890 } else { LINE })), hover_border: .Some(hex(TEXT)) })
+                let st = v.style(ui.Style { bg: .Some(hex(t.p.mat)), radius: 4.0, border_w: if selected { 2.0 } else { 1.0 },
+                    border: .Some(hex(if selected { t.p.accent } else if s.marked.contains(p.id) { t.p.soft } else { t.p.line })), hover_border: .Some(hex(t.p.text)) })
                 v.row_at("thumb", i, ui.Box.fixed(80.0,60.0).with_align(.Center).with_justify(.Center).with_style(st)) { mut v =>
                     if s.tile(tile_key(p)) is .Some(index) && !s.tiles[index].texture.handle.is_none() {
                         let tex = s.tiles[index].texture

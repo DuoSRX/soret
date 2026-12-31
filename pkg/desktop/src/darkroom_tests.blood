@@ -91,9 +91,8 @@ test "all HSL bands, wheels, detail and reset actions preserve v1 LUT strength" 
         assert b.hue == -100.0 && b.saturation == 33.0 && b.luminance == i.to_f32()
     }
     for i in 0..3u64 {
-        s.apply(.Zone(i))
         s.apply(.Set(.GradeLight(i), -52.0))
-        s.apply(.Wheel(0.0,-1.0))
+        s.apply(.Wheel(i,0.0,-1.0))
         s.apply(.Blur)
         let w = wheel(s.record.state.recipe.color.grade, i)
         assert w.hue_deg == 270.0 && w.saturation == 100.0 && w.luminance == -52.0
@@ -107,8 +106,8 @@ test "all HSL bands, wheels, detail and reset actions preserve v1 LUT strength" 
     recipe.validate()?
     assert recipe.color.grade.balance == -100.0 && recipe.color.grade.blending == 100.0
     assert recipe.detail.sharpen_radius == 0.5 && recipe.detail.sharpen_masking == 48.0 && recipe.denoise.luma_detail == 88.0
-    s.apply(.ResetHsl)
-    s.apply(.ResetGrade)
+    s.apply(.Cards(.Reset(MIXER)))
+    s.apply(.Cards(.Reset(GRADING)))
     assert s.record.state.recipe.color == soret.catalog.Color { lut_strength: 0.4 }
     s.apply(.Undo(false))
     s.apply(.Undo(false))
@@ -226,7 +225,7 @@ test "persistent remote outbox replays original operations and only removes ackn
     }
 }
 
-test "six built-in looks and durable custom presets preserve geometry and external LUT" {
+test "eight built-in looks and durable custom presets preserve geometry and external LUT" {
     provide { std.sys.MemFs() } {
         let s = sample_state()
         s.restore("cache")
@@ -244,8 +243,8 @@ test "six built-in looks and durable custom presets preserve geometry and extern
         let b = sample_state()
         b.restore("cache")
         assert b.presets == s.presets && b.presets.len() == 1
-        b.apply(.Preset(6))
-        assert b.record.state.recipe == look(5)
+        b.apply(.Preset(LOOKS.len()))
+        assert b.record.state.recipe == look(LOOKS.len()-1)
         b.apply(.DeletePreset(0))
         b.checkpoint(200)?
         s.restore("cache")
@@ -298,23 +297,20 @@ test "native scene routes curve, wheel, crop, wipe, filmstrip and modified short
     s.shown = "a"
     let slot = ui.ExternalSlot.new(1) ?? fail bad("Expected an external slot")
     s.developed = Texture { handle: ui.ImageId.external(slot), w: 640, h: 480 }
-    s.panel = 1
+    s.opened = [false,false,true,true,false,false,false,false]
     let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
-    let plot = panel_rect(scene, ["root","body","rack","panel1","curve"])
-    assert plot.w == 284.0 && plot.h == 204.0
-    pointer_drag(mut scene, mut s, mut shell, plot.x+140.0, plot.y+120.0, 15.0, -36.0)
+    let plot = panel_rect(scene, ["root","body","rack","controls","curve","body","curve"])
+    assert plot.w == SLIDER_W-12.0 && plot.h == 118.0
+    pointer_drag(mut scene, mut s, mut shell, plot.x+121.0, plot.y+69.0, 13.0, -21.0)
     assert s.record.state.recipe.curves.master.len() == 3 && !s.dragging
     assert s.record.state.recipe.curves.master[1].y > 0.55 && s.past.len() == 1
     route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 122 }, mods: ui.Mods { cmd: true } })
     assert s.record.state.recipe.curves.master.is_empty()
     route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 90 }, mods: ui.Mods { cmd: true, shift: true } })
     assert s.record.state.recipe.curves.master.len() == 3
-    s.panel = 3
-    scene.invalidate()
-    let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
-    let disk = panel_rect(scene, ["root","body","rack","panel3","disk","wheel"])
-    assert disk.w == 180.0
-    pointer_drag(mut scene, mut s, mut shell, disk.x+90.0, disk.y+90.0, 64.0, 20.0)
+    let disk = panel_rect(scene, ["root","body","rack","controls","grading","body","wheels","Shadows","wheel"])
+    assert disk.w == WHEEL && disk.h == WHEEL
+    pointer_drag(mut scene, mut s, mut shell, disk.x+WHEEL/2.0, disk.y+WHEEL/2.0, 24.0, 7.5)
     assert s.record.state.recipe.color.grade.shadows.saturation > 60.0 && !s.dragging
     route(mut scene, mut s, mut shell, .Key { key: .Char { ch: 99 } })
     let image = panel_rect(scene, ["root","body","center","loupe","art","frame","crop"])
@@ -595,14 +591,14 @@ test "native double click removes a knot and Shift A queues Auto Tone" {
     let shell = ui.FakeShell {}
     let s = sample_state()
     s.mode = .Loupe
-    s.panel = 1
+    s.opened[CURVE] = true
     s.record.state.recipe.curves.master = identity_points()
     let _ = add_point(mut s.record.state.recipe.curves.master,0.5,0.5)
     let _ = scene.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
-    let plot = panel_rect(scene, ["root","body","rack","panel1","curve"])
+    let plot = panel_rect(scene, ["root","body","rack","controls","curve","body","curve"])
     for _ in 0..2u64 {
-        route(mut scene,mut s,mut shell,.Down { x: plot.x+142.0, y: plot.y+102.0 })
-        route(mut scene,mut s,mut shell,.Up { x: plot.x+142.0, y: plot.y+102.0 })
+        route(mut scene,mut s,mut shell,.Down { x: plot.x+plot.w/2.0, y: plot.y+plot.h/2.0 })
+        route(mut scene,mut s,mut shell,.Up { x: plot.x+plot.w/2.0, y: plot.y+plot.h/2.0 })
     }
     assert s.record.state.recipe.curves.master.len() == 2 && s.past.len() == 1
     route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 65 }, mods: ui.Mods { shift: true } })

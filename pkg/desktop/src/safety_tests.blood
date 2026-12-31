@@ -158,7 +158,8 @@ test "toast survives refresh and offers an inline undo until its timer expires" 
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
     let undo = panel_rect(scene,["feedback","toast","undo"])
-    assert undo.y > WINDOW_H-120.0 && undo.x > WINDOW_W/2.0
+    // Above the culling bar.
+    assert undo.y > WINDOW_H-160.0 && undo.x > WINDOW_W/2.0
     clicks_at(mut scene,mut s,mut shell,undo,1)
     assert s.items[0].rating == 0 && s.past.is_empty()
     assert !s.expire_toast(5000) && s.expire_toast(9500) && s.toast.text == ""
@@ -248,7 +249,7 @@ test "numeric slider input commits decimals on Enter and blur and Escape discard
     defer scene.close()
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-    let readout = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","readout"])
+    let readout = panel_rect(scene,["root","body","rack","controls","light","body","Exposure","head","readout"])
     clicks_at(mut scene,mut s,mut shell,readout,1)
     route(mut scene,mut s,mut shell,.Commit { text: "0.35" })
     route(mut scene,mut s,mut shell,.Key { key: .Enter })
@@ -270,9 +271,9 @@ test "Option drag is relative at one fifth sensitivity and Shift arrows move ten
     defer scene.close()
     let shell = ui.FakeShell {}
     let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-    let hit = panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","control","hit"])
-    for (kind,dx) in [(ui.engine.EV_DOWN,0.0f32),(ui.engine.EV_MOVE,3.6),(ui.engine.EV_UP,3.6)] {
-        let ev = ui.engine.HostEvent { kind,mods: 4,a: ((hit.x+30.0+dx)*16.0).to_i32(),b: ((hit.y+13.0)*16.0).to_i32(),t_ns: 1000 }
+    let hit = panel_rect(scene,["root","body","rack","controls","light","body","Exposure","control","hit"])
+    for (kind,dx) in [(ui.engine.EV_DOWN,0.0f32),(ui.engine.EV_MOVE,6.15),(ui.engine.EV_UP,6.15)] {
+        let ev = ui.engine.HostEvent { kind,mods: 4,a: ((hit.x+30.0+dx)*16.0).to_i32(),b: ((hit.y+9.0)*16.0).to_i32(),t_ns: 1000 }
         assert ui.engine.dispatch_host_event_with(ev,mut scene,mut s,draw,{ mut state,move msg,move cmds =>
             state.update(move msg,mut cmds)
             move cmds
@@ -282,7 +283,7 @@ test "Option drag is relative at one fifth sensitivity and Shift arrows move ten
     assert !s.dragging && s.fine is .None && std.f32.abs(s.record.state.recipe.tone.exposure_ev-0.05) < 0.001
     assert scene.focused().is_none()
     // Keyboard adjustments still work while the control owns focus.
-    route(mut scene,mut s,mut shell,.Down { x: hit.x+78.0,y: hit.y+13.0 })
+    route(mut scene,mut s,mut shell,.Down { x: hit.x+130.3,y: hit.y+9.0 })
     route(mut scene,mut s,mut shell,.Key { key: .Right,mods: ui.Mods { shift: true } })
     assert std.f32.abs(s.record.state.recipe.tone.exposure_ev-0.55) < 0.001
     route(mut scene,mut s,mut shell,.Key { key: .Left })

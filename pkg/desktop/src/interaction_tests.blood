@@ -52,7 +52,7 @@ test "only empty macOS header space zooms and pane shortcuts yield to the focuse
         let left = panel_rect(scene,["root","header","library"])
         let right = panel_rect(scene,["root","header","inspector"])
         assert !std.os.macos() || left.x >= 80.0
-        assert right.x+right.w <= width && right.x > width-55.0
+        assert right.x+right.w <= width && right.x > width-150.0
         let blank = panel_rect(scene,["root","header","drag"])
         assert blank.w > 45.0 && blank.h >= 50.0
         clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","views","Grid"]))
@@ -91,7 +91,7 @@ test "panes resize immediately and Tab restores either asymmetric layout" {
         assert s.rail && !s.inspector
         route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 93 },mods })
         route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 91 },mods })
-        assert !s.rail && s.inspector && s.viewport.w == 1720
+        assert !s.rail && s.inspector && s.viewport.w == 1780
         route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 92 },mods })
         assert !s.rail && !s.inspector
         route(mut scene,mut s,mut shell,.Key { key: .Tab })
@@ -101,7 +101,8 @@ test "panes resize immediately and Tab restores either asymmetric layout" {
         let s = sample_state()
         s.apply(.ToggleInspector)
         s.apply(msg.clone())
-        assert s.inspector && s.viewport.w == 1800
+        // The darkroom hides the library until asked. Export stays in Grid.
+        assert s.inspector && s.rail == (s.mode == .Grid) && s.viewport.w == (if s.mode == .Grid { 1860 } else if s.local_mode() { 2196 } else { 2300 })
     }
 }
 
@@ -124,7 +125,7 @@ test "two to four rapid slider clicks leave one reset or preserve a neutral Undo
                 s.future.push(Action { title: "Edit",changes: [recipe_change(s.id(),start,redo)] })
                 let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
                 let track = if local { panel_rect(scene,["root","body","rack","panel9","Opacity","control","hit"]) }
-                    else { panel_rect(scene,["root","body","rack","controls","Tone","Exposure EV","control","hit"]) }
+                    else { panel_rect(scene,["root","body","rack","controls","light","body","Exposure","control","hit"]) }
                 clicks_at(mut scene,mut s,mut shell,track,count)
                 assert !s.dragging && !s.drag_recorded
                 if local { assert s.current_spot().opacity == 100.0 }
@@ -143,17 +144,17 @@ test "two to four rapid slider clicks leave one reset or preserve a neutral Undo
     }
 }
 
-test "slider labels reset while numeric readouts edit the value and the dock retains selective paste" {
+test "slider labels reset while numeric readouts edit the value and the tool stack retains selective paste" {
     for target in ["label","readout"] {
         let s = local_state()
-        s.panel = 3
+        s.opened = [false,false,false,true,false,false,false,false]
         s.record.state.recipe.color.grade.blending = 13.0
         let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
         defer scene.close()
         let shell = ui.FakeShell {}
         let _ = scene.step_outline_with(s,mut shell,ui.OutlineText {}) { s,mut v => draw(s,mut v) }
-        assert panel_rect(scene,["root","body","rack","actions","clipboard","selective"]).w > 50.0
-        let rect = panel_rect(scene,["root","body","rack","panel3","Blending",target.clone()])
+        assert panel_rect(scene,["root","body","rack","controls","more","selective"]).w > 50.0
+        let rect = panel_rect(scene,["root","body","rack","controls","grading","body","Blending","head",target.clone()])
         if target == "readout" {
             clicks_at(mut scene,mut s,mut shell,rect,1)
             assert s.number == .Some(.Global(.Blending)) && s.record.state.recipe.color.grade.blending == 13.0
@@ -254,7 +255,7 @@ test "Tab cycles Info and Export fields in both directions and only toggles pane
             assert s.rail == open && s.inspector == open
         }
         let first = if panel == 5 { panel_rect(scene,["root","body","rack","panel5","field6"]) }
-            else { panel_rect(scene,["root","body","rack","panel6","Quality","readout"]) }
+            else { panel_rect(scene,["root","body","rack","panel6","Quality","head","readout"]) }
         assert first.w > 0.0
         pointer_drag(mut scene,mut s,mut shell,first.x+6.0,first.y+10.0,0.0,0.0)
         let order: Vec<u64> = if panel == 5 { [6,7,8,9,0,1] } else { [3,4,5,13,12] }

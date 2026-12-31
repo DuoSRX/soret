@@ -1,0 +1,266 @@
+namespace soret.desktop
+
+@derive(Copy)
+priv enum TimeAction { Drag(ui.DragEvent), Clear }
+
+// Months run oldest to newest, with quiet months kept as gaps.
+priv struct Timeline {
+    // Months since year zero.
+    first: u64 = 0,
+    counts: Vec<u64> = [],
+}
+
+priv fn month_index(name: str) -> Option<u64> {
+    let pair = name.replace(":","-").split_once("-") ?? return .None
+    if pair.before.len() != 4 || pair.after.len() < 2 { return .None }
+    let year = std.num.parse_u64(pair.before) ?? return .None
+    let month = std.num.parse_u64(pair.after.split("-")[0].split("T")[0].split(" ")[0]) ?? return .None
+    if year == 0 || month < 1 || month > 12 { return .None }
+    .Some(year*12+month-1)
+}
+
+priv fn month_key(n: u64) -> str {
+    let m = n%12+1
+    "${n/12}-${if m < 10 { "0" } else { "" }}$m"
+}
+
+priv fn month_label(n: u64) -> str { "${SHORT_MONTHS[n%12]} ${n/12}" }
+
+priv fn span_label(a: u64, b: u64) -> str {
+    if a == b { return month_label(a) }
+    if a/12 == b/12 && a%12 == 0 && b%12 == 11 { return "${a/12}" }
+    "${month_label(a)} – ${month_label(b)}"
+}
+
+priv fn timeline(dates: [soret.catalog.Facet]) -> Timeline {
+    let out = Timeline {}
+    let first = std.u64.MAX
+    let last = 0u64
+    for f in dates {
+        let n = month_index(f.name) ?? continue
+        first = std.num.min(first,n)
+        last = std.num.max(last,n)
+    }
+    // A camera with a dead clock can claim a year far from every other photo.
+    if first > last || last-first >= 2400 { return move out }
+    out.first = first
+    out.counts = Vec.filled<u64>(last-first+1,0)
+    for f in dates { if month_index(f.name) is .Some(n) { out.counts[n-first] += f.count } }
+    move out
+}
+
+priv fn without_dates(query: str) -> str {
+    let rest: Vec<str> = []
+    for term in query_terms(query) { if !term.lower().starts_with("date:") { rest.push(term.clone()) } }
+    std.text.join(rest," ")
+}
+
+// Only whole months and years map back to a bracket.
+priv fn date_span(query: str) -> Option<(u64,u64)> {
+    let out: Option<(u64,u64)> = .None
+    for term in query_terms(query) {
+        let text = term.lower().strip_prefix("date:") ?? continue
+        if text == "" { continue }
+        if out is .Some { return .None }
+        let ends = text.split("..")
+        if ends.len() > 2 { return .None }
+        let a = ends[0].clone()
+        let b = ends[ends.len()-1].clone()
+        let first = if a.len() == 4 { "$a-01" } else { move a }
+        let last = if b.len() == 4 { "$b-12" } else { move b }
+        if first.len() != 7 || last.len() != 7 { return .None }
+        let from = month_index(first) ?? return .None
+        let to = month_index(last) ?? return .None
+        if from > to { return .None }
+        out = .Some((from,to))
+    }
+    out
+}
+
+priv fn date_query(query: str, a: u64, b: u64) -> str {
+    let rest = without_dates(query)
+    let term = if a == b { "date:${month_key(a)}" }
+        else if a/12 == b/12 && a%12 == 0 && b%12 == 11 { "date:${a/12}" }
+        else { "date:${month_key(a)}..${month_key(b)}" }
+    if rest == "" { move term } else { "$rest $term" }
+}
+
+// Facets only cover the current results. Keep the wider picture while a
+// date range is active, so another range is one drag away.
+pub fn State.note_dates(mut s: State) {
+    let scope = without_dates(s.query)
+    if scope == s.query.trim() || s.dates.is_empty() || s.dates_for != scope {
+        s.dates = s.facets.dates.clone()
+        s.dates_for = move scope
+    }
+}
+
+// The months on screen when sorted by date, or the filtered range.
+pub fn State.time_span(s: State) -> Option<(u64,u64)> {
+    if s.time_drag is .Some((a,b)) { return .Some((std.num.min(a,b),std.num.max(a,b))) }
+    if date_span(s.query) is .Some(range) { return .Some(range) }
+    if s.sort > 1 || s.total == 0 { return .None }
+    let seen = s.window_span(0)
+    let first = seen.first
+    let last = seen.end
+    while first < last {
+        let p = s.photo_at(first) ?? return .None
+        if p.captured_at is .Some(date) && month_index(date) is .Some { break }
+        first += 1
+    }
+    while last > first {
+        let p = s.photo_at(last-1) ?? return .None
+        if p.captured_at is .Some(date) && month_index(date) is .Some { break }
+        last -= 1
+    }
+    if first == last { return .None }
+    let a = s.photo_at(first) ?? return .None
+    let b = s.photo_at(last-1) ?? return .None
+    let from = month_index(a.captured_at ?? "") ?? return .None
+    let to = month_index(b.captured_at ?? "") ?? return .None
+    .Some((std.num.min(from,to),std.num.max(from,to)))
+}
+
+pub fn State.time_action(mut s: State, action: TimeAction) {
+    match action {
+        .Clear => { s.time_drag = .None; s.search(without_dates(s.query),s.collapse) },
+        .Drag(ev) => {
+            let line = timeline(s.dates)
+            if line.counts.is_empty() || ev.rect.w <= 0.0 || s.navigating { return }
+            if ev.kind is .Cancel { s.time_drag = .None; return }
+            let n = line.counts.len()
+            let step = ev.rect.w/n.to_f32()
+            let at = line.first+std.num.min(n-1,(std.f32.max(0.0,ev.x-ev.rect.x)/step).to_u64())
+            if ev.kind is .Start {
+                let anchor = at
+                // Grab either end of an active range to move that end only.
+                if date_span(s.query) is .Some((a,b)) && a >= line.first && b < line.first+n {
+                    let x = ev.x-ev.rect.x
+                    let left = (a-line.first).to_f32()*step
+                    let right = (b+1-line.first).to_f32()*step
+                    if std.f32.abs(x-right) <= 6.0 { anchor = a; at = b }
+                    else if std.f32.abs(x-left) <= 6.0 { anchor = b; at = a }
+                }
+                s.time_drag = .Some((anchor,at))
+                return
+            }
+            let (anchor,_) = s.time_drag ?? return
+            if ev.kind is .End {
+                s.time_drag = .None
+                let a = std.num.min(anchor,at)
+                let b = std.num.max(anchor,at)
+                // Choosing the active range again shows everything.
+                if date_span(s.query) == .Some((a,b)) && std.f32.abs(ev.x-ev.start_x) < 3.0 { s.time_action(.Clear); return }
+                if date_span(s.query) != .Some((a,b)) { s.search(date_query(s.query,a,b),s.collapse) }
+            } else { s.time_drag = .Some((anchor,at)) }
+        },
+    }
+}
+
+priv fn density(mut v: ui.View<Msg>, s: State, w: f32, t: Theme) {
+    let line = timeline(s.dates)
+    let n = line.counts.len()
+    let h = BAR_H-8.0
+    v.stack("density",ui.Box.fixed(w,h)) { mut v =>
+        if n == 0 { return }
+        let step = w/n.to_f32()
+        let top = 1u64
+        for c in line.counts { top = std.num.max(top,c) }
+        let active = s.time_span()
+        let plot = 17.0f32
+        let dim = hex(t.p.edge,if t.p.dark { 0.95 } else { 0.8 })
+        let lit = hex(t.p.text,if t.p.dark { 0.82 } else { 0.7 })
+        // Long archives merge months into bars that stay visible.
+        let group = std.num.max(1u64,std.f32.ceil(3.0/step).to_u64())
+        while (n+group-1)/group > 240 { group += 1 }
+        v.canvas_static("bars",ui.Size { w,h }) { mut c =>
+            let i = 0u64
+            while i < n {
+                let end = std.num.min(n,i+group)
+                let most = 0u64
+                for k in i..end { most = std.num.max(most,line.counts[k]) }
+                let x = i.to_f32()*step
+                let bw = std.f32.min(8.0,std.f32.max(1.5,(end-i).to_f32()*step*0.7))
+                let mid = x+(end-i).to_f32()*step/2.0
+                // Square roots keep a quiet month visible beside a wedding.
+                let tall = if most == 0 { 1.0f32 } else { 2.0+std.f32.sqrt(most.to_f32()/top.to_f32())*(plot-3.0) }
+                let on = active is .Some((a,b)) && line.first+end > a && line.first+i <= b
+                let ink = if most > 0 && on { lit } else { dim }
+                c.line(ui.canvas.Pt.new(mid,plot),ui.canvas.Pt.new(mid,plot-tall),ui.canvas.StrokeStyle { ink,width: bw })
+                i = end
+            }
+        }
+        let free = -100.0f32
+        for i in 0..n {
+            let month = line.first+i
+            if month%12 != 0 && i != 0 { continue }
+            let x = i.to_f32()*step
+            // The first year gives way to a full January close behind it.
+            let near = i == 0 && month%12 != 0 && (12-month%12).to_f32()*step < 34.0
+            // The last year moves left rather than losing its label.
+            x = std.f32.min(x,w-28.0)
+            if near || x < free { continue }
+            free = x+38.0
+            v.col_at("year",month/12,at(x,h-12.0)) { mut v => v.text_box("label","${month/12}",fixed(28.0),fixed(12.0),ink(mut v,t.p.soft,10.0)) }
+        }
+        if active is .Some((a,b)) {
+            let from = std.num.max(a,line.first)-line.first
+            let to = if b < line.first { 0u64 } else { std.num.min(n,b+1-line.first) }
+            if from < to {
+                let chosen = s.time_drag is .Some || date_span(s.query) is .Some
+                let left = from.to_f32()*step
+                let width = std.f32.max(6.0,(to-from).to_f32()*step)
+                if left+width > w { left = std.f32.max(0.0,w-width) }
+                let color = if chosen { t.p.accent } else { t.p.soft }
+                v.col("range",at(left,0.0)) { mut v =>
+                    let style = v.style(ui.Style { bg: .Some(hex(color,0.035)),radius: 4.0,border_w: 1.0,border: .Some(hex(color,if chosen { 1.0 } else { 0.55 })) })
+                    v.row("bracket",ui.Box { w: fixed(width),h: fixed(plot+2.0),style,align: .Center,justify: if width >= 14.0 { .SpaceBetween } else { .Center },pad: ui.Insets.xy(2.0,0.0) }) { mut v =>
+                        if chosen {
+                            for key in ["from","to"] {
+                                if key == "to" && width < 14.0 { break }
+                                v.rect(key,ui.Box.fixed(2.0,9.0).with_style(fill(mut v,color,1.0)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if n > 0 {
+        v.on_drag { ev => .Some(Msg.Time(.Drag(ev))) }
+        v.describe(0,"Photos by month. Drag to choose a range")
+    }
+}
+
+// The library's bottom bar: when, how much, and how large.
+priv fn timeline_bar(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
+    let status = s.importing() || s.exports.cancelling || !s.exports.ids.is_empty() || s.notice != ""
+    rule(mut v,"strip-line",t)
+    v.row("strip",ui.Box { h: fixed(BAR_H-t.pixel),style: t.panel,align: .Center,gap: 12.0,pad: ui.Insets.xy(12.0,0.0) }) { mut v =>
+        let size = 154.0f32
+        if status {
+            let cancel = if s.importing() { 78.0f32 } else if !s.exports.ids.is_empty() { 114.0 } else { 0.0 }
+            strip_status(mut v,s,t,l.w-24.0-size-12.0-cancel)
+            cancel_button(mut v,s,t)
+        } else {
+            let line = timeline(s.dates)
+            let n = line.counts.len()
+            let chosen = if s.time_drag is .Some { s.time_span() } else { date_span(s.query) }
+            let label = if chosen is .Some((a,b)) { span_label(a,b) } else if n == 0 { "No capture dates" }
+                else { span_label(line.first,line.first+n-1) }
+            let width = 138.0f32
+            let style = v.style(ui.Style { radius: 6.0,bg: .Some(if chosen is .Some { hex(t.p.raise) } else { ui.Color.clear() }),
+                hover_bg: .Some(if chosen is .Some { hex(t.p.hover) } else { ui.Color.clear() }) })
+            v.row("range",ui.Box { w: fixed(width),h: fixed(24.0),align: .Center,gap: 4.0,pad: ui.Insets.xy(if chosen is .Some { 7.0 } else { 0.0 },0.0),style }) { mut v =>
+                v.text_box("label",label,.Fill,fixed(16.0),ink(mut v,if chosen is .Some { t.p.text } else { t.p.soft },11.5))
+                if chosen is .Some { symbol(mut v,"clear","xmark",9.0,t.note) }
+            }
+            if chosen is .Some {
+                v.on_click(.Time(.Clear))
+                v.describe(0,"Show every date")
+            }
+            density(mut v,s,l.w-24.0-size-width-24.0,t)
+        }
+        v.row("scale",ui.Box { w: fixed(size),justify: .End }) { mut v => thumbnail_slider(mut v,s.thumb,t) }
+    }
+}
