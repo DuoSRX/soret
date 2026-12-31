@@ -161,6 +161,7 @@ priv fn symbol(mut v: ui.View<Msg>, key: str, name: str, size: f32, style: ui.St
         "drop" => "◊",
         "exclamationmark.triangle" => "⚠",
         "gearshape" => "⚙",
+        "arrow.down.circle" => "↓",
         "line.3.horizontal" => "≡",
         "paintbrush.pointed" => "✎",
         "rectangle.split.3x1" => "▥",
@@ -242,7 +243,7 @@ priv fn display_button(mut v: ui.View<Msg>, s: State, t: Theme) {
         if ev.kind is .Down { button: .Left,.. } { return .Send(Msg.Popup(.Display,ev.rect)) }
         .Pass
     }
-    v.describe(if open { ui.EXPANDED } else { 0 },"Display options")
+    v.describe(if open { ui.EXPANDED } else { 0 },"Display options and Settings")
 }
 
 priv fn sidebar_button(mut v: ui.View<Msg>, left: bool, shown: bool, t: Theme) {

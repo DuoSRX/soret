@@ -1,0 +1,241 @@
+namespace soret.desktop
+
+@derive(Copy, Eq)
+priv enum SettingsTab { Models, Display }
+@derive(Copy, Eq)
+priv enum SettingsAction { Open, Close, Tab(SettingsTab), Start(ModelTask), Cancel }
+
+priv const AI_IDS: [str; 3] = ["subject-u2netp","denoise-rawnind-bayer","sky-skyseg"]
+priv const AI_NAMES: [str; 3] = ["Subject & Object Selection","AI Denoise","Sky Selection"]
+priv const AI_INFO: [str; 3] = ["Select subjects, backgrounds, and clicked objects in Masks.",
+    "Clean high-ISO noise directly from RAW sensor data.","Select skies automatically in Masks."]
+
+pub fn State.model_ready(s: State,i: u64) -> bool {
+    let c = s.models.status.caps
+    i == 0 && c.vision_available || c.ort_available && c.models_installed.contains(AI_IDS[i])
+}
+
+// An empty model lets the decoder choose by sensor. When weights are gone,
+// the recipe's exact model ID lets the worker look up both cached derivatives.
+pub fn State.denoise_model(s: State) -> Option<str> {
+    let caps = s.models.status.caps
+    let bayer = s.model_ready(1)
+    let rgb = caps.ort_available && caps.models_installed.contains("denoise-rgb")
+    let id = s.record.state.recipe.denoise.ai_model
+    if !bayer && id == AI_IDS[1] || !rgb && soret.catalog.valid_id(id.strip_prefix("denoise-rgb-") ?? "") {
+        return .Some(id.clone())
+    }
+    if bayer || rgb { .Some("") } else { .None }
+}
+
+pub fn State.denoise_ready(s: State) -> bool { s.denoise_model() is .Some }
+
+pub fn State.denoise_title(s: State) -> str {
+    if s.ai_view is .Some || s.ai_queue is .Some { return "Cancel · ${s.ai_percent}%" }
+    if s.models.task == .Some(.Download(1)) { return "Downloading AI Denoise · ${s.models.percent}%" }
+    if s.denoise_ready() { "Run AI Denoise" } else if s.server != "" { "AI Denoise on Server…" } else { "Download AI Denoise…" }
+}
+
+pub fn State.prompt_model(mut s: State,i: u64) {
+    s.settings_action(.Open)
+    if s.server != "" || s.models.task is .Some(.Download(_)) { return }
+    s.models.message = match i {
+        0 => "Download Subject & Object Selection to use automatic masks.",
+        1 => "Download AI Denoise to reduce noise in Bayer RAW photos.",
+        _ => "Download Sky Selection to use automatic sky masks.",
+    }
+}
+
+pub fn State.settings_action(mut s: State,action: SettingsAction) {
+    match action {
+        .Open => {
+            // The modal can take pointer capture before the editor gets its release.
+            s.commit_slider()
+            s.end_slider()
+            s.end_pan()
+            s.cancel_pointer()
+            s.card_drag = .None
+            s.finish_number(true)
+            s.commit_name()
+            s.flush_metadata()
+            s.close_line()
+            s.popup = .None
+            s.settings = .Some(.Models)
+            if s.models.task is .None {
+                s.models.message = ""
+                s.models.error = false
+                if s.server != "" { s.models.task = .Some(.Refresh) }
+            }
+        },
+        .Close => { s.settings = .None; s.typing = false },
+        .Tab(tab) => { s.settings = .Some(tab); s.typing = false },
+        .Start(task) => {
+            if s.server != "" || s.models.task is .Some { return }
+            s.models.task = .Some(task)
+            s.models.message = ""
+            s.models.error = false
+        },
+        .Cancel => if s.models.task is .Some(.Download(_)) { s.models.cancel = true },
+    }
+}
+
+priv fn megabytes(bytes: u64) -> str {
+    if bytes < 1048576 { return "<1 MB" }
+    "${(bytes+524288)/1048576} MB"
+}
+
+priv fn model_card(mut v: ui.View<Msg>,s: State,t: Theme,i: u64,bytes: u64) {
+    let builtin = i == 0 && s.models.status.caps.vision_available
+    let ready = s.model_ready(i)
+    let stored = s.models.status.caps.models_installed.contains(AI_IDS[i])
+    let active = s.models.task == .Some(.Download(i))
+    let title = if i == 1 { "AI Denoise (RAW)" } else { AI_NAMES[i].clone() }
+    let icon = match i { 0 => "circle.dashed", 1 => "wand.and.stars", _ => "sun.max" }
+    let face = v.style(ui.Style { bg: .Some(hex(t.p.card)),radius: 11.0,border_w: t.pixel,border: .Some(hex(t.p.line)) })
+    v.row(AI_IDS[i],ui.Box { h: fixed(91.0),style: face,pad: ui.Insets.xy(16.0,0.0),align: .Center,gap: 14.0 }) { mut v =>
+        v.row("art",ui.Box { w: fixed(38.0),h: fixed(38.0),align: .Center,justify: .Center,style: fill(mut v,t.p.raise,10.0) }) { mut v =>
+            symbol(mut v,"icon",icon,21.0,ink(mut v,t.p.accent_text,18.0))
+        }
+        v.col("info",ui.Box { w: .Fill,gap: 5.0 }) { mut v =>
+            v.text("title",title,ink(mut v,t.p.text,14.0,ui.FACE_SEMIBOLD))
+            v.text("description",AI_INFO[i],ink(mut v,t.p.soft,12.0))
+            if active {
+                v.row("track",ui.Box { w: fixed(318.0),h: fixed(4.0),style: fill(mut v,t.p.rail,2.0) }) { mut v =>
+                    v.rect("bar",ui.Box.fixed(s.models.percent.to_f32()*3.18,4.0).with_style(fill(mut v,t.p.accent,2.0)))
+                }
+            }
+        }
+        if active {
+            v.col("transfer",ui.Box { w: fixed(128.0),align: .End,gap: 6.0 }) { mut v =>
+                v.text("progress",if s.models.cancel { "Cancelling…" } else { "Downloading… ${s.models.percent}%" },t.caption)
+                v.button_box("cancel","Cancel",fixed(90.0),fixed(27.0),t.button,.Settings(.Cancel))
+            }
+        } else if ready {
+            v.row("status",ui.Box { w: .Hug,h: fixed(23.0),align: .Center,gap: 5.0,pad: ui.Insets.xy(9.0,0.0),style: fill(mut v,t.p.good_well,12.0) }) { mut v =>
+                dot(mut v,"dot",t.p.good,5.0)
+                v.text("label",if builtin { "Built in" } else { "Installed" },ink(mut v,t.p.good,11.5,ui.FACE_MEDIUM))
+            }
+            if stored && s.server == "" && s.models.task is .None {
+                v.button_box("remove",if builtin { "Remove copy" } else { "Remove" },fixed(if builtin { 94.0 } else { 68.0 }),fixed(28.0),t.button,.Settings(.Start(.Remove(i))))
+            }
+        } else if s.server != "" {
+            v.text("remote",if s.models.task is .Some { "Checking…" } else { "Unavailable" },t.note)
+        } else {
+            let size = (if stored { 0u64 } else { bytes })+
+                (if s.models.status.caps.ort_available { 0u64 } else { soret.ai.engine_download_bytes() })
+            v.text("size",megabytes(size),t.note)
+            if s.models.task is .None {
+                if stored {
+                    v.col("repair",ui.Box { w: fixed(92.0),gap: 4.0 }) { mut v =>
+                        v.button_box("engine","Download",.Fill,fixed(27.0),t.primary,.Settings(.Start(.Download(i))))
+                        v.button_box("remove","Remove",.Fill,fixed(25.0),t.button,.Settings(.Start(.Remove(i))))
+                    }
+                } else { v.button_box("download","Download",fixed(92.0),fixed(30.0),t.primary,.Settings(.Start(.Download(i)))) }
+            } else {
+                v.row("waiting",ui.Box { w: fixed(92.0),h: fixed(30.0),align: .Center,justify: .Center }) { mut v =>
+                    v.text("label","Download",ink(mut v,t.p.soft,12.0,ui.FACE_MEDIUM))
+                }
+            }
+        }
+    }
+}
+
+priv fn display_pair(mut v: ui.View<Msg>,label: str,a: str,b: str,on: bool,move first: Msg,move second: Msg,t: Theme) {
+    v.row(label,ui.Box { h: fixed(48.0),align: .Center }) { mut v =>
+        v.text_box("label",label,.Fill,fixed(19.0),t.title)
+        v.row("choice",ui.Box { w: fixed(216.0),pad: ui.Insets.all(3.0),style: fill(mut v,t.p.well,8.0) }) { mut v =>
+            v.button_box("a",a,.Fill,fixed(27.0),if on { t.on } else { t.quiet },move first)
+            v.button_box("b",b,.Fill,fixed(27.0),if on { t.quiet } else { t.on },move second)
+        }
+    }
+}
+
+priv fn display_toggle(mut v: ui.View<Msg>,label: str,on: bool,action: ThemeAction,t: Theme) {
+    v.row(label,ui.Box { h: fixed(45.0),align: .Center }) { mut v =>
+        v.text_box("label",label,.Fill,fixed(19.0),t.title)
+        v.row("switch",ui.Box { w: fixed(36.0),h: fixed(21.0),pad: ui.Insets.all(3.0),justify: if on { .End } else { .Start },
+            style: fill(mut v,if on { t.p.cta } else { t.p.edge },11.0) }) { mut v =>
+            dot(mut v,"knob",if on { t.p.cta_text } else { 0xffffff },15.0)
+        }
+    }
+    v.on_click(.Theme(action))
+    v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },label)
+}
+
+priv fn display_settings(mut v: ui.View<Msg>,s: State,t: Theme) {
+    v.col("display",ui.Box { pad: ui.Insets.xy(18.0,10.0),style: fill(mut v,t.p.card,11.0) }) { mut v =>
+        display_pair(mut v,"Theme","Dark","Light",s.dark,if s.dark { Msg.Blur } else { Msg.Theme(.Dark) },
+            if s.dark { Msg.Theme(.Dark) } else { Msg.Blur },t)
+        if !s.dark { display_toggle(mut v,"Dark photo mat",s.dark_mat,.Mat,t) }
+        display_pair(mut v,"Accent","Blood Red","Neutral",s.blood_accent,.Theme(.Accent(true)),.Theme(.Accent(false)),t)
+        rule(mut v,"divider",t)
+        display_toggle(mut v,"Show histogram",s.show_histogram,.Histogram,t)
+        display_toggle(mut v,"Show render time (ms)",s.show_timing,.Timing,t)
+        rule(mut v,"editor-line",t)
+        v.row("editor",ui.Box { h: fixed(55.0),align: .Center }) { mut v =>
+            v.text_box("label","External editor",.Fill,fixed(19.0),t.title)
+            let style = v.style(ui.Style { bg: .Some(hex(t.p.well)),radius: 6.0,color: .Some(hex(t.p.text)),
+                pad: ui.Insets.xy(10.0,5.0),font: ui.Font.sized(12.5,ui.FACE_REGULAR) })
+            v.col("input",ui.Box { w: fixed(300.0) }) { mut v =>
+                v.field("app","System default",s.fields[13],ui.FieldSpec { h: fixed(32.0),style }) { move text => Msg.Field(13,move text) }
+                field_focus(mut v)
+                v.on_key(.Enter,ui.Mods {},.Blur)
+                v.on_key(.Escape,ui.Mods {},.Settings(.Close))
+            }
+        }
+    }
+}
+
+priv fn settings_modal(mut v: ui.View<Msg>,s: State,tab: SettingsTab,t: Theme) {
+    let layer = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(hex(0x030408,if s.dark { 0.62 } else { 0.38 })) })
+    v.stack("settings",ui.Box.fill().with_style(layer)) { mut v =>
+        v.key(.Escape,ui.Mods {},.Settings(.Close))
+        v.rect("outside",ui.Box.fill())
+        v.on_click(.Settings(.Close))
+        v.decorative()
+        v.col("center",ui.Box { h: .Fill,justify: .Center,align: .Center }) { mut v =>
+            let face = v.style(ui.Style { bg: .Some(hex(t.p.tile)),radius: 18.0,border_w: t.pixel,border: .Some(hex(t.p.edge)),
+                shadow_blur: 36.0,shadow_dy: 14.0,shadow_alpha: 0.38 })
+            v.col("panel",ui.Box { w: fixed(676.0),h: fixed(548.0),pad: ui.Insets.xy(26.0,22.0),style: face,gap: 12.0 }) { mut v =>
+                v.row("head",ui.Box { h: fixed(32.0),align: .Center }) { mut v =>
+                    v.text_box("heading","Settings",.Fill,fixed(30.0),ink(mut v,t.p.text,22.0,ui.FACE_SEMIBOLD))
+                    v.button_box("close","×",fixed(28.0),fixed(28.0),v.style(ui.Style { bg: .Some(hex(t.p.raise)),
+                        hover_bg: .Some(hex(t.p.hover)),radius: 14.0,color: .Some(hex(t.p.soft)),font: ui.Font.aligned(19.0,ui.FACE_MEDIUM,.Center) }),.Settings(.Close))
+                    v.describe(0,"Close Settings")
+                }
+                let models = tab == .Models
+                v.row("tabs",ui.Box { w: fixed(222.0),pad: ui.Insets.all(3.0),style: fill(mut v,t.p.well,9.0) }) { mut v =>
+                    v.button_box("models","AI Models",.Fill,fixed(28.0),if models { t.on } else { t.quiet },.Settings(.Tab(.Models)))
+                    v.button_box("display","Display",.Fill,fixed(28.0),if models { t.quiet } else { t.on },.Settings(.Tab(.Display)))
+                }
+                let remote = s.server != ""
+                let sub = if !models { "Customize your workspace and editing tools." }
+                    else if remote { "AI runs on the server. Manage its models on the server host." }
+                    else { "Runs locally on your computer. Nothing is uploaded." }
+                v.text_box("subtitle",sub,.Fill,fixed(19.0),ink(mut v,t.p.soft,13.0))
+                if models {
+                    let files = soret.ai.list_models()
+                    v.col("cards",ui.Box { gap: 9.0 }) { mut v =>
+                        for i in 0..3u64 {
+                            for file in files { if file.id == AI_IDS[i] { model_card(mut v,s,t,i,file.bytes) } }
+                        }
+                    }
+                } else { display_settings(mut v,s,t) }
+                let message = if models { s.models.message.clone() } else { "" }
+                v.text_box("banner",message,.Fill,.Fill,ink(mut v,if s.models.error { t.p.bad } else { t.p.accent_text },12.5,ui.FACE_MEDIUM))
+                v.row("footer",ui.Box { h: fixed(32.0),align: .Center,gap: 12.0 }) { mut v =>
+                    if models && !remote {
+                        let status = s.models.status
+                        v.text("storage",if status.bytes == 0 { "No models downloaded" } else { "${megabytes(status.bytes)} used" },t.note)
+                        if status.engine > 0 && status.caps.models_installed.is_empty() && s.models.task is .None {
+                            v.button_box("cleanup","Remove engine",fixed(114.0),fixed(27.0),t.button,.Settings(.Start(.Cleanup)))
+                        }
+                    }
+                    v.spacer("space",.Fill,fixed(1.0))
+                    v.button_box("done","Done",fixed(84.0),fixed(32.0),t.primary,.Settings(.Close))
+                }
+            }
+            v.on_click(.Blur)
+        }
+    }
+}

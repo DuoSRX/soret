@@ -8,8 +8,35 @@ pub shareable extern service Native {
     fn enabled() -> i32 = "soret_ai_enabled"
     fn available() -> i32 = "soret_ai_platform_available"
     fn mask(rgb: [u8],w: u32,h: u32,x: f32,y: f32,mut alpha: [u8]) -> i32 = "soret_ai_platform_mask"
-    fn version(mut out: [u8]) -> u64 = "soret_ai_version"
+    fn probe(mut out: [u8],verified: i32) -> u64 = "soret_ai_probe"
+    fn runtime_dir(mut buf: [u8]) -> u64 = "soret_ai_runtime_dir"
+    fn curl(mut buf: [u8]) -> u64 = "soret_ai_curl"
+    fn release_runtime() -> i32 = "soret_ai_release_runtime"
     fn segment(model: [u8],rgb: [u8],w: u32,h: u32,mut alpha: [u8]) -> i32 = "soret_ai_segment"
+}
+
+// U2Netp supplies foreground probability, not instance IDs. Keep only the
+// connected foreground under the pointer when Vision is unavailable.
+priv fn clicked_object(mut alpha: [u8],width: u64,x: f32,y: f32) -> bool {
+    let height = alpha.len()/width
+    let col = std.num.min(width-1,(x*width.to_f32()).to_u64())
+    let row = std.num.min(height-1,(y*height.to_f32()).to_u64())
+    let seed = row*width+col
+    if alpha[seed] < 128 { return false }
+    let seen = Vec.filled<bool>(alpha.len(),false)
+    let queue = [seed].to_vec()
+    seen[seed] = true
+    while !queue.is_empty() {
+        let i = queue.pop() ?? break
+        for j in [i.saturating_sub(width),i+width,if i%width > 0 { i-1 } else { i },if i%width+1 < width { i+1 } else { i }] {
+            if j < alpha.len() && !seen[j] && alpha[j] >= 32 {
+                seen[j] = true
+                if alpha[j] >= 128 { queue.push(j) }
+            }
+        }
+    }
+    for i in 0..alpha.len() { if !seen[i] { alpha[i] = 0 } }
+    true
 }
 
 pub fn select(src: heme.core.RasterImage, kind: str, x: f32 = -1.0, y: f32 = -1.0,
@@ -37,11 +64,12 @@ pub fn select(src: heme.core.RasterImage, kind: str, x: f32 = -1.0, y: f32 = -1.
     if Progress.cancelled() { fail bad("AI selection cancelled") }
     if status == -2 { fail bad("No foreground object found") }
     if status != 0 {
-        if kind == "object" { fail bad("Object requires macOS 14.4 or later") }
-        if !ai_capabilities().ort_available { fail bad("Install ONNX Runtime to use this selection") }
-        let data = weights(if kind == "sky" { "sky-skyseg" } else { "subject-u2netp" })?
+        let id = if kind == "sky" { "sky-skyseg" } else { "subject-u2netp" }
+        if !ai_capabilities().ort_available { fail missing_model(id) }
+        let data = weights(id)?
         if Progress.cancelled() { fail bad("AI selection cancelled") }
-        if Native.segment(data,rgb,w,h,mut alpha) != 0 { fail bad("ONNX selection failed") }
+        if Native.segment(data,rgb,w,h,mut alpha) != 0 { fail bad("Could not create this selection") }
+        if kind == "object" && !clicked_object(mut alpha,w.to_u64(),x,y) { fail bad("Click inside a foreground object") }
     }
     if Progress.cancelled() { fail bad("AI selection cancelled") }
     if kind == "background" { for i in 0..alpha.len() { alpha[i] = 255-alpha[i] } }
@@ -53,4 +81,11 @@ pub fn select(src: heme.core.RasterImage, kind: str, x: f32 = -1.0, y: f32 = -1.
     let b64 = heme.ops.encode_base64(png)
     if b64.len() > 700000 { fail bad("Selection exceeds matte size limit") }
     .Raster { label: move label,width: w,height: h,matte_png_b64: move b64,refine,feather }
+}
+
+test "object fallback isolates the clicked foreground without wrapping rows" {
+    let alpha = [0u8,0,230,255,180,0].to_vec()
+    assert !clicked_object(mut alpha,3,0.0,0.0)
+    assert clicked_object(mut alpha,3,0.0,1.0)
+    assert alpha == [0u8,0,0,255,180,0].to_vec()
 }

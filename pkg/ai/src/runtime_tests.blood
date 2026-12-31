@@ -1,0 +1,73 @@
+namespace soret.ai
+
+priv fn fixture_file(central: u64 = 0) -> LibraryFile {
+    LibraryFile { name: "lib",member: "dir/lib",bytes: 3,header: 0,central,
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+}
+
+test "managed tar rejects traversal, prefix substitution, symlinks, hard links and altered bytes" {
+    let file = fixture_file()
+    let tar = Vec.filled<u8>(2048,0)
+    let _ = std.slice.copy_from(mut tar[..7],b"dir/lib")
+    let _ = std.slice.copy_from(mut tar[124..135],b"00000000003")
+    let _ = std.slice.copy_from(mut tar[512..515],b"abc")
+    tar[156] = 48
+    assert extract(std.compress.gzip.compress(tar),file)?.len() == 3
+    tar[514] = 100
+    assert (try extract(std.compress.gzip.compress(tar),file)) is .Err
+    for kind in [49u8,50,53] {
+        tar[156] = kind
+        assert tar_member(tar,file) is .None
+    }
+    tar[156] = 48
+    tar[345] = 46
+    assert tar_member(tar,file) is .None
+    tar[345] = 0
+    let _ = std.slice.copy_from(mut tar[..7],b"../evil")
+    assert tar_member(tar,file) is .None
+}
+
+test "managed zip checks both names, link modes, reparse points and exact digest" {
+    let file = fixture_file(42)
+    let zip = Vec.filled<u8>(95,0)
+    std.bytes.store_u32_le_slice(mut zip[..],0,0x04034b50)
+    std.bytes.store_u32_le_slice(mut zip[..],42,0x02014b50)
+    zip[8] = 8
+    zip[52] = 8
+    zip[18] = 5
+    zip[62] = 5
+    zip[22] = 3
+    zip[66] = 3
+    zip[26] = 7
+    zip[70] = 7
+    let _ = std.slice.copy_from(mut zip[30..37],b"dir/lib")
+    let _ = std.slice.copy_from(mut zip[88..95],b"dir/lib")
+    let _ = std.slice.copy_from(mut zip[37..42],[75u8,76,74,6,0])
+    assert extract(zip,file)?.len() == 3
+    zip[83] = 0xa0
+    assert zip_member(zip,file) is .None
+    zip[83] = 0
+    zip[81] = 4
+    assert zip_member(zip,file) is .None
+    zip[81] = 0
+    for start in [30u64,88] {
+        let _ = std.slice.copy_from(mut zip[start..start+7],b"../evil")
+        assert zip_member(zip,file) is .None
+        let _ = std.slice.copy_from(mut zip[start..start+7],b"dir/lib")
+    }
+    zip[38] = 77
+    assert (try extract(zip,file)) is .Err
+}
+
+test "model deletion updates storage and capabilities without inference or a download" {
+    provide { Native,std.sys.MemFs() } {
+        let dir = directory()
+        if dir == "" { return }
+        std.sys.Fs.make_dir_all(dir)?
+        let m = list_models()[0]
+        std.sys.Fs.write(soret.catalog.join_path(dir,m.file),Vec.filled<u8>(m.bytes,0))?
+        assert storage_bytes() == m.bytes && ai_capabilities().models_installed.contains(m.id)
+        delete_model(m.id)?
+        assert storage_bytes() == 0 && !ai_capabilities().models_installed.contains(m.id)
+    }
+}

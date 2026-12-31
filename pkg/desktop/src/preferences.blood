@@ -2,14 +2,19 @@ namespace soret.desktop
 
 @derive(Eq,std.Json)
 priv struct Preferences {
-    width: u64, height: u64, rail: bool, inspector: bool, sort: u64, panel: u64, thumb: u64,
+    external_editor: str, width: u64, height: u64, rail: bool, inspector: bool, sort: u64, panel: u64, thumb: u64,
     darkroom_rail: bool, dark: bool, blood_accent: bool, dark_mat: bool, show_histogram: bool, show_timing: bool,
     card_order: Vec<u64>, cards_open: Vec<bool>, console: bool, drawer: bool,
 }
 
+pub fn State.override_editor(mut s: State,app: str) {
+    s.editor_before_override = .Some(std.mem.replace(mut s.fields[13],app.clone()))
+}
+
 pub fn State.preferences(s: State) -> Preferences {
     let grid = s.mode == .Grid
-    Preferences { width: std.f32.round(s.window.w).to_u64(),height: std.f32.round(s.window.h).to_u64(),
+    let editor = s.editor_before_override.clone() ?? s.fields[13].clone()
+    Preferences { external_editor: move editor,width: std.f32.round(s.window.w).to_u64(),height: std.f32.round(s.window.h).to_u64(),
         rail: if grid { s.rail } else { s.other_rail },darkroom_rail: if grid { s.other_rail } else { s.rail },
         inspector: s.inspector,sort: s.sort,panel: if s.panel == 4 { 0 } else { s.panel },thumb: s.thumb,
         dark: s.dark,blood_accent: s.blood_accent,dark_mat: s.dark_mat,show_histogram: s.show_histogram,show_timing: s.show_timing,
@@ -43,6 +48,7 @@ pub fn State.restore_preferences(mut s: State) needs { std.sys.Fs } {
     let path = soret.catalog.join_path(s.cache,"preferences.json")
     let bytes = std.sys.Fs.read(path) ?? return
     let obj = std.json.decode_bytes<std.json.Value>(bytes) ?? return
+    if obj.get_view("external_editor") is .Some(v) && v.as_str() is .Some(app) { s.fields[13] = app.clone() }
     if obj.get_view("width") is .Some(v) && v.as_u64() is .Some(n) && n >= 1180 && n <= 16384 { s.window.w = n.to_f32() }
     if obj.get_view("height") is .Some(v) && v.as_u64() is .Some(n) && n >= 720 && n <= 16384 { s.window.h = n.to_f32() }
     if obj.get_view("sort") is .Some(v) && v.as_u64() is .Some(n) && n < SORTS.len() { s.sort = n }

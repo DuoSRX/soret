@@ -43,11 +43,18 @@ priv fn installed(m: Model) -> bool needs { Native,std.sys.Fs } {
     (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .File && st.len == m.bytes
 }
 
+priv fn missing_model(id: str) -> soret.catalog.Error {
+    let name = match id {
+        "sky-skyseg" => "Sky Selection", "subject-u2netp" => "Subject & Object Selection", _ => "AI Denoise",
+    }
+    bad("Download $name in Settings → AI Models.")
+}
+
 priv fn weights(id: str) -> Vec<u8> needs { Native,std.sys.Fs } fails { soret.catalog.Error } {
     let m = model(id)?
-    if !installed(m) { fail bad("Run soret-cli ai download $id") }
+    if !installed(m) { fail missing_model(id) }
     let bytes = std.sys.Fs.read(soret.catalog.join_path(directory(),m.file)) ?? fail bad("Cannot read $id")
-    if !verified(m,bytes) { fail bad("AI model SHA-256 mismatch") }
+    if !verified(m,bytes) { fail bad("Model verification failed. Remove it and download it again in Settings → AI Models.") }
     move bytes
 }
 
@@ -59,7 +66,8 @@ pub struct Capabilities {
 
 pub fn ai_capabilities() -> Capabilities needs { Native,std.sys.Fs } {
     let buf = Vec.filled<u8>(128,0)
-    let n = Native.version(mut buf)
+    let n = Native.probe(mut buf,-1)
+    if n == 0 && Native.enabled() != 0 { n = Native.probe(mut buf,if trusted_runtime() { 1 } else { 0 }) }
     let caps = Capabilities { vision_available: Native.available() == 1,ort_available: n > 0,
         ort_version: std.text.from_utf8_slice(buf.view_of()[..n]) ?? "" }
     for m in list_models() { if installed(m) { caps.models_installed.push(m.id.clone()) } }
@@ -78,27 +86,58 @@ pub layer Quiet: Progress {
     fn advance(_done: u64,_total: u64) {}
 }
 
-pub fn download_model(id: str) needs { Native,std.sys.Fs,std.sys.Process,Progress } fails { soret.catalog.Error } {
-    let m = model(id)?
-    let dir = directory()
-    if dir == "" { fail bad("Set SORET_MODELS_DIR to a model directory") }
-    let cmd = std.sys.command(if std.os.windows() { "curl.exe" } else { "/usr/bin/curl" })
+priv fn download(m: Model,offset: u64,total: u64) -> Vec<u8>
+    needs { Native,std.sys.Process,Progress } fails { soret.catalog.Error } {
+    if Progress.cancelled() { fail bad("Download cancelled") }
+    let buf = Vec.filled<u8>(32768,0)
+    let len = Native.curl(mut buf)
+    let path = std.text.from_utf8_slice(buf.view_of()[..len]) ?? ""
+    if path == "" { fail bad("Download service unavailable") }
+    let cmd = std.sys.command(path)
     cmd.args = ["-q","--proto","=https","--proto-redir","=https","-fsSL","--connect-timeout","15",
         "--max-time","900","--max-filesize","${m.bytes}",m.url.clone()]
     let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
         stdin: .Null,stdout: .Capture,stderr: .Null,own_group: true,reset_sigpipe: true,
-    }) ?? fail bad("Cannot start curl")
+    }) ?? fail bad("Download service unavailable")
     let bytes = std.bytes.Bytes.new()
     loop {
         if Progress.cancelled() { child.abort(); fail bad("Download cancelled") }
-        let n = child.read_stdout_some(mut bytes) ?? { child.abort(); fail bad("Download failed") }
+        let n = match try child.read_stdout_within(mut bytes,200000000) {
+            .Ok(count) => count,
+            .Err(err) => {
+                if err.kind == .TimedOut { continue }
+                child.abort()
+                fail bad("Download failed. Check your connection and try again.")
+            },
+        }
         if n == 0 { break }
         if bytes.len() > m.bytes { child.abort(); fail bad("Oversized model") }
-        Progress.advance(bytes.len(),m.bytes)
+        Progress.advance(offset+bytes.len(),total)
     }
     let status = child.wait() ?? fail bad("Download failed")
     if status != (std.sys.Exit.Code { code: 0 }) || !verified(m,bytes.view_of()) { fail bad("Download failed or SHA-256 mismatch") }
     if Progress.cancelled() { fail bad("Download cancelled") }
+    bytes.into_vec()
+}
+
+pub fn download_model(id: str) needs { Native,std.sys.Fs,std.sys.Process,Progress } fails { soret.catalog.Error } {
+    let m = model(id)?
+    let dir = directory()
+    if dir == "" { fail bad("Cannot find the models folder") }
+    if Native.enabled() == 0 { fail bad("Local AI is disabled") }
+    let engine = !ai_capabilities().ort_available
+    let offset = if engine { engine_download_bytes() } else { 0u64 }
+    let existing = engine && installed(m) && (try weights(id)) is .Ok
+    let total = offset+(if existing { 0 } else { m.bytes })
+    Progress.advance(0,total)
+    if engine {
+        if runtime_dir() == "" { fail bad("Choose an absolute models folder") }
+        let r = runtime(std.os.target())
+        let archive = download(r.archive,0,total)?
+        install_engine(r,archive)?
+        if existing { return }
+    }
+    let bytes = download(m,offset,total)?
     std.sys.Fs.make_dir_all(dir) ?? fail bad("Cannot create models directory")
     std.sys.Fs.write_atomic(soret.catalog.join_path(dir,m.file),bytes.view_of()) ?? fail bad("Cannot install model")
 }
@@ -106,7 +145,7 @@ pub fn download_model(id: str) needs { Native,std.sys.Fs,std.sys.Process,Progres
 pub fn delete_model(id: str) needs { Native,std.sys.Fs } fails { soret.catalog.Error } {
     let m = model(id)?
     let dir = directory()
-    if dir == "" { fail bad("Set SORET_MODELS_DIR to a model directory") }
+    if dir == "" { fail bad("Cannot find the models folder") }
     std.sys.Fs.remove(soret.catalog.join_path(dir,m.file)) ?? fail bad("Cannot delete model")
 }
 

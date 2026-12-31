@@ -140,7 +140,14 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     }
     let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(size.w, size.h)?, move rgb)?
     let look = survey(img,s.palette())
-    if !look.is_sound() { fail bad("Blank GPU frame: $look") }
+    // Settings dims the header. Check the panel surface and contrast instead.
+    if s.settings is .Some {
+        let x = size.w.to_u64()/2
+        let y = size.h.to_u64()/2-500
+        let i = (y*size.w.to_u64()+x)*3
+        let color = img.tile.u8_data[i].to_u32()*65536+img.tile.u8_data[i+1].to_u32()*256+img.tile.u8_data[i+2].to_u32()
+        if look.deviation <= 2.0 || color != s.palette().tile { fail bad("Missing Settings panel: $color") }
+    } else if !look.is_sound() { fail bad("Blank GPU frame: $look") }
     let png = heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
     std.sys.Fs.write_atomic(out, png)?
     std.sys.Stdio.eprintln("$out: ${size.w} × ${size.h}  $look")

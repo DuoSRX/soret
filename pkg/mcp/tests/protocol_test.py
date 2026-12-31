@@ -948,6 +948,9 @@ def remote_ai_cancellation(work):
         ids = {item["filename"]: item["id"] for item in s.call("query_photos")["items"]}
         small = f"/api/photos/{ids['small.png']}/ai"
         large = f"/api/photos/{ids['large.png']}/ai"
+        missing = subprocess.run([CLI, "--server", f"http://127.0.0.1:{port}", "ai", "mask", ids["small.png"], "sky"],
+                                 capture_output=True, timeout=15)
+        assert missing.returncode and b"soret-cli ai download sky-skyseg on the server host" in missing.stderr, missing
 
         # Hold the original connection open. Cancellation must work even
         # without a disconnect, including for callers that omit the ID.
@@ -980,7 +983,9 @@ def remote_ai_cancellation(work):
         wait_for("F", 1.5)
         assert log.read_text() in ("TF", "TTF")
         assert not any(p.is_file() for p in (data / "ai-denoise").rglob("*"))
-        assert api(port, small, {"kind": "denoise"})[0] == 200
+        model = api(port, small, {"kind": "denoise"})[1]["model"]
+        (root / "model_rgb.onnx").unlink()
+        assert api(port, small, {"kind": "denoise", "model": model})[1]["model"] == model
         assert s.call("get_photo", photo_id=ids["large.png"])["state"]["recipe_rev"] == 0
         assert len([p for p in (data / "ai-denoise").rglob("*") if p.is_file()]) == 2
     print("PASS remote AI cancellation releases admission between tiles without publishing derivatives")
@@ -1117,6 +1122,13 @@ def run(work):
         s.call("render_preview",photo_id=photo,image=True,max_edge=128)
         s.call("patch_recipe",photo_id=photo,patch={"tone":{"contrast":-1}})
     assert cli(["--data",data],"get",photo)["state"]["recipe"]["tone"]["contrast"] == -1
+    env = dict(os.environ, SORET_AI="1", SORET_MODELS_DIR=str(work/"empty-models"))
+    missing = subprocess.run([CLI, "--data", data, "ai", "mask", photo, "sky"], env=env, capture_output=True, timeout=30)
+    assert missing.returncode and b"soret-cli ai download sky-skyseg" in missing.stderr, missing
+    assert b"server host" not in missing.stderr
+    if fixture.suffix == ".ARW":
+        missing = subprocess.run([CLI, "--data", data, "ai", "denoise", photo], env=env, capture_output=True, timeout=60)
+        assert missing.returncode and b"soret-cli ai download denoise-rawnind-bayer" in missing.stderr, missing
     discovery_errors(work,data)
     live_control(work)
     print(f"PASS MCP framing, tools, loopback CAS/SSE, headless lock, CLI and {fixture.name}")

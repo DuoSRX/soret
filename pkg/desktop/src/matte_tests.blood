@@ -148,6 +148,7 @@ test "semantic menus, object targeting, asynchronous settlement and Undo" {
         let win = ui.Window.headless(.Dark)
         defer win.close()
         let s = mask_state(1180.0,720.0)
+        s.models.status.caps = soret.ai.Capabilities { vision_available: true,ort_available: true,models_installed: ["sky-skyseg"] }
         for menu in [Menu.NewMask,.Append(.Add),.Append(.Subtract),.Append(.Intersect)] {
             assert menu_count(menu) == SHAPES.len()+4
         }

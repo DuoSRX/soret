@@ -90,7 +90,9 @@ Set `SORET_GPU=0` before starting the app or server to use CPU development and e
 
 In **Masks**, choose **Subject**, **Background**, **Sky**, or **Object**. For Object, click the photo to pick one instance. On macOS 14.4 or later, Apple Vision handles Subject, Background, and Object without a download. Each selection saves a grayscale PNG in the recipe. Refine Edges, Feather, and mask combinations work across Desktop, server, and the WebAssembly editor without running inference again.
 
-Install ONNX Runtime separately for Sky, cross-platform Subject and Background, or **Detail → Run AI Denoise**. Set `SORET_ORT_PATH` to an absolute library path if needed. Downloads are explicit and verified against pinned SHA-256 hashes. Use `SORET_MODELS_DIR` to override the default `soret-desktop/models` cache directory. Set `SORET_AI=0` to disable inference.
+Open **Settings → AI Models** (⌘, or Ctrl+,) and click **Download** for AI Denoise (RAW), Sky Selection, or Subject & Object Selection. You can keep editing while the download finishes. The first download includes the local AI engine if needed. No separate installation or restart is required. On systems without Vision, Object selects the connected foreground under your click. For remote catalogs, manage models on the server host.
+
+The CLI uses the same installer. Downloads start only on request and are verified against pinned SHA-256 hashes. Set `SORET_MODELS_DIR` to an absolute models directory to keep the engine in its sibling `runtime` folder, `SORET_ORT_PATH` to an existing absolute library path, or `SORET_AI=0` to disable inference.
 
 ```sh
 ./soret-cli ai status

@@ -36,22 +36,61 @@ int32_t soret_ai_enabled(void) {
 }
 
 uint64_t soret_ai_directory(uint8_t *buf, size_t cap) {
+#ifdef _WIN32
+    wchar_t dir[32768];
+    DWORD n = GetEnvironmentVariableW(L"SORET_MODELS_DIR",dir,32768);
+    if (!n) {
+        n = GetEnvironmentVariableW(L"LOCALAPPDATA",dir,32768);
+        if (!n || n + 32 >= 32768) return 0;
+        wcscat(dir,L"\\soret-desktop\\models");
+    }
+    if (n >= 32768) return 0;
+    int bytes = WideCharToMultiByte(CP_UTF8,0,dir,-1,(char *)buf,(int)cap,NULL,NULL);
+    return bytes > 1 ? (uint64_t)bytes-1 : 0;
+#else
     const char *dir = getenv("SORET_MODELS_DIR");
     int n;
     if (dir && *dir) n = snprintf((char *)buf,cap,"%s",dir);
     else {
-#ifdef _WIN32
-        const char *base = getenv("LOCALAPPDATA");
-        if (!base || !*base) return 0;
-        n = snprintf((char *)buf,cap,"%s\\soret-desktop\\models",base);
-#else
         const char *base = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
         if (base && *base == '/') n = snprintf((char *)buf,cap,"%s/soret-desktop/models",base);
         else if (home && *home == '/') n = snprintf((char *)buf,cap,"%s/.cache/soret-desktop/models",home);
         else return 0;
-#endif
     }
     return n > 0 && (size_t)n < cap ? (uint64_t)n : 0;
+#endif
+}
+
+// Compute the sibling without requiring models/ to exist on first install.
+// Never turn a relative override into an executable search path.
+uint64_t soret_ai_runtime_dir(uint8_t *buf,size_t cap) {
+    size_t n = (size_t)soret_ai_directory(buf,cap);
+#ifdef _WIN32
+    for (size_t i=0;i<n;i++) if (buf[i]=='\\') buf[i]='/';
+    if (n<4 || buf[1]!=':' || buf[2]!='/') return 0;
+#else
+    if (n<2 || buf[0]!='/') return 0;
+#endif
+    while (n && buf[n-1]=='/') n--;
+    while (n && buf[n-1]!='/') n--;
+    if (!n || n+sizeof "runtime" > cap) return 0;
+    memcpy(buf+n,"runtime",sizeof "runtime");
+    return n+7;
+}
+
+uint64_t soret_ai_curl(uint8_t *buf,size_t cap) {
+#ifdef _WIN32
+    wchar_t path[32768];
+    UINT n=GetSystemDirectoryW(path,32768);
+    if (!n || n+12>=32768) return 0;
+    wcscat(path,L"\\curl.exe");
+    int bytes=WideCharToMultiByte(CP_UTF8,0,path,-1,(char *)buf,(int)cap,NULL,NULL);
+    return bytes>1 ? (uint64_t)bytes-1 : 0;
+#else
+    if (cap < sizeof "/usr/bin/curl") return 0;
+    memcpy(buf,"/usr/bin/curl",sizeof "/usr/bin/curl");
+    return sizeof "/usr/bin/curl"-1;
+#endif
 }
 
 typedef void *Status;
@@ -90,57 +129,100 @@ static const Api *api;
 static const char *runtime_version;
 static int failed(Status s) { if (s) api->release_status(s); return s != NULL; }
 
-// Once published, the API and its version string live for the process.
-// Never acquire the session lock on the health/capabilities path.
-static int load_locked(void) {
+static int managed;
+
+static void unload(void) {
+    if (!module) return;
+#ifdef _WIN32
+    FreeLibrary(module);
+#else
+    dlclose(module);
+#endif
+    module=NULL; api=NULL; runtime_version=NULL; managed=0;
+}
+
+static int bind_api(void) {
+    if (!module) return 0;
+    const Base *(*get_base)(void);
+    // Use memcpy for ISO C compatibility with dlsym's object pointer.
+#ifdef _WIN32
+    FARPROC symbol=lookup("OrtGetApiBase");
+#else
+    void *symbol=lookup("OrtGetApiBase");
+#endif
+    memcpy(&get_base,&symbol,sizeof get_base);
+    const Base *base = get_base ? get_base() : NULL;
+    if (base && base->get && base->version && (api=base->get(17)) && (runtime_version=base->version())) return 1;
+    unload();
+    return 0;
+}
+
+// Called under init_lock. A miss is never cached. Only the Blood verifier
+// may authorize probing the managed file, after checking its pinned digest.
+static int load_locked(int verified) {
     if (!soret_ai_enabled()) return 0;
     if (api) return 1;
-    if (!module) {
+    uint8_t dir[32768];
+    size_t n=verified ? (size_t)soret_ai_runtime_dir(dir,sizeof dir) : 0;
 #ifdef _WIN32
-        wchar_t path[32768];
-        DWORD n = GetEnvironmentVariableW(L"SORET_ORT_PATH",path,32768);
-        if (n && (n >= 32768 || n < 4 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/'))) return 0;
-        module = LoadLibraryExW(n ? path : L"onnxruntime.dll",NULL,
-            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 | (n ? LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR : 0));
-#else
-        const char *path = getenv("SORET_ORT_PATH");
-        if (path && *path) {
-            if (*path != '/') return 0;
-            module = dlopen(path,RTLD_NOW|RTLD_LOCAL);
-        } else {
-#ifdef __APPLE__
-            const char *paths[] = {"/opt/homebrew/lib/libonnxruntime.dylib","/usr/local/lib/libonnxruntime.dylib"};
-#else
-            const char *paths[] = {"/usr/local/lib/libonnxruntime.so","/usr/lib/libonnxruntime.so",
-                "/usr/lib/x86_64-linux-gnu/libonnxruntime.so","/usr/lib64/libonnxruntime.so",
-                "/usr/local/lib/libonnxruntime.so.1","/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1"};
-#endif
-            for (size_t i=0; !module && i<sizeof paths/sizeof *paths; i++) module=dlopen(paths[i],RTLD_NOW|RTLD_LOCAL);
-        }
-#endif
+    wchar_t path[32768];
+    DWORD len=GetEnvironmentVariableW(L"SORET_ORT_PATH",path,32768);
+    DWORD flags=LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+    if (len) {
+        if (len<4 || len>=32768 || path[1]!=L':' || (path[2]!=L'\\' && path[2]!=L'/')) return 0;
+        module=LoadLibraryExW(path,NULL,flags);
+        if (bind_api()) return 1;
     }
-    if (!module) return 0;
-    const Base *(*get_base)(void) = (const Base *(*)(void))lookup("OrtGetApiBase");
-    const Base *base = get_base ? get_base() : NULL;
-    if (!base) return 0;
-    // Every runtime from 1.17 through 1.22 exposes version 17.
-    api = base->get(17);
-    if (api) runtime_version = base->version();
-    return api != NULL;
+    if (n && n+sizeof "/onnxruntime.dll" <= sizeof dir) {
+        memcpy(dir+n,"/onnxruntime.dll",sizeof "/onnxruntime.dll");
+        if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(char *)dir,-1,path,32768)) {
+            module=LoadLibraryExW(path,NULL,flags);
+            if (bind_api()) { managed=1; return 1; }
+        }
+    }
+    len=GetSystemDirectoryW(path,32768);
+    if (len && len+20<32768) {
+        wcscat(path,L"\\onnxruntime.dll");
+        module=LoadLibraryExW(path,NULL,flags);
+        if (bind_api()) return 1;
+    }
+#else
+    const char *path=getenv("SORET_ORT_PATH");
+    if (path && *path) {
+        if (*path!='/') return 0;
+        module=dlopen(path,RTLD_NOW|RTLD_LOCAL);
+        if (bind_api()) return 1;
+    }
+#ifdef __APPLE__
+    const char suffix[]="/libonnxruntime.dylib";
+    const char *paths[]={"/opt/homebrew/lib/libonnxruntime.dylib","/usr/local/lib/libonnxruntime.dylib"};
+#else
+    const char suffix[]="/libonnxruntime.so";
+    const char *paths[]={"/usr/local/lib/libonnxruntime.so","/usr/lib/libonnxruntime.so",
+        "/usr/lib/x86_64-linux-gnu/libonnxruntime.so","/usr/lib64/libonnxruntime.so",
+        "/usr/local/lib/libonnxruntime.so.1","/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1"};
+#endif
+    if (n && n+sizeof suffix <= sizeof dir) {
+        memcpy(dir+n,suffix,sizeof suffix);
+        module=dlopen((char *)dir,RTLD_NOW|RTLD_LOCAL);
+        if (bind_api()) { managed=1; return 1; }
+    }
+    for (size_t i=0;i<sizeof paths/sizeof *paths;i++) {
+        module=dlopen(paths[i],RTLD_NOW|RTLD_LOCAL);
+        if (bind_api()) return 1;
+    }
+#endif
+    return 0;
 }
 
-static int load(void) {
+// Never acquire the session lock on a health/capabilities request.
+uint64_t soret_ai_probe(uint8_t *buf,size_t cap,int32_t verified) {
     INIT_LOCK();
-    int ok = load_locked();
-    INIT_UNLOCK();
-    return ok;
-}
-
-uint64_t soret_ai_version(uint8_t *buf,size_t cap) {
-    const char *v = load() ? runtime_version : "";
+    const char *v = (verified<0 ? api!=NULL && soret_ai_enabled() : load_locked(verified)) ? runtime_version : "";
     size_t n = strlen(v);
     if (n > cap) n = 0;
     memcpy(buf,v,n);
+    INIT_UNLOCK();
     return n;
 }
 
@@ -152,6 +234,17 @@ typedef struct Session {
 } Session;
 static Session *sessions;
 static uint64_t serial;
+
+// Windows cannot remove a mapped DLL. Never unmap a live session.
+int32_t soret_ai_release_runtime(void) {
+    LOCK();
+    INIT_LOCK();
+    int ok=!managed || !sessions;
+    if (managed && ok) unload();
+    INIT_UNLOCK();
+    UNLOCK();
+    return ok;
+}
 static void destroy(Session *s) {
     if (s->input) failed(api->free_name(s->allocator,s->input));
     if (s->output) failed(api->free_name(s->allocator,s->output));
@@ -161,24 +254,36 @@ static void destroy(Session *s) {
     free(s);
 }
 
+#ifdef _WIN32
+#define LOOKUP_PROVIDER(fn,name) do { FARPROC p=lookup(name); memcpy(&fn,&p,sizeof fn); } while (0)
+#else
+#define LOOKUP_PROVIDER(fn,name) do { void *p=lookup(name); memcpy(&fn,&p,sizeof fn); } while (0)
+#endif
+
 static int provider(void *opts,int bayer) {
     typedef Status (*Append)(void *,int);
     (void)bayer;
+    if (managed) return 0; // Pinned CPU builds. Avoid FP16 overflow and provider compilation.
 #ifdef __APPLE__
-    Append core = (Append)lookup("OrtSessionOptionsAppendExecutionProvider_CoreML");
+    Append core;
+    LOOKUP_PROVIDER(core,"OrtSessionOptionsAppendExecutionProvider_CoreML");
     // RawNIND Bayer overflows FP16 on some CoreML devices.
     if (core && !bayer && !failed(core(opts,0))) return 1;
 #elif defined(_WIN32)
-    Append dml = (Append)lookup("OrtSessionOptionsAppendExecutionProvider_DML");
+    Append dml;
+    LOOKUP_PROVIDER(dml,"OrtSessionOptionsAppendExecutionProvider_DML");
     if (dml && !failed(api->disable_mem_pattern(opts)) && !failed(dml(opts,0))) return 1;
 #endif
-    Append cuda = (Append)lookup("OrtSessionOptionsAppendExecutionProvider_CUDA");
+    Append cuda;
+    LOOKUP_PROVIDER(cuda,"OrtSessionOptionsAppendExecutionProvider_CUDA");
     return cuda && !failed(cuda(opts,0));
 }
 
 uint64_t soret_ai_open(const uint8_t *data,size_t n,int32_t bayer) {
     LOCK();
-    Session *s = load() && data && n ? calloc(1,sizeof *s) : NULL;
+    INIT_LOCK();
+    Session *s = load_locked(0) && data && n ? calloc(1,sizeof *s) : NULL;
+    INIT_UNLOCK();
     if (!s) { UNLOCK(); return 0; }
     if (failed(api->env(3,"soret",&s->env))) goto error;
     for (int gpu=1; gpu>=0; gpu--) {

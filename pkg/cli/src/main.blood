@@ -153,12 +153,29 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
     Command { name: move name, args: std.json.Value.parse(args_json) ?? fail bad("invalid arguments"), file: move file, compact }
 }
 
+priv fn download_hint(c: soret.automation.Config, cmd: Command, message: str) needs { std.sys.Stdio } {
+    if !message.contains("Settings → AI Models") { return }
+    let id = match cmd.name {
+        "ai_denoise" => "denoise-rawnind-bayer",
+        "select_mask" => if cmd.args.get_view("kind") is .Some(kind) && kind.as_str() == .Some("sky") { "sky-skyseg" } else { "subject-u2netp" },
+        _ => return,
+    }
+    let host = if c.server != "" { " on the server host" } else { "" }
+    std.sys.Stdio.eprintln("Run soret-cli ai download $id$host")
+}
+
 priv fn run(c: soret.automation.Config, cmd: Command) -> u8 needs {
     soret.automation.Backend, soret.automation.Progress, std.sys.Clock, std.sys.Random,
     std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, soret.automation.Desktop,
 } fails { soret.catalog.Error } {
     let info = soret.automation.initial_info()?
-    let result = soret.automation.call(c,info.epoch,cmd.name,cmd.args)?
+    let result = try { soret.automation.call(c,info.epoch,cmd.name,cmd.args)? } catch {
+        err => {
+            download_hint(c,cmd,soret.automation.error_message(err))
+            fail err
+        },
+    }
+    if result.error { download_hint(c,cmd,result.json) }
     if cmd.file != "" && !result.error {
         let data = std.enc.base64_decode_vec(result.image,.Standard) ?? fail bad("invalid preview")
         std.sys.Fs.write_atomic(cmd.file,data) ?? fail bad("cannot write ${cmd.file}")

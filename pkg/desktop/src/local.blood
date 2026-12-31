@@ -241,16 +241,17 @@ pub fn State.local_action(mut s: State, move action: LocalAction) {
                 s.ai_cancel = true
                 s.ai_queue = .None
                 s.notice = "Cancelling…"
-            } else if s.record.meta.id != "" {
+            } else if s.denoise_model() is .Some(model) {
+                if s.record.meta.id == "" { return }
                 s.leave_local()
                 if s.mode == .Grid { s.apply(.Mode(.Loupe)) }
                 s.show_inspector()
                 s.show_card(DETAIL)
                 s.ai_cancel = false
                 s.ai_percent = 0
-                s.ai_queue = .Some((s.id(),soret.ai.Request { kind: "denoise" }))
+                s.ai_queue = .Some((s.id(),soret.ai.Request { kind: "denoise",model: model.clone() }))
                 s.notice = "Running AI Denoise…"
-            }
+            } else { s.prompt_model(1) }
             return
         },
         .Spots => { s.enter_local(SPOTS); return },

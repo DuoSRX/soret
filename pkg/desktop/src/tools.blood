@@ -122,6 +122,8 @@ priv fn local_strip(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
 priv const SEMANTIC: [str; 4] = ["Subject","Sky","Background","Object"]
 
 pub fn State.semantic(mut s: State,i: u64,new_mask: bool) {
+    let model = if i == 1 { 2u64 } else { 0u64 }
+    if !s.model_ready(model) { s.prompt_model(model); return }
     if s.panel != MASKS { s.enter_local(MASKS) }
     if s.panel != MASKS || s.record.meta.id == "" || s.ai_view is .Some { return }
     s.commit_name()

@@ -80,3 +80,46 @@ test "lossless matte levels validate and develop as exact eight bit alpha" {
         for i in 0..256u64 { assert rgba[i*4+3] == std.f32.round(samples[i].to_f32()*165.0/255.0).to_u8() }
     }
 }
+
+// Optional local fixtures only. Exercise the other hosts' real archive
+// layouts without installing, executing or fetching their libraries.
+@timeout(ms: 180000)
+test "pinned release archives extract only the verified engine files" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var_non_empty("SORET_AI_ARCHIVES") ?? return
+        for os in [std.os.Os.MacOs,.Linux,.Windows] {
+            let r = runtime(os)
+            let bytes = std.sys.Fs.read(soret.catalog.join_path(dir,r.archive.file))?
+            assert verified(r.archive,bytes)
+            std.sys.Stdio.eprintln("Archive ${r.archive.file}")
+            assert extract(bytes,r.library)?.len() == r.library.bytes
+            if r.provider is .Some(p) { assert extract(bytes,p)?.len() == p.bytes }
+        }
+    }
+}
+
+// Explicit, disposable fixture location. A normal test run never writes to
+// the user's cache, fetches a model or depends on a system installation.
+@timeout(ms: 180000)
+test "offline engine install hot loads, runs a selection and removes in one process" {
+    provide { Native,Quiet,std.sys.Host } {
+        let dir = std.sys.Env.var_non_empty("SORET_AI_ARCHIVES") ?? return
+        let root = soret.catalog.join_path(dir,"hotload")
+        if directory() != soret.catalog.join_path(root,"models") { return }
+        let r = runtime(std.os.target())
+        assert !std.sys.Fs.exists(soret.catalog.join_path(runtime_dir(),r.library.name))?
+        if r.provider is .Some(p) { assert !std.sys.Fs.exists(soret.catalog.join_path(runtime_dir(),p.name))? }
+        assert !ai_capabilities().ort_available
+        let archive = std.sys.Fs.read(soret.catalog.join_path(dir,r.archive.file))?
+        assert verified(r.archive,archive)
+        install_engine(r,archive)?
+        assert ai_capabilities().ort_version == "1.22.0" && storage_bytes() == runtime_bytes()
+        let m = model("subject-u2netp")?
+        let bytes = std.sys.Fs.read(soret.catalog.join_path(dir,m.file))?
+        assert verified(m,bytes)
+        let alpha = Vec.filled<u8>(1024,0)
+        assert Native.segment(bytes,Vec.filled<u8>(3072,128),32,32,mut alpha) == 0
+        remove_runtime()?
+        assert storage_bytes() == 0 && !ai_capabilities().ort_available
+    }
+}

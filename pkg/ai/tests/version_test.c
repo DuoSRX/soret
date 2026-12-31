@@ -38,7 +38,7 @@ int main(void) {
     struct timespec a,b;
     uint8_t buf[16];
     clock_gettime(CLOCK_MONOTONIC,&a);
-    assert(soret_ai_version(buf,sizeof buf)==4 && memcmp(buf,"test",4)==0);
+    assert(soret_ai_probe(buf,sizeof buf,0)==4 && memcmp(buf,"test",4)==0);
     clock_gettime(CLOCK_MONOTONIC,&b);
     atomic_store(&done,1);
     assert(pthread_join(thread,NULL)==0);

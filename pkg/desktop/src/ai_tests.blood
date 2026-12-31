@@ -24,6 +24,7 @@ test "photo navigation cancels inference while the next open and render finish i
         let log = soret.catalog.SyncLog.open("db")?
         provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
             let s = sample_state()
+            s.models.status.caps = soret.ai.Capabilities { ort_available: true,models_installed: ["denoise-rawnind-bayer"] }
             s.mode = .Loupe
             let jpeg = example()?
             let id = std.enc.hex_32(std.hash.blake3(jpeg))

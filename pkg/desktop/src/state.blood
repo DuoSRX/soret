@@ -144,6 +144,7 @@ pub struct State {
     thumb_changed: bool = false,
     preferences_at: u64 = 0,
     saved_preferences: Option<Preferences> = .None,
+    editor_before_override: Option<str> = .None,
     saved_panes: (bool,bool) = default_panes(),
     popup: Option<Popup> = .None,
     line: Line = Line {},
@@ -155,6 +156,8 @@ pub struct State {
     pan_drag: bool = false,
     pan_deadline: u64 = 0,
     warm_at: Option<(u64,u64)> = .None,
+    settings: Option<SettingsTab> = .None,
+    models: Manager = Manager {},
     ai_queue: Option<(str,soret.ai.Request)> = .None,
     ai_view: Option<AiView> = .None,
     ai_cancel: bool = false,
@@ -574,6 +577,13 @@ pub fn State.commit_slider(mut s: State) {
     s.slider_edit = .Some((press.key,s.serial))
 }
 
+pub fn State.end_slider(mut s: State) {
+    s.fine = .None
+    s.dragging = false
+    s.drag_recorded = false
+    s.amount_base = .None
+}
+
 // Capture the ID at edit time. A delayed commit can never follow selection
 // into the next photo. Only coalesce slider samples that haven't been sent.
 pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind, committed: bool = false) {
@@ -838,6 +848,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
     if s.proof.active && !keeps_proof(msg) { s.leave_proof() }
     let delete_point = msg is .DeletePoint
     match move msg {
+        .Settings(action) => s.settings_action(action),
         .Key(k) => s.key(k),
         .Local(action) => {
             if action is .CommitName { s.typing = false }
@@ -974,7 +985,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.apply(.SliderSample(p,value+(x-start)*per_point*0.2))
         },
         .ScrubEnd => s.fine = .None,
-        .SliderEnd => { s.fine = .None; s.dragging = false; s.drag_recorded = false; s.amount_base = .None },
+        .SliderEnd => s.end_slider(),
         .SliderSample(p,value) => {
             s.held = .Some(p)
             s.curving = false
@@ -1013,7 +1024,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             s.dragging = true
             s.apply(.Set(p, v))
         },
-        .Blur => { s.close_line(); s.dragging = false; s.drag_recorded = false; s.amount_base = .None; s.commit_name() },
+        .Blur => { s.close_line(); s.end_slider(); s.commit_name() },
         .Compare => if !s.cropping {
             s.end_pan()
             s.leave_local()
@@ -1198,7 +1209,10 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             set_points(mut r.curves, s.channel, move p)
             if r != s.record.state.recipe { s.edit(.SetRecipe(move r)) }
         },
-        .Field(i, text) => s.fields[i] = move text,
+        .Field(i, text) => {
+            if i == 13 { s.editor_before_override = .None }
+            s.fields[i] = move text
+        },
         .Membership(album, add, text) => {
             let name = text.trim()
             if name == "" || s.navigating { return }
@@ -1237,6 +1251,9 @@ pub fn State.apply(mut s: State, move msg: Msg) {
 }
 
 pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.settings is .Some && !(msg is .Settings | .Field(13,_) | .Typing | .Blur | .FieldShortcut | .Theme
+        | .SliderEnd | .ScrubEnd | .EndPan | .MetadataBlur) { return }
+    if msg is .Settings { cmds.focus(ui.Id.none()) }
     if msg is .Find | .Line(.Open | .Export | .Cycle(_)) { cmds.focus(line_id().child("query")) }
     let line = msg is .Line && s.line.open
     if msg is .FieldTab(id) { s.finish_number(true); cmds.focus(id); return }

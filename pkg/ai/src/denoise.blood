@@ -58,7 +58,7 @@ priv fn tiled(src: [f32],w: u64,h: u64,c: u64,session: u64) -> Vec<f32>
                 }
             }
         } else if Native.run(session,mut input,mut output,SIDE.to_u32(),c.to_u32()) != 0 {
-            fail bad("ONNX denoise failed. Check the model tensor dimensions.")
+            fail bad("AI Denoise could not process this photo.")
         }
         for y in 0..SIDE {
             let j = top+y.to_i64()
@@ -174,6 +174,12 @@ pub fn cached(meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,full: bool)
     soret.catalog.BlobStore.get(key) ?? []
 }
 
+priv fn has_derivatives(source: str,id: str) -> bool needs { soret.catalog.BlobStore } {
+    let full = derivative_key(source,id,true)
+    full != "" && (soret.catalog.BlobStore.exists(full) ?? false)
+        && (soret.catalog.BlobStore.exists(derivative_key(source,id,false)) ?? false)
+}
+
 priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
     needs { Native,Progress,std.sys.Fs,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
     fails { soret.catalog.Error,heme.core.HemeError } {
@@ -181,6 +187,8 @@ priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
     let force_rgb = requested == RGB || soret.catalog.valid_id(requested.strip_prefix("denoise-rgb-") ?? "")
     if requested != "" && requested != BAYER && !force_rgb { fail bad("Unknown denoise model") }
     if Progress.cancelled() { fail bad("AI Denoise cancelled") }
+    let source = physical(meta)
+    if requested == BAYER && has_derivatives(source,requested) { return requested.clone() }
     let raw = soret.catalog.BlobStore.get(meta.original_key) ?? fail bad("Cannot read original")
     let sensor: Option<heme.raw.Frame> = .None
     if !force_rgb && heme.raw.sniff_brand(raw) is .Some {
@@ -192,21 +200,27 @@ priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
     let data: Vec<u8> = []
     if !mosaic {
         let dir = directory()
-        if dir == "" { fail bad("Set SORET_MODELS_DIR to a model directory") }
+        if dir == "" { fail bad("Cannot find the models folder") }
         let path = soret.catalog.join_path(dir,"model_rgb.onnx")
-        data = std.sys.Fs.read(path) ?? fail bad("Install ONNX Runtime and model_rgb.onnx in the models directory")
+        data = match try std.sys.Fs.read(path) {
+            .Ok(bytes) => move bytes,
+            .Err(err) => {
+                // A removed model can reuse its exact cache. A replacement must still match below.
+                if err.kind == .NotFound && force_rgb && requested != RGB && has_derivatives(source,requested) {
+                    return requested.clone()
+                }
+                fail bad("AI Denoise needs a Bayer RAW photo or a custom RGB model.")
+            },
+        }
         id = "denoise-rgb-${std.enc.hex_32(std.crypto.sha256(data))}"
         if force_rgb && requested != RGB && requested != id { fail bad("Configured RGB model does not match the requested SHA-256") }
     }
-    let source = physical(meta)
-    let full = derivative_key(source,id,true)
-    let preview = derivative_key(source,id,false)
-    if (soret.catalog.BlobStore.exists(full) ?? false) && (soret.catalog.BlobStore.exists(preview) ?? false) { return move id }
-    if !ai_capabilities().ort_available { fail bad("Install ONNX Runtime, then run soret-cli ai download denoise-rawnind-bayer for RAW") }
+    if requested != BAYER && has_derivatives(source,id) { return move id }
+    if !ai_capabilities().ort_available { fail missing_model(BAYER) }
     if mosaic { data = weights(BAYER)? }
     if Progress.cancelled() { fail bad("AI Denoise cancelled") }
     let session = Native.open(data,if mosaic { 1 } else { 0 })
-    if session == 0 { fail bad("Cannot open ONNX denoise model") }
+    if session == 0 { fail bad("Cannot open the AI Denoise model") }
     defer Native.close(session)
     let (bytes,smart) = if sensor is .Some(frame) {
         let clean = bayer(frame,session)?
@@ -221,8 +235,8 @@ priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
         (soret.ingest.encode_derivative(rgb),move preview_bytes)
     }
     if Progress.cancelled() { fail bad("AI Denoise cancelled") }
-    soret.catalog.BlobStore.put(full,bytes) ?? fail bad("Cannot cache full AI derivative")
-    soret.catalog.BlobStore.put(preview,smart) ?? fail bad("Cannot cache AI preview")
+    soret.catalog.BlobStore.put(derivative_key(source,id,true),bytes) ?? fail bad("Cannot cache full AI derivative")
+    soret.catalog.BlobStore.put(derivative_key(source,id,false),smart) ?? fail bad("Cannot cache AI preview")
     move id
 }
 

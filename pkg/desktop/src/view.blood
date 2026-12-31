@@ -405,6 +405,54 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     let inspector_visible = s.inspector && (!s.items.is_empty() || s.pinned != "")
     let l = s.frame(vp.w,vp.h,s.bounds.scale,inspector_visible)
     let t = theme(mut v,l.scale,s.palette())
+    if s.settings is .None { window_keys(mut v,s) }
+    let layer = v.open_stack("window",ui.Box.fill())
+    defer v.end(move layer)
+    v.col("root", ui.Box { h: .Fill, style: t.ground }) { mut v =>
+        header(mut v, s, t)
+        if s.pair.active { compare_view(mut v,s,t,vp.w,l.h); return }
+        if s.proof.active { proof_view(mut v,s,t,vp.w,l); return }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            if s.drawer_open() {
+                presets_drawer(mut v,s,t)
+                v.rect("drawer-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
+            } else if s.rail {
+                library(mut v,s,t)
+                v.rect("library-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
+            }
+            if s.tools_shown() {
+                tool_rail(mut v,s,t)
+                v.rect("tools-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
+            }
+            v.col("center", ui.Box { w: fixed(l.w), h: .Fill }) { mut v =>
+                if s.items.is_empty() && s.pinned == "" {
+                    if s.query != "" && l.w >= 590.0 {
+                        v.col("empty-filters",ui.Box { pad: ui.Insets.xy(12.0,8.0) }) { mut v => grid_filters(mut v,s,t,l.w-24.0,false) }
+                    }
+                    welcome(mut v,s,t)
+                } else if s.mode == .Grid { grid(mut v, s, t, l) }
+                else {
+                    loupe(mut v, s, t, Layout { h: s.image_height(l.h), ..l })
+                    if s.film { filmstrip(mut v, s, t, l.w) }
+                }
+                if s.id() != "" || !s.importing() && (s.notice != "" || !s.exports.ids.is_empty()) {
+                    if s.mode == .Grid { timeline_bar(mut v,s,t,l) } else if s.tools_shown() { local_strip(mut v,s,t,l) } else { strip(mut v, s, t, l, inspector_visible) }
+                }
+            }
+            if inspector_visible {
+                v.rect("rack-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
+                inspector(mut v,s,t,s.rack_width())
+            }
+        }
+    }
+    if s.cull_shown() { cull_bar(mut v,s,t,l) }
+    if s.settings is .Some(tab) { settings_modal(mut v,s,tab,t); return }
+    if s.popup is .Some(p) { popup_menu(mut v,s,p,t) } else { feedback(mut v,s,t) }
+    if s.line.open { line_popover(mut v,s,t) }
+}
+
+priv fn window_keys(mut v: ui.View<Msg>,s: State) {
+    for cmd in [true,false] { v.key(.Char { ch: 44 },ui.Mods { cmd,ctrl: !cmd },.Settings(.Open)) }
     for k in [ui.KeyIn.Left, .Right, .Up, .Down, .Enter, .Escape, .Backspace, .Delete] { v.key(k, ui.Mods {}, .Key(k)) }
     if s.mode == .Pixels {
         let shift = ui.Mods { shift: true }
@@ -450,46 +498,4 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             v.key(.Char { ch: base+21 }, shift, .Paste)
         }
     }
-    let layer = v.open_stack("window",ui.Box.fill())
-    defer v.end(move layer)
-    v.col("root", ui.Box { h: .Fill, style: t.ground }) { mut v =>
-        header(mut v, s, t)
-        if s.pair.active { compare_view(mut v,s,t,vp.w,l.h); return }
-        if s.proof.active { proof_view(mut v,s,t,vp.w,l); return }
-        v.row("body", ui.Box { h: .Fill }) { mut v =>
-            if s.drawer_open() {
-                presets_drawer(mut v,s,t)
-                v.rect("drawer-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
-            } else if s.rail {
-                library(mut v,s,t)
-                v.rect("library-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
-            }
-            if s.tools_shown() {
-                tool_rail(mut v,s,t)
-                v.rect("tools-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
-            }
-            v.col("center", ui.Box { w: fixed(l.w), h: .Fill }) { mut v =>
-                if s.items.is_empty() && s.pinned == "" {
-                    if s.query != "" && l.w >= 590.0 {
-                        v.col("empty-filters",ui.Box { pad: ui.Insets.xy(12.0,8.0) }) { mut v => grid_filters(mut v,s,t,l.w-24.0,false) }
-                    }
-                    welcome(mut v,s,t)
-                } else if s.mode == .Grid { grid(mut v, s, t, l) }
-                else {
-                    loupe(mut v, s, t, Layout { h: s.image_height(l.h), ..l })
-                    if s.film { filmstrip(mut v, s, t, l.w) }
-                }
-                if s.id() != "" || !s.importing() && (s.notice != "" || !s.exports.ids.is_empty()) {
-                    if s.mode == .Grid { timeline_bar(mut v,s,t,l) } else if s.tools_shown() { local_strip(mut v,s,t,l) } else { strip(mut v, s, t, l, inspector_visible) }
-                }
-            }
-            if inspector_visible {
-                v.rect("rack-edge",ui.Box { w: fixed(t.pixel),h: .Fill,style: t.rule })
-                inspector(mut v,s,t,s.rack_width())
-            }
-        }
-    }
-    if s.cull_shown() { cull_bar(mut v,s,t,l) }
-    if s.popup is .Some(p) { popup_menu(mut v,s,p,t) } else { feedback(mut v,s,t) }
-    if s.line.open { line_popover(mut v,s,t) }
 }

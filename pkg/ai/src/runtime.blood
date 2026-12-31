@@ -1,0 +1,165 @@
+namespace soret.ai
+
+// Microsoft v1.22.0 CPU releases. Pin both the distribution and the bytes
+// executable at next launch. No archive member ever supplies a filesystem path.
+priv struct LibraryFile {
+    name: str, member: str, bytes: u64, sha256: str,
+    header: u64, central: u64 = 0,
+}
+
+priv struct Runtime {
+    archive: Model, library: LibraryFile, provider: Option<LibraryFile> = .None,
+}
+
+priv fn release(name: str,bytes: u64,sha256: str) -> Model {
+    Model { id: "engine",file: name.clone(),license: "Microsoft, MIT",bytes,sha256: sha256.clone(),
+        url: "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/$name" }
+}
+
+priv fn runtime(os: std.os.Os) -> Runtime {
+    if os == .MacOs {
+        return Runtime {
+            archive: release("onnxruntime-osx-arm64-1.22.0.tgz",25943843,"cab6dcbd77e7ec775390e7b73a8939d45fec3379b017c7cb74f5b204c1a1cc07"),
+            library: LibraryFile { name: "libonnxruntime.dylib",member: "onnxruntime-osx-arm64-1.22.0/lib/libonnxruntime.1.22.0.dylib",
+                header: 345600,bytes: 33481272,sha256: "2b885992d3d6fa4130d39ec84a80d7504ff52750027c547bb22c86165f19406a" },
+        }
+    }
+    if os == .Windows {
+        return Runtime {
+            archive: release("onnxruntime-win-x64-1.22.0.zip",72368545,"174c616efc0271194488642a72f1a514e01487da4dfe84c49296d66e40ebe0da"),
+            library: LibraryFile { name: "onnxruntime.dll",member: "onnxruntime-win-x64-1.22.0/lib/onnxruntime.dll",
+                header: 126482,central: 72367098,bytes: 12418080,sha256: "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559" },
+            provider: .Some(LibraryFile { name: "onnxruntime_providers_shared.dll",member: "onnxruntime-win-x64-1.22.0/lib/onnxruntime_providers_shared.dll",
+                header: 72252122,central: 72367482,bytes: 22064,sha256: "ba00ea1ef846c9b909c7854bc56c51051a20f9773b3e1153dda118d4b85d0b93" }),
+        }
+    }
+    Runtime {
+        archive: release("onnxruntime-linux-x64-1.22.0.tgz",7798730,"8344d55f93d5bc5021ce342db50f62079daf39aaafb5d311a451846228be49b3"),
+        library: LibraryFile { name: "libonnxruntime.so",member: "onnxruntime-linux-x64-1.22.0/lib/libonnxruntime.so.1.22.0",
+            header: 986624,bytes: 21042416,sha256: "3da6146e14e7b8aaec625dde11d6114c7457c87a5f93d744897da8781e35c673" },
+    }
+}
+
+pub fn engine_download_bytes() -> u64 { runtime(std.os.target()).archive.bytes }
+
+priv fn runtime_dir() -> str needs { Native } {
+    let buf = Vec.filled<u8>(32768,0)
+    let n = Native.runtime_dir(mut buf)
+    std.text.from_utf8_slice(buf.view_of()[..n]) ?? ""
+}
+
+priv fn matches_file(file: LibraryFile,data: [u8]) -> bool {
+    data.len() == file.bytes && std.enc.hex_32(std.crypto.sha256(data)) == file.sha256
+}
+
+priv fn trusted(dir: str,file: LibraryFile) -> bool needs { std.sys.Fs } {
+    let path = soret.catalog.join_path(dir,file.name)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,file.bytes) ?? return false
+    matches_file(file,data.view_of())
+}
+
+priv fn trusted_runtime() -> bool needs { Native,std.sys.Fs } {
+    let dir = runtime_dir()
+    if dir == "" || (std.sys.Fs.lstat(dir) ?? return false).kind != .Dir { return false }
+    let r = runtime(std.os.target())
+    if r.provider is .Some(p) && !trusted(dir,p) { return false }
+    trusted(dir,r.library)
+}
+
+// These offsets belong to the exact hashed releases above. Accept only the
+// pinned regular-file header. Never follow the tar aliases, PAX or link targets.
+priv fn tar_member(data: [u8],file: LibraryFile) -> Option<Vec<u8>> {
+    let at = file.header
+    if at+512+file.bytes > data.len() { return .None }
+    let h = data[at..at+512]
+    if h[156] != 48 || h[157] != 0 || h[345] != 0 || h[file.member.len()] != 0 ||
+        (std.text.from_utf8_slice(h[..file.member.len()]) ?? "") != file.member { return .None }
+    let size = 0u64
+    for c in h[124..135] {
+        if c < 48 || c > 55 { return .None }
+        size = size*8+c.to_u64()-48
+    }
+    if size != file.bytes { return .None }
+    .Some(data[at+512..at+512+size].to_vec())
+}
+
+// Check both ZIP names and reject non-regular Unix modes, reparse points,
+// encrypted members, descriptors and local extra fields. Bound DEFLATE independently.
+priv fn zip_member(data: [u8],file: LibraryFile) -> Option<Vec<u8>> {
+    let at = file.header
+    let cd = file.central
+    let n = file.member.len()
+    if at+30+n > cd || cd+46+n > data.len() { return .None }
+    let h = data[at..at+30+n]
+    let c = data[cd..cd+46+n]
+    let attr = c.load_u32_le(38)
+    if h.load_u32_le(0) != 0x04034b50 || c.load_u32_le(0) != 0x02014b50 ||
+        c.load_u32_le(42).to_u64() != at || (attr & 0x410) != 0 || (attr >> 28 != 0 && attr >> 28 != 8) ||
+        h.load_u32_le(6) != 0x80000 || c.load_u32_le(8) != 0x80000 ||
+        h.load_u32_le(26).to_u64() != n || c.load_u16_le(28).to_u64() != n ||
+        (std.text.from_utf8_slice(h[30..]) ?? "") != file.member || (std.text.from_utf8_slice(c[46..]) ?? "") != file.member ||
+        h.load_u32_le(22).to_u64() != file.bytes || c.load_u32_le(24).to_u64() != file.bytes { return .None }
+    let start = at+30+n
+    let end = start+h.load_u32_le(18).to_u64()
+    if end > cd || h.load_u32_le(18) != c.load_u32_le(20) { return .None }
+    try std.compress.deflate.inflate_raw(data[start..end],file.bytes)
+}
+
+priv fn extract(data: [u8],file: LibraryFile) -> Vec<u8> fails { soret.catalog.Error } {
+    let member = if file.central == 0 {
+        let tar = std.compress.gzip.decompress(data,110000000) ?? fail bad("Cannot unpack the AI engine")
+        tar_member(tar,file)
+    } else { zip_member(data,file) }
+    let out = move member ?? fail bad("Invalid AI engine archive")
+    if !matches_file(file,out) { fail bad("AI engine verification failed") }
+    move out
+}
+
+priv fn install_engine(r: Runtime,data: [u8]) needs { Native,Progress,std.sys.Fs } fails { soret.catalog.Error } {
+    let dir = runtime_dir()
+    if dir == "" { fail bad("Choose an absolute models folder") }
+    let main = extract(data,r.library)?
+    if Progress.cancelled() { fail bad("Download cancelled") }
+    std.sys.Fs.make_dir_all(dir) ?? fail bad("Cannot create the AI engine folder")
+    if (std.sys.Fs.lstat(dir) ?? fail bad("Cannot verify the AI engine folder")).kind != .Dir { fail bad("Invalid AI engine folder") }
+    if r.provider is .Some(p) {
+        let dll = extract(data,p)?
+        if Progress.cancelled() { fail bad("Download cancelled") }
+        std.sys.Fs.write_atomic(soret.catalog.join_path(dir,p.name),dll) ?? fail bad("Cannot install the AI engine helper")
+    }
+    std.sys.Fs.write_atomic(soret.catalog.join_path(dir,r.library.name),main) ?? fail bad("Cannot install the AI engine")
+    if !ai_capabilities().ort_available { fail bad("The AI engine could not start on this computer") }
+}
+
+priv fn file_bytes(dir: str,name: str) -> u64 needs { std.sys.Fs } {
+    if dir == "" { return 0 }
+    let st = std.sys.Fs.lstat(soret.catalog.join_path(dir,name)) ?? return 0
+    if st.kind == .File { st.len } else { 0 }
+}
+
+pub fn runtime_bytes() -> u64 needs { Native,std.sys.Fs } {
+    let dir = runtime_dir()
+    let r = runtime(std.os.target())
+    file_bytes(dir,r.library.name)+(if r.provider is .Some(p) { file_bytes(dir,p.name) } else { 0 })
+}
+
+pub fn storage_bytes() -> u64 needs { Native,std.sys.Fs } {
+    let dir = directory()
+    let size = runtime_bytes()+file_bytes(dir,"model_rgb.onnx")
+    for m in list_models() { size += file_bytes(dir,m.file) }
+    size
+}
+
+pub fn remove_runtime() needs { Native,std.sys.Fs } fails { soret.catalog.Error } {
+    let dir = runtime_dir()
+    if dir == "" || (std.sys.Fs.lstat(dir) ?? return).kind != .Dir { return }
+    if Native.release_runtime() == 0 { fail bad("Wait for the current AI edit to finish") }
+    let r = runtime(std.os.target())
+    let names = [r.library.name.clone()].to_vec()
+    if r.provider is .Some(p) { names.push(p.name.clone()) }
+    for name in names {
+        if file_bytes(dir,name) > 0 {
+            std.sys.Fs.remove(soret.catalog.join_path(dir,name)) ?? fail bad("Cannot remove the AI engine")
+        }
+    }
+}

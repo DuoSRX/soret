@@ -30,7 +30,7 @@ priv fn tooltip_text(id: ui.Id) -> str {
         if id == head.child(key) { return text.clone() }
     }
     if id == line_id() { return "Search   ${mod_key}F     Commands   ${mod_key}K" }
-    if id == head.child("display") { return "Display options" }
+    if id == head.child("display") { return "Display options and Settings   ${mod_key}," }
     let warnings = rack.child("meter").child("plot").child("warnings")
     if id == warnings.child("Shadows") { return "Shadow clipping (crushed blacks) · Click or press J" }
     if id == warnings.child("Highlights") { return "Highlight clipping (blown whites) · Click or press J" }

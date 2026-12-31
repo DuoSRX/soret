@@ -1,0 +1,185 @@
+namespace soret.desktop
+
+test "Settings opened mid-slider commits the drag once and leaves Undo working" {
+    let s = line_state()
+    let before = s.record.state.recipe.clone()
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    let hit = card_rect(scene,LIGHT,["body","Exposure","control","hit"])
+    let y = hit.y+9.0
+    route(mut scene,mut s,mut shell,.Down { x: hit.x+160.0,y })
+    route(mut scene,mut s,mut shell,.Move { x: hit.x+200.0,y })
+    assert s.dragging && s.record.state.recipe != before
+    press_char(mut scene,mut s,mut shell,44,true)
+    assert s.settings == .Some(.Models) && !s.dragging && s.slider_press is .None
+    route(mut scene,mut s,mut shell,.Up { x: hit.x+200.0,y })
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert s.settings is .None && !s.dragging && !s.drag_recorded && s.past.len() == 1
+    press_char(mut scene,mut s,mut shell,122,true)
+    assert s.record.state.recipe == before && s.past.is_empty()
+}
+
+test "Settings settles pending number and metadata edits and clears pan state" {
+    let s = line_state()
+    s.apply(.NumberText(.Global(.Exposure),"1.5"))
+    s.fields[6] = "Edited title"
+    s.pan_drag = true
+    s.panning = true
+    s.card_drag = .Some(CardDrag { card: LIGHT,y: 12.0 })
+    s.apply(.Settings(.Open))
+    assert s.number is .None && s.record.state.recipe.tone.exposure_ev == 1.5
+    assert s.record.state.title == "Edited title" && !s.panning && !s.pan_drag && s.card_drag is .None
+}
+
+test "Detail accepts custom RGB on RAW and reuses the recipe model after removal" {
+    let s = line_state()
+    s.record.meta.is_raw = true
+    s.models.status.caps = soret.ai.Capabilities { ort_available: true,models_installed: ["denoise-rgb"] }
+    assert s.denoise_title() == "Run AI Denoise" && s.denoise_model() == .Some("")
+    s.models.status = ModelStatus {}
+    for model in ["denoise-rawnind-bayer","denoise-rgb-${std.enc.hex_32(std.hash.blake3("model"))}"] {
+        s.record.state.recipe.denoise.ai_model = model.clone()
+        assert s.denoise_ready()
+        s.apply(.Local(.Neural))
+        assert s.ai_queue is .Some((_,q)) && q.model == model
+        s.ai_queue = .None
+    }
+}
+
+test "Settings routes shortcuts, gear, command search, tabs, Escape and outside clicks" {
+    for cmd in [true,false] {
+        let s = line_state()
+        let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        frame(mut scene,s,mut shell)
+        let mods = ui.Mods { cmd,ctrl: !cmd }
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 44 },mods })
+        assert s.settings == .Some(.Models)
+        let box = panel_rect(scene,["settings","center","panel"])
+        assert box.w == 676.0 && box.h == 548.0 && box.x == 382.0 && box.y == 176.0
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","tabs","display"]),1)
+        assert s.settings == .Some(.Display)
+        route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 112 } })
+        assert s.edits.is_empty()
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","tabs","models"]),1)
+        assert s.settings == .Some(.Models)
+        route(mut scene,mut s,mut shell,.Key { key: .Escape })
+        assert s.settings is .None
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["root","header","display"]),1)
+        assert s.popup is .Some(p) && p.menu == .Display
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["popup","anchor","list","Settings…"]),1)
+        assert s.settings == .Some(.Models) && s.popup is .None
+        clicks_at(mut scene,mut s,mut shell,ui.Rect.new(10.0,170.0,40.0,40.0),1)
+        assert s.settings is .None
+        for name in ["Settings","AI Models","Download AI models"] {
+            route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 107 },mods })
+            assert s.line.open
+            route(mut scene,mut s,mut shell,.Focus { id: line_id().child("query") })
+            route(mut scene,mut s,mut shell,.Commit { text: name.clone() })
+            route(mut scene,mut s,mut shell,.Key { key: .Enter })
+            assert s.settings == .Some(.Models) && !s.line.open
+            clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","footer","done"]),1)
+            assert s.settings is .None
+        }
+    }
+}
+
+test "Settings opens from Detail and missing automatic masks, including component menus" {
+    let s = line_state()
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    s.show_card(DETAIL)
+    frame(mut scene,s,mut shell)
+    settle_rack(mut scene,mut s,mut shell)
+    assert s.denoise_title() == "Download AI Denoise…"
+    tap(mut scene,mut s,mut shell,card_rect(scene,DETAIL,["body","denoise"]))
+    assert s.settings == .Some(.Models) && s.ai_queue is .None && s.models.message.contains("AI Denoise")
+    tap(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","head","close"]))
+    assert s.settings is .None
+    s.apply(.Local(.Masks))
+    frame(mut scene,s,mut shell)
+    tap(mut scene,mut s,mut shell,panel_rect(scene,["root","body","rack","panel10","semantic","Sky"]))
+    assert s.settings == .Some(.Models) && s.ai_queue is .None && s.models.message.contains("Sky Selection")
+    for menu in [Menu.NewMask,.Append(.Add),.Append(.Subtract),.Append(.Intersect)] {
+        for i in 0..4u64 {
+            s.apply(.Settings(.Close))
+            s.menu_item(menu,SHAPES.len()+i)
+            assert s.settings == .Some(.Models) && s.ai_queue is .None && s.local.object is .None
+            assert s.models.message.contains(if i == 1 { "Sky Selection" } else { "Subject & Object" })
+        }
+    }
+    s.server = "http://localhost"
+    s.apply(.Settings(.Close))
+    s.apply(.Local(.Semantic(1,true)))
+    s.apply(.Settings(.Start(.Download(2))))
+    assert s.models.task == .Some(.Refresh)
+}
+
+test "Settings download progress survives dismissal, cancellation, completion and removal refresh Detail" {
+    let s = line_state()
+    let jobs = std.sync.Channel.new<ModelTask>(1)
+    let replies = std.sync.Channel.new<ModelReply>(1)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move replies)
+    let cancel = std.sync.Atomic.new(false)
+    let percent = std.sync.Atomic.new(0u64)
+    s.apply(.Settings(.Open))
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","cards","denoise-rawnind-bayer","download"]),1)
+    assert s.tick_models(jobs,replies,cancel,percent) && jobs.try_recv() is .Ok(.Download(1))
+    percent.store(42,.Release)
+    assert s.tick_models(jobs,replies,cancel,percent) && s.denoise_title() == "Downloading AI Denoise · 42%"
+    s.apply(.Settings(.Close))
+    assert !cancel.load(.Acquire) && s.models.task == .Some(.Download(1)) && !s.busy
+    s.apply(.Settings(.Open))
+    frame(mut scene,s,mut shell)
+    let waiting = panel_rect(scene,["settings","center","panel","cards","sky-skyseg","waiting"])
+    let label = panel_rect(scene,["settings","center","panel","cards","sky-skyseg","waiting","label"])
+    assert label.h > 0.0 && std.f32.abs(label.y+label.h/2.0-waiting.y-waiting.h/2.0) <= 0.5
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","cards","denoise-rawnind-bayer","transfer","cancel"]),1)
+    let _ = s.tick_models(jobs,replies,cancel,percent)
+    assert cancel.load(.Acquire)
+    assert replies.try_send(ModelReply { status: ModelStatus {},error: "Download cancelled" }) is .Ok
+    assert s.tick_models(jobs,replies,cancel,percent) && s.models.task is .None && !s.denoise_ready()
+    s.apply(.Settings(.Start(.Download(1))))
+    assert s.tick_models(jobs,replies,cancel,percent) && !cancel.load(.Acquire) && jobs.try_recv() is .Ok(.Download(1))
+    let caps = soret.ai.Capabilities { ort_available: true,models_installed: ["denoise-rawnind-bayer"] }
+    assert replies.try_send(ModelReply { status: ModelStatus { caps: move caps,bytes: 60000000 } }) is .Ok
+    assert s.tick_models(jobs,replies,cancel,percent) && s.denoise_title() == "Run AI Denoise" && s.toast.text == "AI Denoise is ready"
+    frame(mut scene,s,mut shell)
+    clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","cards","denoise-rawnind-bayer","remove"]),1)
+    assert s.tick_models(jobs,replies,cancel,percent) && jobs.try_recv() is .Ok(.Remove(1))
+    assert replies.try_send(ModelReply { status: ModelStatus { engine: 123 } }) is .Ok
+    assert s.tick_models(jobs,replies,cancel,percent) && !s.denoise_ready()
+    frame(mut scene,s,mut shell)
+    assert panel_rect(scene,["settings","center","panel","footer","cleanup"]).w > 0.0
+}
+
+test "Settings external editor shares the export preference" {
+    provide { std.sys.MemFs() } {
+        let s = State { cache: "prefs" }
+        s.apply(.Field(13,"Example Editor"))
+        s.save_preferences()?
+        let other = State { cache: "prefs" }
+        other.restore_preferences()
+        assert other.fields[13] == "Example Editor"
+        other.override_editor("")
+        other.dark = !other.dark
+        other.save_preferences()?
+        assert other.fields[13] == ""
+        let reopened = State { cache: "prefs" }
+        reopened.restore_preferences()
+        assert reopened.fields[13] == "Example Editor" && reopened.dark == other.dark
+        other.apply(.Field(13,"New Editor"))
+        other.save_preferences()?
+        reopened.restore_preferences()
+        assert reopened.fields[13] == "New Editor"
+    }
+}

@@ -1,6 +1,6 @@
 namespace soret.desktop
 
-priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
+priv const USAGE: str = "soret-desktop [--server http://127.0.0.1:8090 | [--data DIR] [--import DIR] | FOLDER_OR_FILE] [--cache DIR] [--control auto|PATH [--allow-import ROOT]...] [--view grid|film|loupe|loupe1to1|spots|spots1to1|masks|masks1to1|matte|linear|radial|radial1to1|crop|split|grade|compare|compare1to1|bw|clipping|info|export|metadata|presets|console|command|sentence|strip|settings|display] [--external-editor APP] [--export-dir DIR] [--headless-render OUT.png [--headless-size WIDTHxHEIGHT]]"
 
 priv struct Config {
     server: str = "",
@@ -17,7 +17,7 @@ priv struct Config {
     split: bool = false,
     grade: bool = false,
     view: str = "",
-    editor: str = default_editor(),
+    editor: str = default_editor(), editor_override: bool = false,
     mode: Mode = .Grid,
 }
 
@@ -56,7 +56,7 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             "--allow-import" => c.roots.push(soret.automation.canonical_dir(expand_home(value,home))?),
             "--control" => c.control = expand_home(value,home),
             "--cache" => c.cache = expand_home(value, home),
-            "--external-editor" => c.editor = value.clone(),
+            "--external-editor" => { c.editor = value.clone(); c.editor_override = true },
             "--export-dir" => c.export_dir = expand_home(value, home),
             "--headless-render" => c.out = value.clone(),
             "--headless-size" => {
@@ -73,7 +73,7 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
                 c.split = value == "split"
                 c.grade = value == "grade"
                 c.mode = match value {
-                    "grid" => .Grid, "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
+                    "grid" | "settings" | "display" => .Grid, "film" | "loupe" | "crop" | "split" | "grade" | "compare" | "info" | "metadata" | "export" | "clipping" | "bw" | "presets" | "console" | "command" | "sentence" | "strip" => .Loupe,
                     "spots" | "masks" | "matte" | "linear" | "radial" => .Loupe,
                     "loupe1to1" | "compare1to1" | "spots1to1" | "masks1to1" | "radial1to1" => .Pixels,
                     _ => fail bad("Unknown view $value"),
@@ -127,10 +127,18 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
     let ai_replies = std.sync.Channel.new<AiReply>(1)
     defer std.sync.Channel.release(move ai_jobs)
     defer std.sync.Channel.release(move ai_replies)
+    let model_jobs = std.sync.Channel.new<ModelTask>(1)
+    let model_replies = std.sync.Channel.new<ModelReply>(1)
+    defer std.sync.Channel.release(move model_jobs)
+    defer std.sync.Channel.release(move model_replies)
+    let model_cancel = std.sync.Atomic.new(false)
+    let model_percent = std.sync.Atomic.new(0u64)
+    let server = s.server.clone()
     let cancel_ai = std.sync.Atomic.new(false)
     let ai_percent = std.sync.Atomic.new(0u64)
     let cancel_export = std.sync.Atomic.new(false)
     scope {
+        let installer = fork { model_worker(server,stop.token(),model_jobs,model_replies,model_cancel,model_percent) }
         let inference = fork { ai_worker(ai_jobs,ai_replies,cancel_ai,ai_percent) }
         let task = fork { worker(jobs, results, notices, stop.token(),cancel_export) }
         let listener = fork { listen(base, stop.token(), events) }
@@ -204,13 +212,14 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                 s.notice = "Cannot save pending changes to ${err.path}"
                 changed = true
             }
+            if s.tick_models(model_jobs,model_replies,model_cancel,model_percent) { changed = true }
             if s.tick_ai(ai_jobs,ai_replies,cancel_ai,ai_percent) { changed = true }
             if s.take_work(ms) is .Some(work) {
                 if work.job is .Export { cancel_export.store(false,.Release) }
                 if !(work.job is .WarmPan) { changed = true }
                 let _ = jobs.try_send(move work)
             }
-            let pending = s.ai_view is .Some || ms < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
+            let pending = s.models.task is .Some || s.ai_view is .Some || ms < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
             runner.set_idle_wait_ms(if s.busy { 4 } else if s.panning || s.card_drag is .Some || s.card_scroll is .Some { 12 } else if controlled { if parked.is_empty() { 40 } else { 16 } } else if pending { 25 }
                 else if base != "" || s.toast.text != "" || s.hover.title != "" { 70 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
             if changed { runner.invalidate(ui.app.MAIN) }
@@ -220,10 +229,13 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
             let _ = stop.token().wait_timeout(30000000)
         }
         cancel_export.store(true,.Release)
+        model_cancel.store(true,.Release)
+        std.sync.Channel.close(model_jobs)
         cancel_ai.store(true,.Release)
         stop.cancel()
         std.sync.Channel.close(ai_jobs)
         std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move installer)
         std.tasks.Task.join_ok(move inference)
         std.tasks.Task.join_ok(move listener)
         std.tasks.Task.join_ok(move task)
@@ -269,7 +281,6 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs { hem
     let s = State { server: c.server.clone(), mode: c.mode, client: "desktop-${std.text.to_hex(token)}" }
     s.home = soret.automation.user_home()
     s.fields[5] = c.export_dir.clone()
-    s.fields[13] = c.editor.clone()
     // Preferences describe Grid. Enter the darkroom only once they are read.
     let mode = std.mem.replace(mut s.mode,.Grid)
     if c.out == "" {
@@ -279,6 +290,7 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs { hem
     } else if c.cache != "" {
         let prefs = State { cache: c.cache.clone() }
         prefs.restore_preferences()
+        s.fields[13] = prefs.fields[13].clone()
         s.thumb = prefs.thumb
         s.dark = prefs.dark
         s.blood_accent = prefs.blood_accent
@@ -292,6 +304,15 @@ priv fn run(c: Config, stop: std.tasks.CancelSource, url: str) -> u8 needs { hem
         s.rail = prefs.rail
         s.other_rail = prefs.other_rail
     }
+    if c.editor_override { s.override_editor(c.editor) }
+    if s.server == "" { s.models.status = local_models() }
+    else if c.out == "" { s.models.task = .Some(.Refresh) }
+    else {
+        let health: Option<ServerHealth> = try json<ServerHealth>("${s.server}/health",stop.token())
+        if health is .Some(h) { s.models.status.caps = h.capabilities.ai.clone() }
+    }
+    if c.view == "settings" { s.settings = .Some(.Models) }
+    if c.view == "display" { s.settings = .Some(.Display) }
     if mode != .Grid { s.swap_rail() }
     s.mode = mode
     if c.view == "presets" { s.drawer = true }

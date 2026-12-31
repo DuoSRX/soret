@@ -301,8 +301,7 @@ priv fn card_body(mut v: ui.View<Msg>, s: State, i: u64, t: Theme) {
             for band in 0..8u64 { param_row(mut v,s,mixer_param(s.mixer,band),r,t) }
         },
         DETAIL => {
-            let running = s.ai_view is .Some || s.ai_queue is .Some
-            let title = if running { "Cancel   ·   ${s.ai_percent}%" } else { "Run AI Denoise" }
+            let title = s.denoise_title()
             v.button_box("denoise",title,ui.Sizing.Fill,fixed(27.0),t.button,.Local(.Neural))
             for p in card_params(DETAIL) { param_row(mut v,s,p,r,t) }
         },

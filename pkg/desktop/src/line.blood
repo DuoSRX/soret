@@ -107,6 +107,9 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "bandage",title: "Spots",words: "heal clone retouch dust",hint: "Q",msg: .Line(.Go(.Spots)) },
         Verb { icon: "rectangle.split.2x1",title: "Compare",words: "two photos side by side",hint: "⇧C",msg: .Line(.Go(.Compare)) },
         Verb { icon: "square.and.arrow.up",title: "Export…",words: "export save jpeg avif jxl tiff",msg: .Line(.Go(.Export)) },
+        Verb { icon: "gearshape",title: "Settings",words: "preferences display",hint: "${m},",msg: .Settings(.Open) },
+        Verb { icon: "arrow.down.circle",title: "AI Models",words: "manage local engine",msg: .Settings(.Open) },
+        Verb { icon: "arrow.down.circle",title: "Download AI models",words: "install local engine",msg: .Settings(.Open) },
         Verb { icon: "arrow.counterclockwise",title: "Reset develop settings",words: "reset clear undo all",msg: .Reset },
         Verb { icon: "moon",title: "Dark mode",words: "theme",hint: if s.dark { "" } else { "⇧${m}L" },on: s.dark,msg: .Line(.Go(.Dark)) },
         Verb { icon: "sun.max",title: "Light mode",words: "theme",hint: if s.dark { "⇧${m}L" } else { "" },on: !s.dark,msg: .Line(.Go(.Light)) },
@@ -368,7 +371,7 @@ pub fn State.line_action(mut s: State, move action: LineAction) {
             s.close_line()
             if s.cropping && !(msg is .Line(.Set | .Go(.Crop)) | .Undo) { s.end_crop(true) }
             // Compare has no room for develop tools.
-            if s.pair.active && !(msg is .Theme | .Flag | .Undo | .Clipping | .Line(.Go(.Compare | .Dark | .Light | .Blood | .Neutral))) { s.leave_pair() }
+            if s.pair.active && !(msg is .Settings | .Theme | .Flag | .Undo | .Clipping | .Line(.Go(.Compare | .Dark | .Light | .Blood | .Neutral))) { s.leave_pair() }
             s.apply(move msg)
         },
         .Go(to) => s.go(to),

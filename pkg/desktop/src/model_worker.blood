@@ -1,0 +1,86 @@
+namespace soret.desktop
+
+// This worker has its own mailbox and cancellation token. Changing photos,
+// dismissing the window or cancelling inference never touches a download.
+@derive(Copy, Eq)
+priv enum ModelTask { Refresh, Download(u64), Remove(u64), Cleanup }
+
+priv struct ModelStatus {
+    caps: soret.ai.Capabilities = soret.ai.Capabilities {},
+    bytes: u64 = 0, engine: u64 = 0,
+}
+
+priv struct Manager {
+    status: ModelStatus = ModelStatus {},
+    task: Option<ModelTask> = .None,
+    sent: bool = false, cancel: bool = false, percent: u64 = 0,
+    message: str = "", error: bool = false,
+}
+
+priv struct ModelReply { status: ModelStatus, error: str = "" }
+
+@derive(std.Json)
+priv struct ServerHealth { capabilities: soret.automation.Capabilities }
+
+priv fn local_models() -> ModelStatus needs { soret.ai.Native,std.sys.Fs } {
+    ModelStatus { caps: soret.ai.ai_capabilities(),bytes: soret.ai.storage_bytes(),engine: soret.ai.runtime_bytes() }
+}
+
+priv fn manage(task: ModelTask) needs { soret.ai.Native,std.sys.Fs,std.sys.Process,soret.ai.Progress } fails { soret.catalog.Error } {
+    match task {
+        .Refresh => {},
+        .Download(i) => soret.ai.download_model(AI_IDS[i])?,
+        .Remove(i) => soret.ai.delete_model(AI_IDS[i])?,
+        .Cleanup => soret.ai.remove_runtime()?,
+    }
+}
+
+priv fn model_worker(server: str,stop: std.tasks.CancelToken,jobs: std.sync.Channel<ModelTask>,replies: std.sync.Channel<ModelReply>,
+    cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) needs {
+        soret.ai.Native,std.sys.Fs,std.sys.Process,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Dns,std.tasks.Tasks,
+    } {
+    loop {
+        let task = jobs.recv() ?? break
+        if server != "" {
+            let health: Option<ServerHealth> = try json<ServerHealth>("$server/health",stop)
+            let reply = if health is .Some(h) { ModelReply { status: ModelStatus { caps: h.capabilities.ai.clone() } } }
+                else { ModelReply { status: ModelStatus {},error: "Could not check the server’s AI models." } }
+            let _ = replies.try_send(move reply)
+            continue
+        }
+        let error = ""
+        provide { AiProgress(cancel,percent) } {
+            if (try manage(task)) is .Err(err) {
+                error = if err is .InvalidParameter { detail } { detail.clone() } else { "Could not update AI models." }
+            }
+        }
+        let _ = replies.try_send(ModelReply { status: local_models(),error: move error })
+    }
+}
+
+pub fn State.finish_model(mut s: State,task: ModelTask,move reply: ModelReply) {
+    let text = move reply.error
+    let error = text != "" && !s.models.cancel
+    if s.models.cancel && text != "" { text = "Download cancelled" }
+    if text == "" && task is .Download(i) { text = "${AI_NAMES[i]} is ready" }
+    if text != "" { s.toast = Toast { text: text.clone() } }
+    if task == .Refresh && text == "" { text = s.models.message.clone() }
+    s.models = Manager { status: move reply.status,message: move text,error }
+}
+
+pub fn State.tick_models(mut s: State,jobs: std.sync.Channel<ModelTask>,replies: std.sync.Channel<ModelReply>,
+    cancel: std.sync.Atomic<bool>,percent: std.sync.Atomic<u64>) -> bool {
+    let task = s.models.task ?? return false
+    if !s.models.sent {
+        cancel.store(s.models.cancel,.Release)
+        percent.store(0,.Release)
+        s.models.sent = jobs.try_send(task) is .Ok
+        return true
+    }
+    if s.models.cancel { cancel.store(true,.Release) }
+    if replies.try_recv() is .Ok(reply) { s.finish_model(task,move reply); return true }
+    let n = std.num.min(99u64,percent.load(.Acquire))
+    if n == s.models.percent { return false }
+    s.models.percent = n
+    true
+}

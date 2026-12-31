@@ -3,7 +3,7 @@ namespace soret.desktop
 @derive(Copy, Eq)
 priv enum Menu { Sort, Balance, Aspect, NewMask, Append(soret.catalog.MaskOp), Display }
 
-priv const DISPLAY_ITEMS: [str; 3] = ["Histogram","Render time (ms)","Blood accent"]
+priv const DISPLAY_ITEMS: [str; 4] = ["Histogram","Render time (ms)","Blood accent","Settings…"]
 
 @derive(Copy)
 priv struct Popup {
@@ -34,7 +34,8 @@ pub fn State.menu_item(mut s: State, menu: Menu, i: u64) {
         .Display => match i {
             0 => s.apply(.Theme(.Histogram)),
             1 => s.apply(.Theme(.Timing)),
-            _ => s.apply(.Theme(.Accent(!s.blood_accent))),
+            2 => s.apply(.Theme(.Accent(!s.blood_accent))),
+            _ => s.apply(.Settings(.Open)),
         },
     }
 }
@@ -89,7 +90,7 @@ priv fn popup_menu(mut v: ui.View<Msg>, s: State, p: Popup, t: Theme) {
                     }
                     let on = match p.menu {
                         .Sort => s.sort == i, .Balance => wb_index(s.record.state.recipe.wb) == i,
-                        .Display => match i { 0 => s.show_histogram, 1 => s.show_timing, _ => s.blood_accent },
+                        .Display => match i { 0 => s.show_histogram, 1 => s.show_timing, 2 => s.blood_accent, _ => false },
                         _ => false,
                     }
                     let item = v.style(ui.Style { bg: .Some(hex(if p.cursor == .Some(i) { t.p.hover } else { t.p.raise })),
