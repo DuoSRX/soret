@@ -6,6 +6,25 @@ priv fn example() -> Vec<u8> fails { heme.core.HemeError } {
     heme.codecs.encode_jpeg(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
 }
 
+priv fn test_binary(root: str,name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let exe = if std.os.windows() { "soret-$name.exe" } else { "soret-$name" }
+    let binary = soret.catalog.join_path(".", exe)
+    if !std.sys.Fs.exists(binary)? {
+        binary = soret.catalog.join_path(root, exe)
+        let build = std.sys.command("blood")
+        // Let the launcher select workspace.blood's toolchain again.
+        let env: Vec<str> = []
+        for (key,value) in std.sys.Env.vars() {
+            if key.upper() != "BLOOD_TOOLCHAIN_ACTIVE" { env.push("$key=$value") }
+        }
+        build.env = .Some(move env)
+        build.args = ["build", "soret.${name}.main", "-o", binary.clone()]
+        let _ = std.sys.Process.run(build)?
+    }
+    move binary
+}
+
 test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
     provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
         std.test.with_temp_dir("soret-loopback", { root =>
@@ -17,20 +36,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
             }
             let port = 20000 + std.sys.Clock.now() % 30000
             let url = "http://127.0.0.1:$port"
-            let exe = if std.os.windows() { "soret-server.exe" } else { "soret-server" }
-            let server = soret.catalog.join_path(".", exe)
-            if !std.sys.Fs.exists(server)? {
-                server = soret.catalog.join_path(root, exe)
-                let build = std.sys.command("blood")
-                // Let the launcher select workspace.blood's toolchain again.
-                let env: Vec<str> = []
-                for (key,value) in std.sys.Env.vars() {
-                    if key.upper() != "BLOOD_TOOLCHAIN_ACTIVE" { env.push("$key=$value") }
-                }
-                build.env = .Some(move env)
-                build.args = ["build", "soret.server.main", "-o", server.clone()]
-                let _ = std.sys.Process.run(build)?
-            }
+            let server = test_binary(root,"server")?
             let cmd = std.sys.command(server)
             cmd.args = ["--data", root.clone(), "--port", "$port"]
             let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {

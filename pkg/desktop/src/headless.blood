@@ -75,6 +75,26 @@ priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: st
     if s.ruby_index() is .Some && s.overlay.handle.is_none() { fail bad("No ruby texture") }
 }
 
+// Only inherit presentation preferences. Headless sessions must never
+// restore live control, an outbox, or any other interactive session state.
+pub fn State.restore_headless(mut s: State,cache: str) needs { std.sys.Fs } {
+    let prefs = State { cache: cache.clone() }
+    prefs.restore_preferences()
+    s.fields[13] = prefs.fields[13].clone()
+    s.thumb = prefs.thumb
+    s.dark = prefs.dark
+    s.blood_accent = prefs.blood_accent
+    s.dark_mat = prefs.dark_mat
+    s.show_histogram = prefs.show_histogram
+    s.show_timing = prefs.show_timing
+    s.card_order = prefs.card_order
+    s.opened = prefs.opened
+    s.console = prefs.console
+    s.drawer = prefs.drawer
+    s.rail = prefs.rail
+    s.other_rail = prefs.other_rail
+}
+
 priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str, size_pt: ui.Size) -> u8
     needs { heme.develop.gpu.ComputeBackend, Surfaces, ui.MacUnsafeHost, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, Catalog, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
     fails { heme.core.HemeError, std.sys.IoError, soret.catalog.Error, Transient } {

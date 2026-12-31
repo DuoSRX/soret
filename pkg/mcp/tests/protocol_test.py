@@ -558,13 +558,17 @@ def lost_control_reply(url):
         sock.settimeout(10)
         calls = []
 
-        def disconnect():
+        def hello():
             with sock.accept()[0] as client:
                 request = json.loads(client.makefile("rb").readline())
                 assert request["method"] == "hello"
                 endpoint = dict(version=1, pid=os.getpid(), transport="unix", socket_path=path,
                                 mode="server", http_url=url)
                 client.sendall(json.dumps(dict(id=request["id"], result=endpoint)).encode() + b"\n")
+
+        def disconnect():
+            hello()  # startup
+            hello()  # refresh before dispatch
             with sock.accept()[0] as client:
                 calls.append(json.loads(client.makefile("rb").readline())["method"])
             sock.settimeout(1)
@@ -750,18 +754,43 @@ def filtered_control(s, photo, copy):
     print("PASS filtered edit acknowledgement, inactive HTTP fallback and paste immediately followed by patch")
 
 
+def headless_control(work, desktop):
+    cache = work/"headless-cache"
+    cache.mkdir()
+    prefs = cache/"preferences.json"
+    prefs.write_text('{"control_enabled":true}')
+    # A live launch would replace the alias even if it cleaned up on exit.
+    alias = cache/"agent-control.json"
+    alias.write_text("sentinel")
+    out = work/"integrations.png"
+    subprocess.run([desktop, "--cache", cache, "--data", work/"headless-data",
+                    "--view", "integrations", "--headless-render", out],
+                   check=True, timeout=120)
+    assert out.stat().st_size > 0 and alias.read_text() == "sentinel"
+    assert not list(cache.glob("agent-control-*.json"))
+    assert prefs.read_text() == '{"control_enabled":true}'
+    print("PASS headless Integrations ignores persisted live control")
+
+
 def live_control(work, server_url=None):
+    desktop = ROOT / ("soret-desktop" + SUFFIX)
+    if not server_url:
+        headless_control(work, desktop)
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         print("SKIP live GPU window without a display")
         return
-    desktop = ROOT / ("soret-desktop" + SUFFIX)
     if server_url:
         parked_control(work, desktop)
     cache = work/("remote-cache" if server_url else "local-cache")
     data = work/"live-catalog"
     args = ["--control", "auto", "--cache", cache]
     source = ["--server", server_url] if server_url else ["--data", data, "--import", ROOT/"scripts/ci_fixture.png"]
-    proc = subprocess.Popen([desktop, *args, *source], stdout=subprocess.DEVNULL)
+    # Cover both persisted startup without a flag and the one-session CLI override.
+    cache.mkdir()
+    prefs = cache/"preferences.json"
+    prefs.write_text(json.dumps({"control_enabled": bool(server_url)}))
+    launch_args = ["--cache", cache] if server_url else args
+    proc = subprocess.Popen([desktop, *launch_args, *source], stdout=subprocess.DEVNULL)
     current = cache/"agent-control.json"
     specific = cache/f"agent-control-{proc.pid}.json"
     try:
@@ -904,6 +933,7 @@ def live_control(work, server_url=None):
             assert not specific.exists() and not current.exists() and not path.exists()
     if os.name != "nt":
         assert proc.returncode == 0
+    assert json.loads(prefs.read_bytes())["control_enabled"] == bool(server_url)
     with Session(*args, "--when-closed", "headless", "--data", data) as s:
         assert not s.call("catalog_info")["capabilities"]["desktop_control"]
         assert len(s.request("tools/list", {})["tools"]) == len(TOOLS)

@@ -23,6 +23,7 @@ rm -rf "$stage/web/tests"
 case "$target" in
     macos-arm64)
         scripts/package-macos-app.sh --version "$version"
+        test -x dist/Soret.app/Contents/MacOS/soret-mcp
         cp -R dist/Soret.app "$stage/"
         codesign --verify --deep --strict "$stage/Soret.app"
         ;;

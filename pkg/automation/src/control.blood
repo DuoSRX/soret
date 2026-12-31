@@ -221,7 +221,7 @@ pub fn discover(path: str, pid: u64 = 0) -> Option<Endpoint>
 
 priv struct Candidate { path: str, pid: u64, modified: i64 }
 
-priv fn discover_auto(cache: str) -> Option<Endpoint>
+priv fn discover_auto(cache: str, mut path_selected: str) -> Option<Endpoint>
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { soret.catalog.Error } {
     let entries = try { std.sys.Fs.list(cache)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None,
@@ -240,9 +240,10 @@ priv fn discover_auto(cache: str) -> Option<Endpoint>
     candidates.sort_by_key { candidate => candidate.modified }
     while !candidates.is_empty() {
         let c = candidates.pop() ?? break
-        if discover(c.path,c.pid)? is .Some(e) { return .Some(move e) }
+        if discover(c.path,c.pid)? is .Some(e) { path_selected = move c.path; return .Some(move e) }
     }
-    discover(soret.catalog.join_path(cache,"agent-control.json"))?
+    path_selected = soret.catalog.join_path(cache,"agent-control.json")
+    discover(path_selected)?
 }
 
 pub fn control_tools() -> Vec<Tool> {

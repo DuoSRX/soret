@@ -24,6 +24,9 @@ app="$work/Soret.app"
 icons="$work/Soret.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 cp soret-desktop "$app/Contents/MacOS/"
+if [ -x ./soret-mcp ]; then
+    cp ./soret-mcp "$app/Contents/MacOS/"
+fi
 # Read the copied executable so repackaging a custom build preserves its target.
 minos=$(otool -l "$app/Contents/MacOS/soret-desktop" | awk '
     $1 == "cmd" { cmd = $2 }

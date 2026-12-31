@@ -46,7 +46,7 @@ desktop:
 	BLOOD_CPU=$(CPU) $(BLOOD) build soret.desktop.main $(NATIVE_TARGET) --opt 3 --lto thin -o ./soret-desktop
 
 ## Assemble and ad-hoc sign the native macOS application
-app: desktop
+app: desktop mcp
 	scripts/package-macos-app.sh
 
 ## Import a disposable library, exercise HTTP and check GPU readbacks

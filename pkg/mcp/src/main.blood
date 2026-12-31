@@ -43,8 +43,15 @@ priv layer Remote(c: soret.automation.Config, epoch: str): Execute needs {
     std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Dns,
 } {
     fn run(job: Job, bus: std.sync.Channel<Signal>) -> soret.automation.Output fails { soret.catalog.Error } {
-        provide { Reporting(job.call.id,job.cancel,bus), soret.automation.Connected, soret.automation.HttpBackend(c.server.clone(),job.cancel) } {
-            invoke(c,epoch,job.call)?
+        // Discovery is a read-only hello. Never restart a partially executed job.
+        let current = c.clone()
+        if (try current.refresh_desktop()) is .Err(err) {
+            return soret.automation.Output { error: true, json: std.json.encode(soret.automation.RuntimeFailure {
+                message: soret.automation.error_message(err),
+            }) }
+        }
+        provide { Reporting(job.call.id,job.cancel,bus), soret.automation.Connected, soret.automation.HttpBackend(current.server.clone(),job.cancel) } {
+            invoke(current,epoch,job.call)?
         }
     }
 }

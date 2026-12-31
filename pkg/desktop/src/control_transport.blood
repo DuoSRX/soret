@@ -80,7 +80,7 @@ priv fn bind_control(path: str, mut e: soret.automation.Endpoint) -> ControlList
     ControlListener { fd: move fd, lock: .Some(move lock), lock_path: move lock_path }
 }
 
-priv extern service WinOwner {
+priv shareable extern service WinOwner {
     @target(os: "windows")
     fn owns(handle: u64) -> i32 = "soret_owns_control_file"
 }
@@ -204,9 +204,9 @@ priv fn control_listener(listener: std.os.Fd, stop: std.tasks.CancelToken, socke
     defer sockets.close()
     while !stop.is_cancelled() {
         let fd = if std.os.windows() {
-            std.sys.Net.accept_nonblocking(listener) ?? { let _ = stop.wait_timeout(20000000); continue }
+            std.sys.Net.accept_nonblocking(listener) ?? { let _ = stop.wait_timeout(5000000); continue }
         } else {
-            std.os.unix_accept(listener) ?? { let _ = stop.wait_timeout(20000000); continue }
+            std.os.unix_accept(listener) ?? { let _ = stop.wait_timeout(5000000); continue }
         }
         match move sockets.try_send(move fd) {
             .Ok(_) => {},

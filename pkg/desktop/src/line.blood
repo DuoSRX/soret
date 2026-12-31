@@ -108,6 +108,7 @@ pub fn State.line_verbs(s: State) -> Vec<Verb> {
         Verb { icon: "rectangle.split.2x1",title: "Compare",words: "two photos side by side",hint: "⇧C",msg: .Line(.Go(.Compare)) },
         Verb { icon: "square.and.arrow.up",title: "Export…",words: "export save jpeg avif jxl tiff",msg: .Line(.Go(.Export)) },
         Verb { icon: "gearshape",title: "Settings",words: "preferences display",hint: "${m},",msg: .Settings(.Open) },
+        Verb { icon: "gearshape",title: "Integrations",words: "mcp external ai assistants",msg: .Settings(.Tab(.Integrations)) },
         Verb { icon: "arrow.down.circle",title: "AI Models",words: "manage local engine",msg: .Settings(.Open) },
         Verb { icon: "arrow.down.circle",title: "Download AI models",words: "install local engine",msg: .Settings(.Open) },
         Verb { icon: "arrow.counterclockwise",title: "Reset develop settings",words: "reset clear undo all",msg: .Reset },

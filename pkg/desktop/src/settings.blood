@@ -1,9 +1,9 @@
 namespace soret.desktop
 
 @derive(Copy, Eq)
-priv enum SettingsTab { Models, Display }
+priv enum SettingsTab { Models, Display, Integrations }
 @derive(Copy, Eq)
-priv enum SettingsAction { Open, Close, Tab(SettingsTab), Start(ModelTask), Cancel }
+priv enum SettingsAction { Open, Close, Tab(SettingsTab), ToggleControl, CopyMcp, Start(ModelTask), Cancel }
 
 priv const AI_IDS: [str; 3] = ["subject-u2netp","denoise-rawnind-bayer","sky-skyseg"]
 priv const AI_NAMES: [str; 3] = ["Subject & Object Selection","AI Denoise","Sky Selection"]
@@ -68,7 +68,16 @@ pub fn State.settings_action(mut s: State,action: SettingsAction) {
             }
         },
         .Close => { s.settings = .None; s.typing = false },
-        .Tab(tab) => { s.settings = .Some(tab); s.typing = false },
+        .Tab(tab) => {
+            if s.settings is .None { s.settings_action(.Open) }
+            s.settings = .Some(tab)
+            s.typing = false
+        },
+        .ToggleControl => {
+            s.set_control(!s.control_on())
+            s.control_error = ""
+        },
+        .CopyMcp => s.copy_mcp = true,
         .Start(task) => {
             if s.server != "" || s.models.task is .Some { return }
             s.models.task = .Some(task)
@@ -150,13 +159,17 @@ priv fn display_pair(mut v: ui.View<Msg>,label: str,a: str,b: str,on: bool,move 
     }
 }
 
+priv fn toggle_switch(mut v: ui.View<Msg>,on: bool,t: Theme) {
+    v.row("switch",ui.Box { w: fixed(36.0),h: fixed(21.0),pad: ui.Insets.all(3.0),justify: if on { .End } else { .Start },
+        style: fill(mut v,if on { t.p.cta } else { t.p.edge },11.0) }) { mut v =>
+        dot(mut v,"knob",if on { t.p.cta_text } else { 0xffffff },15.0)
+    }
+}
+
 priv fn display_toggle(mut v: ui.View<Msg>,label: str,on: bool,action: ThemeAction,t: Theme) {
     v.row(label,ui.Box { h: fixed(45.0),align: .Center }) { mut v =>
         v.text_box("label",label,.Fill,fixed(19.0),t.title)
-        v.row("switch",ui.Box { w: fixed(36.0),h: fixed(21.0),pad: ui.Insets.all(3.0),justify: if on { .End } else { .Start },
-            style: fill(mut v,if on { t.p.cta } else { t.p.edge },11.0) }) { mut v =>
-            dot(mut v,"knob",if on { t.p.cta_text } else { 0xffffff },15.0)
-        }
+        toggle_switch(mut v,on,t)
     }
     v.on_click(.Theme(action))
     v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },label)
@@ -186,6 +199,64 @@ priv fn display_settings(mut v: ui.View<Msg>,s: State,t: Theme) {
     }
 }
 
+priv const MCP_COPIED: str = "Copied MCP config"
+priv const MCP_COPY_FAILED: str = "Clipboard unavailable"
+
+priv fn mcp_command(executable: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(executable) ?? return "soret-mcp"
+    let path = soret.catalog.join_path(dir,if std.os.windows() { "soret-mcp.exe" } else { "soret-mcp" })
+    let info = std.sys.Fs.stat(path) ?? return "soret-mcp"
+    if info.kind == .File { move path } else { "soret-mcp" }
+}
+
+priv fn mcp_config(command: str,cache: str,default_cache: str) -> str needs { std.sys.Fs } {
+    let extra = if cache == default_cache { "" } else {
+        // MCP clients can launch from a different working directory.
+        let path = if std.path.is_abs(cache) { cache.clone() } else { std.sys.Fs.resolve(cache) ?? cache.clone() }
+        ", \"--cache\", ${std.json.encode(path)}"
+    }
+    "{\n  \"mcpServers\": {\n    \"soret\": {\n      \"command\": ${std.json.encode(command)},\n      \"args\": [\"--control\", \"auto\", \"--when-closed\", \"error\"$extra]\n    }\n  }\n}"
+}
+
+priv fn integration_settings(mut v: ui.View<Msg>,s: State,t: Theme) {
+    let on = s.control_on()
+    let active = on && s.control_active
+    let label = "Allow external AI assistants (MCP)"
+    v.row("control",ui.Box { h: fixed(64.0),pad: ui.Insets.xy(16.0,0.0),align: .Center,gap: 14.0,style: fill(mut v,t.p.card,11.0) }) { mut v =>
+        v.col("info",ui.Box { w: .Fill,gap: 4.0 }) { mut v =>
+            v.text("title",label,ink(mut v,t.p.text,14.0,ui.FACE_SEMIBOLD))
+            if on && s.control_override == .Some(true) { v.text("flag","Enabled via --control flag",t.note) }
+        }
+        let color = if active { t.p.good } else if on { t.p.accent_text } else { t.p.soft }
+        v.row("badge",ui.Box { w: .Hug,h: fixed(23.0),align: .Center,gap: 6.0,pad: ui.Insets.xy(10.0,0.0),
+            style: fill(mut v,if active { t.p.good_well } else { t.p.raise },12.0) }) { mut v =>
+            dot(mut v,"dot",color,6.0)
+            v.text("state",if active { "Active" } else if on { "Starting…" } else { "Off" },ink(mut v,color,11.5,ui.FACE_MEDIUM))
+        }
+        toggle_switch(mut v,on,t)
+    }
+    v.on_click(.Settings(.ToggleControl))
+    v.describe(if on { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE },label)
+    v.row("config",ui.Box { h: fixed(32.0),align: .Center,gap: 12.0 }) { mut v =>
+        v.text("heading","MCP configuration",t.title)
+        v.spacer("space",.Fill,fixed(1.0))
+        if s.toast.text == MCP_COPIED || s.toast.text == MCP_COPY_FAILED {
+            let success = s.toast.text == MCP_COPIED
+            v.row("toast",ui.Box { w: .Hug,h: fixed(26.0),align: .Center,pad: ui.Insets.xy(10.0,0.0),
+                style: fill(mut v,if success { t.p.good_well } else { t.p.bad_well },7.0) }) { mut v =>
+                v.text("message",s.toast.text,ink(mut v,if success { t.p.good } else { t.p.bad },12.0,ui.FACE_MEDIUM))
+            }
+        }
+        v.button_box("copy","Copy MCP config",fixed(140.0),fixed(30.0),t.button,.Settings(.CopyMcp))
+    }
+    v.col("preview",ui.Box { h: fixed(172.0),pad: ui.Insets.xy(16.0,12.0),style: fill(mut v,t.p.well,10.0) }) { mut v =>
+        v.scroll("scroll",ui.Box { h: .Fill }) { mut v =>
+            let font = ui.Font { line_height: 17.0,..ui.Font.sized(12.5,ui.FACE_MONO) }
+            v.text_box("json",s.mcp_json,.Fill,.Hug,v.style(ui.Style { font,color: .Some(hex(t.p.text)) }))
+        }
+    }
+}
+
 priv fn settings_modal(mut v: ui.View<Msg>,s: State,tab: SettingsTab,t: Theme) {
     let layer = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(hex(0x030408,if s.dark { 0.62 } else { 0.38 })) })
     v.stack("settings",ui.Box.fill().with_style(layer)) { mut v =>
@@ -204,12 +275,15 @@ priv fn settings_modal(mut v: ui.View<Msg>,s: State,tab: SettingsTab,t: Theme) {
                     v.describe(0,"Close Settings")
                 }
                 let models = tab == .Models
-                v.row("tabs",ui.Box { w: fixed(222.0),pad: ui.Insets.all(3.0),style: fill(mut v,t.p.well,9.0) }) { mut v =>
+                v.row("tabs",ui.Box { w: fixed(330.0),pad: ui.Insets.all(3.0),style: fill(mut v,t.p.well,9.0) }) { mut v =>
                     v.button_box("models","AI Models",.Fill,fixed(28.0),if models { t.on } else { t.quiet },.Settings(.Tab(.Models)))
-                    v.button_box("display","Display",.Fill,fixed(28.0),if models { t.quiet } else { t.on },.Settings(.Tab(.Display)))
+                    v.button_box("display","Display",.Fill,fixed(28.0),if tab == .Display { t.on } else { t.quiet },.Settings(.Tab(.Display)))
+                    v.button_box("integrations","Integrations",.Fill,fixed(28.0),if tab == .Integrations { t.on } else { t.quiet },.Settings(.Tab(.Integrations)))
                 }
                 let remote = s.server != ""
-                let sub = if !models { "Customize your workspace and editing tools." }
+                let integrations = tab == .Integrations
+                let sub = if integrations { "Connect Claude Desktop, Claude Code, Codex or Cursor to this window." }
+                    else if !models { "Customize your workspace and editing tools." }
                     else if remote { "AI runs on the server. Manage its models on the server host." }
                     else { "Runs locally on your computer. Nothing is uploaded." }
                 v.text_box("subtitle",sub,.Fill,fixed(19.0),ink(mut v,t.p.soft,13.0))
@@ -220,9 +294,10 @@ priv fn settings_modal(mut v: ui.View<Msg>,s: State,tab: SettingsTab,t: Theme) {
                             for file in files { if file.id == AI_IDS[i] { model_card(mut v,s,t,i,file.bytes) } }
                         }
                     }
-                } else { display_settings(mut v,s,t) }
-                let message = if models { s.models.message.clone() } else { "" }
-                v.text_box("banner",message,.Fill,.Fill,ink(mut v,if s.models.error { t.p.bad } else { t.p.accent_text },12.5,ui.FACE_MEDIUM))
+                } else if integrations { integration_settings(mut v,s,t) }
+                else { display_settings(mut v,s,t) }
+                let message = if models { s.models.message.clone() } else if integrations { s.control_error.clone() } else { "" }
+                v.text_box("banner",message,.Fill,.Fill,ink(mut v,if integrations || s.models.error { t.p.bad } else { t.p.accent_text },12.5,ui.FACE_MEDIUM))
                 v.row("footer",ui.Box { h: fixed(32.0),align: .Center,gap: 12.0 }) { mut v =>
                     if models && !remote {
                         let status = s.models.status
@@ -230,6 +305,9 @@ priv fn settings_modal(mut v: ui.View<Msg>,s: State,tab: SettingsTab,t: Theme) {
                         if status.engine > 0 && status.caps.models_installed.is_empty() && s.models.task is .None {
                             v.button_box("cleanup","Remove engine",fixed(114.0),fixed(27.0),t.button,.Settings(.Start(.Cleanup)))
                         }
+                    }
+                    if integrations {
+                        v.text("security","Control stays local. Imports and exports outside your library require permission.",t.note)
                     }
                     v.spacer("space",.Fill,fixed(1.0))
                     v.button_box("done","Done",fixed(84.0),fixed(32.0),t.primary,.Settings(.Close))

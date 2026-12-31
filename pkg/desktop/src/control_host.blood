@@ -1,65 +1,215 @@
 namespace soret.desktop
 
-priv fn interactive(mut s: State, c: Config, url: str, stop: std.tasks.CancelSource,
-    mut runner: ui.app.Runner<ui.app.Main,Msg>) needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces,
-    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-    std.sys.Dns, std.sys.Random, std.sys.Process, std.os.Libc, std.sys.Signals, WinOwner,
-} fails { soret.catalog.Error, std.sys.IoError } {
-    let input = std.sync.Channel.new<ControlCall>(CONTROL_SLOTS)
-    defer std.sync.Channel.release(move input)
-    let replies = Vec.new_linear<std.sync.Channel<Answer>>()
-    defer { for reply in move replies { std.sync.Channel.release(move reply) } }
-    if c.control == "" {
-        drive(mut s,stop,mut runner,c.server,false,input,replies)
-        return
+// A CLI override is scoped to this launch, including any changes made while
+// it is active. Preferences always serialize the user's original choice.
+pub fn State.control_on(s: State) -> bool { s.control_error == "" && (s.control_override ?? s.control_enabled) }
+
+pub fn State.set_control(mut s: State,on: bool) {
+    if s.control_override is .Some { s.control_override = .Some(on) }
+    else { s.control_enabled = on }
+}
+
+pub fn State.control_failed(mut s: State,detail: str) {
+    s.control_active = false
+    s.control_error = "Could not enable live control. $detail"
+    s.settings_action(.Tab(.Integrations))
+}
+
+// Only a local catalog provides a server. Remote sessions keep using the
+// supplied catalog URL and never open another HTTP port.
+priv shareable service CatalogApi {
+    fn serve(listener: std.os.Fd,roots: Vec<str>,stop: std.tasks.CancelSource)
+}
+
+priv layer RemoteApi: CatalogApi {
+    fn serve(_listener: std.os.Fd,_roots: Vec<str>,_stop: std.tasks.CancelSource) {}
+}
+
+priv layer LocalApi: CatalogApi needs {
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, http.SseHub, soret.catalog.Library, soret.catalog.BlobStore,
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+} {
+    fn serve(listener: std.os.Fd,roots: Vec<str>,stop: std.tasks.CancelSource) {
+        soret.server_lib.serve(listener,http.LOOPBACK,"",roots.clone(),stop,true) ?? ()
     }
-    for _ in 0..CONTROL_SLOTS { replies.push_linear(std.sync.Channel.new<Answer>(1)) }
-    let e = soret.automation.Endpoint { pid: std.sys.Process.pid(), http_url: url.clone(),
-        mode: if c.server == "" { "local" } else { "server" } }
-    let bound = bind_control(c.control,mut e)?
-    let listener = move bound.fd
-    let lock = move bound.lock
-    let lock_path = move bound.lock_path
-    defer {
-        std.sys.Net.close_quiet(move listener)
-        if move lock is .Some(held) {
-            if lock_path != "" { std.sys.Fs.remove(lock_path) ?? () }
-            std.sys.Fs.Lock.release(move held)
+}
+
+// Only this worker owns the embedded HTTP listener and its SSE subscription.
+// Off cancels the shared stop source without waiting for a running export.
+// The next start cannot bind until the previous server has fully drained.
+priv struct ApiStart { generation: u64, stop: std.tasks.CancelSource }
+priv struct ApiUrl { generation: u64, url: str }
+
+priv struct ApiHost {
+    starts: std.sync.Channel<ApiStart>,
+    urls: std.sync.Channel<ApiUrl>,
+}
+
+priv fn api_host() -> ApiHost {
+    ApiHost { starts: std.sync.Channel.new<ApiStart>(1), urls: std.sync.Channel.new<ApiUrl>(1) }
+}
+
+priv fn close_start(move request: ApiStart) { request.stop.close() }
+
+priv fn close_api_host(move host: ApiHost) {
+    std.sync.Channel.close_drain(move host.starts,{ move request => close_start(move request) })
+    std.sync.Channel.release(move host.urls)
+}
+
+priv fn run_api(host: ApiHost,roots: Vec<str>,events: std.sync.Channel<bool>,request: ApiStart)
+    needs { CatalogApi, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stop = request.stop
+    let fd = http.listen_on(http.LOOPBACK,0)?
+    defer std.sys.Net.close_quiet(move fd)
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(fd)?}"
+    while events.try_recv() is .Ok {}
+    scope {
+        let listener = fork { listen(url,stop.token(),events) }
+        let _ = host.urls.try_send(ApiUrl { generation: request.generation,url: url.clone() })
+        CatalogApi.serve(fd,roots,stop)
+        // An unexpected server exit must also revoke the private endpoint.
+        stop.cancel()
+        std.tasks.Task.join_ok(move listener)
+    }
+}
+
+priv fn api_worker(host: ApiHost,roots: Vec<str>,events: std.sync.Channel<bool>)
+    needs { CatalogApi, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    defer host.urls.close()
+    loop {
+        let request = host.starts.recv() ?? return
+        defer request.stop.close()
+        if request.stop.token().is_cancelled() { continue }
+        // A cancelled receiver may have left its result in the single slot.
+        // Only this worker publishes, once per start, and never waits on it.
+        let _ = host.urls.try_recv()
+        if (try run_api(host,roots,events,request)) is .Err {
+            let _ = host.urls.try_send(ApiUrl { generation: request.generation,url: "" })
         }
     }
+}
+
+priv fn start_api(host: ApiHost,session: ControlSession) -> str needs { std.tasks.Tasks } fails { soret.catalog.Error } {
+    // Listener tasks are serialized. Replace any queued, cancelled start
+    // while the API worker is still draining an earlier export.
+    match move host.starts.try_recv() { .Ok(old) => close_start(move old), .Err(_) => {} }
+    let request = ApiStart { generation: session.generation,stop: session.stop.share() }
+    match move host.starts.try_send(move request) {
+        .Err(.Closed { item }) => close_start(move item),
+        .Err(.Full { item }) => close_start(move item),
+        .Ok(_) => {
+            while !session.stop.token().is_cancelled() {
+                match host.urls.recv_timeout(5000000) {
+                    .Err(.Timeout) => continue,
+                    .Err(.Closed) => break,
+                    .Ok(result) => {
+                        if result.generation != session.generation { continue }
+                        if result.url == "" { break }
+                        return result.url.clone()
+                    },
+                }
+            }
+        },
+    }
+    fail bad("Cannot start the local catalog server.")
+}
+
+// Each activation owns fresh channels. A parked call or a late reply can
+// never cross into a new session, even when the same socket path is reused.
+priv struct ControlSession {
+    generation: u64,
+    ready: std.sync.Channel<str>,
+    stop: std.tasks.CancelSource,
+    input: std.sync.Channel<ControlCall>,
+    replies: Vec<std.sync.Channel<Answer>>,
+}
+
+priv fn control_session(enabled: bool,generation: u64) -> ControlSession {
+    let replies = Vec.new_linear<std.sync.Channel<Answer>>()
+    if enabled { for _ in 0..CONTROL_SLOTS { replies.push_linear(std.sync.Channel.new<Answer>(1)) } }
+    ControlSession { generation,ready: std.sync.Channel.new<str>(1),stop: std.tasks.CancelSource.new(),input: std.sync.Channel.new<ControlCall>(CONTROL_SLOTS),replies: move replies }
+}
+
+pub fn State.poll_control(mut s: State,session: ControlSession) needs { std.tasks.Tasks } {
+    if !s.control_on() { return }
+    if s.control_active {
+        if session.stop.token().is_cancelled() { s.control_failed("The local catalog server stopped.") }
+        return
+    }
+    match session.ready.try_recv() {
+        .Err(.Empty) => {},
+        .Err(.Closed) => s.control_failed("Listener unavailable."),
+        .Ok(error) => if error == "" { s.control_active = true } else { s.control_failed(error) },
+    }
+}
+
+priv fn close_session(move session: ControlSession) {
+    std.sync.Channel.release(move session.ready)
+    session.stop.close()
+    std.sync.Channel.release(move session.input)
+    for reply in move session.replies { std.sync.Channel.release(move reply) }
+}
+
+priv fn stop_calls(session: ControlSession,mut s: State,mut parked: Vec<Waiting>)
+    needs { std.tasks.Tasks } {
+    s.control_active = false
+    s.control_work = .None
+    if cancel_calls(s,mut parked,session.input,session.replies) {
+        // Let waiting writers send their final frames before cancellation.
+        let _ = session.stop.token().wait_timeout(30000000)
+    }
+    session.stop.cancel()
+}
+
+priv fn serve_control(session: ControlSession,c: Config,host: ApiHost) needs {
+    std.sys.Net, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinOwner,
+} {
+    defer session.ready.close()
+    if c.out != "" || session.replies.is_empty() { return }
+    let message = try { host_control(session,c,host)?; return } catch {
+        std.sys.IoError { kind,.. } => "Check cache and socket permissions ($kind).",
+        err => soret.automation.error_message(err),
+    }
+    session.stop.cancel()
+    let _ = session.ready.try_send(move message)
+}
+
+priv fn host_control(session: ControlSession,c: Config,host: ApiHost) needs {
+    std.sys.Net, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinOwner,
+} fails { soret.catalog.Error, std.sys.IoError } {
+    let path = if c.control == "" { "auto" } else { c.control.clone() }
+    let e = soret.automation.Endpoint { pid: std.sys.Process.pid(), http_url: c.server.clone(),
+        mode: if c.server == "" { "local" } else { "server" } }
+    let bound = bind_control(path,mut e)?
+    defer close_control(move bound)
     defer { if e.socket_path != "" { std.sys.Fs.remove(e.socket_path) ?? () } }
-    if std.os.windows() { e.port = std.sys.Net.local_port(listener)? }
-    std.sys.Net.set_nonblocking(listener,true)?
+    if std.os.windows() { e.port = std.sys.Net.local_port(bound.fd)? }
+    std.sys.Net.set_nonblocking(bound.fd,true)?
+    if c.server == "" { e.http_url = start_api(host,session)? }
+    if session.stop.token().is_cancelled() { return }
     std.sys.Fs.make_dir_all(c.cache)?
     let current = soret.catalog.join_path(c.cache,"agent-control.json")
     let specific = soret.catalog.join_path(c.cache,"agent-control-${e.pid}.json")
-    let custom = std.os.windows() && c.control != "auto" && c.control != current && c.control != specific
-    if custom { reserve_discovery(c.control,e)? }
-    defer { if custom { withdraw(c.control,e) } }
+    let custom = if std.os.windows() && path != "auto" && path != current && path != specific { path.clone() } else { "" }
+    if custom != "" { reserve_discovery(custom,e)? }
+    defer { if custom != "" { withdraw(custom,e) } }
     announce(specific,e)?
     defer withdraw(specific,e)
     announce(current,e)?
     defer withdraw(current,e)
+    let listener = bound.fd
+    let stop = session.stop
     let sockets = std.sync.Channel.new<std.os.Fd>(CONTROL_SLOTS)
     defer std.sync.Channel.close_drain(move sockets, { move fd => std.sys.Net.close_quiet(move fd) })
     scope {
         let accept = fork { control_listener(listener,stop.token(),sockets) }
         let workers = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         for i in 0..CONTROL_SLOTS {
-            let task = fork { control_worker(sockets,e,stop.token(),i,input,replies[i]) }
+            let task = fork { control_worker(sockets,e,stop.token(),i,session.input,session.replies[i]) }
             workers.push_linear(move task)
         }
-        drive(mut s,stop,mut runner,url,true,input,replies)
+        let _ = session.ready.try_send("")
         std.tasks.Task.join_ok(move accept)
         for task in move workers { std.tasks.Task.join_ok(move task) }
-    }
-}
-
-priv fn embedded(listener: std.os.Fd, roots: Vec<str>, stop: std.tasks.CancelSource) needs {
-    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, http.SseHub, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Net, std.sys.Poll,
-    std.sys.Clock, std.tasks.Tasks, std.sys.Stdio,
-} {
-    try { soret.server_lib.serve(listener,http.LOOPBACK,"",roots.clone(),stop,true)? } catch {
-        _ => std.sys.Stdio.eprintln("Desktop HTTP listener stopped"),
     }
 }

@@ -13,6 +13,7 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 ## Later
 
 ### Local AI tools
+- **In-app AI Assistant panel** — A built-in chat and prompt drawer in Soret Desktop calls Soret’s automation tools directly, proposes looks in Test Strip, and supports native Undo. Choose a backend using an API key, local Ollama, or an external CLI agent.
 - Add Describe selections and an Auto Mask brush.
 - People and Faces view: XMP face region read/write, editable face boxes in Loupe, `person:` search, and optional local face detection/recognition.
 

@@ -201,7 +201,9 @@ Soret loads LibRaw dynamically at runtime with no compile-time dependency or lin
 
 `soret-mcp` exposes 24 Model Context Protocol tools plus 7 desktop controls for searching, culling, developing, masking, and exporting, while `soret-cli` provides scriptable commands for terminal workflows. Both can attach directly to a running Soret Desktop session: changes render live in the open window and push onto the native <kbd>⌘</kbd><kbd>Z</kbd> Undo stack.
 
-Start Soret Desktop with live control:
+In Desktop, open **Settings → Integrations** (⌘,) to enable live control and copy the MCP config.
+
+For one session, start Desktop with the `--control` flag.
 
 ```sh
 ./soret-desktop --control auto
@@ -239,7 +241,7 @@ Or drive the same catalog from the terminal with `soret-cli`:
 Both tools also work against a running server (`--server http://127.0.0.1:8090`) or offline against a closed catalog (`--data DIR`, adding `--init` to create a new catalog).
 
 Security defaults:
-- Live desktop control is off unless `--control` is passed. On Unix it binds a private `0600` socket; on Windows it binds loopback TCP with a 256-bit token and file-owner verification. Local-mode `--control` also exposes the unauthenticated catalog HTTP API on an ephemeral loopback port, so only enable it on a trusted machine.
+- Live desktop control is off by default. On Unix it binds a private `0600` socket; on Windows it binds loopback TCP with a 256-bit token and file-owner verification. Live control in local mode also exposes the unauthenticated catalog HTTP API on an ephemeral loopback port, so only enable it on a trusted machine.
 - Filesystem import and export are disabled by default and confined to explicit `--allow-import` and `--allow-export` roots.
 - Recipe writes are compare-and-set (`expected_recipe_rev` + catalog epoch). Active user gestures return `BUSY`, concurrent edits return `CONFLICT`, and every committed edit records a native Undo entry in Desktop.
 

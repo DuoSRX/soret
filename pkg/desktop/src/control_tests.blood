@@ -307,3 +307,287 @@ test "ui_apply_recipe refreshes instead of returning busy when SSE sync queued a
         assert input.recipe.tone.contrast == 23.0 && input.recipe.wb.temp == 11.0
     }
 }
+
+priv fn mcp_tool(id: u64,name: str,args: str = "{}") -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":$id,\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+}
+
+// Pump Desktop calls while the same stdio child waits for each MCP result.
+priv fn mcp_reply(mut child: std.sys.IoChild,request: str,session: ControlSession,mut s: State,
+    mut runner: ui.app.Runner<ui.app.Main,Msg>,mut parked: Vec<Waiting>) -> std.json.Value
+    needs { ui.WindowHost, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    child.write_all(std.text.into_bytes("$request\n"))?
+    let bytes = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now()+10000000000
+    while std.sys.Clock.now() < until {
+        let _ = take_calls(mut s,mut runner,mut parked,session.input,session.replies,now_ms())
+        let count = try { child.read_stdout_within(mut bytes,5000000)? } catch {
+            std.sys.IoError { kind: .TimedOut,.. } => continue,
+            err => fail err,
+        }
+        if count == 0 { break }
+        if bytes.view_of()[bytes.len()-1] == 10 {
+            let result = std.json.decode_bytes<std.json.Value>(bytes.view_of())?.get("result")?
+            if result.get_view("isError") is .Some(flag) && flag.as_bool() == .Some(true) { fail std.NotFound {} }
+            return move result
+        }
+    }
+    fail std.NotFound {}
+}
+
+priv layer PausedExport(started: std.sync.Channel<bool>,resume: std.sync.Channel<bool>): soret.ingest.ExportEngine
+    needs { std.tasks.Tasks } {
+    fn process(src: heme.core.RasterImage,recipe: heme.develop.Recipe,opts: heme.develop.RenderOptions)
+        -> heme.develop.Output fails { heme.core.HemeError } {
+        let _ = started.try_send(true)
+        let _ = resume.recv_timeout(5000000000)
+        heme.develop.process_parallel(src,recipe,opts)?
+    }
+}
+
+priv fn wait_for_control(mut s: State,session: ControlSession) needs { std.sys.Clock,std.tasks.Tasks } {
+    let until = std.sys.Clock.now()+3000000000
+    while s.control_on() && !s.control_active && std.sys.Clock.now() < until {
+        s.poll_control(session)
+        if !s.control_active { let _ = session.stop.token().wait_timeout(1000000) }
+    }
+}
+
+test "MCP rapid Off On Off On stays responsive during a paused export and ignores stale URLs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, WinOwner, soret.ai.Native,soret.ingest.WithoutLibRaw } {
+        std.test.with_temp_dir("soret-rapid", { root =>
+            let c = Config { cache: soret.catalog.join_path(root,"cache") }
+            let current = soret.catalog.join_path(c.cache,"agent-control.json")
+            let s = State { cache: c.cache.clone(),control_enabled: true }
+            let parked: Vec<Waiting> = []
+            let api = api_host()
+            defer close_api_host(move api)
+            let events = std.sync.Channel.new<bool>(8)
+            defer std.sync.Channel.release(move events)
+            let started = std.sync.Channel.new<bool>(1)
+            let resume = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move started)
+            defer std.sync.Channel.release(move resume)
+            let probe = std.tasks.CancelSource.new()
+            defer probe.close()
+            let key = std.crypto.SipKey.random() ?? fail std.NotFound {}
+            let log = soret.catalog.SyncLog.open(root)?
+            provide { http.SseHub.MemoryWithKey(key,http.SseHubConfig {}),soret.server_lib.Broadcast,
+                soret.catalog.LocalBlobStore(root.clone()),soret.catalog.Database(move log),PausedExport(started,resume),LocalApi } {
+                let report = soret.ingest.ingest_bytes(example()?,"example.jpg")
+                let id = report.photo_ids[0]
+                let first = control_session(s.control_on(),1)
+                defer close_session(move first)
+                scope {
+                    let worker = fork { api_worker(api,c.roots,events) }
+                    defer std.tasks.Task.join_ok(move worker)
+                    defer api.starts.close()
+                    let initial = fork { serve_control(first,c,api) }
+                    defer std.tasks.Task.join_ok(move initial)
+                    errdefer stop_calls(first,mut s,mut parked)
+                    wait_for_control(mut s,first)
+                    assert s.control_active
+                    let old = std.json.decode_bytes<soret.automation.Endpoint>(std.sys.Fs.read(current)?)?
+                    let export = fork {
+                        let result: Option<Reply> = try fetch("${old.http_url}/api/photos/$id/export",probe.token(),.Push,"{}")
+                        result is .Some
+                    }
+                    defer { let _ = std.tasks.Task.join_ok(move export) }
+                    defer { let _ = resume.try_send(true) }
+                    assert started.recv_timeout(3000000000) is .Ok
+                    let off = std.sys.Clock.now()
+                    s.apply(.Settings(.ToggleControl))
+                    stop_calls(first,mut s,mut parked)
+                    while !std.tasks.Task.is_finished(initial) && std.sys.Clock.now()-off < 75000000 {
+                        let _ = probe.token().wait_timeout(1000000)
+                    }
+                    assert std.tasks.Task.is_finished(initial)
+                    assert std.sys.Clock.now()-off < 75000000
+                    for generation in 2..4 {
+                        let on = std.sys.Clock.now()
+                        s.apply(.Settings(.ToggleControl))
+                        let session = control_session(s.control_on(),generation)
+                        defer close_session(move session)
+                        scope {
+                            let task = fork { serve_control(session,c,api) }
+                            defer std.tasks.Task.join_ok(move task)
+                            defer stop_calls(session,mut s,mut parked)
+                            s.poll_control(session)
+                            assert std.sys.Clock.now()-on < 75000000
+                            // Simulate a result published just as the previous start was cancelled.
+                            let stale = "http://127.0.0.1:0"
+                            assert api.urls.try_send(ApiUrl { generation: generation-1,url: stale.clone() }) is .Ok
+                            let until = std.sys.Clock.now()+1000000000
+                            while api.urls.len() != 0 && std.sys.Clock.now() < until {
+                                let _ = probe.token().wait_timeout(1000000)
+                            }
+                            assert api.urls.len() == 0 && api.starts.len() == 1
+                            let tick = std.sys.Clock.now()
+                            s.poll_control(session)
+                            assert std.sys.Clock.now()-tick < 75000000
+                            assert s.control_on() && !s.control_active && !std.sys.Fs.exists(current)?
+                            if generation == 2 {
+                                let cancel = std.sys.Clock.now()
+                                s.apply(.Settings(.ToggleControl))
+                                stop_calls(session,mut s,mut parked)
+                                while !std.tasks.Task.is_finished(task) && std.sys.Clock.now()-cancel < 75000000 {
+                                    let _ = probe.token().wait_timeout(1000000)
+                                }
+                                assert std.tasks.Task.is_finished(task) && !s.control_on()
+                                assert std.sys.Clock.now()-cancel < 75000000
+                            } else {
+                                assert resume.try_send(true) is .Ok
+                                wait_for_control(mut s,session)
+                                assert s.control_active
+                                let live = std.json.decode_bytes<soret.automation.Endpoint>(std.sys.Fs.read(current)?)?
+                                assert live.http_url != stale
+                                assert fetch("${live.http_url}/health",probe.token())?.status == 200
+                            }
+                        }
+                    }
+                }
+            }
+        })?
+    }
+}
+
+test "MCP hot toggle revokes control during export and reconnects one stdio session to the new catalog port" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, WinOwner, ui.WindowHost, soret.ai.Native,
+        soret.ingest.WithoutLibRaw } {
+        std.test.with_temp_dir("soret-hot", { root =>
+            let c = Config { cache: soret.catalog.join_path(root,"cache") }
+            let current = soret.catalog.join_path(c.cache,"agent-control.json")
+            let specific = soret.catalog.join_path(c.cache,"agent-control-${std.sys.Process.pid()}.json")
+            let cmd = std.sys.command(test_binary(root,"cli")?)
+            cmd.args = ["--control","auto","--cache",c.cache.clone(),"--json","ui","inspect"]
+            let mcp = std.sys.command(test_binary(root,"mcp")?)
+            mcp.args = ["--control","auto","--cache",c.cache.clone()]
+            let process: Option<std.sys.IoChild> = .None
+            defer { if move process is .Some(child) { child.abort() } }
+            let api = api_host()
+            defer close_api_host(move api)
+            let started = std.sync.Channel.new<bool>(1)
+            let resume = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move started)
+            defer std.sync.Channel.release(move resume)
+            let s = State { cache: c.cache.clone() }
+            let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+            defer runner.close()
+            let events = std.sync.Channel.new<bool>(8)
+            defer std.sync.Channel.release(move events)
+            let parked: Vec<Waiting> = []
+            let key = std.crypto.SipKey.random() ?? fail std.NotFound {}
+            let log = soret.catalog.SyncLog.open(root)?
+            let probe = std.tasks.CancelSource.new()
+            defer probe.close()
+            provide { http.SseHub.MemoryWithKey(key,http.SseHubConfig {}),soret.server_lib.Broadcast,
+                soret.catalog.LocalBlobStore(root.clone()),soret.catalog.Database(move log),PausedExport(started,resume),LocalApi } {
+                let report = soret.ingest.ingest_bytes(example()?,"example.jpg")
+                let id = report.photo_ids[0]
+                let url = ""
+                scope {
+                    let worker = fork { api_worker(api,c.roots,events) }
+                    defer std.tasks.Task.join_ok(move worker)
+                    defer api.starts.close()
+                    for turn in 0..2 {
+                        assert !s.control_on() && !std.sys.Fs.exists(current)?
+                        s.apply(.Settings(.ToggleControl))
+                        let session = control_session(s.control_on(),turn+1)
+                        defer close_session(move session)
+                        scope {
+                            let task = fork { serve_control(session,c,api) }
+                            errdefer std.tasks.Task.join_ok(move task)
+                            errdefer stop_calls(session,mut s,mut parked)
+                            wait_for_control(mut s,session)
+                            assert s.control_active
+                            let endpoint = std.json.decode_bytes<soret.automation.Endpoint>(std.sys.Fs.read(current)?)?
+                            url = endpoint.http_url.clone()
+                            assert fetch("$url/health",probe.token())?.status == 200
+                            let denied = fetch("$url/api/import/folder",probe.token(),.Push,"{\"path\":${std.json.encode(root)}}")?
+                            assert denied.status == 403
+                            let client = fork { try std.sys.Process.run_status(cmd) }
+                            while !std.tasks.Task.is_finished(client) {
+                                let _ = take_calls(mut s,mut runner,mut parked,session.input,session.replies,now_ms())
+                                let _ = probe.token().wait_timeout(5000000)
+                            }
+                            let .Ok(out) = std.tasks.Task.join_ok(move client) else { fail std.NotFound {} }
+                            assert out.status == (std.sys.Exit.Code { code: 0 }) && out.stdout.contains("\"busy\"")
+                            let child = std.mem.replace(mut process,.None) ?? std.sys.spawn_io(mcp,std.sys.SpawnOptions {
+                                stdin: .Pipe,stdout: .Capture,stderr: .Inherit,own_group: true,reset_sigpipe: true,
+                            })?
+                            errdefer child.abort()
+                            if turn == 0 {
+                                let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+                                let _ = mcp_reply(mut child,init,session,mut s,mut runner,mut parked)?
+                                child.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n")?
+                            }
+                            let inspect = mcp_reply(mut child,mcp_tool(2+turn*2,"ui_inspect"),session,mut s,mut runner,mut parked)?
+                            assert inspect.get("structuredContent")?.get_view("busy") is .Some
+                            let info = mcp_reply(mut child,mcp_tool(3+turn*2,"catalog_info"),session,mut s,mut runner,mut parked)?
+                            assert info.get("structuredContent")?.get("total")?.as_u64() == .Some(1)
+                            if turn == 1 {
+                                let args = "{\"photo_id\":\"$id\",\"patch\":{\"tone\":{\"contrast\":17}}}"
+                                let patch = mcp_reply(mut child,mcp_tool(6,"patch_recipe",args),session,mut s,mut runner,mut parked)?
+                                assert patch.get("structuredContent")?.get("status")?.as_str() == .Some("applied")
+                                assert soret.catalog.Library.photo(id)?.state.recipe_rev == 1
+                            }
+                            if std.mem.replace(mut process,.Some(move child)) is .Some(extra) { extra.abort() }
+                            let export = fork {
+                                let result: Option<Reply> = try fetch("$url/api/photos/$id/export",probe.token(),.Push,"{}")
+                                result is .Some
+                            }
+                            defer { let _ = std.tasks.Task.join_ok(move export) }
+                            assert started.recv_timeout(3000000000) is .Ok
+                            let off_at = std.sys.Clock.now()
+                            s.apply(.Settings(.ToggleControl))
+                            assert !s.control_on()
+                            stop_calls(session,mut s,mut parked)
+                            std.tasks.Task.join_ok(move task)
+                            assert !(std.sys.Fs.exists(current) ?? true) && !(std.sys.Fs.exists(specific) ?? true)
+                            assert std.sys.Clock.now()-off_at < 100000000
+                            assert resume.try_send(true) is .Ok
+                        }
+                        assert std.sys.Process.run_status(cmd)?.status != (std.sys.Exit.Code { code: 0 })
+                    }
+                }
+                // Exiting the worker joins the final HTTP drain.
+                let closed: Option<Reply> = try fetch("$url/health",probe.token())
+                assert closed is .None
+            }
+        })?
+    }
+}
+
+test "MCP startup failure shows Off and preserves the saved preference across exit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, WinOwner, RemoteApi } {
+        std.test.with_temp_dir("soret-bind", { root =>
+            let file = soret.catalog.join_path(root,"blocked")
+            std.sys.Fs.write_atomic(file,"not a directory")?
+            let c = Config { server: "http://127.0.0.1",cache: file.clone() }
+            let prefs = soret.catalog.join_path(root,"preferences.json")
+            std.sys.Fs.write_atomic(prefs,"{\"control_enabled\":true}")?
+            let s = State { cache: root.clone() }
+            s.restore_preferences()
+            assert s.control_on()
+            let session = control_session(s.control_on(),1)
+            defer close_session(move session)
+            let api = api_host()
+            defer close_api_host(move api)
+            scope {
+                let task = fork { serve_control(session,c,api) }
+                defer std.tasks.Task.join_ok(move task)
+                defer session.stop.cancel()
+                wait_for_control(mut s,session)
+                assert !s.control_active && !s.control_on() && s.control_enabled
+                assert s.settings == .Some(.Integrations) && s.control_error.contains("Could not enable")
+            }
+            s.dark = !s.dark
+            s.checkpoint(now_ms(),true)?
+            let saved = std.json.decode_bytes<Preferences>(std.sys.Fs.read(prefs)?)?
+            assert saved.control_enabled && saved.dark == s.dark
+            let reopened = State { cache: root.clone() }
+            reopened.restore_preferences()
+            assert reopened.control_on()
+        })?
+    }
+}

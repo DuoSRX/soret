@@ -62,6 +62,14 @@ test "Settings routes shortcuts, gear, command search, tabs, Escape and outside 
         assert box.w == 676.0 && box.h == 548.0 && box.x == 382.0 && box.y == 176.0
         clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","tabs","display"]),1)
         assert s.settings == .Some(.Display)
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","tabs","integrations"]),1)
+        assert s.settings == .Some(.Integrations) && !s.control_on()
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","control","switch"]),1)
+        assert s.control_on()
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","config","copy"]),1)
+        assert s.copy_mcp
+        clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","control"]),1)
+        assert !s.control_on()
         route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 112 } })
         assert s.edits.is_empty()
         clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","tabs","models"]),1)
@@ -74,13 +82,14 @@ test "Settings routes shortcuts, gear, command search, tabs, Escape and outside 
         assert s.settings == .Some(.Models) && s.popup is .None
         clicks_at(mut scene,mut s,mut shell,ui.Rect.new(10.0,170.0,40.0,40.0),1)
         assert s.settings is .None
-        for name in ["Settings","AI Models","Download AI models"] {
+        for name in ["Settings","AI Models","Download AI models","integrations","mcp"] {
             route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 107 },mods })
             assert s.line.open
             route(mut scene,mut s,mut shell,.Focus { id: line_id().child("query") })
             route(mut scene,mut s,mut shell,.Commit { text: name.clone() })
             route(mut scene,mut s,mut shell,.Key { key: .Enter })
-            assert s.settings == .Some(.Models) && !s.line.open
+            let tab = if name == "integrations" || name == "mcp" { SettingsTab.Integrations } else { SettingsTab.Models }
+            assert s.settings == .Some(tab) && !s.line.open
             clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","footer","done"]),1)
             assert s.settings is .None
         }
@@ -181,5 +190,50 @@ test "Settings external editor shares the export preference" {
         other.save_preferences()?
         reopened.restore_preferences()
         assert reopened.fields[13] == "New Editor"
+    }
+}
+
+test "MCP config finds the neighboring binary and preserves escaped paths and arguments" {
+    provide { std.sys.MemFs() } {
+        let dir = "Soret.app/Contents/MacOS"
+        std.sys.Fs.make_dir_all(dir)?
+        let exe = soret.catalog.join_path(dir,"soret-desktop")
+        let sibling = soret.catalog.join_path(dir,if std.os.windows() { "soret-mcp.exe" } else { "soret-mcp" })
+        assert mcp_command(exe) == "soret-mcp"
+        std.sys.Fs.write_atomic(sibling,"test")?
+        assert mcp_command(exe) == sibling
+        for path in [sibling.clone(),"C:\\Program Files\\Soret\\soret-mcp.exe","/Apps/\"Soret\"/soret-mcp"] {
+            let config = std.json.Value.parse(mcp_config(path,"default","default"))?
+            let servers = config.get_view("mcpServers") ?? fail std.NotFound {}
+            let server = servers.get_view("soret") ?? fail std.NotFound {}
+            assert server.get_view("command") is .Some(value) && value.as_str() == .Some(path.clone())
+            let args = server.get_view("args") ?? fail std.NotFound {}
+            assert args.encode() == "[\"--control\",\"auto\",\"--when-closed\",\"error\"]"
+            let cache = if std.os.windows() { "C:\\My Cache\\Soret" } else { "/tmp/My \"Cache\"/Soret" }
+            let custom = std.json.Value.parse(mcp_config(path,cache,"default"))?
+            let custom_args = custom.get("mcpServers")?.get("soret")?.get("args")?
+            assert custom_args.encode() == "[\"--control\",\"auto\",\"--when-closed\",\"error\",\"--cache\",${std.json.encode(cache)}]"
+        }
+    }
+}
+
+test "MCP preference fails closed for legacy and malformed values and round trips both choices" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("prefs")?
+        let file = soret.catalog.join_path("prefs","preferences.json")
+        for text in ["{}","{\"control_enabled\":1}","{\"control_enabled\":\"true\"}"] {
+            std.sys.Fs.write_atomic(file,text)?
+            let s = State { cache: "prefs" }
+            s.restore_preferences()
+            assert !s.control_on()
+        }
+        let s = State { cache: "prefs" }
+        for expected in [true,false] {
+            s.apply(.Settings(.ToggleControl))
+            s.save_preferences()?
+            let reopened = State { cache: "prefs" }
+            reopened.restore_preferences()
+            assert reopened.control_enabled == expected && reopened.control_on() == expected
+        }
     }
 }
