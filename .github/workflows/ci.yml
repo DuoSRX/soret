@@ -42,6 +42,9 @@ jobs:
         run: python3 -B scripts/smoke_test.py
       - run: python3 scripts/stress_test.py --count 50
       - run: node web/tests/smoke_test.mjs
+      - run: node web/tests/epoch_test.mjs
+      - run: node web/tests/medium_fixes_test.mjs
+      - run: node web/tests/low_fixes_test.mjs
       - run: python3 pkg/server/tests/http_burst.py
 
   verify-linux:
@@ -74,6 +77,9 @@ jobs:
       - name: Import a fixture and verify the headless Vulkan render
         run: python3 -B scripts/smoke_test.py
       - run: node web/tests/smoke_test.mjs
+      - run: node web/tests/epoch_test.mjs
+      - run: node web/tests/medium_fixes_test.mjs
+      - run: node web/tests/low_fixes_test.mjs
       - run: python3 pkg/server/tests/http_burst.py
 
   verify-windows:
@@ -92,6 +98,9 @@ jobs:
       - run: ./scripts/build.ps1 -Wasm
       - name: Check standalone Wasm
         run: node -e 'const m = new WebAssembly.Module(require("fs").readFileSync("web/soret.wasm")); require("assert").deepStrictEqual(WebAssembly.Module.imports(m), [])'
+      - run: node web/tests/epoch_test.mjs
+      - run: node web/tests/medium_fixes_test.mjs
+      - run: node web/tests/low_fixes_test.mjs
       - run: blood test --release
       - run: python pkg/mcp/tests/protocol_test.py
       - run: ./soret-server.exe --help
