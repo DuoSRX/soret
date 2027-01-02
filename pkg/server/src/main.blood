@@ -68,91 +68,6 @@ priv fn options(args: [str]) -> Config fails { soret.catalog.Error } {
 
 priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
 
-priv struct WakeSlot { wake: http.OffloadWake = .None, pending: bool = false }
-
-priv fn wake_reactor(slot: std.sync.Mutex<WakeSlot>) {
-    let w = std.sync.Mutex.with<WakeSlot, http.OffloadWake>(slot, { mut s: WakeSlot =>
-        s.pending = true
-        s.wake.share()
-    })
-    if !(w is .None) { w.signal() }
-    w.release()
-}
-
-priv layer WakeableHub(slot: std.sync.Mutex<WakeSlot>): http.SseHub needs { http.SseHub } {
-    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
-        let copy = wake.share()
-        let ok = http.SseHub.claim_reactor(reactor_id, move wake)
-        if ok {
-            let (prev, fire) = std.sync.Mutex.with<WakeSlot, (http.OffloadWake, bool)>(slot, { mut s: WakeSlot =>
-                let old = std.mem.replace<http.OffloadWake>(mut s.wake, move copy)
-                (move old, s.pending)
-            })
-            prev.release()
-            if fire { wake_reactor(slot) }
-        } else {
-            copy.release()
-        }
-        ok
-    }
-    fn release_reactor(reactor_id: u64) {
-        let prev = std.sync.Mutex.with<WakeSlot, http.OffloadWake>(slot, { mut s: WakeSlot =>
-            std.mem.replace<http.OffloadWake>(mut s.wake, http.OffloadWake.none())
-        })
-        prev.release()
-        http.SseHub.release_reactor(reactor_id)
-    }
-    ..
-}
-
-priv fn serve_with_signals(
-    listener: std.os.Fd, host: u32, move web: str, move roots: Vec<str>, allowed_hosts: Vec<str>,
-    stop: std.tasks.CancelSource, slot: std.sync.Mutex<WakeSlot>,
-) needs {
-    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, http.SseHub, soret.catalog.Library, soret.catalog.BlobStore,
-    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
-} fails { soret.catalog.Error, std.sys.IoError } {
-    let done = std.sync.Atomic.new(false)
-    scope {
-        let watcher = fork {
-            if (try std.sys.Signals.open([.Int, .Term])) is .Ok(sig) {
-                defer sig.close() ?? ()
-                while !done.load(.Acquire) {
-                    if (std.sys.Signals.wait(sig, .Some(50000000)) ?? .None) is .Some {
-                        stop.cancel()
-                        wake_reactor(slot)
-                        break
-                    }
-                }
-            }
-        }
-        defer std.tasks.Task.join_ok(move watcher)
-        defer done.store(true, .Release)
-        soret.server_lib.serve(listener, host, move web, move roots, stop, false, allowed_hosts)?
-    }
-}
-
-priv fn run_with_wake(
-    move config: Config, move initial: soret.catalog.SyncLog, key: std.crypto.SipKey, slot: std.sync.Mutex<WakeSlot>,
-) needs {
-    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
-} fails { soret.catalog.Error, std.sys.IoError } {
-    provide {
-        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), WakeableHub(slot), soret.server_lib.Broadcast,
-        soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
-    } {
-        if config.folder != "" {
-            let report = soret.ingest.ingest_folder(config.folder, true)
-            std.sys.Stdio.eprintln(std.json.encode(report))
-        }
-        let listener = http.listen_on(config.host,config.port)?
-        defer std.sys.Net.close_quiet(move listener)
-        let stop = std.tasks.CancelSource.new()
-        defer stop.close()
-        serve_with_signals(listener, config.host, move config.web, move config.roots, config.allowed_hosts, stop, slot)?
-    }
-}
-
 priv fn serve(move config: Config) needs {
     soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
 } fails { soret.catalog.Error, std.sys.IoError } {
@@ -166,12 +81,23 @@ priv fn serve(move config: Config) needs {
     }
     for i in 0..config.roots.len() { config.roots[i] = soret.automation.canonical_dir(config.roots[i])? }
     let key = std.crypto.SipKey.random() ?? fail bad("could not initialize event hub")
-    let slot = std.sync.Mutex.new(WakeSlot {})
-    defer {
-        let WakeSlot { wake, .. } = std.sync.Mutex.into_inner(move slot)
-        wake.release()
+    // Open the signal watcher on the main thread before spawning worker pool threads so
+    // POSIX signal masks are inherited across threads and macOS/Linux poll_fd wakes cleanly.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    provide {
+        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), soret.server_lib.Broadcast,
+        soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
+    } {
+        if config.folder != "" {
+            let report = soret.ingest.ingest_folder(config.folder, true)
+            std.sys.Stdio.eprintln(std.json.encode(report))
+        }
+        let listener = http.listen_on(config.host,config.port)?
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        soret.server_lib.serve_on_signals(move listener, config.host, move config.web, move config.roots, stop, signals, config.allowed_hosts)?
     }
-    run_with_wake(move config, move initial, key, slot)?
 }
 
 pub fn main() -> u8 {

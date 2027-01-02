@@ -21,6 +21,67 @@ priv layer Until(stop: std.tasks.CancelToken): http.Ticker needs { std.tasks.Tas
     fn on_tick(_ms: u64) -> http.TickAction { if stop.is_cancelled() { .Stop } else { .Continue } }
 }
 
+priv layer StopOnSignal(stop: std.tasks.CancelSource, handle: http.ServerHandle): http.Ticker needs { std.tasks.Tasks } {
+    fn on_tick(_ms: u64) -> http.TickAction {
+        if handle.is_stopping() { stop.cancel() }
+        if stop.token().is_cancelled() { .Stop } else { .Continue }
+    }
+}
+
+priv fn close_listener_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+// Standalone server lifecycle using http.BoundServer.run_on_signals so SIGINT/SIGTERM
+// wakes the reactor via its OS signal descriptor (kqueue/signalfd) and drains cleanly.
+pub fn serve_on_signals(
+    move listener: std.os.Fd, host: u32, move web: str, move roots: Vec<str>,
+    stop: std.tasks.CancelSource, signals: std.sys.SignalWatcher, allowed_hosts: [str] = [],
+) needs {
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, http.SseHub, soret.catalog.Library, soret.catalog.BlobStore,
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { soret.catalog.Error, std.sys.IoError } {
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(err) => { close_listener_fd(move listener); fail err },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(err) {
+        close_listener_fd(move listener)
+        fail err
+    }
+    let pool = match try http.WorkerPool.new(worker_config()) {
+        .Ok(p) => move p,
+        .Err(_) => { close_listener_fd(move listener); fail bad("HTTP worker limit exceeded") },
+    }
+    defer pool.release()
+    let cfg = http.ServerConfig {
+        addr: host, port,
+        config: http.Config { max_body: MAX_BODY, idle_ms: 1800000, read_progress_ms: 120000 },
+        tick_ms: .Some(50), drain_ms: 2000,
+    }
+    let (srv, handle) = http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: host, port }, move cfg)
+    defer handle.release()
+    let tick_handle = handle.share()
+    defer tick_handle.release()
+    provide {
+        StopOnSignal(stop, tick_handle), http.PipeLane.None, http.WorkerLane.FromPool(pool),
+        CachedPreviews, Handlers(move web,move roots,true,stop.share()), Workers, RoutesWithHosts(host,port,allowed_hosts.to_vec()),
+    } {
+        scope {
+            let workers = fork { pool.run() }
+            defer std.tasks.Task.join_ok(move workers)
+            defer pool.close()
+            defer stop.cancel()
+            try {
+                srv.run_on_signals(signals)?
+            } catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                err => fail bad(std.text.show(err)),
+            }
+        }
+    }
+}
+
 // The caller owns the listener, the catalog lock and the shared service graph.
 pub fn serve(listener: std.os.Fd, host: u32, move web: str, move roots: Vec<str>, stop: std.tasks.CancelSource, embedded: bool = false, allowed_hosts: [str] = []) needs {
     soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, http.SseHub, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Net, std.sys.Poll,
