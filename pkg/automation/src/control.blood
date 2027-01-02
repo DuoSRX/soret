@@ -1,6 +1,6 @@
 namespace soret.automation
 
-pub const CONTROL_REQUEST: u64 = 1048576
+pub const CONTROL_REQUEST: u64 = 2097152
 pub const CONTROL_RESPONSE: u64 = 16777216
 
 @derive(std.Json)
@@ -176,7 +176,7 @@ priv fn rpc(e: Endpoint, epoch: str, method: str, params: std.json.Value) -> Out
     if Progress.cancelled() { fail runtime("cancelled") }
     let id = std.sys.Clock.now()
     let request = std.json.encode(ControlRequest { id, method: method.clone(), params: params.clone(), epoch: epoch.clone() })
-    if request.len() > CONTROL_REQUEST { fail runtime("control request exceeds 1 MiB") }
+    if request.len() > CONTROL_REQUEST { fail runtime("control request exceeds 2 MiB") }
     let fd = dial(e)?
     defer std.sys.Net.close_quiet(move fd)
     let stop = std.tasks.CancelSource.new()

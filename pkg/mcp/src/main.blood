@@ -218,12 +218,26 @@ priv fn serve(live: bool = false) needs { Execute, std.sys.Stdio, std.tasks.Task
     }
 }
 
+priv fn wants_help(args: [str]) -> bool {
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" || key == "-h" { return true }
+        match key {
+            "--control" | "--when-closed" | "--cache" | "--server" | "--data"
+                | "--allow-export" | "--allow-import" | "--client-id" => i += 2,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 pub fn main() -> u8 {
     provide { heme.gpu.metal.Native, soret.ai.Native, soret.libraw.Native, soret.libraw.Runtime, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
         provide { soret.libraw.NativeExport(enabled) } {
             let args = std.os.args()
-            if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+            if wants_help(args) { std.sys.Stdio.eprintln(USAGE); return 0u8 }
             try {
                 let rest: Vec<str> = []
                 let c = soret.automation.options(args,mut rest)?

@@ -3,6 +3,7 @@ namespace soret.server
 priv const USAGE: str = "soret-server [--data DIR] [--web DIR] [--host 127.0.0.1] [--port 8090] [--allow-host HOST]... [--import DIR] [--allow-import ROOT]... [--help]"
 
 priv struct Config {
+    help: bool = false,
     data: str = "soret-data",
     web: str = "",
     host: u32 = http.LOOPBACK,
@@ -40,6 +41,10 @@ priv fn options(args: [str]) -> Config fails { soret.catalog.Error } {
     let i = 0u64
     while i < args.len() {
         let key = args[i]
+        if key == "--help" || key == "-h" {
+            config.help = true
+            return move config
+        }
         if i + 1 >= args.len() || args[i + 1] == "" { fail bad("missing value for $key") }
         let value = args[i + 1]
         match key {
@@ -63,8 +68,93 @@ priv fn options(args: [str]) -> Config fails { soret.catalog.Error } {
 
 priv fn bad(move detail: str) -> soret.catalog.Error { .InvalidParameter { detail: move detail } }
 
+priv struct WakeSlot { wake: http.OffloadWake = .None, pending: bool = false }
+
+priv fn wake_reactor(slot: std.sync.Mutex<WakeSlot>) {
+    let w = std.sync.Mutex.with<WakeSlot, http.OffloadWake>(slot, { mut s: WakeSlot =>
+        s.pending = true
+        s.wake.share()
+    })
+    if !(w is .None) { w.signal() }
+    w.release()
+}
+
+priv layer WakeableHub(slot: std.sync.Mutex<WakeSlot>): http.SseHub needs { http.SseHub } {
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let copy = wake.share()
+        let ok = http.SseHub.claim_reactor(reactor_id, move wake)
+        if ok {
+            let (prev, fire) = std.sync.Mutex.with<WakeSlot, (http.OffloadWake, bool)>(slot, { mut s: WakeSlot =>
+                let old = std.mem.replace<http.OffloadWake>(mut s.wake, move copy)
+                (move old, s.pending)
+            })
+            prev.release()
+            if fire { wake_reactor(slot) }
+        } else {
+            copy.release()
+        }
+        ok
+    }
+    fn release_reactor(reactor_id: u64) {
+        let prev = std.sync.Mutex.with<WakeSlot, http.OffloadWake>(slot, { mut s: WakeSlot =>
+            std.mem.replace<http.OffloadWake>(mut s.wake, http.OffloadWake.none())
+        })
+        prev.release()
+        http.SseHub.release_reactor(reactor_id)
+    }
+    ..
+}
+
+priv fn serve_with_signals(
+    listener: std.os.Fd, host: u32, move web: str, move roots: Vec<str>, allowed_hosts: Vec<str>,
+    stop: std.tasks.CancelSource, slot: std.sync.Mutex<WakeSlot>,
+) needs {
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, http.SseHub, soret.catalog.Library, soret.catalog.BlobStore,
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { soret.catalog.Error, std.sys.IoError } {
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let watcher = fork {
+            if (try std.sys.Signals.open([.Int, .Term])) is .Ok(sig) {
+                defer sig.close() ?? ()
+                while !done.load(.Acquire) {
+                    if (std.sys.Signals.wait(sig, .Some(50000000)) ?? .None) is .Some {
+                        stop.cancel()
+                        wake_reactor(slot)
+                        break
+                    }
+                }
+            }
+        }
+        defer std.tasks.Task.join_ok(move watcher)
+        defer done.store(true, .Release)
+        soret.server_lib.serve(listener, host, move web, move roots, stop, false, allowed_hosts)?
+    }
+}
+
+priv fn run_with_wake(
+    move config: Config, move initial: soret.catalog.SyncLog, key: std.crypto.SipKey, slot: std.sync.Mutex<WakeSlot>,
+) needs {
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
+} fails { soret.catalog.Error, std.sys.IoError } {
+    provide {
+        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), WakeableHub(slot), soret.server_lib.Broadcast,
+        soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
+    } {
+        if config.folder != "" {
+            let report = soret.ingest.ingest_folder(config.folder, true)
+            std.sys.Stdio.eprintln(std.json.encode(report))
+        }
+        let listener = http.listen_on(config.host,config.port)?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        serve_with_signals(listener, config.host, move config.web, move config.roots, config.allowed_hosts, stop, slot)?
+    }
+}
+
 priv fn serve(move config: Config) needs {
-    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks,
+    soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks,
 } fails { soret.catalog.Error, std.sys.IoError } {
     std.sys.Fs.make_dir_all(config.data)?
     let lock = std.sys.Fs.try_lock_path(soret.catalog.join_path(config.data, "sync.ndjson"))? ?? fail bad("data directory already open")
@@ -76,37 +166,31 @@ priv fn serve(move config: Config) needs {
     }
     for i in 0..config.roots.len() { config.roots[i] = soret.automation.canonical_dir(config.roots[i])? }
     let key = std.crypto.SipKey.random() ?? fail bad("could not initialize event hub")
-    let listener = http.listen_on(config.host,config.port)?
-    defer std.sys.Net.close_quiet(move listener)
-    let stop = std.tasks.CancelSource.new()
-    defer stop.close()
-    provide {
-        http.SseHub.MemoryWithKey(key, http.SseHubConfig {}), soret.server_lib.Broadcast,
-        soret.catalog.LocalBlobStore(move config.data), soret.catalog.Database(move initial),
-    } {
-        if config.folder != "" {
-            let report = soret.ingest.ingest_folder(config.folder, true)
-            std.sys.Stdio.eprintln(std.json.encode(report))
-        }
-        soret.server_lib.serve(listener,config.host,move config.web,move config.roots,stop,false,config.allowed_hosts)?
+    let slot = std.sync.Mutex.new(WakeSlot {})
+    defer {
+        let WakeSlot { wake, .. } = std.sync.Mutex.into_inner(move slot)
+        wake.release()
     }
+    run_with_wake(move config, move initial, key, slot)?
 }
 
 pub fn main() -> u8 {
     provide {
         heme.gpu.metal.Native, soret.ai.Native, soret.libraw.Native, soret.libraw.Runtime,
-        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs,
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live,
+        std.sys.Signals.Live, std.tasks.PoolTasks,
     } {
         let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
         provide { soret.libraw.NativeExport(enabled) } {
             let args = std.os.args()
-            if args.contains("--help") || args.contains("-h") {
-                std.sys.Stdio.eprintln(USAGE)
-                return 0u8
-            }
             try {
-                serve(options(args)?)?
+                let config = options(args)?
+                if config.help {
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 0u8
+                }
+                serve(move config)?
                 0u8
             } catch {
                 std.sys.IoError { kind, path } => {

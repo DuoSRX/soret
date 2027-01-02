@@ -5,6 +5,8 @@ priv const BOOL: str = "{\"type\":\"boolean\"}"
 priv const FALSE_BOOL: str = "{\"type\":\"boolean\",\"default\":false}"
 priv const INDEX: str = "{\"type\":\"integer\",\"minimum\":0}"
 priv const ID: str = "{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{64}$\"}"
+priv const LUT_KEY: str = "{\"type\":[\"string\",\"null\"],\"pattern\":\"^luts/[0-9a-f]{64}\\\\.cube$\"}"
+priv const LUT_NAME: str = "{\"type\":\"string\",\"maxLength\":255}"
 priv const POINT: str = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"y\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1}},\"required\":[\"x\",\"y\"],\"additionalProperties\":false}"
 
 priv fn obj(props: str, required: [str] = []) -> str {
@@ -29,7 +31,7 @@ priv fn spec_schema(s: soret.automation.ControlSpec) -> str {
 
 // Share the control table with list_controls. The keys of a variant are
 // mutually exclusive. Components and brush strokes are bounded arrays.
-priv fn properties(specs: [soret.automation.ControlSpec], prefix: str) -> str {
+priv fn properties(specs: [soret.automation.ControlSpec], prefix: str, full_recipe: bool = false) -> str {
     let props: Vec<str> = []
     let seen = Set.new<str>()
     for spec in specs {
@@ -40,19 +42,21 @@ priv fn properties(specs: [soret.automation.ControlSpec], prefix: str) -> str {
         if !seen.insert(key.clone()) { continue }
         let nested = "$prefix$key."
         let schema = if key == "shape" {
-            let variants = properties(specs,nested)
+            let variants = properties(specs,nested,full_recipe)
             "{\"type\":\"object\",\"properties\":{$variants},\"minProperties\":1,\"maxProperties\":1,\"additionalProperties\":false}"
         } else if key == "points" { array(POINT,1,512) }
-        else if key == "components" { array(obj(properties(specs,nested),["shape"]),0,64) }
+        else if key == "components" { array(obj(properties(specs,nested,full_recipe),["shape"]),0,64) }
         else if parts.len() == 1 { spec_schema(spec) }
         else {
-            let sub = properties(specs,nested)
+            let sub = properties(specs,nested,full_recipe)
             match key {
                 "Linear" => obj(sub,["x0","y0","x1","y1"]),
                 "Radial" => obj(sub,["cx","cy","rx","ry"]),
                 "Brush" => obj(sub,["points","radius"]),
                 "Raster" => obj(sub,["width","height","matte_png_b64"]),
-                _ => obj(sub),
+                _ => if full_recipe && nested == "color." {
+                    obj("$sub,\"lut_key\":$LUT_KEY,\"lut_name\":$LUT_NAME")
+                } else { obj(sub) },
             }
         }
         props.push("\"$key\":$schema")
@@ -119,7 +123,7 @@ priv fn schema_field(name: str, key: str, specs: [soret.automation.ControlSpec])
         "recipe" => {
             let spots = array(obj(properties(specs,"spots."),["x","y","src_x","src_y","radius"]),0,128)
             let masks = array(obj(properties(specs,"masks.")),0,16)
-            obj("${properties(specs,"")},\"version\":{\"const\":1},\"spots\":$spots,\"masks\":$masks")
+            obj("${properties(specs,"",true)},\"version\":{\"const\":1},\"spots\":$spots,\"masks\":$masks")
         },
         "ops" => local_schema(specs,name == "edit_spots"),
         "modules" => {

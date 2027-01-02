@@ -1,0 +1,59 @@
+namespace soret.cli
+
+test "wants_help ignores -h and --help passed as option values" {
+    assert wants_help(["--help"])
+    assert wants_help(["-h"])
+    assert wants_help(["--data", "db", "info", "--help"])
+    assert wants_help(["--json", "-h"])
+    assert !wants_help(["--data", "-h", "info"])
+    assert !wants_help(["--data", "--help", "info"])
+    assert !wants_help(["--data", "db", "cull", "--ids", "abc", "--title", "-h"])
+    assert !wants_help(["--data", "db", "cull", "--ids", "abc", "--caption", "--help"])
+    assert !wants_help(["--data", "db", "copy", "abc", "--label", "--help"])
+}
+
+test "--ids does not swallow subsequent subcommands or flags" {
+    let a = std.enc.hex_32(std.hash.blake3("a"))
+    let b = std.enc.hex_32(std.hash.blake3("b"))
+    let trash = parse(["--ids", "$a,$b", "trash"].to_vec())?
+    assert trash.name == "trash_photos"
+    let ids = trash.args.get("photo_ids")?
+    assert ids.len() == 2 && ids.at(0)?.as_str() == .Some(a.clone()) && ids.at(1)?.as_str() == .Some(b.clone())
+
+    let unstack = parse(["stack", "--ids", "$a,$b", "unstack"].to_vec())?
+    assert unstack.name == "manage_stacks"
+    assert unstack.args.get("action")?.as_str() == .Some("unstack")
+    assert unstack.args.get("photo_ids")?.len() == 2
+
+    let repeated = parse(["restore", "--ids", a.clone(), "--ids", b.clone()].to_vec())?
+    assert repeated.name == "restore_photos"
+    assert repeated.args.get("photo_ids")?.len() == 2
+}
+
+test "repeated CLI flags emit deduplicated JSON keys with last-write-wins" {
+    let a = std.enc.hex_32(std.hash.blake3("cull"))
+    let cull = parse([
+        "cull", "--ids", a.clone(),
+        "--rating", "2", "--rating", "5",
+        "--flag", "Pick", "--flag", "Reject",
+        "--title", "-h", "--title", "--help",
+    ].to_vec())?
+    assert cull.name == "batch_cull"
+    assert cull.args.get("rating")?.as_u64() == .Some(5)
+    assert cull.args.get("flag")?.as_str() == .Some("Reject")
+    assert cull.args.get("title")?.as_str() == .Some("--help")
+    let .Object { keys, .. } = cull.args else { fail bad("expected object") }
+    assert keys.len() == 4
+
+    let nav = parse(["ui", "navigate", "--rail", "--rail", "false", "--bw", "false", "--bw"].to_vec())?
+    assert nav.name == "ui_navigate"
+    assert nav.args.get("rail")?.as_bool() == .Some(false)
+    assert nav.args.get("bw")?.as_bool() == .Some(true)
+    let .Object { keys: nav_keys, .. } = nav.args else { fail bad("expected object") }
+    assert nav_keys.len() == 2
+
+    let stack = parse(["stack", "--stack-id", "--action", "--ids", a.clone()].to_vec())?
+    assert stack.name == "manage_stacks"
+    assert stack.args.get("action")?.as_str() == .Some("stack")
+    assert stack.args.get("stack_id")?.as_str() == .Some("--action")
+}

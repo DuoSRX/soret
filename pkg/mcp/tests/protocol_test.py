@@ -177,7 +177,7 @@ def schema_checks(s):
     assert "optics" in tools["patch_recipe"]["inputSchema"]["properties"]["patch"]["properties"]
     modules = {m["name"]: m["fields"] for m in s.call("list_controls")["modules"]}
     film = {spec["path"]: spec for spec in s.call("list_controls", section="film")["controls"]}
-    assert set(modules["color"]) == {"color.vibrance", "color.saturation", "color.lut_strength"}
+    assert set(modules["color"]) == {"color.vibrance", "color.saturation", "color.lut_key", "color.lut_name", "color.lut_strength"}
     assert modules["film"] == ["film"] and "Halation800T" in film["film.stock"]["enum_values"]
     assert len(modules) == 18 and set(modules["detail"]) == {
         "detail.clarity", "detail.dehaze", "detail.texture", "detail.sharpen_amount",

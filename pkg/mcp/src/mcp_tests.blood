@@ -57,3 +57,45 @@ test "resources list, templates, read projection and resource not found use the 
     let error = session.take_outbound()
     assert std.json.Value.parse_bytes(error[0].bytes.view_of())?.get("error")?.get("code")?.as_i64() == .Some(-32002)
 }
+
+test "recipe schema includes color.lut_key and color.lut_name while patch schemas omit them" {
+    let session = mcp.Session.new(mcp.Session.Config.new("soret","test"),catalog(true)?)?
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"},\"capabilities\":{}}}")
+    let _ = session.take_outbound()
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = session.feed(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    let list = session.take_outbound()
+    let tools = std.json.Value.parse_bytes(list[0].bytes.view_of())?.get("result")?.get("tools")?
+    let checked_recipe = 0u64
+    let checked_patch = 0u64
+    for i in 0..tools.len() {
+        let tool = tools.at(i)?
+        let name = tool.get("name")?.as_str() ?? ""
+        let props = tool.get("inputSchema")?.get("properties")?
+        if name == "render_preview" || name == "ui_apply_recipe" {
+            let color = props.get("recipe")?.get("properties")?.get("color")?
+            assert color.get("additionalProperties")?.as_bool() == .Some(false)
+            let cprops = color.get("properties")?
+            assert cprops.get_view("lut_key") is .Some && cprops.get_view("lut_name") is .Some
+            checked_recipe += 1
+        }
+        if name == "patch_recipe" || name == "render_preview" {
+            let key = if name == "patch_recipe" { "patch" } else { "recipe_patch" }
+            let cprops = props.get(key)?.get("properties")?.get("color")?.get("properties")?
+            assert cprops.get_view("lut_key") is .None && cprops.get_view("lut_name") is .None
+            checked_patch += 1
+        }
+    }
+    assert checked_recipe == 2 && checked_patch == 2
+}
+
+test "wants_help ignores -h and --help passed as option values" {
+    assert wants_help(["--help"])
+    assert wants_help(["-h"])
+    assert wants_help(["--init", "--help"])
+    assert wants_help(["--data", "db", "-h"])
+    assert !wants_help(["--data", "-h"])
+    assert !wants_help(["--data", "--help"])
+    assert !wants_help(["--client-id", "--help", "--data", "db"])
+    assert !wants_help(["--allow-export", "-h", "--data", "db"])
+}

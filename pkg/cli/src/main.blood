@@ -8,6 +8,49 @@ priv struct Command {
     name: str, args: std.json.Value, file: str = "", compact: bool = false,
 }
 
+priv struct Field { key: str, value: str }
+
+priv fn has_field(fields: [Field], key: str) -> bool {
+    for item in fields { if item.key == key { return true } }
+    false
+}
+
+priv fn set_field(mut fields: Vec<Field>, move key: str, move value: str) {
+    for i in 0..fields.len() {
+        if fields[i].key == key {
+            fields[i].value = move value
+            return
+        }
+    }
+    fields.push(Field { key: move key, value: move value })
+}
+
+priv fn takes_value(key: str) -> bool {
+    match key {
+        "--control" | "--when-closed" | "--cache" | "--server" | "--data"
+            | "--allow-export" | "--allow-import" | "--client-id"
+            | "-o" | "--ids" | "--set" | "--out" | "--label"
+            | "--add-tags" | "--remove-tags" | "--add-albums" | "--remove-albums"
+            | "--x" | "--y" | "--strength" | "--refine" | "--feather"
+            | "--model" | "--op" | "--mode" | "--sort" | "--format" | "--flag" | "--color-label"
+            | "--title" | "--caption" | "--captured-at" | "--action" | "--stack-id" | "--cover-id"
+            | "--photo-id" | "--compare-photo-id" | "--panel" | "--tool" | "--query"
+            | "--mask-index" | "--max-edge" | "--quality" | "--offset" | "--limit"
+            | "--tile-px" | "--cols" | "--expected-recipe-rev" | "--rating" | "--steps" | "--threshold-secs" => true,
+        _ => false,
+    }
+}
+
+priv fn wants_help(args: [str]) -> bool {
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" || key == "-h" { return true }
+        if takes_value(key) { i += 2 } else { i += 1 }
+    }
+    false
+}
+
 // Group sibling assignments before constructing a single atomic patch.
 priv fn patch(entries: [(str,str)]) -> str fails { soret.catalog.Error } {
     let fields: Vec<str> = []
@@ -35,11 +78,10 @@ priv fn patch(entries: [(str,str)]) -> str fails { soret.catalog.Error } {
 
 priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
     let positional: Vec<str> = []
-    let fields: Vec<str> = []
+    let fields: Vec<Field> = []
     let sets: Vec<(str,str)> = []
     let ids: Vec<str> = []
     let compact = false
-    let format = false
     let file = ""
     let i = 0u64
     while i < args.len() {
@@ -49,13 +91,13 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
         if !key.starts_with("-") { positional.push(key.clone()); continue }
         let flag = std.text.replace(key.strip_prefix("--") ?? key.clone(),"-","_")
         if key == "--dry-run" || key == "--apply" || key == "--strip-gps" || key == "--strip-metadata" || key == "--unstack-all" {
-            fields.push("\"$flag\":true")
+            set_field(mut fields,move flag,"true")
             continue
         }
         if ["--collapse-stacks","--wait-settled","--rail","--inspector","--before","--split","--clipping","--bw"].to_vec().contains(key) {
             let value = "true"
             if i < args.len() && (args[i] == "true" || args[i] == "false") { value = args[i].clone(); i += 1 }
-            fields.push("\"$flag\":$value")
+            set_field(mut fields,move flag,move value)
             continue
         }
         if i >= args.len() { fail bad("missing value for $key") }
@@ -65,10 +107,6 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
             "-o" => file = value.clone(),
             "--ids" => {
                 for id in value.split(",") { ids.push(id.trim()) }
-                while i < args.len() && !args[i].starts_with("-") {
-                    for id in args[i].split(",") { ids.push(id.trim()) }
-                    i += 1
-                }
             },
             "--set" => {
                 loop {
@@ -80,23 +118,22 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
                     i += 1
                 }
             },
-            "--out" => fields.push("\"out_dir\":${std.json.encode(value)}"),
-            "--label" => fields.push("\"copy_label\":${std.json.encode(value)}"),
+            "--out" => set_field(mut fields,"out_dir",std.json.encode(value)),
+            "--label" => set_field(mut fields,"copy_label",std.json.encode(value)),
             "--add-tags" | "--remove-tags" | "--add-albums" | "--remove-albums" => {
-                fields.push("\"$flag\":${std.json.encode(value.split(","))}")
+                set_field(mut fields,move flag,std.json.encode(value.split(",")))
             },
             "--x" | "--y" | "--strength" | "--refine" | "--feather" => {
                 let n = std.num.parse_f64(value) ?? fail bad("Invalid value for $key")
-                fields.push("\"$flag\":${std.json.encode(n)}")
+                set_field(mut fields,move flag,std.json.encode(n))
             },
             "--model" | "--op" | "--mode" | "--sort" | "--format" | "--flag" | "--color-label" | "--title" | "--caption" | "--captured-at"
                 | "--action" | "--stack-id" | "--cover-id" | "--photo-id" | "--compare-photo-id" | "--panel" | "--tool" | "--query" => {
-                if key == "--format" { format = true }
-                fields.push("\"$flag\":${std.json.encode(value)}")
+                set_field(mut fields,move flag,std.json.encode(value))
             },
             "--mask-index" | "--max-edge" | "--quality" | "--offset" | "--limit" | "--tile-px" | "--cols" | "--expected-recipe-rev" | "--rating" | "--steps" | "--threshold-secs" => {
                 let n = std.num.parse_u64(value) ?? fail bad("invalid integer for $key")
-                fields.push("\"$flag\":$n")
+                set_field(mut fields,move flag,"$n")
             },
             _ => fail bad("unknown option $key"),
         }
@@ -115,20 +152,20 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
                 _ => fail bad("unknown snapshot command"),
             }
             if positional.len() != count { fail bad(USAGE.clone()) }
-            fields.push("\"photo_id\":${std.json.encode(positional[1])}")
-            if action == "rename" || action == "save" { fields.push("\"name\":${std.json.encode(positional[count-1])}") }
-            if action != "save" && action != "list" { fields.push("\"snapshot\":${std.json.encode(positional[3])}") }
+            set_field(mut fields,"photo_id",std.json.encode(positional[1]))
+            if action == "rename" || action == "save" { set_field(mut fields,"name",std.json.encode(positional[count-1])) }
+            if action != "save" && action != "list" { set_field(mut fields,"snapshot",std.json.encode(positional[3])) }
             if action == "list" { "list_snapshots" } else { "${action}_snapshot" }
         },
         "ai" => {
             if !ai { fail bad(USAGE.clone()) }
             if positional[1] == "status" && positional.len() == 2 { "ai_status" }
             else if positional[1] == "mask" && positional.len() == 4 {
-                fields.push("\"photo_id\":${std.json.encode(positional[2])}")
-                fields.push("\"kind\":${std.json.encode(positional[3])}")
+                set_field(mut fields,"photo_id",std.json.encode(positional[2]))
+                set_field(mut fields,"kind",std.json.encode(positional[3]))
                 "select_mask"
             } else if positional[1] == "denoise" && positional.len() == 3 {
-                fields.push("\"photo_id\":${std.json.encode(positional[2])}")
+                set_field(mut fields,"photo_id",std.json.encode(positional[2]))
                 "ai_denoise"
             } else { fail bad(USAGE.clone()) }
         },
@@ -148,23 +185,25 @@ priv fn parse(args: Vec<str>) -> Command fails { soret.catalog.Error } {
     if (name == "render_preview" || name == "render_contact_grid" || name == "ui_screenshot") != (file != "") { fail bad("-o is required only for render, contact and ui screenshot") }
     if ui && positional.len() == 3 {
         if name != "ui_trigger" { fail bad("unexpected positional argument") }
-        fields.push("\"action\":${std.json.encode(positional[2])}")
+        set_field(mut fields,"action",std.json.encode(positional[2]))
     } else if !ui && !ai && positional.len() == 2 {
         let key = match name {
             "manage_stacks" => "action", "query_photos" => "query", "list_controls" => "section", "create_virtual_copy" => "source_photo_id",
             _ => "photo_id",
         }
-        fields.push("\"$key\":${std.json.encode(positional[1])}")
+        set_field(mut fields,move key,std.json.encode(positional[1]))
     }
     if !sets.is_empty() {
         let key = if name == "render_preview" { "recipe_patch" } else { "patch" }
-        fields.push("\"$key\":${patch(sets)?}")
+        set_field(mut fields,move key,patch(sets)?)
     }
-    if name == "manage_stacks" && positional.len() == 1 && !args.contains("--action") { fields.push("\"action\":\"stack\"") }
-    if !ids.is_empty() { fields.push("\"photo_ids\":${std.json.encode(ids)}") }
+    if name == "manage_stacks" && !has_field(fields,"action") { set_field(mut fields,"action","\"stack\"") }
+    if !ids.is_empty() { set_field(mut fields,"photo_ids",std.json.encode(ids)) }
     let jpeg = file.lower().ends_with(".jpg") || file.lower().ends_with(".jpeg")
-    if !format && (name == "export_photos" || name == "ui_screenshot" && jpeg) { fields.push("\"format\":\"jpeg\"") }
-    let args_json = "{${std.text.join(fields,",")}}"
+    if !has_field(fields,"format") && (name == "export_photos" || name == "ui_screenshot" && jpeg) { set_field(mut fields,"format","\"jpeg\"") }
+    let pairs: Vec<str> = []
+    for item in move fields { pairs.push("${std.json.encode(item.key)}:${item.value}") }
+    let args_json = "{${std.text.join(pairs,",")}}"
     Command { name: move name, args: std.json.Value.parse(args_json) ?? fail bad("invalid arguments"), file: move file, compact }
 }
 
@@ -223,7 +262,7 @@ pub fn main() -> u8 {
         let enabled = soret.libraw.gpu_enabled(std.sys.Env.var_non_empty("SORET_GPU"))
         provide { soret.libraw.NativeExport(enabled) } {
             let args = std.os.args()
-            if args.contains("--help") || args.contains("-h") { std.sys.Stdio.eprintln(USAGE); return 0u8 }
+            if wants_help(args) { std.sys.Stdio.eprintln(USAGE); return 0u8 }
             try {
                 if args.len() == 3 && args[0] == "ai" && args[1] == "download" {
                     provide { soret.ai.Quiet } { soret.ai.download_model(args[2])? }

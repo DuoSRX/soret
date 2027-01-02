@@ -142,7 +142,7 @@ pub fn modules() -> Vec<ModuleSpec> {
         ModuleSpec { name: "curves", fields: ["curves.master","curves.red","curves.green","curves.blue"] },
         ModuleSpec { name: "hsl", fields: ["color.hsl"] },
         ModuleSpec { name: "grade", fields: ["color.grade"] },
-        ModuleSpec { name: "color", fields: ["color.vibrance","color.saturation","color.lut_strength"] },
+        ModuleSpec { name: "color", fields: ["color.vibrance","color.saturation","color.lut_key","color.lut_name","color.lut_strength"] },
         ModuleSpec { name: "bw", fields: ["color.bw","color.bw_mix"] },
         ModuleSpec { name: "defringe", fields: ["color.defringe_purple","color.defringe_green"] },
         ModuleSpec { name: "optics", fields: ["optics.lens_correction","optics.remove_ca"] },

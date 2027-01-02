@@ -248,7 +248,9 @@ test "LUT strength is editable while catalog blob identity stays read-only" {
     r.color.lut_key = .Some(soret.catalog.lut_key(b"cube"))
     r.color.lut_name = "test.cube"
     let fields = std.json.encode(modules())
-    assert fields.contains("color.lut_strength") && !fields.contains("lut_key") && !fields.contains("lut_name")
+    assert fields.contains("color.lut_strength") && fields.contains("color.lut_key") && fields.contains("color.lut_name")
+    let control_fields = std.json.encode(controls())
+    assert control_fields.contains("color.lut_strength") && !control_fields.contains("lut_key") && !control_fields.contains("lut_name")
     let next = patch_recipe(r,std.json.Value.parse("{\"color\":{\"lut_strength\":0.5}}")?)?
     assert next.color.lut_strength == 0.5 && next.color.lut_key == r.color.lut_key && next.color.lut_name == r.color.lut_name
     for key in ["lut_key","lut_name"] {
@@ -413,5 +415,71 @@ test "LocalBackend.push reports CATALOG_CHANGED and rpc honors cancellation befo
         let empty = std.json.Value.parse("{}")?
         let rpc_code = rpc_cancel_after(1, cancelled, empty)
         assert rpc_code == "cancelled"
+    }
+}
+
+priv layer SpyPredict(calls: std.sync.Atomic<u64>, record: soret.catalog.PhotoRecord): Backend {
+    fn predict(_r: soret.catalog.PhotoRecord, _q: soret.ai.Request) -> soret.ai.Prediction fails { soret.catalog.Error, RuntimeFailure } {
+        let _ = calls.fetch_add(1, .AcqRel)
+        fail bad("predict should not be called")
+    }
+    fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn page(_q: Query) -> soret.catalog.Page fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn history(_id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn photo(_id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, RuntimeFailure } { record.clone() }
+    fn push(_epoch: str, _ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn commit(_id: str, _input: ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn render(_r: soret.catalog.PhotoRecord, _input: RenderInput) -> Preview fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn proxy(_r: soret.catalog.PhotoRecord) -> heme.core.RasterImage fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn export_one(_r: soret.catalog.PhotoRecord, _input: Export) -> Vec<u8> fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn import_folder(_input: Import) -> soret.catalog.IngestReport fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+    fn auto_stack(_threshold: u64, _client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, RuntimeFailure } { fail bad("unused") }
+}
+
+priv fn call_with_spy_predict(calls: std.sync.Atomic<u64>, record: soret.catalog.PhotoRecord, body: str) -> std.Result<Output, soret.catalog.Error>
+    needs { Desktop, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Progress } {
+    provide { SpyPredict(calls, record.clone()) } {
+        let parsed = std.json.Value.parse(body) ?? return .Err(bad("bad json"))
+        try call(Config {}, "ep", "select_mask", parsed)
+    }
+}
+
+test "CONTROL_REQUEST matches BATCH_BYTES and select_mask validates before AI inference" {
+    assert CONTROL_REQUEST >= BATCH_BYTES && CONTROL_REQUEST == 2097152
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, Offline, Quiet } {
+        let id = std.enc.hex_32(std.hash.blake3("mask-precheck"))
+        let base_record = soret.catalog.PhotoRecord {
+            meta: soret.catalog.PhotoMeta { id: id.clone(), filename: "p.jpg", width: 10, height: 10 },
+            state: soret.catalog.PhotoState {},
+        }
+        let calls = std.sync.Atomic.new(0u64)
+
+        // 1. Invalid op, out-of-range mask_index, missing object coords, bad refine/feather on empty recipe.
+        for body in [
+            "{\"photo_id\":\"$id\",\"kind\":\"subject\",\"op\":\"xor\"}",
+            "{\"photo_id\":\"$id\",\"kind\":\"subject\",\"mask_index\":0}",
+            "{\"photo_id\":\"$id\",\"kind\":\"object\"}",
+            "{\"photo_id\":\"$id\",\"kind\":\"subject\",\"refine\":120}",
+            "{\"photo_id\":\"$id\",\"kind\":\"subject\",\"feather\":-1}",
+        ] {
+            assert call_with_spy_predict(calls, base_record, body) is .Err
+        }
+        assert calls.load(.Acquire) == 0
+
+        // 2. Mask count limit (>= 16) when creating a new mask.
+        let full_masks = base_record.clone()
+        full_masks.state.recipe.masks = Vec.filled<soret.catalog.Mask>(16, soret.catalog.Mask { name: "M" })
+        assert call_with_spy_predict(calls, full_masks, "{\"photo_id\":\"$id\",\"kind\":\"sky\"}") is .Err
+        assert call_with_spy_predict(calls, full_masks, "{\"photo_id\":\"$id\",\"kind\":\"sky\",\"mask_index\":16}") is .Err
+        assert calls.load(.Acquire) == 0
+
+        // 3. Component count limit (>= 64) on target mask.
+        let full_components = base_record.clone()
+        let comp = soret.catalog.MaskComponent { shape: .Linear { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 } }
+        full_components.state.recipe.masks = [soret.catalog.Mask {
+            name: "Full", components: Vec.filled<soret.catalog.MaskComponent>(64, move comp),
+        }].to_vec()
+        assert call_with_spy_predict(calls, full_components, "{\"photo_id\":\"$id\",\"kind\":\"subject\",\"mask_index\":0,\"op\":\"subtract\"}") is .Err
+        assert calls.load(.Acquire) == 0
     }
 }
