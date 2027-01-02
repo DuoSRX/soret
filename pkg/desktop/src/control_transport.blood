@@ -273,9 +273,13 @@ priv fn control_listener(listener: std.os.Fd, stop: std.tasks.CancelToken, socke
                     } catch {
                         err => classify_io(err),
                     }
-                    poller = .Some(move p)
-                    if waited == .Fatal { return }
-                    if waited == .Backoff { let _ = stop.wait_timeout(100000000) }
+                    if waited == .Fatal {
+                        std.sys.Poll.close(mut p) ?? ()
+                        let _ = stop.wait_timeout(20000000)
+                    } else {
+                        poller = .Some(move p)
+                        if waited == .Backoff { let _ = stop.wait_timeout(100000000) }
+                    }
                 } else {
                     let _ = stop.wait_timeout(20000000)
                 }

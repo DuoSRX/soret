@@ -180,7 +180,9 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
         let generation = 0u64
         loop {
             generation += 1
-            let enabled = s.control_on()
+            // Wait until the main window has opened its first frame before
+            // publishing agent-control.json so callers do not race GPU startup.
+            let enabled = ready && s.control_on()
             let session = control_session(enabled,generation)
             defer close_session(move session)
             let retiring = false
@@ -188,7 +190,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
             runner.invalidate(ui.app.MAIN)
             scope {
                 let network = fork { serve_control(session,c,api) }
-                if enabled { runner.set_idle_wait_ms(12) }
+                if enabled || s.control_on() { runner.set_idle_wait_ms(12) }
                 while runner.next(mut s, ({ _s, mut sh => sh.window_with(ui.app.MAIN, "Soret", spec) }),
                     ({ _id, s, mut v => draw(s, mut v) }), ({ mut s, move msg, mut cmds => s.update(move msg, mut cmds) })) {
                     if watcher is .Some(w) && (std.sys.Signals.try_recv(w) ?? .None) is .Some { runner.request_quit(); break }
@@ -199,7 +201,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                             s.poll_control(session)
                             if active != s.control_active { changed = true }
                         }
-                        if enabled != s.control_on() {
+                        if enabled != (ready && s.control_on()) {
                             stop_calls(session,mut s,mut parked)
                             retiring = true
                             changed = true
@@ -278,7 +280,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                     if s.tick_ai(ai_jobs,ai_replies,cancel_ai,ai_percent) { changed = true }
                     if submit_work(mut s,mut queued,jobs,cancel_export,cancel_work,tick,ms) { changed = true }
                     let pending = s.models.task is .Some || s.ai_view is .Some || s.picker_busy || tick < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
-                    let starting = enabled && !controlled
+                    let starting = (enabled || s.control_on()) && !controlled
                     runner.set_idle_wait_ms(if s.busy { 4 } else if retiring || starting || s.panning || s.card_drag is .Some || s.card_scroll is .Some { 12 } else if controlled { if parked.is_empty() { 25 } else { 16 } } else if pending { 25 }
                         else if server != "" || s.toast.text != "" || s.hover.title != "" { 70 } else { idle })
                     if changed { runner.invalidate(ui.app.MAIN) }
