@@ -4,15 +4,23 @@ cd "$(dirname "$0")/.."
 [ "$(uname -s)" = Darwin ] || { echo "Building Soret.app requires macOS." >&2; exit 1; }
 [ -x soret-desktop ] || { echo "Run make desktop first." >&2; exit 1; }
 
-version=${SORET_VERSION:-0.1.0}
+version=${SORET_VERSION:-0.2.0}
 if [ "$#" -ne 0 ]; then
     [ "$#" -eq 2 ] && [ "$1" = --version ] || { echo "Usage: $0 [--version VERSION]" >&2; exit 2; }
     version=$2
 fi
+nl='
+'
+case "$version" in
+    *"$nl"*)
+        echo "Invalid bundle version: $version" >&2
+        exit 2
+        ;;
+esac
 # The plist version fields require numeric components, even for prerelease tags.
 version=${version#v}
 version=${version%%[-+]*}
-if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
+if [ "$(printf '%s\n' "$version" | wc -l)" -ne 1 ] || ! printf '%s\n' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){0,2}$'; then
     echo "Invalid bundle version: $version" >&2
     exit 2
 fi

@@ -13,7 +13,7 @@ const format = new Intl.NumberFormat();
 export function cullingShortcut(key, shift = false, code = '') {
   if (/^[0-5]$/.test(key)) return ['SetRating', +key];
   if (/^[pxu]$/.test(key)) return ['SetFlag', { p: 'Pick', x: 'Reject', u: 'None' }[key]];
-  if (shift && (key === '(' || code === 'Digit9')) return ['SetColorLabel', 'Purple'];
+  if (shift && (key === '(' || key === '9' || code === 'Digit9')) return ['SetColorLabel', 'Purple'];
   if (/^[6-9]$/.test(key)) return ['SetColorLabel', labels[+key - 5]];
 }
 
@@ -247,6 +247,7 @@ export class Loupe {
     this.pendingEngine = null;
     this.local?.close();
     this.local = engine;
+    this.localMeta = meta;
     this.engineLabel(meta ? (meta.hdr ? 'WASM · HDR' : 'WASM · SDR') : 'Server');
     // Choose the mode at swap time. A user may have compared, edited, or
     // saved while the replacement worker was preparing its proxy.
@@ -283,6 +284,8 @@ export class Loupe {
     this.pendingEngine = null;
     this.local?.close();
     this.local = null;
+    this.localMeta = null;
+    this.engineLabel('');
     this.img.hidden = false;
     this.canvas.hidden = true;
     this.canvas.width = this.canvas.height = 0;
@@ -452,6 +455,7 @@ export class Loupe {
         const local = await this.local?.render(recipe, request.signal);
         if (request.signal.aborted) return;
         if (local) {
+          this.engineLabel(this.localMeta?.hdr ? 'WASM · HDR' : 'WASM · SDR');
           const { width, height, rgba, histogram } = local;
           if (this.canvas.width !== width) this.canvas.width = width;
           if (this.canvas.height !== height) this.canvas.height = height;
@@ -466,6 +470,8 @@ export class Loupe {
           return;
         }
         this.engineLabel('Server');
+      } else if (this.localMeta && !this.record?.state.recipe.color?.lut_key) {
+        this.engineLabel(this.localMeta.hdr ? 'WASM · HDR' : 'WASM · SDR');
       }
       const blob = recipe ? await renderDevelop(this.id, recipe, request.signal, edge)
         : await fetchPreview(this.id, key, request.signal);

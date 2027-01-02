@@ -21,7 +21,7 @@ export function terms(query) {
   return tokens;
 }
 
-const normalize = token => token.toLowerCase().replace(/^rating:/, 'stars:');
+export const normalize = token => token.toLowerCase().replace(/^rating:/, 'stars:');
 
 export function toggleFilter(query, term) {
   const tokens = terms(query);

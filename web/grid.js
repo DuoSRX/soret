@@ -189,14 +189,14 @@ export class PhotoGrid {
   }
 
   resize(size = this.size) {
-    this.size = size;
+    this.size = Math.max(1, size);
     const { clientWidth, clientHeight: height } = this.root;
     const style = getComputedStyle(this.root);
-    const width = clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    if (!width || !height) return;
+    const width = clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+    if (!(width > 0) || !(height > 0)) return;
     const first = Math.floor(this.logicalTop / this.rowHeight) * this.columns;
-    this.padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-    this.columns = Math.max(1, Math.round((width + GAP) / (size + GAP)));
+    this.padding = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    this.columns = Math.max(1, Math.round((width + GAP) / (this.size + GAP)));
     // Even on very large displays, leave space for both overscan rows on each side.
     while (this.columns > 1 && this.columns * (Math.ceil(height / ((width / this.columns) * .69)) + 6) > MAX_URLS) {
       this.columns--;

@@ -1,7 +1,7 @@
 import { compareDialog } from './compare.js';
 import { exportDialog } from './export.js';
 import { shiftCapture } from './dates.js';
-import { libraryGroups, quickFilters, terms, toggleFilter } from './filters.js';
+import { libraryGroups, normalize, quickFilters, terms, toggleFilter } from './filters.js';
 import { autoStack, CATALOG_OP_ID, photoId, fetchPhoto, fetchPhotos, fetchFacets, fetchSync, importFolder, subscribeEvents, uploadFile } from './api.js';
 import { applySettings, History, modules } from './darkroom.js';
 import { defaultRecipe } from './develop.js';
@@ -247,7 +247,7 @@ function facetList(title, key, icon) {
   });
   section.append(hint, more);
   const buttons = new Map();
-  function render(items) {
+  function render(items, active = new Set(terms(state.q).map(normalize))) {
     values = items;
     const focused = document.activeElement;
     const hadFocus = section.contains(focused);
@@ -270,7 +270,7 @@ function facetList(title, key, icon) {
         buttons.set(name, button);
       }
       button.querySelector('small').textContent = fmt(count);
-      button.setAttribute('aria-pressed', state.q.includes(term));
+      button.setAttribute('aria-pressed', active.has(normalize(term)) || active.has(normalize(key + ':' + name)));
       if (button !== previous.nextElementSibling) section.insertBefore(button, previous.nextElementSibling);
       previous = button;
     }
@@ -342,7 +342,7 @@ async function facets() {
       button.setAttribute('aria-pressed', state.q === collections[i][1]);
     });
     drawLibrary(all, state.q);
-    const active = new Set(terms(state.q));
+    const active = new Set(terms(state.q).map(normalize));
     ratings.forEach((button, i) => {
       button.querySelector('small').textContent = fmt(data.ratings[i]);
       button.setAttribute('aria-pressed', active.has('stars:' + i));
@@ -351,7 +351,7 @@ async function facets() {
     for (const button of colors.children) {
       button.setAttribute('aria-pressed', active.has('color:' + button.dataset.color.toLowerCase()));
     }
-    for (const [key, render] of Object.entries(lists)) render(data[key]);
+    for (const [key, render] of Object.entries(lists)) render(data[key], active);
   } catch (reason) {
     if (!signal.aborted && reason.status !== 400) error(reason, facets);
   } finally {
@@ -479,6 +479,7 @@ async function pasteRecipe(mask = loupe.develop.copyMask) {
   }
   if (pasting) return;
   const ids = targets(), box = outbox;
+  if (!ids.length || !box) return;
   pasting = true;
   try {
     // Keep at most one page of destination recipes and unsent paste
@@ -1027,10 +1028,8 @@ document.addEventListener('keydown', event => {
     '?': () => $('#shortcuts').showModal(),
     delete: () => trash(id), backspace: () => trash(id),
   };
-  const cull = cullingShortcut(key);
-  let action = cull ? () => edit(id, ...cull) : actions[key];
-  if (/^[6-9]$/.test(key)) action = () => edit(id, 'SetColorLabel', ['Red', 'Yellow', 'Green', 'Blue'][+key - 6]);
-  if (event.shiftKey && (event.code === 'Digit9' || key === '9')) action = () => edit(id, 'SetColorLabel', 'Purple');
+  const cull = cullingShortcut(key, event.shiftKey, event.code);
+  const action = cull ? () => edit(id, ...cull) : actions[key];
   if (!action) return;
   event.preventDefault();
   if (!event.repeat || key.startsWith('arrow')) {

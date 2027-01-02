@@ -23,8 +23,8 @@ try {
         Invoke-SoretBuild soret.wasm --target wasm32-unknown-unknown --emit cdylib --opt 3 -o ./web/soret.wasm
     }
     if ($Package) {
-        if (!$Version) { $Version = '0.1.0' }
-        if ($Version -notmatch '^v?[0-9][0-9A-Za-z.+-]*$') { throw "Invalid release version: $Version" }
+        if (!$Version) { $Version = '0.2.0' }
+        if ($Version -notmatch '^v?[0-9][0-9A-Za-z.+-]*\z') { throw "Invalid release version: $Version" }
         $work = Join-Path $env:TEMP ("soret-" + [guid]::NewGuid())
         $stage = Join-Path $work "soret-$Version-windows-x86_64"
         try {

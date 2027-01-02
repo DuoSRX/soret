@@ -7,11 +7,22 @@ case "$(uname -s)-$(uname -m)" in
     *) echo "Release builds require Apple silicon or x86_64 Linux." >&2; exit 1 ;;
 esac
 
+version=${SORET_VERSION:-0.2.0}
+nl='
+'
+case "$version" in
+    ''|.|..|*"$nl"*|*[!0-9A-Za-z.+-]*)
+        echo "Invalid release version: $version" >&2
+        exit 2
+        ;;
+esac
+if [ -L dist ]; then
+    echo "Refusing symlinked dist directory." >&2
+    exit 1
+fi
 mkdir -p dist
 work=$(mktemp -d dist/.release.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
-version=${SORET_VERSION:-0.1.0}
-case "$version" in *[!0-9A-Za-z.+-]*) echo "Invalid release version: $version" >&2; exit 2 ;; esac
 folder="soret-$version-$target"
 stage="$work/$folder"
 mkdir -p "$stage/assets"
@@ -40,5 +51,9 @@ case "$target" in
         "$stage/soret-desktop" --help
         ;;
 esac
+if [ -L dist ] || [ -L "dist/soret-$target.tar.gz" ]; then
+    echo "Refusing symlinked dist output path." >&2
+    exit 1
+fi
 COPYFILE_DISABLE=1 tar -czf "dist/soret-$target.tar.gz" -C "$work" "$folder"
 echo "Packaged dist/soret-$target.tar.gz"

@@ -8,14 +8,23 @@ export function compareDialog({ edit, overlay, waitForEdits }) {
   const dialog = document.querySelector('#pair'), panes = dialog.querySelector('#panes');
   const lock = dialog.querySelector('#pair-lock');
   let views = [], locked = true, controller, active;
-  const resize = new ResizeObserver(() => views.forEach(place));
+  const resize = new ResizeObserver(() => {
+    views.forEach(measure);
+    views.forEach(place);
+  });
+
+  function measure(view) {
+    view.frameWidth = view.frame.clientWidth;
+    view.frameHeight = view.frame.clientHeight;
+  }
 
   function place(view) {
-    const { image, frame, zoom, x, y } = view;
+    const { image, frame, zoom, x, y, frameWidth: w, frameHeight: h } = view;
     if (!image.naturalWidth) return;
-    const w = frame.clientWidth, h = frame.clientHeight;
     const scale = zoom || Math.min(w / image.naturalWidth, h / image.naturalHeight);
     const width = image.naturalWidth * scale, height = image.naturalHeight * scale;
+    view.width = width;
+    view.height = height;
     const dx = Math.max(0, (width - w) / 2), dy = Math.max(0, (height - h) / 2);
     image.style.width = width + 'px';
     image.style.height = height + 'px';
@@ -24,17 +33,18 @@ export function compareDialog({ edit, overlay, waitForEdits }) {
   }
 
   function maxPan(view, zoom) {
-    const { image, frame } = view;
+    const { image, frameWidth: w, frameHeight: h } = view;
     if (!zoom || !image.naturalWidth) return [0, 0];
     const width = image.naturalWidth * zoom, height = image.naturalHeight * zoom;
-    return [Math.max(0, (width - frame.clientWidth) / (2 * width)),
-      Math.max(0, (height - frame.clientHeight) / (2 * height))];
+    return [Math.max(0, (width - w) / (2 * width)),
+      Math.max(0, (height - h) / (2 * height))];
   }
 
   function change(view, zoom, x = 0, y = 0) {
     const targets = locked ? views : [view];
     let limitX = 0, limitY = 0;
     for (const pane of targets) {
+      if (pane.frameWidth == null) measure(pane);
       const [mx, my] = maxPan(pane, zoom);
       if (mx > limitX) limitX = mx;
       if (my > limitY) limitY = my;
@@ -53,6 +63,7 @@ export function compareDialog({ edit, overlay, waitForEdits }) {
     locked = !locked;
     lock.setAttribute('aria-pressed', locked);
     if (locked) {
+      views.forEach(measure);
       const left = views[0];
       change(left, left.zoom, left.x, left.y);
     }
@@ -78,26 +89,33 @@ export function compareDialog({ edit, overlay, waitForEdits }) {
   function pane() {
     const root = document.querySelector('#pair-pane').content.firstElementChild.cloneNode(true);
     const image = root.querySelector('img'), frame = root.querySelector('.pair-frame');
-    const view = { root, image, frame, zoom: 0, x: 0, y: 0 };
+    const view = { root, image, frame, zoom: 0, x: 0, y: 0, frameWidth: null, frameHeight: null, width: 0, height: 0 };
     for (const event of ['focusin', 'pointerdown', 'click', 'keydown']) root.addEventListener(event, () => activate(view));
     panes.append(root);
     resize.observe(frame);
-    image.onload = () => { root.querySelector('small').hidden = true; place(view); };
+    image.onload = () => { root.querySelector('small').hidden = true; measure(view); place(view); };
     image.onerror = () => { root.querySelector('small').textContent = 'Preview unavailable'; };
     for (const button of root.querySelectorAll('[data-zoom]')) {
-      button.onclick = () => change(view, Number(button.dataset.zoom));
+      button.onclick = () => {
+        views.forEach(measure);
+        change(view, Number(button.dataset.zoom));
+      };
     }
     let start;
     frame.onpointerdown = e => {
       if (e.button || !view.zoom || !image.naturalWidth) return;
+      views.forEach(measure);
+      const width = view.width || image.naturalWidth * view.zoom;
+      const height = view.height || image.naturalHeight * view.zoom;
+      if (!width || !height) return;
       if (e.isTrusted) frame.setPointerCapture(e.pointerId);
-      start = { x: view.x, y: view.y, px: e.clientX, py: e.clientY };
+      start = { x: view.x, y: view.y, px: e.clientX, py: e.clientY, width, height };
     };
     frame.onpointermove = e => {
       if (!start) return;
       // A clamped pane may display only part of the shared displacement.
-      change(view, view.zoom, start.x + (e.clientX - start.px) / image.width,
-        start.y + (e.clientY - start.py) / image.height);
+      change(view, view.zoom, start.x + (e.clientX - start.px) / start.width,
+        start.y + (e.clientY - start.py) / start.height);
     };
     frame.onpointerup = frame.onpointercancel = frame.onlostpointercapture = () => { start = null; };
     return view;

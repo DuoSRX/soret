@@ -21,7 +21,7 @@ function download(blob, name) {
   link.download = name;
   link.href = URL.createObjectURL(blob);
   try { link.click(); }
-  finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+  finally { setTimeout(() => URL.revokeObjectURL(link.href), 60000); }
 }
 
 export function exportDialog(waitForEdits) {
