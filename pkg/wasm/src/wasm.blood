@@ -95,9 +95,9 @@ pub fn soret_auto_proxy(proxy_bytes: [u8], recipe_json: [u8], mode: u32, mut out
 @export("soret_wb_eyedropper")
 pub fn soret_wb_eyedropper(proxy_bytes: [u8], recipe_json: [u8], x_norm: f32, y_norm: f32, mut out_json: [u8]) -> i32 {
     let base = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
-    base.validate() ?? return -1
+    let dev = soret.ingest.validated_edits(base) ?? return -1
     let image = proxy(proxy_bytes) ?? return -1
-    let wb = heme.develop.wb_from_patch(image, x_norm, y_norm, soret.ingest.edits(base)) ?? return -1
+    let wb = heme.develop.wb_from_patch(image, x_norm, y_norm, dev) ?? return -1
     write_json(std.json.encode(wb), mut out_json)
 }
 
@@ -160,14 +160,98 @@ pub fn session_develop(handle: u64, recipe_json: [u8], mut out_rgba: [u8], mut o
     n
 }
 
+priv fn wb_eyedropper_image(image: heme.core.RasterImage, recipe_json: [u8], x_norm: f32, y_norm: f32, mut out_json: [u8]) -> i32 {
+    let base = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    let dev = soret.ingest.validated_edits(base) ?? return -1
+    let wb = heme.develop.wb_from_patch(image, x_norm, y_norm, dev) ?? return -1
+    write_json(std.json.encode(wb), mut out_json)
+}
+
+@export("session_wb_eyedropper")
+pub fn session_wb_eyedropper(handle: u64, recipe_json: [u8], x_norm: f32, y_norm: f32, mut out_json: [u8]) -> i32 {
+    let session = std.hot.try_box_take<Session>(handle) ?? return -3
+    let n = wb_eyedropper_image(session.image, recipe_json, x_norm, y_norm, mut out_json)
+    if std.hot.try_box_put(handle, move session) is .Some { return -3 }
+    n
+}
+
+priv fn auto_image_json(image: heme.core.RasterImage, recipe_json: [u8], mode: u32, mut out_json: [u8]) -> i32 {
+    if mode != 1 && mode != 2 { return -1 }
+    let base = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    base.validate() ?? return -1
+    let result = if mode == 2 { soret.ingest.auto_wb(image, base) } else { soret.ingest.auto_tone(image, base) }
+    write_json(std.json.encode(result), mut out_json)
+}
+
+@export("session_auto")
+pub fn session_auto(handle: u64, recipe_json: [u8], mode: u32, mut out_json: [u8]) -> i32 {
+    let session = std.hot.try_box_take<Session>(handle) ?? return -3
+    let n = auto_image_json(session.image, recipe_json, mode, mut out_json)
+    if std.hot.try_box_put(handle, move session) is .Some { return -3 }
+    n
+}
+
+priv fn suggest_spot_image(image: heme.core.RasterImage, recipe_json: [u8], x: f32, y: f32, radius: f32, mut out_json: [u8]) -> i32 {
+    let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    let dev = soret.ingest.validated_edits(recipe) ?? return -1
+    let (src_x, src_y) = soret.ingest.suggest_spot_source_edits(image, dev, x, y, radius) ?? return -1
+    write_json(std.json.encode(soret.ingest.SpotSource { src_x, src_y }), mut out_json)
+}
+
+@export("session_suggest_spot_source")
+pub fn session_suggest_spot_source(handle: u64, recipe_json: [u8], x: f32, y: f32, radius: f32, mut out_json: [u8]) -> i32 {
+    let session = std.hot.try_box_take<Session>(handle) ?? return -3
+    let n = suggest_spot_image(session.image, recipe_json, x, y, radius, mut out_json)
+    if std.hot.try_box_put(handle, move session) is .Some { return -3 }
+    n
+}
+
+priv fn mask_overlay_image(image: heme.core.RasterImage, recipe_json: [u8], mask_index: u32,
+    mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
+    let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    if mask_index.to_u64() >= recipe.masks.len() { return -1 }
+    let dev = soret.ingest.validated_edits(recipe) ?? return -1
+    let (w, h, rgba) = soret.ingest.render_mask_overlay_rgba_edits(image, dev, mask_index.to_u64(), 0) ?? return -1
+    let json = "{\"width\":$w,\"height\":$h}"
+    if !ready(rgba.len(), json, mut out_rgba, mut out_meta_json) { return -2 }
+    let _ = std.slice.copy_bytes(mut out_rgba[..rgba.len()], rgba)
+    rgba.len().to_i32()
+}
+
+@export("session_mask_overlay_rgba")
+pub fn session_mask_overlay_rgba(handle: u64, recipe_json: [u8], mask_index: u32,
+    mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
+    let session = std.hot.try_box_take<Session>(handle) ?? return -3
+    let n = mask_overlay_image(session.image, recipe_json, mask_index, mut out_rgba, mut out_meta_json)
+    if std.hot.try_box_put(handle, move session) is .Some { return -3 }
+    n
+}
+
+priv fn color_pick_image(image: heme.core.RasterImage, recipe_json: [u8], vx: f32, vy: f32, mask_index: i32, mut out_json: [u8]) -> i32 {
+    let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    let crop = recipe.crop
+    let dev = soret.ingest.validated_edits(recipe) ?? return -1
+    let end: Option<u64> = if mask_index < 0 { .None } else { .Some(mask_index.to_u64()) }
+    let (hue_deg, chroma) = soret.ingest.pick_color_range_edits(image, crop, move dev, vx, vy, end) ?? return -1
+    write_json(std.json.encode(soret.ingest.ColorPick { hue_deg, chroma }), mut out_json)
+}
+
+@export("session_color_pick")
+pub fn session_color_pick(handle: u64, recipe_json: [u8], vx: f32, vy: f32, mask_index: i32, mut out_json: [u8]) -> i32 {
+    let session = std.hot.try_box_take<Session>(handle) ?? return -3
+    let n = color_pick_image(session.image, recipe_json, vx, vy, mask_index, mut out_json)
+    if std.hot.try_box_put(handle, move session) is .Some { return -3 }
+    n
+}
+
 priv fn render(mut cache: heme.develop.DevelopCache, src: heme.core.RasterImage, recipe_json: [u8], max_edge: u32,
     mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
     let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
-    recipe.validate() ?? return -1
     // Both entry points use the shared Film conversion. A catalog LUT
     // requires the server's BlobStore and must never silently disappear.
     if recipe.color.lut_key is .Some { return -1 }
-    let result = heme.develop.process_cached(mut cache, "SPRX", src, soret.ingest.edits(recipe), heme.develop.RenderOptions {
+    let dev = soret.ingest.validated_edits(recipe) ?? return -1
+    let result = heme.develop.process_cached(mut cache, "SPRX", src, dev, heme.develop.RenderOptions {
         max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: true,
     }) ?? return -1
     let h = result.histogram ?? return -1
@@ -209,8 +293,9 @@ pub fn soret_develop_rgba(source_bytes: [u8], recipe_json: [u8], max_edge: u32,
 @export("soret_suggest_spot_source")
 pub fn soret_suggest_spot_source(proxy_bytes: [u8], recipe_json: [u8], x: f32, y: f32, radius: f32, mut out_json: [u8]) -> i32 {
     let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    let dev = soret.ingest.validated_edits(recipe) ?? return -1
     let image = proxy(proxy_bytes) ?? return -1
-    let (src_x, src_y) = soret.ingest.suggest_spot_source(image, recipe, x, y, radius) ?? return -1
+    let (src_x, src_y) = soret.ingest.suggest_spot_source_edits(image, dev, x, y, radius) ?? return -1
     write_json(std.json.encode(soret.ingest.SpotSource { src_x, src_y }), mut out_json)
 }
 
@@ -219,8 +304,9 @@ pub fn soret_mask_overlay_rgba(proxy_bytes: [u8], recipe_json: [u8], mask_index:
     mut out_rgba: [u8], mut out_meta_json: [u8]) -> i32 {
     let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
     if mask_index.to_u64() >= recipe.masks.len() { return -1 }
+    let dev = soret.ingest.validated_edits(recipe) ?? return -1
     let image = proxy(proxy_bytes) ?? return -1
-    let (w, h, rgba) = soret.ingest.render_mask_overlay_rgba(image, recipe, mask_index.to_u64(), 0) ?? return -1
+    let (w, h, rgba) = soret.ingest.render_mask_overlay_rgba_edits(image, dev, mask_index.to_u64(), 0) ?? return -1
     let json = "{\"width\":$w,\"height\":$h}"
     if !ready(rgba.len(), json, mut out_rgba, mut out_meta_json) { return -2 }
     let _ = std.slice.copy_bytes(mut out_rgba[..rgba.len()], rgba)
@@ -230,9 +316,11 @@ pub fn soret_mask_overlay_rgba(proxy_bytes: [u8], recipe_json: [u8], mask_index:
 @export("soret_color_pick")
 pub fn soret_color_pick(proxy_bytes: [u8], recipe_json: [u8], vx: f32, vy: f32, mask_index: i32, mut out_json: [u8]) -> i32 {
     let recipe = std.json.decode_bytes<soret.catalog.Recipe>(recipe_json) ?? return -1
+    let crop = recipe.crop
+    let dev = soret.ingest.validated_edits(recipe) ?? return -1
     let image = proxy(proxy_bytes) ?? return -1
     let end: Option<u64> = if mask_index < 0 { .None } else { .Some(mask_index.to_u64()) }
-    let (hue_deg, chroma) = soret.ingest.pick_color_range(image, recipe, vx, vy, end) ?? return -1
+    let (hue_deg, chroma) = soret.ingest.pick_color_range_edits(image, crop, move dev, vx, vy, end) ?? return -1
     write_json(std.json.encode(soret.ingest.ColorPick { hue_deg, chroma }), mut out_json)
 }
 

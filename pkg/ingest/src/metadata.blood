@@ -85,7 +85,7 @@ priv fn tiff_with_exif(encoded: [u8], exif: [u8]) -> Vec<u8> fails { heme.core.H
     let doc = heme.codecs.parse_exif(encoded)?
     let source = heme.codecs.parse_exif(exif)?
     for tag in source.tags {
-        if descriptive(tag) { doc.tags.push(tag.clone()) }
+        if descriptive(tag) { doc.set_tag(tag.ifd, tag.tag, tag.value) }
     }
     let .Some(.Long(offsets)) = doc.get_tag(.Ifd0, 273) else {
         fail .InvalidParameter { detail: "missing TIFF strip offsets" }
@@ -93,13 +93,30 @@ priv fn tiff_with_exif(encoded: [u8], exif: [u8]) -> Vec<u8> fails { heme.core.H
     let .Some(.Long(sizes)) = doc.get_tag(.Ifd0, 279) else {
         fail .InvalidParameter { detail: "missing TIFF strip sizes" }
     }
-    let shift = heme.codecs.serialize_exif(doc, false)?.len() - 8
+    if offsets.len() != sizes.len() {
+        fail .MalformedInput { detail: "mismatched TIFF strip tables" }
+    }
+    let serialized_len = heme.codecs.serialize_exif(doc, false)?.len()
+    if serialized_len < 8 {
+        fail .MalformedInput { detail: "invalid TIFF header" }
+    }
+    let shift = serialized_len - 8
     let moved: Vec<u32> = []
     let end = 8u64
     for i in 0..offsets.len() {
         let pos = offsets[i].to_u64()
-        end = pos + sizes[i].to_u64()
+        let size = sizes[i].to_u64()
+        if pos < 8 || pos + size > encoded.len() {
+            fail .MalformedInput { detail: "TIFF strip out of bounds" }
+        }
+        end = std.num.max(end, pos + size)
+        if pos + shift > std.u32.MAX.to_u64() {
+            fail .LimitExceeded { detail: "TIFF strip offset overflow" }
+        }
         moved.push((pos + shift).to_u32())
+    }
+    if end > encoded.len() {
+        fail .MalformedInput { detail: "TIFF strip data exceeds buffer" }
     }
     doc.set_tag(.Ifd0, 273, .Long(move moved))
     let result = heme.codecs.serialize_exif(doc, false)?

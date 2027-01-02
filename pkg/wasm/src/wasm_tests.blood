@@ -244,3 +244,81 @@ test "session owns SPRX, reuses checkpoints, and rejects stale handles after pho
         old = handle
     }
 }
+
+test "session helper exports match proxy ABI, validate early, and reject closed handles" {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32, 16)?)?
+    for i in 0..512u64 {
+        image.tile.u8_data[3*i] = (60 + (i % 150)).to_u8()
+        image.tile.u8_data[3*i + 1] = (50 + (i % 130)).to_u8()
+        image.tile.u8_data[3*i + 2] = (40 + (i % 110)).to_u8()
+    }
+    let data = heme.codecs.encode_png(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+    let bytes = Vec.filled<u8>(6160, 0)
+    let out = Vec.filled<u8>(4096, 0)
+    let ref_out = Vec.filled<u8>(4096, 0)
+    let rgba = Vec.filled<u8>(2048, 0)
+    let ref_rgba = Vec.filled<u8>(2048, 0)
+    assert soret_prepare_proxy(data, 32, mut bytes[..], mut out[..]) == 6160
+    let r = soret.catalog.Recipe {
+        crop: soret.catalog.Crop { turns: 1, left: 0.25 },
+        masks: [soret.catalog.Mask { components: [soret.catalog.MaskComponent {
+            shape: .Linear { x0: 0.1, y0: 0.5, x1: 0.9, y1: 0.5 },
+        }], adjustments: soret.catalog.MaskAdjustments { saturation: -100.0 } }],
+    }
+    let recipe = std.json.encode(r)
+    // Invalid recipes fail fast before unpacking SPRX.
+    for bad in ["{\"version\":2}", "{\"masks\":[{\"opacity\":101}]}"] {
+        assert soret_suggest_spot_source(b"", bad, 0.5, 0.5, 0.1, mut out[..]) == -1
+        assert soret_mask_overlay_rgba(b"", bad, 0, mut rgba[..], mut out[..]) == -1
+        assert soret_color_pick(b"", bad, 0.5, 0.5, -1, mut out[..]) == -1
+    }
+    let handle = session_open(bytes)
+    assert handle != 0
+    // Stale/zero handles fail with -3.
+    assert session_wb_eyedropper(0, recipe, 0.5, 0.5, mut out[..]) == -3
+    assert session_auto(0, recipe, 1, mut out[..]) == -3
+    assert session_suggest_spot_source(0, recipe, 0.6, 0.5, 0.1, mut out[..]) == -3
+    assert session_mask_overlay_rgba(0, recipe, 0, mut rgba[..], mut out[..]) == -3
+    assert session_color_pick(0, recipe, 0.6, 0.5, -1, mut out[..]) == -3
+    // WB eyedropper parity and sizing.
+    assert session_wb_eyedropper(handle, recipe, 0.5, 0.5, mut out[..4]) == -2
+    let wb_len = session_wb_eyedropper(handle, recipe, 0.5, 0.5, mut out[..])
+    assert wb_len == soret_wb_eyedropper(bytes, recipe, 0.5, 0.5, mut ref_out[..]) && wb_len > 0
+    assert json_data(out) == json_data(ref_out)
+    // Auto tone & auto WB parity.
+    for mode in [1u32, 2] {
+        assert session_auto(handle, recipe, mode, mut out[..4]) == -2
+        let auto_len = session_auto(handle, recipe, mode, mut out[..])
+        assert auto_len == soret_auto_proxy(bytes, recipe, mode, mut ref_out[..]) && auto_len > 0
+        assert json_data(out) == json_data(ref_out)
+    }
+    assert session_auto(handle, recipe, 3, mut out[..]) == -1
+    // Spot source suggestion parity.
+    assert session_suggest_spot_source(handle, recipe, 0.6, 0.5, 0.1, mut out[..4]) == -2
+    let spot_len = session_suggest_spot_source(handle, recipe, 0.6, 0.5, 0.1, mut out[..])
+    assert spot_len == soret_suggest_spot_source(bytes, recipe, 0.6, 0.5, 0.1, mut ref_out[..]) && spot_len > 0
+    assert json_data(out) == json_data(ref_out)
+    // Mask overlay RGBA parity.
+    assert session_mask_overlay_rgba(handle, recipe, 0, mut rgba[..4], mut out[..4]) == -2
+    let ov_len = session_mask_overlay_rgba(handle, recipe, 0, mut rgba[..], mut out[..])
+    assert ov_len == soret_mask_overlay_rgba(bytes, recipe, 0, mut ref_rgba[..], mut ref_out[..]) && ov_len == 12 * 32 * 4
+    assert rgba.view_of()[..ov_len.to_u64()] == ref_rgba.view_of()[..ov_len.to_u64()]
+    assert json_data(out) == json_data(ref_out)
+    assert session_mask_overlay_rgba(handle, recipe, 1, mut rgba[..], mut out[..]) == -1
+    // Color pick parity.
+    assert session_color_pick(handle, recipe, 0.6, 0.5, -1, mut out[..4]) == -2
+    let pick_len = session_color_pick(handle, recipe, 0.6, 0.5, -1, mut out[..])
+    assert pick_len == soret_color_pick(bytes, recipe, 0.6, 0.5, -1, mut ref_out[..]) && pick_len > 0
+    assert json_data(out) == json_data(ref_out)
+    // Invalid recipes return -1 without poisoning the session handle.
+    assert session_wb_eyedropper(handle, "{\"version\":2}", 0.5, 0.5, mut out[..]) == -1
+    assert session_suggest_spot_source(handle, "{\"version\":2}", 0.5, 0.5, 0.1, mut out[..]) == -1
+    assert session_mask_overlay_rgba(handle, "{\"version\":2}", 0, mut rgba[..], mut out[..]) == -1
+    assert session_color_pick(handle, "{\"version\":2}", 0.5, 0.5, -1, mut out[..]) == -1
+    assert session_close(handle) == 0
+    assert session_wb_eyedropper(handle, recipe, 0.5, 0.5, mut out[..]) == -3
+    assert session_auto(handle, recipe, 1, mut out[..]) == -3
+    assert session_suggest_spot_source(handle, recipe, 0.6, 0.5, 0.1, mut out[..]) == -3
+    assert session_mask_overlay_rgba(handle, recipe, 0, mut rgba[..], mut out[..]) == -3
+    assert session_color_pick(handle, recipe, 0.6, 0.5, -1, mut out[..]) == -3
+}

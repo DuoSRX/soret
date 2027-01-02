@@ -228,7 +228,14 @@ priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
         (soret.ingest.encode_cfa(clean),soret.ingest.sensor_preview(clean)?)
     } else {
         let src = soret.ingest.decode_original_raster(raw)?
-        let rgb = soret.ingest.linear_proxy(src,src.meta.color_space == .LinearDisplayP3,0)?
+        let rgb = if src.meta.format == .F32 && src.meta.layout == .Rgb
+            && (src.meta.color_space is .LinearDisplayP3 | .LinearSrgb)
+            && src.tile.stride_elems == src.meta.width.to_u64() * 3
+            && src.tile.f32_data.len() == src.meta.width.to_u64() * src.meta.height.to_u64() * 3 {
+            move src
+        } else {
+            soret.ingest.linear_proxy(src,src.meta.color_space == .LinearDisplayP3,0)?
+        }
         rgb.tile.f32_data = tiled(rgb.tile.f32_data,rgb.meta.width.to_u64(),rgb.meta.height.to_u64(),3,session)?
         if Progress.cancelled() { fail bad("AI Denoise cancelled") }
         let preview_bytes = heme.develop.encode_smart_preview_parallel(rgb,heme.develop.SmartPreviewOptions { max_edge: 2048,quality: 100 })?

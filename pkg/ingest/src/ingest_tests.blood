@@ -1376,3 +1376,131 @@ test "validated content-addressed cube changes a preview and rejects invalid or 
         assert (try soret.catalog.BlobStore.lut(.Some("originals/photo.jpg"))) is .Err
     }
 }
+
+test "tiff_with_exif deduplicates IFD0 tags and validates strip tables and bounds" {
+    let img = pattern()?
+    let tiff = heme.codecs.encode_tiff(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions { compression_level: 0 })?
+    let exif_doc = heme.codecs.ExifDocument.empty()
+    exif_doc.set_make("SONY")
+    exif_doc.set_model("ILCE-7RM4")
+    exif_doc.set_ascii(.Ifd0, 0x0131, "Soret Test")
+    exif_doc.set_tag(.Ifd0, 0x011a, .Rational([(300u32, 1u32)].to_vec()))
+    exif_doc.set_tag(.Ifd0, 0x011b, .Rational([(300u32, 1u32)].to_vec()))
+    exif_doc.set_tag(.Ifd0, 0x0128, .Short([2u16].to_vec()))
+    exif_doc.set_iso(200)
+    let exif = heme.codecs.serialize_exif(exif_doc, false)?
+    let merged = tiff_with_exif(tiff, exif)?
+    let parsed = heme.codecs.parse_exif(merged)?
+    assert parsed.camera_make() == .Some("SONY") && parsed.model() == .Some("ILCE-7RM4")
+    assert parsed.get_ascii(.Ifd0, 0x0131) == .Some("Soret Test") && parsed.iso() == .Some(200)
+    for i in 0..parsed.tags.len() {
+        for j in i + 1..parsed.tags.len() {
+            assert !(parsed.tags[i].ifd == parsed.tags[j].ifd && parsed.tags[i].tag == parsed.tags[j].tag)
+        }
+    }
+    let decoded = heme.codecs.decode_tiff(merged, heme.codecs.DecodeOptions {})?
+    assert decoded.image.tile.u8_data == img.tile.u8_data
+    let mismatch_doc = heme.codecs.parse_exif(tiff)?
+    mismatch_doc.set_tag(.Ifd0, 273, .Long([8u32, 16u32].to_vec()))
+    mismatch_doc.set_tag(.Ifd0, 279, .Long([8u32].to_vec()))
+    let mismatch = heme.codecs.serialize_exif(mismatch_doc, false)?
+    assert (try tiff_with_exif(mismatch, exif)) is .Err
+    let oob_doc = heme.codecs.parse_exif(tiff)?
+    oob_doc.set_tag(.Ifd0, 273, .Long([8u32].to_vec()))
+    oob_doc.set_tag(.Ifd0, 279, .Long([999999u32].to_vec()))
+    let oob = heme.codecs.serialize_exif(oob_doc, false)?
+    assert (try tiff_with_exif(oob, exif)) is .Err
+}
+
+test "large JXL handles 4th TOC tier, dynamic strip height, and single-group or narrow strips" {
+    let widths = [10u64, 14, 22, 30]
+    let base = [0u64, 1024, 17408, 4211712]
+    let samples = [0u64, 1023, 1024, 17407, 17408, 4211711, 4211712, 4211712 + 123456, 4211712 + (1u64 << 30) - 1]
+    let buf: Vec<u8> = []
+    let wbit = 0u64
+    for s in samples { put_length(mut buf, mut wbit, s)? }
+    let rbit = 0u64
+    for expected in samples {
+        let code = get_bits(buf, mut rbit, 2)?
+        let got = base[code] + get_bits(buf, mut rbit, widths[code])?
+        assert got == expected
+    }
+    let overflow_buf: Vec<u8> = []
+    let obit = 0u64
+    assert (try put_length(mut overflow_buf, mut obit, 4211712 + (1u64 << 30))) is .Err
+    assert jxl_strip_rows(1000)? == 512
+    assert jxl_strip_rows(87381)? == 512
+    assert jxl_strip_rows(87382)? == 256
+    assert jxl_strip_rows(174762)? == 256
+    assert (try jxl_strip_rows(174763)) is .Err
+    assert (try jxl_strip_rows(0)) is .Err
+    provide { std.tasks.PoolTasks } {
+        let md = heme.codecs.ImageMetadata.empty()
+        let doc = heme.codecs.ExifDocument.empty()
+        doc.set_model("SingleGroup")
+        md.exif = heme.codecs.serialize_exif(doc, false)?
+        let small = pattern()?
+        let single_jxl = jxl_strips(small, md, 100, 256)?
+        let dec_small = heme.codecs.decode_jxl(single_jxl, heme.codecs.DecodeOptions {})?
+        assert dec_small.image.meta.width == 96 && dec_small.image.meta.height == 64
+        assert dec_small.image.tile.u8_data == small.tile.u8_data
+        assert heme.codecs.parse_exif(dec_small.metadata.exif)?.model() == .Some("SingleGroup")
+        let tall = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(64, 600)?)?
+        for i in 0..tall.tile.u8_data.len() { tall.tile.u8_data[i] = ((i * 37) % 251).to_u8() }
+        for rows in [256u64, 512] {
+            let tall_jxl = jxl_strips(tall, md, 100, rows)?
+            let dec_tall = heme.codecs.decode_jxl(tall_jxl, heme.codecs.DecodeOptions {})?
+            assert dec_tall.image.meta.width == 64 && dec_tall.image.meta.height == 600
+            assert dec_tall.image.tile.u8_data == tall.tile.u8_data
+        }
+    }
+}
+
+test "validated_edits validates and converts raster mattes in one pass" {
+    let expected_alpha = Vec.with_capacity<u8>(64)
+    for i in 0..64u64 { expected_alpha.push(((i * 19) % 256).to_u8()) }
+    let meta = heme.core.ImageMeta.new(8, 8, .U8, .GraySrgb, .Gray)?
+    let gray = heme.core.RasterImage.from_u8(meta, expected_alpha.clone())?
+    let png = heme.codecs.encode_png(gray, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {
+        strip_metadata: true, lossless: true,
+    })?
+    let b64 = heme.ops.encode_base64(png)
+    let r = soret.catalog.Recipe {
+        tone: soret.catalog.Tone { exposure_ev: 0.75 },
+        spots: [soret.catalog.Spot { x: 0.5, y: 0.5, src_x: 0.2, src_y: 0.3, radius: 0.05 }],
+        masks: [soret.catalog.Mask {
+            name: "Subject",
+            opacity: 85.0,
+            components: [
+                soret.catalog.MaskComponent { shape: .Raster { label: "Subject", width: 8, height: 8, matte_png_b64: b64.clone(), refine: 40.0, feather: 5.0 } },
+                soret.catalog.MaskComponent { op: .Subtract, shape: .Linear { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 } },
+                soret.catalog.MaskComponent { op: .Intersect, shape: .Brush { points: [soret.catalog.BrushPoint { x: 0.5, y: 0.5 }], radius: 0.05 } },
+            ],
+            adjustments: soret.catalog.MaskAdjustments { exposure_ev: -0.5, saturation: 20.0 },
+        }],
+    }
+    let dev = validated_edits(r)?
+    assert dev == edits(r)
+    let .Raster { width, height, alpha, .. } = dev.masks[0].components[0].shape else {
+        fail soret.catalog.Error.InvalidParameter { detail: "missing raster" }
+    }
+    assert width == 8 && height == 8 && alpha == expected_alpha
+    let bad_ver = r.clone()
+    bad_ver.version = 2
+    assert (try validated_edits(bad_ver)) is .Err
+    let bad_b64 = r.clone()
+    bad_b64.masks[0].components[0].shape = .Raster { width: 8, height: 8, matte_png_b64: "not-valid-base64!!!" }
+    assert (try validated_edits(bad_b64)) is .Err
+    let bad_dims = r.clone()
+    bad_dims.masks[0].components[0].shape = .Raster { width: 16, height: 8, matte_png_b64: b64.clone() }
+    assert (try validated_edits(bad_dims)) is .Err
+    let bad_refine = r.clone()
+    bad_refine.masks[0].components[0].shape = .Raster { width: 8, height: 8, matte_png_b64: b64.clone(), refine: 101.0 }
+    assert (try validated_edits(bad_refine)) is .Err
+    let bad_spot = r.clone()
+    bad_spot.spots[0].radius = 0.0
+    assert (try validated_edits(bad_spot)) is .Err
+    let bad_adj = r.clone()
+    bad_adj.masks[0].adjustments.exposure_ev = 5.0
+    assert (try validated_edits(bad_adj)) is .Err
+}

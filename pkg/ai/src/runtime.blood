@@ -40,7 +40,24 @@ priv fn runtime(os: std.os.Os) -> Runtime {
     }
 }
 
-pub fn engine_download_bytes() -> u64 { runtime(std.os.target()).archive.bytes }
+priv fn supported_platform(os: std.os.Os,arch: std.os.CpuArch) -> bool {
+    match os {
+        .MacOs => arch is .Aarch64,
+        .Windows | .Linux => arch is .X86_64,
+        .Wasm => false,
+    }
+}
+
+priv fn runtime_for(os: std.os.Os,arch: std.os.CpuArch) -> Runtime fails { soret.catalog.Error } {
+    if !supported_platform(os,arch) {
+        fail bad("Automatic AI engine download is not supported on this platform architecture")
+    }
+    runtime(os)
+}
+
+pub fn engine_download_bytes() -> u64 {
+    if supported_platform(std.os.target(),std.os.host_cpu()) { runtime(std.os.target()).archive.bytes } else { 0 }
+}
 
 priv fn runtime_dir() -> str needs { Native } {
     let buf = Vec.filled<u8>(32768,0)
@@ -59,6 +76,7 @@ priv fn trusted(dir: str,file: LibraryFile) -> bool needs { std.sys.Fs } {
 }
 
 priv fn trusted_runtime() -> bool needs { Native,std.sys.Fs } {
+    if !supported_platform(std.os.target(),std.os.host_cpu()) { return false }
     let dir = runtime_dir()
     if dir == "" || (std.sys.Fs.lstat(dir) ?? return false).kind != .Dir { return false }
     let r = runtime(std.os.target())
@@ -115,20 +133,42 @@ priv fn extract(data: [u8],file: LibraryFile) -> Vec<u8> fails { soret.catalog.E
     move out
 }
 
+priv fn cleanup_installed(dir: str,written: [str]) needs { Native,std.sys.Fs } {
+    if written.is_empty() { return }
+    let _ = Native.release_runtime()
+    for name in written {
+        std.sys.Fs.remove(soret.catalog.join_path(dir,name)) ?? ()
+    }
+}
+
 priv fn install_engine(r: Runtime,data: [u8]) needs { Native,Progress,std.sys.Fs } fails { soret.catalog.Error } {
     let dir = runtime_dir()
     if dir == "" { fail bad("Choose an absolute models folder") }
     let main = extract(data,r.library)?
     if Progress.cancelled() { fail bad("Download cancelled") }
+    let provider_name = ""
+    let provider_bytes: Vec<u8> = []
+    if r.provider is .Some(p) {
+        provider_bytes = extract(data,p)?
+        if Progress.cancelled() { fail bad("Download cancelled") }
+        provider_name = p.name.clone()
+    }
     std.sys.Fs.make_dir_all(dir) ?? fail bad("Cannot create the AI engine folder")
     if (std.sys.Fs.lstat(dir) ?? fail bad("Cannot verify the AI engine folder")).kind != .Dir { fail bad("Invalid AI engine folder") }
-    if r.provider is .Some(p) {
-        let dll = extract(data,p)?
-        if Progress.cancelled() { fail bad("Download cancelled") }
-        std.sys.Fs.write_atomic(soret.catalog.join_path(dir,p.name),dll) ?? fail bad("Cannot install the AI engine helper")
+    let written: Vec<str> = []
+    if provider_name != "" {
+        std.sys.Fs.write_atomic(soret.catalog.join_path(dir,provider_name),provider_bytes) ?? fail bad("Cannot install the AI engine helper")
+        written.push(move provider_name)
     }
-    std.sys.Fs.write_atomic(soret.catalog.join_path(dir,r.library.name),main) ?? fail bad("Cannot install the AI engine")
-    if !ai_capabilities().ort_available { fail bad("The AI engine could not start on this computer") }
+    if (try std.sys.Fs.write_atomic(soret.catalog.join_path(dir,r.library.name),main)) is .Err {
+        cleanup_installed(dir,written)
+        fail bad("Cannot install the AI engine")
+    }
+    written.push(r.library.name.clone())
+    if !ai_capabilities().ort_available {
+        cleanup_installed(dir,written)
+        fail bad("The AI engine could not start on this computer")
+    }
 }
 
 priv fn file_bytes(dir: str,name: str) -> u64 needs { std.sys.Fs } {

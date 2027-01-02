@@ -2,6 +2,7 @@ Package {
     name: "soret.wasm"
     ffi: Ffi { symbols: [
         "session_version", "session_open", "session_develop", "session_close",
+        "session_wb_eyedropper", "session_auto", "session_suggest_spot_source", "session_mask_overlay_rgba", "session_color_pick",
         "soret_wasm_version", "soret_wb_eyedropper", "soret_auto_proxy", "soret_prepare_proxy", "soret_develop_proxy_rgba", "soret_develop_rgba",
         "soret_suggest_spot_source", "soret_mask_overlay_rgba", "soret_color_pick", "soret_map_coords"
     ] }

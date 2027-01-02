@@ -150,3 +150,62 @@ test "linked and managed Bayer RAWs reuse cached derivatives without inference" 
         }
     }
 }
+
+test "runtime_for validates OS and CPU architecture combinations" {
+    assert supported_platform(.MacOs,.Aarch64)
+    assert supported_platform(.Linux,.X86_64)
+    assert supported_platform(.Windows,.X86_64)
+    assert !supported_platform(.MacOs,.X86_64)
+    assert !supported_platform(.Linux,.Aarch64)
+    assert !supported_platform(.Windows,.Aarch64)
+    assert !supported_platform(.Wasm,.X86_64)
+    assert !supported_platform(.Wasm,.Aarch64)
+    assert (try runtime_for(.MacOs,.Aarch64)) is .Ok
+    assert (try runtime_for(.Linux,.X86_64)) is .Ok
+    assert (try runtime_for(.Windows,.X86_64)) is .Ok
+    assert (try runtime_for(.MacOs,.X86_64)) is .Err
+    assert (try runtime_for(.Linux,.Aarch64)) is .Err
+    assert (try runtime_for(.Windows,.Aarch64)) is .Err
+}
+
+test "install_engine cleans up newly written files when library install or load fails" {
+    let zip = Vec.filled<u8>(95,0)
+    std.bytes.store_u32_le_slice(mut zip[..],0,0x04034b50)
+    std.bytes.store_u32_le_slice(mut zip[..],42,0x02014b50)
+    zip[8] = 8
+    zip[52] = 8
+    zip[18] = 5
+    zip[62] = 5
+    zip[22] = 3
+    zip[66] = 3
+    zip[26] = 7
+    zip[70] = 7
+    let _ = std.slice.copy_from(mut zip[30..37],b"dir/lib")
+    let _ = std.slice.copy_from(mut zip[88..95],b"dir/lib")
+    let _ = std.slice.copy_from(mut zip[37..42],[75u8,76,74,6,0])
+    let r = Runtime {
+        archive: release("fixture.zip",95,""),
+        library: LibraryFile { name: "lib.dll",member: "dir/lib",bytes: 3,header: 0,central: 42,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+        provider: .Some(LibraryFile { name: "prov.dll",member: "dir/lib",bytes: 3,header: 0,central: 42,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }),
+    }
+    provide { Native,Quiet,std.sys.MemFs() } {
+        let dir = runtime_dir()
+        if dir == "" { return }
+        let lib_path = soret.catalog.join_path(dir,"lib.dll")
+        let prov_path = soret.catalog.join_path(dir,"prov.dll")
+        // Block writing lib.dll with a non-empty directory after prov.dll succeeds.
+        std.sys.Fs.make_dir_all(lib_path)?
+        std.sys.Fs.write(soret.catalog.join_path(lib_path,"keep"),b"x")?
+        assert (try install_engine(r,zip)) is .Err
+        assert !std.sys.Fs.exists(prov_path)?
+        std.sys.Fs.remove_tree(lib_path)?
+        // When ORT cannot start from MemFs, both prov.dll and lib.dll are removed.
+        if !ai_capabilities().ort_available {
+            assert (try install_engine(r,zip)) is .Err
+            assert !std.sys.Fs.exists(prov_path)?
+            assert !std.sys.Fs.exists(lib_path)?
+        }
+    }
+}

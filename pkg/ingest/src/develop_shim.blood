@@ -109,7 +109,133 @@ priv fn film(f: soret.catalog.Film) -> heme.develop.Film {
     }
 }
 
-pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
+priv fn within(v: f32, lo: f32, hi: f32) -> bool { v >= lo && v <= hi }
+priv fn unit_point(x: f32, y: f32) -> bool { within(x, 0.0f32, 1.0f32) && within(y, 0.0f32, 1.0f32) }
+priv fn percent(v: f32) -> bool { within(v, 0.0f32, 100.0f32) }
+priv fn patch_radius(r: f32) -> bool { within(r, 0.001f32, 0.25f32) }
+
+priv fn has_raster_mask(src: [soret.catalog.Mask]) -> bool {
+    for m in src {
+        for c in m.components.view_of() {
+            if c.shape is .Raster { .. } { return true }
+        }
+    }
+    false
+}
+
+priv fn validated_spots(src: [soret.catalog.Spot]) -> Vec<heme.develop.Spot> fails { soret.catalog.Error } {
+    if src.len() > 128 { fail .InvalidParameter { detail: "too many spots or masks" } }
+    let dst = Vec.with_capacity<heme.develop.Spot>(src.len())
+    for s in src {
+        if !unit_point(s.x, s.y) || !unit_point(s.src_x, s.src_y) || !patch_radius(s.radius)
+            || !percent(s.feather) || !percent(s.opacity) {
+            fail .InvalidParameter { detail: "invalid spot" }
+        }
+        dst.push(heme.develop.Spot { x: s.x, y: s.y, src_x: s.src_x, src_y: s.src_y, radius: s.radius,
+            feather: s.feather, opacity: s.opacity, mode: match s.mode { .Heal => .Heal, .Clone => .Clone } })
+    }
+    move dst
+}
+
+priv fn validated_shape(src: soret.catalog.MaskShape, mut matte_bytes: u64, mut brush_points: u64)
+    -> heme.develop.MaskShape fails { soret.catalog.Error } {
+    match src {
+        .Raster { label, width, height, matte_png_b64, refine, feather } => {
+            let size = width.to_u64() * height.to_u64()
+            if size > 16777216 - matte_bytes {
+                fail .InvalidParameter { detail: "recipe exceeds 16 MiB of mattes" }
+            }
+            matte_bytes += size
+            if label.len() > 80 || !percent(refine) || !percent(feather) {
+                fail .InvalidParameter { detail: "invalid mask shape" }
+            }
+            let alpha = soret.catalog.matte_alpha(width, height, matte_png_b64)?
+            .Raster { width, height, refine, feather, alpha: move alpha }
+        },
+        .Linear { x0, y0, x1, y1 } => {
+            if !unit_point(x0, y0) || !unit_point(x1, y1) {
+                fail .InvalidParameter { detail: "invalid mask shape" }
+            }
+            .Linear { x0, y0, x1, y1 }
+        },
+        .Radial { cx, cy, rx, ry, angle_deg, feather } => {
+            if !unit_point(cx, cy) || !within(rx, 0.002f32, 2.0f32) || !within(ry, 0.002f32, 2.0f32)
+                || !within(angle_deg, -180.0f32, 180.0f32) || !percent(feather) {
+                fail .InvalidParameter { detail: "invalid mask shape" }
+            }
+            .Radial { cx, cy, rx, ry, angle_deg, feather }
+        },
+        .Brush { points, radius, feather, flow } => {
+            brush_points += points.len()
+            if brush_points > 4096 {
+                fail .InvalidParameter { detail: "recipe exceeds 4096 brush points" }
+            }
+            if points.is_empty() || points.len() > 512 || !patch_radius(radius)
+                || !percent(feather) || !percent(flow) {
+                fail .InvalidParameter { detail: "invalid mask shape" }
+            }
+            let path = Vec.with_capacity<heme.develop.BrushPoint>(points.len())
+            for p in points.view_of() {
+                if !unit_point(p.x, p.y) { fail .InvalidParameter { detail: "invalid mask shape" } }
+                path.push(heme.develop.BrushPoint { x: p.x, y: p.y })
+            }
+            .Brush { points: move path, radius, feather, flow }
+        },
+        .LumaRange { low, high, feather } => {
+            if !(low >= 0.0f32 && low <= high && high <= 1.0f32 && percent(feather)) {
+                fail .InvalidParameter { detail: "invalid mask shape" }
+            }
+            .LumaRange { low, high, feather }
+        },
+        .ColorRange { hue_deg, chroma, range, feather } => {
+            if !within(hue_deg, 0.0f32, 360.0f32) || !within(chroma, 0.0f32, 0.5f32)
+                || !percent(range) || !percent(feather) {
+                fail .InvalidParameter { detail: "invalid mask shape" }
+            }
+            .ColorRange { hue_deg, chroma, range, feather }
+        },
+    }
+}
+
+priv fn validated_masks(src: [soret.catalog.Mask]) -> Vec<heme.develop.Mask> fails { soret.catalog.Error } {
+    if src.len() > 16 { fail .InvalidParameter { detail: "too many spots or masks" } }
+    let dst = Vec.with_capacity<heme.develop.Mask>(src.len())
+    let matte_bytes = 0u64
+    let brush_points = 0u64
+    for m in src {
+        if m.name.len() > 80 || !percent(m.opacity) || m.components.len() > 64 {
+            fail .InvalidParameter { detail: "invalid mask name, opacity or component count" }
+        }
+        let components = Vec.with_capacity<heme.develop.MaskComponent>(m.components.len())
+        for c in m.components.view_of() {
+            let op: heme.develop.MaskOp = match c.op { .Add => .Add, .Subtract => .Subtract, .Intersect => .Intersect }
+            components.push(heme.develop.MaskComponent { op, invert: c.invert,
+                shape: validated_shape(c.shape, mut matte_bytes, mut brush_points)? })
+        }
+        let a = m.adjustments
+        for v in [a.contrast, a.highlights, a.shadows, a.whites, a.blacks, a.temp, a.tint,
+            a.saturation, a.clarity, a.texture, a.dehaze] {
+            if !within(v, -100.0f32, 100.0f32) {
+                fail .InvalidParameter { detail: "signed adjustment outside [-100,100]" }
+            }
+        }
+        if !within(a.exposure_ev, -4.0f32, 4.0f32) || !within(a.hue_shift, -180.0f32, 180.0f32)
+            || !percent(a.sharpen) || !percent(a.denoise_luma) {
+            fail .InvalidParameter { detail: "invalid mask adjustments" }
+        }
+        dst.push(heme.develop.Mask { name: m.name.clone(), enabled: m.enabled, invert: m.invert, opacity: m.opacity,
+            components: move components, adjustments: heme.develop.MaskAdjustments {
+                exposure_ev: a.exposure_ev, contrast: a.contrast, highlights: a.highlights, shadows: a.shadows,
+                whites: a.whites, blacks: a.blacks, temp: a.temp, tint: a.tint, saturation: a.saturation,
+                hue_shift: a.hue_shift, clarity: a.clarity, texture: a.texture, dehaze: a.dehaze,
+                sharpen: a.sharpen, denoise_luma: a.denoise_luma,
+            } })
+    }
+    move dst
+}
+
+priv fn build_edits(r: soret.catalog.Recipe, move dev_spots: Vec<heme.develop.Spot>,
+    move dev_masks: Vec<heme.develop.Mask>) -> heme.develop.Recipe {
     let t = r.tone
     let b = r.color.bw_mix
     let h = r.color.hsl
@@ -136,8 +262,29 @@ pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
         detail: heme.develop.Detail { clarity: d.clarity, dehaze: d.dehaze, sharpen_amount: d.sharpen_amount,
             sharpen_radius: d.sharpen_radius, sharpen_masking: d.sharpen_masking, vignette: d.vignette,
             texture: d.texture, grain_amount: d.grain_amount, grain_size: d.grain_size, grain_roughness: d.grain_roughness },
-        crop: develop_crop(r.crop), spots: spots(r.spots), masks: masks(r.masks),
+        crop: develop_crop(r.crop), spots: move dev_spots, masks: move dev_masks,
     }
+}
+
+pub fn edits(r: soret.catalog.Recipe) -> heme.develop.Recipe {
+    build_edits(r, spots(r.spots), masks(r.masks))
+}
+
+/// Validate a catalog recipe and convert it to a Heme recipe in one pass,
+/// decoding each raster matte PNG at most once.
+pub fn validated_edits(r: soret.catalog.Recipe) -> heme.develop.Recipe fails { soret.catalog.Error } {
+    if !has_raster_mask(r.masks) {
+        r.validate()?
+        return build_edits(r, spots(r.spots), masks(r.masks))
+    }
+    let base = soret.catalog.Recipe {
+        version: r.version, wb: r.wb, tone: r.tone, curves: r.curves.clone(), color: r.color.clone(),
+        denoise: r.denoise.clone(), film: r.film.clone(), detail: r.detail, crop: r.crop, optics: r.optics,
+    }
+    base.validate()?
+    let dev_spots = validated_spots(r.spots)?
+    let dev_masks = validated_masks(r.masks)?
+    build_edits(r, move dev_spots, move dev_masks)
 }
 
 // Shared JSON results for the HTTP and Wasm interfaces.
@@ -150,25 +297,35 @@ pub struct ColorPick { pub hue_deg: f32, pub chroma: f32 }
 @derive(Copy, std.Json)
 pub struct Coordinates { pub x: f32, pub y: f32 }
 
+pub fn suggest_spot_source_edits(src: heme.core.RasterImage, dev: heme.develop.Recipe, x: f32, y: f32, radius: f32)
+    -> (f32, f32) fails { heme.core.HemeError } {
+    heme.develop.suggest_spot_source(src, x, y, radius, dev)?
+}
+
 /// Both the target and the suggested source use uncropped, oriented source UVs.
 pub fn suggest_spot_source(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, x: f32, y: f32, radius: f32)
     -> (f32, f32) fails { heme.core.HemeError, soret.catalog.Error } {
-    recipe.validate()?
-    heme.develop.suggest_spot_source(src, x, y, radius, edits(recipe))?
+    let dev = validated_edits(recipe)?
+    suggest_spot_source_edits(src, dev, x, y, radius)?
+}
+
+pub fn render_mask_overlay_rgba_edits(src: heme.core.RasterImage, dev: heme.develop.Recipe, mask_index: u64, max_edge: u32)
+    -> (u32, u32, Vec<u8>) fails { heme.core.HemeError } {
+    let alpha = heme.develop.render_mask_overlay(src, dev, mask_index, max_edge)?
+    overlay_rgba(alpha)
 }
 
 /// Straight alpha, including at zero coverage. A zero edge keeps the proxy at 1:1.
 pub fn render_mask_overlay_rgba(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, mask_index: u64, max_edge: u32)
     -> (u32, u32, Vec<u8>) fails { heme.core.HemeError, soret.catalog.Error } {
-    recipe.validate()?
-    let alpha = heme.develop.render_mask_overlay(src, edits(recipe), mask_index, max_edge)?
-    overlay_rgba(alpha)
+    let dev = validated_edits(recipe)?
+    render_mask_overlay_rgba_edits(src, dev, mask_index, max_edge)?
 }
 
 pub fn render_mask_overlay_rgba_parallel(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, mask_index: u64, max_edge: u32)
     -> (u32, u32, Vec<u8>) needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    recipe.validate()?
-    let alpha = heme.develop.render_mask_overlay_parallel(src, edits(recipe), mask_index, heme.develop.RenderOptions { max_edge })?
+    let dev = validated_edits(recipe)?
+    let alpha = heme.develop.render_mask_overlay_parallel(src, dev, mask_index, heme.develop.RenderOptions { max_edge })?
     overlay_rgba(alpha)
 }
 
@@ -205,24 +362,23 @@ pub fn map_coords(crop: soret.catalog.Crop, src_w: u32, src_h: u32, x: f32, y: f
     (u, v)
 }
 
-/// Sample the input to a ColorRange mask, after denoise, spots and earlier
-/// masks. A new mask follows every existing mask, before global adjustments.
-pub fn pick_color_range(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, vx: f32, vy: f32,
-    mask_index: Option<u64> = .None)
+pub fn pick_color_range_edits(src: heme.core.RasterImage, crop: soret.catalog.Crop,
+    move dev: heme.develop.Recipe, vx: f32, vy: f32, mask_index: Option<u64> = .None)
     -> (f32, f32) fails { heme.core.HemeError, soret.catalog.Error } {
-    recipe.validate()?
     if !(vx >= 0.0 && vx <= 1.0 && vy >= 0.0 && vy <= 1.0) {
         fail soret.catalog.Error.InvalidParameter { detail: "color pick must be inside the view" }
     }
     let w = src.meta.width
     let h = src.meta.height
-    let (u, v) = map_coords(recipe.crop, w, h, vx, vy, true)?
+    let (u, v) = map_coords(crop, w, h, vx, vy, true)?
     let cx = std.num.min(w - 1, (std.f32.clamp(u, 0.0, 1.0) * w.to_f32()).to_u32())
     let cy = std.num.min(h - 1, (std.f32.clamp(v, 0.0, 1.0) * h.to_f32()).to_u32())
     // Match Heme's range guide radius and clipped box at the image edges.
     // Heme fetches the filter margins and any distant spot sources.
     let radius = std.num.max(1u32, std.num.max(w, h) / 600)
-    let end = std.num.min(mask_index ?? recipe.masks.len(), recipe.masks.len())
+    let kept = move dev.masks
+    let end = std.num.min(mask_index ?? kept.len(), kept.len())
+    kept.truncate(end)
     let local = heme.develop.Recipe {
         crop: heme.develop.Crop {
             left: (cx - std.num.min(cx, radius)).to_f32() / w.to_f32(),
@@ -230,8 +386,8 @@ pub fn pick_color_range(src: heme.core.RasterImage, recipe: soret.catalog.Recipe
             right: (cx + std.num.min(w - cx, radius + 1)).to_f32() / w.to_f32(),
             bottom: (cy + std.num.min(h - cy, radius + 1)).to_f32() / h.to_f32(),
         },
-        denoise: heme.develop.Denoise { luma: recipe.denoise.luma, luma_detail: recipe.denoise.luma_detail, chroma: recipe.denoise.chroma },
-        spots: spots(recipe.spots), masks: masks(recipe.masks.view_of()[..end]),
+        denoise: heme.develop.Denoise { luma: dev.denoise.luma, luma_detail: dev.denoise.luma_detail, chroma: dev.denoise.chroma },
+        spots: move dev.spots, masks: move kept,
     }
     let patch = heme.develop.process(src, local, heme.develop.RenderOptions {
         output_space: src.meta.color_space.to_linear(), output_format: .F32, compute_histogram: false,
@@ -261,6 +417,15 @@ pub fn pick_color_range(src: heme.core.RasterImage, recipe: soret.catalog.Recipe
     (std.f32.clamp(lch[2], 0.0, 360.0), std.f32.clamp(lch[1], 0.0, 0.5))
 }
 
+/// Sample the input to a ColorRange mask, after denoise, spots and earlier
+/// masks. A new mask follows every existing mask, before global adjustments.
+pub fn pick_color_range(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, vx: f32, vy: f32,
+    mask_index: Option<u64> = .None)
+    -> (f32, f32) fails { heme.core.HemeError, soret.catalog.Error } {
+    let dev = validated_edits(recipe)?
+    pick_color_range_edits(src, recipe.crop, move dev, vx, vy, mask_index)?
+}
+
 priv fn convert_profile(mut decoded: heme.codecs.DecodedImage)
     needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let m = decoded.image.meta
@@ -281,17 +446,32 @@ priv fn oriented_rgb(move image: heme.core.RasterImage) -> heme.core.RasterImage
     render(pipe, root)?
 }
 
-priv fn develop(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32, sixteen_bit: bool = false, lut: Option<heme.ops.CubeLut> = .None)
+priv fn develop_edits(src: heme.core.RasterImage, dev: heme.develop.Recipe, max_edge: u32, sixteen_bit: bool = false, lut: Option<heme.ops.CubeLut> = .None)
     -> heme.core.RasterImage needs { ExportEngine } fails { heme.core.HemeError } {
-    let output = ExportEngine.process(src, edits(recipe), heme.develop.RenderOptions {
+    let output = ExportEngine.process(src, dev, heme.develop.RenderOptions {
         lut: lut.clone(), max_edge, output_space: .Srgb, output_format: if sixteen_bit { .U16 } else { .U8 }, compute_histogram: false,
     })?
     move output.image
 }
 
+priv fn develop(src: heme.core.RasterImage, recipe: soret.catalog.Recipe, max_edge: u32, sixteen_bit: bool = false, lut: Option<heme.ops.CubeLut> = .None)
+    -> heme.core.RasterImage needs { ExportEngine } fails { heme.core.HemeError } {
+    develop_edits(src, edits(recipe), max_edge, sixteen_bit, lut)?
+}
+
+priv fn render_preview_cached_edits(mut cache: heme.develop.DevelopCache, key: str, src: heme.core.RasterImage,
+    dev: heme.develop.Recipe, max_edge: u32, lut: Option<heme.ops.CubeLut> = .None)
+    -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
+    if max_edge == 0 { fail heme.core.HemeError.InvalidParameter { detail: "max_edge must be positive" } }
+    let output = heme.develop.process_cached_parallel(mut cache,key,src,dev,heme.develop.RenderOptions {
+        lut: lut.clone(), max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: false,
+    })?
+    jpeg_bytes(output.image, if max_edge <= 400 { 82 } else { 88 })?
+}
+
 pub fn render_developed_preview(source_bytes: [u8], recipe: soret.catalog.Recipe, max_edge: u32, lut: Option<heme.ops.CubeLut> = .None)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    recipe.validate()?
+    let dev = validated_edits(recipe)?
     if max_edge == 0 { fail heme.core.HemeError.InvalidParameter { detail: "max_edge must be positive" } }
     let src = if source_bytes.starts_with(b"HSP1") {
         heme.develop.decode_smart_preview_with_limit(source_bytes, MAX_PREVIEW_PIXELS)?
@@ -305,7 +485,8 @@ pub fn render_developed_preview(source_bytes: [u8], recipe: soret.catalog.Recipe
         convert_profile(mut decoded)?
         oriented_rgb(move decoded.image)?
     }
-    render_preview_raster(src, recipe, max_edge,lut)?
+    let disabled = heme.develop.DevelopCache.new(0)
+    render_preview_cached_edits(mut disabled,"",src,dev,max_edge,lut)?
 }
 
 // Reuse a freshly validated HSP1 raster instead of decoding its JXL twice.
@@ -318,12 +499,8 @@ pub fn render_preview_raster(src: heme.core.RasterImage, recipe: soret.catalog.R
 pub fn render_preview_cached(mut cache: heme.develop.DevelopCache, key: str, src: heme.core.RasterImage,
     recipe: soret.catalog.Recipe, max_edge: u32, lut: Option<heme.ops.CubeLut> = .None)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    recipe.validate()?
-    if max_edge == 0 { fail heme.core.HemeError.InvalidParameter { detail: "max_edge must be positive" } }
-    let output = heme.develop.process_cached_parallel(mut cache,key,src,edits(recipe),heme.develop.RenderOptions {
-        lut: lut.clone(), max_edge, output_space: .Srgb, output_format: .U8, compute_histogram: false,
-    })?
-    jpeg_bytes(output.image, if max_edge <= 400 { 82 } else { 88 })?
+    let dev = validated_edits(recipe)?
+    render_preview_cached_edits(mut cache,key,src,dev,max_edge,lut)?
 }
 
 // Match the developer's rounded crop boundaries after rotation. A crop or
@@ -464,7 +641,7 @@ pub fn export_catalog_photo(original_bytes: [u8], meta: soret.catalog.PhotoMeta,
 pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, options: ExportOptions,
     allow_embedded_dng: bool = true)
     -> (Vec<u8>, str) needs { ExportEngine, LibRaw, std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    recipe.validate()?
+    let dev = validated_edits(recipe)?
     let format = options.format
     let quality = options.quality
     let max_edge = options.max_edge
@@ -475,7 +652,7 @@ pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, o
     }
     if quality < 1 || quality > 100 { fail soret.catalog.Error.InvalidParameter { detail: "quality outside [1,100]" } }
     let (src, metadata) = export_source(original_bytes, codec == .Webp, recipe, max_edge, !strip_metadata, allow_embedded_dng,options.derivative)?
-    let image = develop(src, recipe, max_edge, codec == .Tiff,options.lut)?
+    let image = develop_edits(src, dev, max_edge, codec == .Tiff,options.lut)?
     if strip_metadata { metadata = heme.codecs.ImageMetadata.empty() }
     else { metadata.exif = export_exif(metadata.exif, options.strip_gps)? }
     metadata.normalize_orientation()
@@ -484,7 +661,7 @@ pub fn export_with_options(original_bytes: [u8], recipe: soret.catalog.Recipe, o
         let tiff = heme.codecs.encode_tiff(image, metadata, heme.codecs.EncodeOptions { compression_level: 0, strip_metadata })?
         if metadata.exif.is_empty() { move tiff } else { tiff_with_exif(tiff, metadata.exif)? }
     } else if codec == .Jxl && image.meta.total_samples() > 134217728 {
-        jxl_strips(image, metadata, quality, 512)?
+        jxl_strips(image, metadata, quality, jxl_strip_rows(image.meta.width.to_u64())?)?
     } else if codec == .Avif && image.meta.bounds().area() > 16777216 {
         avif_grid(image, metadata, quality, 2048)?
     } else {

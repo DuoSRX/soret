@@ -116,9 +116,13 @@ priv fn export_sensor(frame: heme.raw.Frame,recipe: soret.catalog.Recipe,bytes: 
         let image = sensor(clean,false,lens)?
         if a == 1.0 { return move image }
         let src = sensor(frame,false,lens)?
-        for i in 0..image.tile.f32_data.len() {
-            let v = src.tile.f32_data[i]
-            image.tile.f32_data[i] = v+(image.tile.f32_data[i]-v)*a
+        let stride = image.tile.stride_elems
+        std.tasks.par_for_chunks_mut(mut image.tile.f32_data.view_of_mut(),stride) { j,mut row =>
+            let base = j * src.tile.stride_elems
+            for i in 0..row.len() {
+                let v = src.tile.f32_data[base + i]
+                row[i] = v + (row[i] - v) * a
+            }
         }
         return move image
     }

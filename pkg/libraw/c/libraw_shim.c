@@ -158,13 +158,16 @@ static void load_library(void) {
     if (path && !*path) path = NULL;
 #ifdef _WIN32
     if (path) {
-        wchar_t wide[32768];
-        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768)) return;
+        wchar_t *wide = malloc(32768 * sizeof(*wide));
+        if (!wide) return;
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768)) { free(wide); return; }
         int drive = (wide[0] >= L'A' && wide[0] <= L'Z') || (wide[0] >= L'a' && wide[0] <= L'z');
         if (!(drive && wide[1] == L':' && (wide[2] == L'\\' || wide[2] == L'/')) &&
-            !(wide[0] == L'\\' && wide[1] == L'\\')) return;
+            !(wide[0] == L'\\' && wide[1] == L'\\')) { free(wide); return; }
+        for (wchar_t *p = wide; *p; ++p) if (*p == L'/') *p = L'\\';
         bind_library(LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                                      LOAD_LIBRARY_SEARCH_DEFAULT_DIRS), 0);
+        free(wide);
         return;
     }
     static const wchar_t *const names[] = {L"raw_r.dll", L"libraw_r.dll", L"raw.dll", L"libraw.dll"};

@@ -37,6 +37,17 @@ priv fn read_size(b: [u8], mut bit: u64) -> u64 fails { heme.core.HemeError } {
     1 + get_bits(b, mut bit, widths[kind])?
 }
 
+priv const JXL_MAX_STRIP_SAMPLES: u64 = 134217728
+priv const JXL_TOC_MAX_SIZE: u64 = 4211712 + (1u64 << 30)
+
+priv fn jxl_strip_rows(w: u64) -> u64 fails { heme.core.HemeError } {
+    if w == 0 || w > JXL_MAX_STRIP_SAMPLES / (3 * 256) {
+        fail .LimitExceeded { detail: "JPEG XL width exceeds strip sample budget" }
+    }
+    let max_rows = JXL_MAX_STRIP_SAMPLES / (3 * w)
+    std.num.min(512u64, (max_rows / 256) * 256)
+}
+
 priv fn collect_groups(mut groups: Groups, data: [u8], w: u64, h: u64) fails { heme.core.HemeError } {
     // Only accept the fixed header and unpermuted TOC produced by the
     // pinned encoder for an opaque, 8-bit Modular RGB strip.
@@ -54,6 +65,18 @@ priv fn collect_groups(mut groups: Groups, data: [u8], w: u64, h: u64) fails { h
     let n = group_count(w, h, 256)
     let widths = [10u64, 14, 22, 30]
     let base = [0u64, 1024, 17408, 4211712]
+    if n == 1 {
+        if !groups.global.is_empty() || !groups.sizes.is_empty() {
+            fail .UnsupportedFormat { detail: "incompatible JPEG XL single-group strip" }
+        }
+        let code = get_bits(data, mut bit, 2)?
+        let size = base[code] + get_bits(data, mut bit, widths[code])?
+        let start = (bit + 7) / 8
+        if size == 0 || start + size != data.len() { fail .MalformedInput { detail: "invalid JPEG XL group sizes" } }
+        groups.sizes.push(size)
+        groups.data.push_bytes(data[start..])
+        return
+    }
     let global_size = 0u64
     let total = 0u64
     for i in 0..n + lf + 2 {
@@ -72,20 +95,30 @@ priv fn collect_groups(mut groups: Groups, data: [u8], w: u64, h: u64) fails { h
     groups.data.push_bytes(data[start + global_size..])
 }
 
-priv fn put_length(mut out: Vec<u8>, mut bit: u64, size: u64) {
+priv fn put_length(mut out: Vec<u8>, mut bit: u64, size: u64) fails { heme.core.HemeError } {
     if size < 1024 { put_bits(mut out, mut bit, size << 2, 12) }
     else if size < 17408 { put_bits(mut out, mut bit, ((size - 1024) << 2) | 1, 16) }
-    else { put_bits(mut out, mut bit, ((size - 17408) << 2) | 2, 24) }
+    else if size < 4211712 { put_bits(mut out, mut bit, ((size - 17408) << 2) | 2, 24) }
+    else if size < JXL_TOC_MAX_SIZE { put_bits(mut out, mut bit, ((size - 4211712) << 2) | 3, 32) }
+    else { fail .LimitExceeded { detail: "JPEG XL group size exceeds TOC limit" } }
 }
 
 priv fn jxl_strips(image: heme.core.RasterImage, metadata: heme.codecs.ImageMetadata, quality: u8, rows: u64)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError } {
     let w = image.meta.width.to_u64()
     let h = image.meta.height.to_u64()
+    let max_rows = jxl_strip_rows(w)?
+    if rows == 0 || rows % 256 != 0 {
+        fail .InvalidParameter { detail: "JPEG XL strip height must be a positive multiple of 256" }
+    }
+    let single = group_count(w, h, 256) == 1
+    let step = std.num.min(rows, max_rows)
+    if !single && w <= 256 { step = std.num.max(step, 512u64) }
     let groups = Groups {}
     let y = 0u64
     while y < h {
-        let height = std.num.min(rows, h - y)
+        let rem = h - y
+        let height = if !single && w <= 256 && rem <= step + 256 { rem } else { std.num.min(step, rem) }
         let strip = cell(image, 0, y, w, height)?
         // Heme 3af3d2b selects Modular for P3 at all qualities. This tag
         // affects only the discarded strip header. Modular codes the input
@@ -117,10 +150,14 @@ priv fn jxl_strips(image: heme.core.RasterImage, metadata: heme.codecs.ImageMeta
     put_bits(mut out, mut bit, 0x1220, 13)
     out.push_u32_le(0x10208)
     bit = out.len() * 8
-    put_length(mut out, mut bit, groups.global.len())
-    for _ in 0..group_count(w, h, 2048) + 1 { put_length(mut out, mut bit, 0) }
-    for size in groups.sizes { put_length(mut out, mut bit, size) }
-    out.append_move(move groups.global)
+    if single {
+        put_length(mut out, mut bit, groups.sizes[0])?
+    } else {
+        put_length(mut out, mut bit, groups.global.len())?
+        for _ in 0..group_count(w, h, 2048) + 1 { put_length(mut out, mut bit, 0)? }
+        for size in groups.sizes { put_length(mut out, mut bit, size)? }
+        out.append_move(move groups.global)
+    }
     out.append_move(move groups.data)
     move out
 }
