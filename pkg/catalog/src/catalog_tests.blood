@@ -1478,3 +1478,335 @@ test "multi-op batches commit atomically on one NDJSON line and roll back comple
         expect_corrupt_line("bad-folder", 1)?
     }
 }
+
+test "curve point arrays are capped at 256 points" {
+    let pts: Vec<CurvePoint> = []
+    for i in 0..256u64 {
+        pts.push(CurvePoint { x: i.to_f32() / 256.0f32, y: 0.5f32 })
+    }
+    let r = Recipe { curves: Curves { master: pts.clone() } }
+    r.validate()?
+    pts.push(CurvePoint { x: 1.0f32, y: 0.5f32 })
+    r.curves.master = pts.clone()
+    assert (try r.validate()).is_err()
+    let blue = Recipe { curves: Curves { blue: move pts } }
+    assert (try blue.validate()).is_err()
+}
+
+test "validate_op enforces op_id, client_id and membership length and control-char limits" {
+    let ok_op = operation("a".repeat(256), 1, .SetRating(3))
+    ok_op.client_id = "c".repeat(128)
+    validate_op(ok_op)?
+    let long_id = operation("a".repeat(257), 1, .SetRating(3))
+    assert (try validate_op(long_id)).is_err()
+    let ctrl_id = operation("bad\x01id", 1, .SetRating(3))
+    assert (try validate_op(ctrl_id)).is_err()
+    let long_client = operation("ok", 1, .SetRating(3))
+    long_client.client_id = "c".repeat(129)
+    assert (try validate_op(long_client)).is_err()
+    let ctrl_client = operation("ok", 1, .SetRating(3))
+    ctrl_client.client_id = "bad\x00client"
+    assert (try validate_op(ctrl_client)).is_err()
+    let max_val = "é".repeat(256)
+    let over_val = "é".repeat(257)
+    let ok_kinds: Vec<SyncOpKind> = [.AddTag(max_val.clone()), .RemoveTag(max_val.clone()),
+        .AddToAlbum(max_val.clone()), .RemoveFromAlbum(max_val.clone())]
+    for kind in ok_kinds.view_of() {
+        validate_op(operation("ok", 1, kind.clone()))?
+    }
+    for bad in [over_val.clone(), "bad\x07val", "   "] {
+        let bad_kinds: Vec<SyncOpKind> = [.AddTag(bad.clone()), .RemoveTag(bad.clone()),
+            .AddToAlbum(bad.clone()), .RemoveFromAlbum(bad.clone())]
+        for kind in bad_kinds.view_of() {
+            assert (try validate_op(operation("ok", 1, kind.clone()))).is_err()
+        }
+    }
+}
+
+test "SearchIndex rejects NaN numeric filters and UpsertPhoto validates aperture and focal length" {
+    let nan = std.f32.NAN.to_f64()
+    let inf = std.f32.INFINITY.to_f64()
+    let idx = SearchIndex.new()
+    let r = example(1)
+    r.meta.f_number = .Some(nan)
+    r.meta.focal_length_mm = .Some(nan)
+    idx.upsert(r)?
+    assert idx.search("")?.total == 1
+    for q in ["aperture:>=0", "aperture:..10", "focal:>=0", "focal:10..100"] {
+        assert idx.search(q)?.total == 0
+    }
+    let ok = example(1).meta
+    ok.f_number = .Some(0.0)
+    ok.focal_length_mm = .Some(0.0)
+    validate_op(operation("zero", 1, .UpsertPhoto(ok.clone())))?
+    ok.f_number = .None
+    ok.focal_length_mm = .None
+    validate_op(operation("none", 1, .UpsertPhoto(ok.clone())))?
+    for bad in [nan, inf, -inf, -0.5] {
+        let m1 = example(1).meta
+        m1.f_number = .Some(bad)
+        assert (try validate_op(operation("bad-f", 1, .UpsertPhoto(m1)))).is_err()
+        let m2 = example(1).meta
+        m2.focal_length_mm = .Some(bad)
+        assert (try validate_op(operation("bad-fl", 1, .UpsertPhoto(m2)))).is_err()
+    }
+}
+
+test "deleted:false excludes trashed stack members from stack_count" {
+    let idx = SearchIndex.new()
+    for i in 1..4u64 {
+        let r = example(i)
+        r.state.stack_id = .Some("s1")
+        r.state.stack_cover = i == 1
+        r.state.deleted = i == 3
+        idx.upsert(r)?
+    }
+    assert idx.search("")?.items[0].stack_count == 2
+    assert idx.search("deleted:false")?.items[0].stack_count == 2
+    assert idx.search("deleted:all")?.items[0].stack_count == 3
+    assert idx.search("deleted:only")?.items[0].stack_count == 3
+    assert idx.search("deleted:true")?.items[0].stack_count == 3
+}
+
+test "stack_unassigned rejects u64::MAX membership timestamps without overflowing" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("stack-max")?
+        let m1 = example(1).meta
+        m1.captured_at = .Some("2024:05:01 00:00:01")
+        let m2 = example(2).meta
+        m2.captured_at = .Some("2024:05:01 00:00:02")
+        let _ = log.append([targeted(m1.id, "m1", 1, .UpsertPhoto(m1.clone())),
+            targeted(m2.id, "m2", 1, .UpsertPhoto(m2.clone()))])?
+        let _ = commit(mut log, [targeted(m1.id, "unstack", std.u64.MAX - 1, .SetStack(.None))], false, std.u64.MAX)?
+        let rejected = try {
+            let _ = stack_unassigned(mut log, 2, "device")?
+            false
+        } catch {
+            Error.InvalidParameter { detail } => detail == "invalid operation timestamp",
+            err => fail err,
+        }
+        assert rejected
+    }
+}
+
+test "linked photos cannot be restored while their root folder is removed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("unrooted")?
+        let root = if std.path.host_flavor() == .Windows { "C:\\photos" } else { "/photos" }
+        let m = example(1).meta
+        m.original_key = ""
+        m.linked_path = .Some(join_path(root, "a.jpg"))
+        let copy = example(2).meta.id
+        let _ = log.append([targeted(CATALOG_OP_ID, "add-root", 1, .AddFolder(root.clone()))])?
+        let _ = log.append([
+            targeted(m.id, "m1", 2, .UpsertPhoto(m.clone())),
+            targeted(copy, "c1", 3, .CreateVirtualCopy { source_id: m.id.clone(), copy_label: "Copy" }),
+            targeted(m.id, "trash", 4, .SetDeleted(true)),
+            targeted(m.id, "untrash", 5, .SetDeleted(false)),
+        ])?
+        let _ = log.append([targeted(CATALOG_OP_ID, "rm-root", 6, .RemoveFolder(root.clone()))])?
+        // Replaying historical SetDeleted(false) before RemoveFolder must remain valid.
+        let replay = SyncLog.open("unrooted")?
+        assert replay.photo(m.id)?.state.deleted && replay.photo(copy)?.state.deleted
+        let master_err = try {
+            let _ = restore_deleted(mut replay, m.id)?
+            false
+        } catch {
+            Error.InvalidParameter { detail } => detail == "original folder is not registered",
+            err => fail err,
+        }
+        let copy_err = try {
+            let _ = restore_deleted(mut replay, copy)?
+            false
+        } catch {
+            Error.InvalidParameter { detail } => detail == "original folder is not registered",
+            err => fail err,
+        }
+        assert master_err && copy_err
+        let client_res = commit(mut replay, [targeted(m.id, "cli-restore", 10, .SetDeleted(false))], true, 100)?
+        assert client_res.applied.is_empty() && client_res.results[0].status == "rejected"
+            && client_res.results[0].error == .Some("original folder is not registered")
+        let _ = replay.append([targeted(CATALOG_OP_ID, "re-add", 11, .AddFolder(root.clone()))])?
+        assert restore_deleted(mut replay, m.id)?
+        assert !replay.photo(m.id)?.state.deleted && !replay.photo(copy)?.state.deleted
+    }
+}
+
+test "managed photo repair preserves existing smart_preview_key when omitted" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("smart-keep")?
+        let meta = example(1).meta
+        let smart_key = blob_key("smart", meta.id, "hsp1")?
+        meta.smart_preview_key = .Some(smart_key.clone())
+        meta.smart_preview_size = .Some(42)
+        assert record_ingest(mut log, meta)?
+        let repair = meta.clone()
+        repair.smart_preview_key = .None
+        repair.smart_preview_size = .None
+        repair.preview_size = 99
+        assert record_ingest(mut log, repair)?
+        let replay = SyncLog.open("smart-keep")?
+        let saved = replay.photo(meta.id)?.meta
+        assert saved.preview_size == 99 && saved.smart_preview_key == .Some(smart_key) && saved.smart_preview_size == .Some(42)
+    }
+}
+
+test "shared replacement hashes stay intact and content_id chains past multiple collisions" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let root = if std.path.host_flavor() == .Windows { "C:\\photos" } else { "/photos" }
+        let log = SyncLog.open("replacements")?
+        let _ = log.append([targeted(CATALOG_OP_ID, "add-root", 1, .AddFolder(root.clone()))])?
+        let ha = example(1).meta.id
+        let hb = example(2).meta.id
+        let shared = example(3).meta.id
+        let other1 = example(4).meta.id
+        let other2 = example(5).meta.id
+        let ma = example(1).meta
+        ma.original_key = ""
+        ma.linked_path = .Some(join_path(root, "a.jpg"))
+        ma.linked_hash = .Some(ha.clone())
+        let mb = example(2).meta
+        mb.original_key = ""
+        mb.linked_path = .Some(join_path(root, "b.jpg"))
+        mb.linked_hash = .Some(hb.clone())
+        let _ = log.append([targeted(ha, "ia", 2, .UpsertPhoto(ma.clone())),
+            targeted(hb, "ib", 3, .UpsertPhoto(mb.clone()))])?
+        ma.linked_hash = .Some(shared.clone())
+        mb.linked_hash = .Some(shared.clone())
+        let _ = log.append([targeted(ha, "ra1", 4, .UpsertPhoto(ma.clone())),
+            targeted(hb, "rb1", 5, .UpsertPhoto(mb.clone()))])?
+        assert log.replacements.lookup(shared) == .Some(hb.clone())
+        // Current owner B moves away: replacement map must fall back to A.
+        mb.linked_hash = .Some(other2.clone())
+        let _ = log.append([targeted(hb, "rb2", 6, .UpsertPhoto(mb.clone()))])?
+        assert log.replacements.lookup(shared) == .Some(ha.clone())
+        // Non-owner A moves away after B retakes shared: map must keep B.
+        mb.linked_hash = .Some(shared.clone())
+        ma.linked_hash = .Some(other1.clone())
+        let _ = log.append([targeted(hb, "rb3", 7, .UpsertPhoto(mb.clone())),
+            targeted(ha, "ra2", 8, .UpsertPhoto(ma.clone()))])?
+        assert log.replacements.lookup(shared) == .Some(hb.clone())
+
+        let cid_log = SyncLog.open("cid-chain")?
+        provide { Quiet, LocalBlobStore("cid-chain"), Database(move cid_log) } {
+            Library.change_folder(.AddFolder(root.clone()))?
+            let h0 = example(10).meta.id
+            let h1 = example(11).meta.id
+            let h2 = example(12).meta.id
+            let h3 = example(13).meta.id
+            let cid1 = std.enc.hex_32(std.hash.blake3("original-$h0"))
+            let cid2 = std.enc.hex_32(std.hash.blake3("original-$h0-2"))
+            let cid3 = std.enc.hex_32(std.hash.blake3("original-$h0-3"))
+            let p1 = example(10).meta
+            p1.original_key = ""
+            p1.linked_path = .Some(join_path(root, "p1.jpg"))
+            p1.linked_hash = .Some(h1.clone())
+            p1.preview_size = 7
+            p1.thumb_size = 5
+            assert Library.ingest(p1, b"", b"preview", b"thumb", b"")?
+            assert Library.content_id(h0) == cid1
+            let p2 = p1.clone()
+            p2.id = cid1.clone()
+            p2.linked_path = .Some(join_path(root, "p2.jpg"))
+            p2.linked_hash = .Some(h0.clone())
+            assert Library.ingest(p2, b"", b"preview", b"thumb", b"")?
+            assert Library.content_id(h0) == cid1
+            p2.linked_hash = .Some(h2.clone())
+            assert !Library.ingest(p2, b"", b"preview", b"thumb", b"")?
+            assert Library.content_id(h0) == cid2
+            let p3 = p1.clone()
+            p3.id = cid2.clone()
+            p3.linked_path = .Some(join_path(root, "p3.jpg"))
+            p3.linked_hash = .Some(h0.clone())
+            assert Library.ingest(p3, b"", b"preview", b"thumb", b"")?
+            assert Library.content_id(h0) == cid2
+            p3.linked_hash = .Some(h3.clone())
+            assert !Library.ingest(p3, b"", b"preview", b"thumb", b"")?
+            assert Library.content_id(h0) == cid3
+        }
+    }
+}
+
+test "per-photo history index and deferred SearchIndex replay handle similar smart albums" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("deferred")?
+        let m1 = example(1).meta
+        let m2 = example(2).meta
+        let edit1 = Recipe { tone: Tone { exposure_ev: 1.0 } }
+        let edit2 = Recipe { tone: Tone { contrast: 12.0 } }
+        let _ = log.append([
+            targeted(m1.id, "p1", 1, .UpsertPhoto(m1.clone())),
+            targeted(m2.id, "p2", 2, .UpsertPhoto(m2.clone())),
+            targeted(m1.id, "rate", 3, .SetRating(5)),
+            targeted(m1.id, "tag", 4, .AddTag("hero")),
+            targeted(m1.id, "e1", 5, .SetRecipe(move edit1)),
+            targeted(m2.id, "e2", 6, .SetRecipe(move edit2)),
+            targeted(m1.id, "s1", 7, .SetStack(.Some("grp"))),
+            targeted(m2.id, "s2", 7, .SetStack(.Some("grp"))),
+            targeted(m2.id, "cov", 8, .SetStackCover(true)),
+            targeted(CATALOG_OP_ID, "sa", 9, .SaveSmartAlbum { name: "Like 1", query: "similar:${m1.id}:0" }),
+        ])?
+        let replay = SyncLog.open("deferred")?
+        assert replay.smart_albums() == [SmartAlbum { name: "Like 1", query: "similar:${m1.id}:0" }]
+        assert replay.search("similar:${m1.id}:0")?.items[0].id == m1.id
+        assert replay.search("tag:hero")?.total == 1
+        let collapsed = replay.search("", "date_asc", 0, 10, true)?
+        assert collapsed.total == 1 && collapsed.items[0].id == m2.id
+            && collapsed.items[0].stack_count == 2 && collapsed.items[0].stack_cover
+        assert replay.history(m1.id)? == log.history(m1.id)? && replay.history(m1.id)?.len() == 2
+        assert replay.history(m2.id)? == log.history(m2.id)? && replay.history(m2.id)?.len() == 2
+        // Corrupt SaveSmartAlbum referencing an unknown photo must still fail replay.
+        let bad = SyncLog.open("bad-similar")?
+        let bad_op = targeted(CATALOG_OP_ID, "sa-bad", 1, .SaveSmartAlbum { name: "Bad", query: "similar:${example(9).meta.id}" })
+        bad_op.seq = 1
+        persist(mut bad, "${std.json.encode(bad_op)}\n")?
+        expect_corrupt_line("bad-similar", 1)?
+    }
+}
+
+test "LutCache evicts least-recently-used entries and LocalBlobStore validates LUT content" {
+    let c1 = b"LUT_1D_SIZE 2\n0 0 0\n1 0 0\n"
+    let c2 = b"LUT_1D_SIZE 2\n0 0 0\n0 1 0\n"
+    let c3 = b"LUT_1D_SIZE 2\n0 0 0\n0 0 1\n"
+    let c4 = b"LUT_1D_SIZE 2\n0 0 0\n1 1 0\n"
+    let c5 = b"LUT_1D_SIZE 2\n0 0 0\n0 1 1\n"
+    let k1 = lut_key(c1)
+    let k2 = lut_key(c2)
+    let k3 = lut_key(c3)
+    let k4 = lut_key(c4)
+    let k5 = lut_key(c5)
+    let cache = LutCache {}
+    let _ = cache.install(k1, c1)?
+    let _ = cache.install(k2, c2)?
+    let _ = cache.install(k3, c3)?
+    let _ = cache.install(k4, c4)?
+    assert lut_cache_get(mut cache, k1) is .Some
+    let _ = cache.install(k5, c5)?
+    assert cache.lookup(k1) is .Some && cache.lookup(k2) is .None
+        && cache.lookup(k3) is .Some && cache.lookup(k4) is .Some && cache.lookup(k5) is .Some
+    assert lut_cache_get(mut cache, k3) is .Some
+    let _ = cache.install(k2, c2)?
+    assert cache.lookup(k4) is .None && cache.lookup(k1) is .Some
+        && cache.lookup(k3) is .Some && cache.lookup(k5) is .Some && cache.lookup(k2) is .Some
+
+    provide { std.sys.MemFs(), LocalBlobStore("lut-root") } {
+        for bytes in [c1, c2, c3, c4, c5] {
+            let key = import_lut(bytes)?
+            assert BlobStore.lut(.Some(key))? is .Some
+        }
+        assert BlobStore.lut(.Some(k2.clone()))? is .Some
+        assert BlobStore.lut(.Some(k3.clone()))? is .Some
+        assert BlobStore.lut(.Some(k4.clone()))? is .Some
+        assert BlobStore.lut(.Some(k5.clone()))? is .Some
+        // k1 was evicted; tampering with its file must fail content validation.
+        BlobStore.put(k1.clone(), c2)?
+        let mismatch = try {
+            let _ = BlobStore.lut(.Some(k1.clone()))?
+            false
+        } catch {
+            Error.InvalidParameter { detail } => detail == "LUT content mismatch",
+            err => fail err,
+        }
+        assert mismatch
+    }
+}

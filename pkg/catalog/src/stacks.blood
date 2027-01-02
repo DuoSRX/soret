@@ -98,7 +98,10 @@ priv fn stack_unassigned(mut log: SyncLog, threshold_secs: u64, client: str) -> 
             let cover = stack_op(log, client, id, log.seq() + ops.len() + 1, .SetStackCover(id == ids[0]))?
             // A prior unstack can be ahead of the clock. Sequence numbers
             // also need not sort lexically across a decimal boundary.
-            if newer(membership, cover) { cover.timestamp_ms = membership.timestamp_ms + 1 }
+            if newer(membership, cover) {
+                if membership.timestamp_ms == std.u64.MAX { fail .InvalidParameter { detail: "invalid operation timestamp" } }
+                cover.timestamp_ms = membership.timestamp_ms + 1
+            }
             ops.push(move membership)
             ops.push(move cover)
         }

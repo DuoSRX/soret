@@ -111,7 +111,7 @@ pub layer LocalBlobStore(move root: str): BlobStore needs { std.sys.Fs } {
     fn lut(key: Option<str>) -> Option<heme.ops.CubeLut> fails { Error } {
         let id = key ?? return .None
         let path = lut_path(root,id)?
-        if tables.with({ c => c.lookup(id) }) is .Some(hit) {
+        if tables.with({ mut c => lut_cache_get(mut c,id) }) is .Some(hit) {
             let st = try {
                 std.sys.Fs.lstat(path)?
             } catch {
@@ -122,8 +122,10 @@ pub layer LocalBlobStore(move root: str): BlobStore needs { std.sys.Fs } {
             return .Some(move hit)
         }
         let bytes = read_lut(path)? ?? return .None
-        let parsed = tables.with { mut c => try c.install(id,bytes) }
-        match move parsed { .Ok(table) => .Some(move table), .Err(err) => fail err }
+        if lut_key(bytes) != id { fail .InvalidParameter { detail: "LUT content mismatch" } }
+        let table = parse_lut(bytes)?
+        tables.with { mut c => lut_cache_insert(mut c,id,table) }
+        .Some(move table)
     }
 
     fn put(key: str, bytes: [u8]) fails { std.sys.IoError, Error } {

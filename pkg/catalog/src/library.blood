@@ -125,10 +125,18 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
     fn content_id(hash: str) -> str {
         db.with { mut log =>
             if log.replacements.lookup(hash) is .Some(id) { return id.clone() }
-            if log.slots.lookup(hash) is .Some(i) && log.records[i].meta.linked_hash is .Some(current) && current != hash {
-                return std.enc.hex_32(std.hash.blake3("original-$hash"))
+            let candidate = hash.clone()
+            let n = 1u64
+            while log.slots.lookup(candidate) is .Some(i)
+                && log.records[i].meta.linked_hash is .Some(current) && current != hash {
+                candidate = if n == 1 {
+                    std.enc.hex_32(std.hash.blake3("original-$hash"))
+                } else {
+                    std.enc.hex_32(std.hash.blake3("original-$hash-$n"))
+                }
+                n += 1
             }
-            hash.clone()
+            move candidate
         }
     }
     fn linked_paths(root: str) -> Vec<str> {
@@ -253,7 +261,9 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
     fn ingest_checked(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8], restore_deleted: bool) -> bool fails { Error, std.sys.IoError } {
         if !valid_id(meta.id) || meta.source_id is .Some || meta.copy_label != ""
             || meta.width == 0 || meta.height == 0 || meta.orientation < 1 || meta.orientation > 8
-            || !valid_key(meta.thumb_key) || !valid_key(meta.preview_key) || !valid_storage(meta) {
+            || !valid_key(meta.thumb_key) || !valid_key(meta.preview_key) || !valid_storage(meta)
+            || (meta.f_number is .Some(f) && !(std.f64.is_finite(f) && f >= 0.0))
+            || (meta.focal_length_mm is .Some(fl) && !(std.f64.is_finite(fl) && fl >= 0.0)) {
             fail .InvalidParameter { detail: "invalid photo metadata" }
         }
         if meta.smart_preview_key is .Some(key) && key != blob_key("smart", meta.linked_hash ?? meta.id.clone(), "hsp1")? {

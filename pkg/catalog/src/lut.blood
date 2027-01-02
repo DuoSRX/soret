@@ -38,25 +38,49 @@ priv fn read_lut(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Erro
     .Some(bytes.into_vec())
 }
 
+priv struct CachedLut {
+    key: str,
+    table: heme.ops.CubeLut,
+}
+
 // Keep a bounded set of immutable tables per catalog so both sides of
 // Compare and recent photos reuse parsed data during slider drags.
 pub struct LutCache {
-    tables: Vec<(str,heme.ops.CubeLut)> = [],
+    tables: Vec<CachedLut> = [],
 }
 
 pub fn LutCache.lookup(cache: LutCache,key: str) -> Option<heme.ops.CubeLut> {
-    for (id,table) in cache.tables.view_of() {
-        if id == key { return .Some(table.clone()) }
+    for entry in cache.tables.view_of() {
+        if entry.key == key { return .Some(entry.table.clone()) }
     }
     .None
 }
 
+priv fn lut_cache_get(mut cache: LutCache,key: str) -> Option<heme.ops.CubeLut> {
+    for i in 0..cache.tables.len() {
+        if cache.tables[i].key == key {
+            let last = cache.tables.len() - 1
+            if i < last {
+                let entry = cache.tables.remove(i) ?? return .None
+                cache.tables.push(move entry)
+            }
+            return .Some(cache.tables[last].table.clone())
+        }
+    }
+    .None
+}
+
+priv fn lut_cache_insert(mut cache: LutCache,key: str,table: heme.ops.CubeLut) {
+    if lut_cache_get(mut cache,key) is .Some { return }
+    if cache.tables.len() == 4 { let _ = cache.tables.remove(0) ?? return }
+    cache.tables.push(CachedLut { key: key.clone(), table: table.clone() })
+}
+
 pub fn LutCache.install(mut cache: LutCache,key: str,bytes: [u8]) -> heme.ops.CubeLut fails { Error } {
-    if cache.lookup(key) is .Some(hit) { return move hit }
+    if lut_cache_get(mut cache,key) is .Some(hit) { return move hit }
     if lut_key(bytes) != key { fail .InvalidParameter { detail: "LUT content mismatch" } }
     let table = parse_lut(bytes)?
-    if cache.tables.len() == 4 { let _ = cache.tables.remove(0) ?? return move table }
-    cache.tables.push((key.clone(),table.clone()))
+    lut_cache_insert(mut cache,key,table)
     move table
 }
 

@@ -59,6 +59,7 @@ pub struct SyncLog {
     // Winners point into ops, including tombstones and the latest audit stamp.
     winners: Map<str, u64>,
     records: Vec<PhotoRecord> = [],
+    history_ops: Vec<Vec<u64>> = [],
     index: SearchIndex,
     albums: Map<str, str>,
     roots: Vec<str> = [],
@@ -147,6 +148,8 @@ priv fn validate_op(op: SyncOp) fails { Error } {
     if !valid_id(op.photo_id) || op.op_id.trim() == "" || op.client_id.trim() == "" {
         fail .InvalidParameter { detail: "expected photo, operation and client IDs" }
     }
+    check_text(op.op_id, 256)?
+    check_text(op.client_id, 128)?
     if op.op_id.starts_with("ingest-") {
         let .UpsertPhoto(meta) = op.kind else { fail .InvalidParameter { detail: "reserved ingest operation ID" } }
         // Earlier logs used the content ID alone.
@@ -186,13 +189,16 @@ priv fn validate_op(op: SyncOp) fails { Error } {
                 fail .InvalidParameter { detail: "invalid smart preview key" }
             }
             if m.source_id is .Some || m.copy_label != "" || m.id != op.photo_id || m.width == 0 || m.height == 0 || m.orientation < 1 || m.orientation > 8
-                || !valid_key(m.thumb_key) || !valid_key(m.preview_key) || !valid_storage(m) {
+                || !valid_key(m.thumb_key) || !valid_key(m.preview_key) || !valid_storage(m)
+                || (m.f_number is .Some(f) && !(std.f64.is_finite(f) && f >= 0.0))
+                || (m.focal_length_mm is .Some(fl) && !(std.f64.is_finite(fl) && fl >= 0.0)) {
                 fail .InvalidParameter { detail: "invalid photo metadata" }
             }
         },
         .SetRating(v) => if v > 5 { fail .InvalidParameter { detail: "rating outside [0,5]" } },
         .AddTag(v) | .RemoveTag(v) | .AddToAlbum(v) | .RemoveFromAlbum(v) => {
             if v.trim() == "" { fail .InvalidParameter { detail: "empty membership" } }
+            check_text(v, 256)?
         },
         .SetRecipe(r) => r.validate()?,
         .SaveSnapshot { snapshot_id, name, recipe } => {
@@ -311,22 +317,30 @@ priv fn current_cover(log: SyncLog, i: u64) -> Option<CoverStamp> {
     .Some(CoverStamp { timestamp_ms: op.timestamp_ms, op_id: op.op_id.clone() })
 }
 
-priv fn refresh_row(mut log: SyncLog, i: u64) {
+priv fn refresh_row(mut log: SyncLog, i: u64, indexing: bool = true) {
     if log.records[i].meta.source_id is .None && log.records[i].meta.linked_path is .Some(path) {
         log.linked.insert(resolved_path_key(path,std.path.host_flavor()),i)
     }
+    if !indexing { return }
     let cover = current_cover(log, i)
     log.records[i].state.stack_cover = cover is .Some
     update_row(mut log.index, i, log.records[i], move cover)
 }
 
+priv fn is_history_op(kind: SyncOpKind) -> bool {
+    kind is .UpsertPhoto | .CreateVirtualCopy | .SetRecipe | .ResetRecipe
+        | .SaveSnapshot | .RenameSnapshot | .DeleteSnapshot
+}
+
 // A revision identifies a change to the rendered recipe on this server.
-priv fn apply_photo(mut log: SyncLog, op: SyncOp, winner: bool) -> Option<u64> {
+priv fn apply_photo(mut log: SyncLog, op: SyncOp, winner: bool, indexing: bool = true) -> Option<u64> {
     let i = log.slots.lookup(op.photo_id) ?? log.records.len()
     if i == log.records.len() {
         let record = new_record(log, op) ?? return .None
         log.slots.insert(op.photo_id.clone(), i)
         log.records.push(move record)
+        let hist: Vec<u64> = []
+        log.history_ops.push(move hist)
     }
     if wins(mut log, op, "audit") {
         log.records[i].state.updated_at_ms = op.timestamp_ms
@@ -346,13 +360,28 @@ priv fn apply_photo(mut log: SyncLog, op: SyncOp, winner: bool) -> Option<u64> {
                 if log.records[j].meta.source_id is .Some(root) && root == master.id {
                     let meta = copy_meta(master, log.records[j].meta.id, log.records[j].meta.copy_label)
                     log.records[j].meta = move meta
-                    refresh_row(mut log, j)
+                    refresh_row(mut log, j, indexing)
                 }
             }
         }
-        if op.kind is .UpsertPhoto && log.records[i].meta.linked_path is .Some(old) {
-            let _ = log.linked.remove(resolved_path_key(old,std.path.host_flavor()))
-            if log.records[i].meta.linked_hash is .Some(hash) { let _ = log.replacements.remove(hash) }
+        if op.kind is .UpsertPhoto {
+            if log.records[i].meta.linked_path is .Some(old) {
+                let key = resolved_path_key(old,std.path.host_flavor())
+                if log.linked.lookup(key) == .Some(i) { let _ = log.linked.remove(key) }
+            }
+            if log.records[i].meta.linked_hash is .Some(hash) {
+                if log.replacements.lookup(hash) is .Some(owner) && owner == log.records[i].meta.id {
+                    let _ = log.replacements.remove(hash)
+                    for j in 0..log.records.len() {
+                        if j != i && log.records[j].meta.source_id is .None
+                            && log.records[j].meta.linked_hash is .Some(other) && other == hash
+                            && log.records[j].meta.id != hash {
+                            log.replacements.insert(hash.clone(), log.records[j].meta.id.clone())
+                            break
+                        }
+                    }
+                }
+            }
         }
         if op.kind is .UpsertPhoto(m) && m.linked_hash is .Some(hash) && hash != m.id {
             log.replacements.insert(hash.clone(),m.id.clone())
@@ -363,18 +392,22 @@ priv fn apply_photo(mut log: SyncLog, op: SyncOp, winner: bool) -> Option<u64> {
     .None
 }
 
-priv fn apply_logged(mut log: SyncLog, move op: SyncOp) -> bool {
+priv fn apply_logged(mut log: SyncLog, move op: SyncOp, indexing: bool = true) -> bool {
     let winner = folder_op(op.kind) || wins(mut log, op, group(op.kind))
     let changed: Option<u64> = .None
     match op.kind {
-        .AddFolder(_) | .RemoveFolder(_) | .RelocateFolder { .. } => apply_folder(mut log,op),
+        .AddFolder(_) | .RemoveFolder(_) | .RelocateFolder { .. } => apply_folder(mut log, op, indexing),
         .SaveSmartAlbum { name, query } => if winner { log.albums.insert(name.clone(), query.clone()) },
         .DeleteSmartAlbum(name) => if winner { let _ = log.albums.remove(name) },
-        _ => changed = apply_photo(mut log, op, winner),
+        _ => changed = apply_photo(mut log, op, winner, indexing),
     }
-    log.seen.insert(op.op_id.clone(), log.seq())
+    let idx = log.seq()
+    if is_history_op(op.kind) && log.slots.lookup(op.photo_id) is .Some(slot) {
+        log.history_ops[slot].push(idx)
+    }
+    log.seen.insert(op.op_id.clone(), idx)
     log.ops.push(move op)
-    if changed is .Some(i) { refresh_row(mut log, i) }
+    if changed is .Some(i) { refresh_row(mut log, i, indexing) }
     winner
 }
 
@@ -432,7 +465,7 @@ pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fa
             if op.seq != next || log.seen.contains(op.op_id)
                 || (try validate_new(log, op, created, false, std.u64.MAX)).is_err() { fail .CorruptLog { line: next } }
             if (try prepare_snapshot(log, [], mut snapshot_edits, op, true)).is_err() { fail .CorruptLog { line: next } }
-            let _ = apply_logged(mut log, move op)
+            let _ = apply_logged(mut log, move op, false)
         }
         start = i + 1
     }
@@ -442,6 +475,11 @@ pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fa
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.truncate(fd, start)?
         std.sys.Fs.sync(fd, .Stable)?
+    }
+    for i in 0..log.records.len() {
+        let cover = current_cover(log, i)
+        log.records[i].state.stack_cover = cover is .Some
+        update_row(mut log.index, i, log.records[i], move cover)
     }
     move log
 }
@@ -474,7 +512,7 @@ priv fn validate_new(log: SyncLog, op: SyncOp, created: Map<str, str>, client: b
         validate_folder(log,op.kind)?
     } else if op.kind is .SaveSmartAlbum { query, .. } {
         check_text(query, 8192)?
-        let _ = parse_query(log.index, query)?
+        validate_query(log, created, query)?
     } else if op.kind is .CreateVirtualCopy { source_id, .. } {
         if log.contains(op.photo_id) || created.contains(op.photo_id) {
             fail .InvalidParameter { detail: "photo ID already in use" }
@@ -494,6 +532,12 @@ priv fn validate_new(log: SyncLog, op: SyncOp, created: Map<str, str>, client: b
         }
     } else if !catalog_op(op.kind) && !log.contains(op.photo_id) && !created.contains(op.photo_id) {
         fail .MissingPhoto
+    }
+    if client && op.kind is .SetDeleted(false) {
+        if log.slots.lookup(op.photo_id) is .Some(i) && log.records[i].meta.linked_path is .Some(path)
+            && folder_for(log.roots, path) is .None {
+            fail .InvalidParameter { detail: "original folder is not registered" }
+        }
     }
     if client && (op.op_id.starts_with("restore-") || op.op_id.starts_with("repair-")
         || op.op_id.starts_with("auto-stack-") || op.op_id.starts_with("folder-")) {
@@ -650,6 +694,9 @@ priv fn restore_deleted(mut log: SyncLog, id: str) -> bool
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
     let i = log.slots.lookup(id) ?? fail .MissingPhoto
     if !log.records[i].state.deleted { return false }
+    if log.records[i].meta.linked_path is .Some(path) && folder_for(log.roots, path) is .None {
+        fail .InvalidParameter { detail: "original folder is not registered" }
+    }
     let ops: Vec<SyncOp> = []
     commit_restore(mut log,id,mut ops,0)?
     true
@@ -678,8 +725,10 @@ priv fn record_ingest(mut log: SyncLog, meta: PhotoMeta) -> bool
         }
         prior.thumb_size = meta.thumb_size
         prior.preview_size = meta.preview_size
-        prior.smart_preview_key = meta.smart_preview_key.clone()
-        prior.smart_preview_size = meta.smart_preview_size
+        if meta.smart_preview_key is .Some {
+            prior.smart_preview_key = meta.smart_preview_key.clone()
+            prior.smart_preview_size = meta.smart_preview_size
+        }
         if prior == log.records[i].meta { return restore_deleted(mut log, meta.id)? }
         let ms = next_stamp(log, "${meta.id}/meta")?
         let ops: Vec<SyncOp> = [SyncOp {
@@ -747,7 +796,6 @@ pub fn SyncLog.apply_recipe_if_rev(mut log: SyncLog, photo_id: str, epoch: str, 
     if result.current_recipe_rev != expected_recipe_rev {
         return recipe_conflict(result.current_recipe_rev,result.updated_at_ms,result.seq)
     }
-    recipe.validate()?
     let key = "$photo_id/recipe"
     let ms = if log.winners.contains(key) { next_stamp(log, key)? } else { now_ms() }
     let op = SyncOp { photo_id: photo_id.clone(), client_id: client_id.clone(), op_id: op_id.clone(),

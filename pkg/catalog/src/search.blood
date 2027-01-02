@@ -63,7 +63,7 @@ priv struct TextRow {
     month: u32,
     title: str,
     caption: str,
-    stack: str,
+    stack: u32,
     path: str,
     // The original's ID, for an original and all of its virtual copies.
     source: str,
@@ -83,6 +83,8 @@ priv struct Names {
     folded: Vec<str> = [],
 }
 
+priv fn Names.new() -> Names { Names { slots: Map.new<str, u32>() } }
+
 priv fn intern(mut names: Names, name: str) -> u32 {
     if names.slots.lookup(name) is .Some(i) { return i }
     let i = names.display.len().to_u32()
@@ -97,11 +99,26 @@ pub struct SearchIndex {
     text: Vec<TextRow> = [],
     summaries: Vec<PhotoSummary> = [],
     ids: Map<str, u64>,
-    names: Names,
+    cameras: Names,
+    lenses: Names,
+    tags: Names,
+    albums: Names,
+    months: Names,
+    stacks: Names,
 }
 
 pub fn SearchIndex.new() -> SearchIndex {
-    SearchIndex { ids: Map.new<str, u64>(), names: Names { slots: Map.new<str, u32>() } }
+    let stacks = Names.new()
+    let _ = intern(mut stacks, "")
+    SearchIndex {
+        ids: Map.new<str, u64>(),
+        cameras: Names.new(),
+        lenses: Names.new(),
+        tags: Names.new(),
+        albums: Names.new(),
+        months: Names.new(),
+        stacks: move stacks,
+    }
 }
 
 pub fn SearchIndex.upsert(mut idx: SearchIndex, r: PhotoRecord) fails { Error } {
@@ -125,7 +142,7 @@ priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord, move cover: Opt
         phash: r.meta.phash, ingested: r.meta.ingested_at_ms,
         focal: r.meta.focal_length_mm ?? -1.0, aperture: r.meta.f_number ?? -1.0,
         iso: if r.meta.iso is .Some(iso) { iso.to_i64() } else { -1 },
-        camera: intern(mut idx.names, camera), lens: intern(mut idx.names, r.meta.lens),
+        camera: intern(mut idx.cameras, camera), lens: intern(mut idx.lenses, r.meta.lens),
         bits, rating: r.state.rating,
     }
     let date = (effective_capture(r) ?? "").replace(":", "-").replace(" ", "t").lower()
@@ -133,15 +150,16 @@ priv fn update_row(mut idx: SearchIndex, i: u64, r: PhotoRecord, move cover: Opt
         let prefix = date[0..7]
         if (try std.time.parse_date("$prefix-01")).is_ok() { prefix.clone() } else { "" }
     } else { "" }
+    let stack = if r.state.stack_id is .Some(s) { intern(mut idx.stacks, s) } else { 0u32 }
     let text = TextRow {
         path: if r.meta.linked_path is .Some(p) { resolved_path_key(p,std.path.host_flavor()) } else { "" },
         name: r.meta.filename.lower(), make: r.meta.make.lower(), model: r.meta.model.lower(),
-        date: move date, month: intern(mut idx.names, month),
+        date: move date, month: intern(mut idx.months, month),
         title: r.state.title.lower(), caption: r.state.caption.lower(),
-        stack: r.state.stack_id.clone() ?? "", source: r.meta.source_id.clone() ?? r.meta.id.clone(), cover: move cover,
+        stack, source: r.meta.source_id.clone() ?? r.meta.id.clone(), cover: move cover,
     }
-    for tag in r.state.tags { text.tags.push(intern(mut idx.names, tag)) }
-    for album in r.state.albums { text.albums.push(intern(mut idx.names, album)) }
+    for tag in r.state.tags { text.tags.push(intern(mut idx.tags, tag)) }
+    for album in r.state.albums { text.albums.push(intern(mut idx.albums, album)) }
     if i == idx.rows.len() {
         idx.ids.insert(r.meta.id.clone(), i)
         idx.rows.push(row)
@@ -163,22 +181,22 @@ priv fn has(names: Names, ids: [u32], value: str, exact: bool) -> bool {
     false
 }
 
-priv fn matches_text(names: Names, row: Row, text: TextRow, term: Term) -> bool {
+priv fn matches_text(idx: SearchIndex, row: Row, text: TextRow, term: Term) -> bool {
     match term {
-        .Text(v) => text.name.contains(v) || names.folded[row.camera.to_u64()].contains(v)
-            || names.folded[row.lens.to_u64()].contains(v) || has(names, text.tags, v, false)
-            || has(names, text.albums, v, false) || text.title.contains(v) || text.caption.contains(v),
+        .Text(v) => text.name.contains(v) || idx.cameras.folded[row.camera.to_u64()].contains(v)
+            || idx.lenses.folded[row.lens.to_u64()].contains(v) || has(idx.tags, text.tags, v, false)
+            || has(idx.albums, text.albums, v, false) || text.title.contains(v) || text.caption.contains(v),
         .Title(v) => text.title.contains(v),
         .Caption(v) => text.caption.contains(v),
         .Folder(v) => text.path.starts_with(v),
-        .Stack(v) => text.stack == v,
+        .Stack(v) => text.stack != 0 && idx.stacks.display[text.stack.to_u64()] == v,
         .Source(v) => text.source == v,
-        .Camera(v) => names.folded[row.camera.to_u64()].contains(v),
+        .Camera(v) => idx.cameras.folded[row.camera.to_u64()].contains(v),
         .Make(v) => text.make.contains(v),
         .Model(v) => text.model.contains(v),
-        .Lens(v) => names.folded[row.lens.to_u64()].contains(v),
-        .Tag(v) => has(names, text.tags, v, true),
-        .Album(v) => has(names, text.albums, v, true),
+        .Lens(v) => idx.lenses.folded[row.lens.to_u64()].contains(v),
+        .Tag(v) => has(idx.tags, text.tags, v, true),
+        .Album(v) => has(idx.albums, text.albums, v, true),
         .Date(a, b) => text.date != "" && text.date >= a && text.date < b,
     }
 }
@@ -194,10 +212,10 @@ priv fn matches(idx: SearchIndex, i: u64, query: Query) -> bool {
             .Focal => row.focal, .Aperture => row.aperture,
             .Iso => row.iso.to_f64(), .Rating => row.rating.to_f64(),
         }
-        if v < n.low || v > n.high || (n.open_low && v == n.low) || (n.open_high && v == n.high) { return false }
+        if !(v >= n.low && v <= n.high) || (n.open_low && v == n.low) || (n.open_high && v == n.high) { return false }
     }
     for term in query.terms {
-        if !matches_text(idx.names, row, idx.text[i], term) { return false }
+        if !matches_text(idx, row, idx.text[i], term) { return false }
     }
     true
 }
@@ -255,24 +273,30 @@ priv fn order(idx: SearchIndex, mut hits: Vec<u64>, sort: Sort, similar: Option<
     }
 }
 
-priv fn consider_cover(idx: SearchIndex, mut covers: Map<str, u64>, i: u64) {
+priv fn consider_cover(idx: SearchIndex, mut covers: Vec<u64>, i: u64) {
     let t = idx.text[i]
+    let s = t.stack.to_u64()
+    if s == 0 { return }
     let candidate = t.cover ?? return
-    if covers.lookup(t.stack) is .Some(prev) && idx.text[prev].cover is .Some(best) {
+    let prev = covers[s]
+    if prev != std.u64.MAX && idx.text[prev].cover is .Some(best) {
         if candidate.timestamp_ms < best.timestamp_ms
             || (candidate.timestamp_ms == best.timestamp_ms && candidate.op_id <= best.op_id) { return }
     }
-    covers.insert(t.stack.clone(), i)
+    covers[s] = i
 }
 
 // The newest matching cover wins regardless of grid order. Only stacks
 // without a matching cover fall back to their first sorted member.
-priv fn collapse(idx: SearchIndex, mut hits: Vec<u64>, mut covers: Map<str, u64>) {
+priv fn collapse(idx: SearchIndex, mut hits: Vec<u64>, mut covers: Vec<u64>) {
     for i in hits {
-        let t = idx.text[i]
-        if t.stack != "" && !covers.contains(t.stack) { covers.insert(t.stack.clone(), i) }
+        let s = idx.text[i].stack.to_u64()
+        if s != 0 && covers[s] == std.u64.MAX { covers[s] = i }
     }
-    hits.retain { i => idx.text[i].stack == "" || covers.lookup(idx.text[i].stack) == .Some(i) }
+    hits.retain { i =>
+        let s = idx.text[i].stack.to_u64()
+        s == 0 || covers[s] == i
+    }
 }
 
 pub fn SearchIndex.search(idx: SearchIndex, q: str, sort: str = "date_desc", offset: u64 = 0,
@@ -284,21 +308,20 @@ priv fn search_page(idx: SearchIndex, q: str, sort: str, offset: u64, limit: u64
     full_facets: bool, collapse_stacks: bool) -> Page fails { Error } {
     let ordering = parse_sort(sort)?
     let query = parse_query(idx, q)?
+    let count_deleted = (query.mask & 128) == 0 || (query.bits & 128) != 0
     let hits = Vec.with_capacity<u64>(idx.rows.len())
     let facets = Facets {}
-    let n = idx.names.display.len()
-    let cameras = Vec.filled<u64>(n, 0)
-    let lenses = Vec.filled<u64>(n, 0)
-    let tags = Vec.filled<u64>(n, 0)
-    let albums = Vec.filled<u64>(n, 0)
-    let dates = Vec.filled<u64>(n, 0)
-    let stacks = Map.new<str, u64>()
-    let covers = Map.new<str, u64>()
+    let cameras = Vec.filled<u64>(idx.cameras.display.len(), 0)
+    let lenses = Vec.filled<u64>(idx.lenses.display.len(), 0)
+    let tags = Vec.filled<u64>(idx.tags.display.len(), 0)
+    let albums = Vec.filled<u64>(idx.albums.display.len(), 0)
+    let dates = Vec.filled<u64>(idx.months.display.len(), 0)
+    let stacks = Vec.filled<u64>(idx.stacks.display.len(), 0)
+    let covers = Vec.filled<u64>(idx.stacks.display.len(), std.u64.MAX)
     for i in 0..idx.rows.len() {
-        if !full_facets && idx.text[i].stack != "" && (query.include_deleted || idx.rows[i].bits & 128 == 0) {
-            let stack = idx.text[i].stack
-            let count = stacks.lookup(stack) ?? 0
-            stacks.insert(stack.clone(), count + 1)
+        let stack = idx.text[i].stack.to_u64()
+        if !full_facets && stack != 0 && (count_deleted || idx.rows[i].bits & 128 == 0) {
+            stacks[stack] += 1
         }
         if !matches(idx, i, query) { continue }
         if idx.text[i].cover is .Some { consider_cover(idx, mut covers, i) }
@@ -318,11 +341,11 @@ priv fn search_page(idx: SearchIndex, q: str, sort: str, offset: u64, limit: u64
         for id in idx.text[i].albums { albums[id.to_u64()] += 1 }
     }
     facets.total = hits.len()
-    facets.cameras = top(idx.names, cameras, full_facets)
-    facets.lenses = top(idx.names, lenses, full_facets)
-    facets.tags = top(idx.names, tags, full_facets)
-    facets.albums = top(idx.names, albums, full_facets)
-    facets.dates = top(idx.names, dates, true)
+    facets.cameras = top(idx.cameras, cameras, full_facets)
+    facets.lenses = top(idx.lenses, lenses, full_facets)
+    facets.tags = top(idx.tags, tags, full_facets)
+    facets.albums = top(idx.albums, albums, full_facets)
+    facets.dates = top(idx.months, dates, true)
     facets.dates.sort_by { a, b => std.text.cmp(b.name, a.name) }
     if !full_facets {
         order(idx, mut hits, ordering, query.similar)
@@ -331,10 +354,12 @@ priv fn search_page(idx: SearchIndex, q: str, sort: str, offset: u64, limit: u64
     let items: Vec<PhotoSummary> = []
     let start = std.num.min(offset, hits.len())
     for i in start..(start + std.num.min(limit, hits.len() - start)) {
-        let item = idx.summaries[hits[i]].clone()
-        if item.stack_id is .Some(stack) {
-            item.stack_count = stacks.lookup(stack) ?? 0
-            item.stack_cover = item.stack_cover && covers.lookup(stack) == .Some(hits[i])
+        let row_idx = hits[i]
+        let item = idx.summaries[row_idx].clone()
+        let s = idx.text[row_idx].stack.to_u64()
+        if s != 0 {
+            item.stack_count = stacks[s]
+            item.stack_cover = item.stack_cover && covers[s] == row_idx
         }
         items.push(move item)
     }

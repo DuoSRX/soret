@@ -116,7 +116,7 @@ priv fn change_label(a: Recipe, b: Recipe) -> str {
 // Sequence order is commit order. Ignore stale LWW writes and metadata
 // repairs. Keep step indices so a long history only clones the requested tail.
 pub fn SyncLog.history(log: SyncLog, photo_id: str, limit: u64 = 200) -> Vec<HistoryEntry> fails { Error } {
-    if !log.contains(photo_id) { fail .MissingPhoto }
+    let slot = log.slots.lookup(photo_id) ?? fail .MissingPhoto
     if limit == 0 { return [] }
     let steps: Vec<u64> = []
     let last: Option<u64> = .None
@@ -124,9 +124,8 @@ pub fn SyncLog.history(log: SyncLog, photo_id: str, limit: u64 = 200) -> Vec<His
     let snapshot_winners = Map.new<str, u64>()
     let saved = PhotoState {}
     let labels: Vec<str> = []
-    for i in 0..log.ops.len() {
+    for i in log.history_ops[slot] {
         let op = log.ops[i]
-        if op.photo_id != photo_id { continue }
         let label = match op.kind {
             .UpsertPhoto(_) => if steps.is_empty() { "Original" } else { continue },
             .CreateVirtualCopy { .. } => {

@@ -108,7 +108,7 @@ priv fn relocated_path(path: str, old: str, root: str, flavor: std.path.PathFlav
 
 // A single durable log entry updates every master and virtual copy, including
 // trashed rows. Replay does not require the source or destination to be mounted.
-priv fn apply_folder(mut log: SyncLog, op: SyncOp) {
+priv fn apply_folder(mut log: SyncLog, op: SyncOp, indexing: bool = true) {
     if op.kind is .AddFolder(root) { membership(mut log.roots,root,true); return }
     let old = match op.kind {
         .RemoveFolder(path) | .RelocateFolder { old_root: path, .. } => path.clone(),
@@ -132,7 +132,7 @@ priv fn apply_folder(mut log: SyncLog, op: SyncOp) {
             log.records[i].state.deleted = true
             log.winners.insert("${log.records[i].meta.id}/deleted",log.seq())
         }
-        refresh_row(mut log,i)
+        refresh_row(mut log,i,indexing)
     }
 }
 

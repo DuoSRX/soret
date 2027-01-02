@@ -20,12 +20,17 @@ priv enum Term {
 priv struct Query {
     impossible: bool = false,
     mask: u16 = 0,
-    include_deleted: bool = false,
     distance: u64 = 16,
     bits: u16 = 0,
     numbers: Vec<Numeric> = [],
     terms: Vec<Term> = [],
     similar: Option<u64> = .None,
+}
+
+priv struct ParsedQuery {
+    query: Query,
+    similar_ids: Vec<str> = [],
+    last_similar_is_id: bool = false,
 }
 
 priv fn number(s: str, field: NumericField) -> f64 fails { Error } {
@@ -104,8 +109,11 @@ priv fn filter_bits(mut q: Query, mask: u16, bits: u16) {
     q.bits |= bits
 }
 
-priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
+priv fn parse_query_raw(text: str) -> ParsedQuery fails { Error } {
     let q = Query {}
+    let has_deleted = false
+    let similar_ids: Vec<str> = []
+    let last_similar_is_id = false
     for raw in tokens(text) {
         let token = raw.lower()
         let pair = token.splitn(":", 2)
@@ -141,7 +149,7 @@ priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
             "stars" | "rating" => q.numbers.push(numeric(.Rating, v)?),
             "date" => q.terms.push(date_term(v)?),
             "deleted" => {
-                q.include_deleted = true
+                has_deleted = true
                 match v {
                     "only" | "true" => filter_bits(mut q, 128, 128),
                     "false" => filter_bits(mut q, 128, 0),
@@ -170,14 +178,31 @@ priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
                 let id = parts[0]
                 if id.len() == 16 && std.enc.is_lower_hex(id) {
                     q.similar = .Some(std.num.parse_u64_radix(id, 16) ?? fail .InvalidParameter { detail: "invalid pHash" })
+                    last_similar_is_id = false
                 } else {
-                    let i = idx.ids.lookup(id) ?? fail .MissingPhoto
-                    q.similar = .Some(idx.rows[i].phash)
+                    similar_ids.push(id.clone())
+                    last_similar_is_id = true
                 }
             },
             _ => q.terms.push(.Text(token.clone())),
         }
     }
-    if !q.include_deleted { q.mask |= 128 }
-    move q
+    if !has_deleted { q.mask |= 128 }
+    ParsedQuery { query: move q, similar_ids: move similar_ids, last_similar_is_id }
+}
+
+priv fn parse_query(idx: SearchIndex, text: str) -> Query fails { Error } {
+    let parsed = parse_query_raw(text)?
+    for id in parsed.similar_ids.view_of() {
+        let i = idx.ids.lookup(id) ?? fail .MissingPhoto
+        if parsed.last_similar_is_id { parsed.query.similar = .Some(idx.rows[i].phash) }
+    }
+    move parsed.query
+}
+
+priv fn validate_query(log: SyncLog, created: Map<str, str>, text: str) fails { Error } {
+    let parsed = parse_query_raw(text)?
+    for id in parsed.similar_ids.view_of() {
+        if !log.slots.contains(id) && !created.contains(id) { fail .MissingPhoto }
+    }
 }

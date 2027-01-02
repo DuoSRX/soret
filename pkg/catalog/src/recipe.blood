@@ -351,6 +351,7 @@ priv fn sliders(values: [f32]) fails { Error } {
 }
 
 priv fn check_points(points: [CurvePoint]) fails { Error } {
+    if points.len() > 256 { fail .InvalidParameter { detail: "curve exceeds 256 points" } }
     let last = -1.0f32
     for p in points {
         if !within(p.x, 0.0f32, 1.0f32) || !within(p.y, 0.0f32, 1.0f32) || p.x <= last {
