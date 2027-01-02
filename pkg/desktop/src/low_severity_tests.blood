@@ -271,8 +271,13 @@ test "UI polish: scope_title unescaping, neutral wheel double-click preserves Re
     let s = sample_state()
     s.query = "tag:\"5\\\" print\" album:\"Proofs\\\\5\\\" print\""
     assert scope_title(s) == "Tag: 5\" print · Album: Proofs\\5\" print"
-    s.query = "folder:\"C:\\\\Users\\\\Photos\\\\Day 1\""
-    assert scope_title(s) == "Folder: Day 1"
+    if std.os.windows() {
+        s.query = "folder:\"C:\\\\Users\\\\Photos\\\\Day 1\""
+        assert scope_title(s) == "Folder: Day 1"
+    } else {
+        s.query = "folder:\"/Users/Photos/Day \\\"1\\\"\""
+        assert scope_title(s) == "Folder: Day \"1\""
+    }
     s.query = "lens:\"50mm \\\"Pro\\\"\""
     assert scope_title(s) == "Lens: 50mm \"Pro\""
 
