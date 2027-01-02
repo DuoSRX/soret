@@ -71,3 +71,82 @@ test "model deletion updates storage and capabilities without inference or a dow
         assert storage_bytes() == 0 && !ai_capabilities().models_installed.contains(m.id)
     }
 }
+
+priv fn tiff_field(mut bytes: Vec<u8>,tag: u16,kind: u16,count: u32,value: u32) {
+    bytes.push_u16_le(tag)
+    bytes.push_u16_le(kind)
+    bytes.push_u32_le(count)
+    bytes.push_u32_le(value)
+}
+
+priv fn bayer_dng_fixture() -> Vec<u8> {
+    let data: Vec<u8> = b"II\x2a\x00\x08\x00\x00\x00"
+    data.push_u16_le(15)
+    tiff_field(mut data,256,4,1,32)
+    tiff_field(mut data,257,4,1,24)
+    tiff_field(mut data,258,3,1,14)
+    tiff_field(mut data,259,3,1,1)
+    tiff_field(mut data,262,3,1,32803)
+    tiff_field(mut data,271,2,6,200)
+    tiff_field(mut data,273,4,1,320)
+    tiff_field(mut data,274,3,1,1)
+    tiff_field(mut data,277,3,1,1)
+    tiff_field(mut data,279,4,1,1536)
+    tiff_field(mut data,0x828d,3,2,0x00020002)
+    tiff_field(mut data,0x828e,1,4,0x02010100)
+    tiff_field(mut data,0xc612,1,4,0x00000401)
+    tiff_field(mut data,0xc61a,3,1,512)
+    tiff_field(mut data,0xc621,10,9,224)
+    data.push_u32_le(0)
+    data.resize_u8(200,0)
+    data.push_bytes(b"RICOH\x00")
+    data.resize_u8(224,0)
+    let cm = [7662i32,-2686,-660,-5240,12965,2530,-796,1508,6167]
+    for v in cm {
+        data.push_u32_le(v.to_u32())
+        data.push_u32_le(10000u32)
+    }
+    data.resize_u8(320,0)
+    for i in 0..768u64 { data.push_u16_le((2048+(i%64)*128).to_u16()) }
+    move data
+}
+
+test "linked and managed Bayer RAWs reuse cached derivatives without inference" {
+    let root = if std.path.host_flavor() == .Windows { "C:/shoot" } else { "/shoot" }
+    provide { Native,Quiet,soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        if Native.enabled() == 0 { return }
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all(root)?
+        let raw = bayer_dng_fixture()
+        std.sys.Fs.write("$root/sensor.dng",raw)?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log) } {
+            let report = soret.ingest.add_folder(root)
+            assert report.added == 1
+            let linked = soret.catalog.Library.photo(report.photo_ids[0])?.meta
+            assert linked.linked_path is .Some && linked.is_raw
+            let source = physical(linked)
+            let miss: Option<str> = try denoise(linked,BAYER)
+            assert miss is .None
+            for full in [true,false] {
+                soret.catalog.BlobStore.put(derivative_key(source,BAYER,full),b"cached")?
+            }
+            assert denoise(linked,BAYER)? == BAYER
+            assert denoise(linked,"")? == BAYER
+            std.sys.Fs.remove("$root/sensor.dng")?
+            let offline: Option<str> = try denoise(linked,BAYER)
+            assert offline is .None
+            let managed_id = std.enc.hex_32(std.hash.blake3("managed-raw"))
+            for full in [true,false] {
+                soret.catalog.BlobStore.put(derivative_key(managed_id,BAYER,full),b"cached")?
+            }
+            let managed = soret.catalog.PhotoMeta {
+                id: managed_id.clone(),filename: "managed.dng",width: 32,height: 24,is_raw: true,
+                original_key: "originals/missing.dng",
+            }
+            assert denoise(managed,"")? == BAYER
+            assert denoise(managed,BAYER)? == BAYER
+            let no_rgb: Option<str> = try denoise(managed,RGB)
+            assert no_rgb is .None
+        }
+    }
+}

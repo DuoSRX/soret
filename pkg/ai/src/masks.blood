@@ -28,7 +28,7 @@ priv fn clicked_object(mut alpha: [u8],width: u64,x: f32,y: f32) -> bool {
     seen[seed] = true
     while !queue.is_empty() {
         let i = queue.pop() ?? break
-        for j in [i.saturating_sub(width),i+width,if i%width > 0 { i-1 } else { i },if i%width+1 < width { i+1 } else { i }] {
+        for j in [if i >= width { i-width } else { i },i+width,if i%width > 0 { i-1 } else { i },if i%width+1 < width { i+1 } else { i }] {
             if j < alpha.len() && !seen[j] && alpha[j] >= 32 {
                 seen[j] = true
                 if alpha[j] >= 128 { queue.push(j) }
@@ -88,4 +88,13 @@ test "object fallback isolates the clicked foreground without wrapping rows" {
     assert !clicked_object(mut alpha,3,0.0,0.0)
     assert clicked_object(mut alpha,3,0.0,1.0)
     assert alpha == [0u8,0,0,255,180,0].to_vec()
+}
+
+test "object fallback on top row does not jump to pixel (0, 0)" {
+    let alpha = [255u8,0,240,0,0,200].to_vec()
+    assert clicked_object(mut alpha,3,0.9,0.0)
+    assert alpha == [0u8,0,240,0,0,200].to_vec()
+    let halo = [64u8,0,240,0,0,0].to_vec()
+    assert clicked_object(mut halo,3,0.9,0.0)
+    assert halo == [0u8,0,240,0,0,0].to_vec()
 }

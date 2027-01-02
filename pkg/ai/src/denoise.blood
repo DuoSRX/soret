@@ -188,7 +188,7 @@ priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
     if requested != "" && requested != BAYER && !force_rgb { fail bad("Unknown denoise model") }
     if Progress.cancelled() { fail bad("AI Denoise cancelled") }
     let source = physical(meta)
-    if meta.linked_path is .None && requested == BAYER && has_derivatives(source,requested) { return requested.clone() }
+    if meta.linked_path is .None && (requested == BAYER || requested == "") && has_derivatives(source,BAYER) { return BAYER.clone() }
     let raw = soret.catalog.original_bytes(meta)?
     let sensor: Option<heme.raw.Frame> = .None
     if !force_rgb && heme.raw.sniff_brand(raw) is .Some {
@@ -215,7 +215,7 @@ priv fn denoise(meta: soret.catalog.PhotoMeta,requested: str) -> str
         id = "denoise-rgb-${std.enc.hex_32(std.crypto.sha256(data))}"
         if force_rgb && requested != RGB && requested != id { fail bad("Configured RGB model does not match the requested SHA-256") }
     }
-    if requested != BAYER && has_derivatives(source,id) { return move id }
+    if has_derivatives(source,id) { return move id }
     if !ai_capabilities().ort_available { fail missing_model(BAYER) }
     if mosaic { data = weights(BAYER)? }
     if Progress.cancelled() { fail bad("AI Denoise cancelled") }

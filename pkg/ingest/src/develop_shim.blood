@@ -217,8 +217,8 @@ pub fn pick_color_range(src: heme.core.RasterImage, recipe: soret.catalog.Recipe
     let w = src.meta.width
     let h = src.meta.height
     let (u, v) = map_coords(recipe.crop, w, h, vx, vy, true)?
-    let cx = std.num.min(w - 1, (u * w.to_f32()).to_u32())
-    let cy = std.num.min(h - 1, (v * h.to_f32()).to_u32())
+    let cx = std.num.min(w - 1, (std.f32.clamp(u, 0.0, 1.0) * w.to_f32()).to_u32())
+    let cy = std.num.min(h - 1, (std.f32.clamp(v, 0.0, 1.0) * h.to_f32()).to_u32())
     // Match Heme's range guide radius and clipped box at the image edges.
     // Heme fetches the filter margins and any distant spot sources.
     let radius = std.num.max(1u32, std.num.max(w, h) / 600)

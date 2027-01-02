@@ -1010,6 +1010,32 @@ test "re-picking a desaturated sky samples earlier masks and excludes its own ad
     assert all.1 < 0.001 && pick_color_range(src, r, 0.5, 0.5, .Some(99))? == all
 }
 
+test "color pick handles extreme rotated and perspective crops at view boundaries" {
+    let src = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(40, 40, .F32, .LinearSrgb, .Rgb)?)?
+    for i in 0..1600u64 {
+        let channel = if i % 40 < 20 { 0u64 } else { 2u64 }
+        src.tile.f32_data[3*i+channel] = 1.0
+    }
+    for crop in [
+        soret.catalog.Crop { angle_deg: 25.0 },
+        soret.catalog.Crop { angle_deg: 45.0 },
+        soret.catalog.Crop { horizontal: 100.0, vertical: 100.0 },
+        soret.catalog.Crop { horizontal: -100.0, vertical: -100.0 },
+        soret.catalog.Crop { distortion: -100.0 },
+        soret.catalog.Crop { distortion: 100.0 },
+    ] {
+        let r = soret.catalog.Recipe { crop }
+        for vx in [0.0f32, 0.5f32, 1.0f32] {
+            for vy in [0.0f32, 0.5f32, 1.0f32] {
+                let (u, v) = map_coords(r.crop, 40, 40, vx, vy, true)?
+                let (hue, chroma) = pick_color_range(src, r, vx, vy)?
+                let expected = pick_color_range(src, soret.catalog.Recipe {}, std.f32.clamp(u, 0.0, 1.0), std.f32.clamp(v, 0.0, 1.0))?
+                assert (hue, chroma) == expected && chroma > 0.1
+            }
+        }
+    }
+}
+
 test "off-crop mask handles map in both directions within finite handle bounds" {
     let crop = soret.catalog.Crop { left: 0.25, right: 0.75, top: 0.25, bottom: 0.75 }
     let (u, v) = map_coords(crop, 40, 32, -0.25, 1.25, true)?
