@@ -25,15 +25,42 @@ priv fn cull_values(item: soret.catalog.PhotoSummary) -> CullValues {
     CullValues { rating: item.rating,flag: item.flag,color: item.color_label,stack: item.stack_id.clone(),cover: item.stack_cover }
 }
 
+pub fn State.is_marked(s: State, id: str) -> bool {
+    s.marked_set.contains(id)
+}
+
+pub fn State.mark_push(mut s: State, move id: str) {
+    if s.marked_set.insert(id.clone()) {
+        s.marked.push(move id)
+    }
+}
+
+pub fn State.mark_remove(mut s: State, id: str) {
+    if s.marked_set.remove(id) {
+        s.marked.retain { x => x != id }
+    }
+}
+
+pub fn State.set_marked(mut s: State, move ids: Vec<str>) {
+    s.marked.clear()
+    s.marked_set = Set.new<str>()
+    for id in move ids {
+        if s.marked_set.insert(id.clone()) {
+            s.marked.push(move id)
+        }
+    }
+}
+
 pub fn State.clear_marks(mut s: State) {
     s.marked.clear()
+    s.marked_set = Set.new<str>()
     s.offpage.clear()
 }
 
 pub fn State.retain_culling(mut s: State) {
     if s.marked.is_empty() { return }
     for p in s.items {
-        if s.marked.contains(p.id) { s.offpage.insert(p.id.clone(),cull_values(p)) }
+        if s.is_marked(p.id) { s.offpage.insert(p.id.clone(),cull_values(p)) }
     }
 }
 
@@ -126,10 +153,10 @@ pub fn State.activate_page(mut s: State, pos: u64) -> bool {
 priv fn choose_at(mut s: State, pos: u64, twice: bool, mark: bool, range: bool) {
     if s.navigating || pos >= s.total { return }
     let active = s.id()
-    if mark && !range && s.photo_at(pos) is .Some(item) && item.id != active && s.marked.contains(item.id) {
+    if mark && !range && s.photo_at(pos) is .Some(item) && item.id != active && s.is_marked(item.id) {
         // Removing a distant tile must not change the active page or
         // discard all remaining marks when the first one is off screen.
-        s.marked.retain { id => id != item.id }
+        s.mark_remove(item.id)
         return
     }
     let anchor = if s.anchor == "" { s.offset+s.selected } else { s.anchor_pos }
@@ -148,7 +175,7 @@ priv fn choose_at(mut s: State, pos: u64, twice: bool, mark: bool, range: bool) 
         s.anchor_pos = anchor
         s.select_range(first,end)
     } else if mark {
-        if s.marked.is_empty() { s.marked.push(move active) }
+        if s.marked.is_empty() { s.mark_push(move active) }
         s.mark(i,false)
         s.anchor_pos = s.offset+s.selected
     } else { s.apply(.Select(i,twice)) }
@@ -160,7 +187,7 @@ pub fn State.select_range(mut s: State, first: u64, end: u64) {
     s.clear_marks()
     s.selection = .None
     if first >= s.offset && end <= s.offset+s.items.len() {
-        for i in first-s.offset..end-s.offset { s.marked.push(s.items[i].id.clone()) }
+        for i in first-s.offset..end-s.offset { s.mark_push(s.items[i].id.clone()) }
         return
     }
     s.selection = .Some(SelectionLoad { first,end })
@@ -191,7 +218,7 @@ pub fn State.install_ids(mut s: State, serial: u64, move page: soret.catalog.Pag
     if load.bases.lookup(s.id()) is .None { s.notice = "Results changed. Select again."; return }
     s.offpage = move load.bases
     for op in s.edits { s.overlay_summary(op.photo_id,op.kind) }
-    s.marked = move load.ids
+    s.set_marked(move load.ids)
     for edit in move load.queued { s.apply(move edit.msg) }
 }
 

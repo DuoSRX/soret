@@ -182,7 +182,7 @@ test "labels use display names and transient feedback stays above Filmstrip with
 
 test "stack membership cover and unstack replay original values as single actions" {
     let s = sample_state()
-    s.marked = ["a","b"]
+    s.set_marked(["a","b"])
     s.apply(.Library(.Stack))
     let stack = s.items[0].stack_id.clone()
     assert stack is .Some && s.items[0].stack_cover && s.past.len() == 1

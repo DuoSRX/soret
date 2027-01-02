@@ -576,7 +576,7 @@ test "multi-photo paste preserves an intervening foreign edit to an inactive tar
     s.edits.clear()
     s.select(1)
     s.receive_record(fixture("b"))
-    s.marked = ["a","b"]
+    s.set_marked(["a","b"])
     s.mode = .Grid
     s.clipboard = .Some(look(3))
     s.paste()
@@ -592,4 +592,52 @@ test "multi-photo paste preserves an intervening foreign edit to an inactive tar
     assert s.record.state.recipe == look(1)
     s.undo(false)
     assert s.record.state.recipe.is_default()
+}
+
+test "remote catalog epoch change in Loupe clears pinned photo ID and modal tools" {
+    provide { ui.MacUnsafeHost, NoSurfaces, ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = sample_state()
+        s.cursor.epoch = "one"
+        s.mode = .Loupe
+        s.keep_id = true
+        s.pinned = "a"
+        s.selection = .Some(SelectionLoad { first: 0,end: 10 })
+        s.card_action(.Bypass(LIGHT))
+        s.enter_proof()
+        s.optical.open = true
+        assert s.proof.active && s.optical.open && s.bypass.lookup("a") is .Some
+        s.settle(mut win,Result { generation: s.generation,value: .Ok(.Page(Cursor { epoch: "two",seq: 1 },.Some(sample_page(["x","y"],2)))) },10)
+        assert s.cursor.epoch == "two" && s.pinned == "" && !s.keep_id && s.id() == "x"
+        assert s.selection is .None && s.bypass.lookup("a") is .None
+        assert !s.proof.active && !s.optical.open && !s.pair.active
+        let release = s.take_work(11) ?? fail bad("Expected peer release after closing optical loupe")
+        assert release.job is .ReleasePeer
+        s.settle(mut win,Result { generation: release.generation,value: .Ok(.Released) },11)
+        let work = s.take_work(12) ?? fail bad("Expected open for new epoch photo")
+        assert work.job is .Open(id) && id == "x"
+    }
+}
+
+test "monotonic tick drives deadlines and backoffs independently of wall clock" {
+    provide { std.sys.MemFs() } {
+        let s = sample_state()
+        s.cache = "prefs"
+        s.mode = .Loupe
+        s.cursor.epoch = "epoch"
+        s.outbox_epoch = "epoch"
+        s.edit(.SetRecipe(look(1)))
+        s.render = false
+        let tick = 1000u64
+        let wall = 1700000000000u64
+        assert s.take_work(tick,.Some(wall)) is .None
+        assert s.save_at == tick+120
+        let push = s.take_work(tick+120,.Some(wall)) ?? fail bad("Expected push at monotonic save_at")
+        assert push.job is .Push(ops) && ops.len() == 1 && ops[0].timestamp_ms == wall
+        s.thumb_changed = true
+        s.checkpoint(wall,false,.Some(tick))?
+        assert s.preferences_at == tick+250
+        assert !s.preferences_due(tick+249) && s.preferences_due(tick+250)
+    }
 }

@@ -95,7 +95,7 @@ pub fn State.film_action(mut s: State, action: FilmAction) {
             if !r.film.enabled { r.film = stock_recipe(.Portrait400) }
             r.film.format = GATES[i]
         },
-        .Import => { s.picker = .Some(.Cube); return },
+        .Import => { if !s.picker_busy { s.picker = .Some(.Cube) }; return },
         .Clear => clear_lut(mut r.color),
         .Lab => return,
     }

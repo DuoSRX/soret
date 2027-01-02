@@ -256,3 +256,16 @@ test "desktop reports specific LUT import failures and renders missing tables wi
         }
     }
 }
+
+test "selective paste accepts Film as the only enabled module" {
+    let s = sample_state()
+    let copied = soret.catalog.Recipe { film: stock_recipe(.Halation800T) }
+    copied.tone.contrast = 25.0
+    s.clipboard = .Some(move copied)
+    s.modules = [false; 16]
+    s.modules[15] = true
+    s.apply(.Selective)
+    assert s.notice == "" && s.past.len() == 1 && s.edits.len() == 1
+    assert s.record.state.recipe.film == stock_recipe(.Halation800T)
+    assert s.record.state.recipe.tone.contrast == 0.0
+}

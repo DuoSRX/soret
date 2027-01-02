@@ -418,9 +418,10 @@ pub fn State.line_action(mut s: State, move action: LineAction) {
             let solo = s.line.solo
             s.close_line()
             if solo {
-                let marks = std.mem.replace(mut s.marked,[])
+                let marks = s.marked.clone()
+                s.set_marked([])
                 s.queue_exports(false)
-                s.marked = move marks
+                s.set_marked(move marks)
             } else { s.queue_exports(false) }
         },
     }

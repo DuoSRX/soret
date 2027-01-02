@@ -2,7 +2,7 @@ namespace soret.desktop
 
 test "compare chooses marked IDs and keeps pan aligned through swap, relock and independent ratings" {
     let s = sample_state()
-    s.marked = ["a","c"]
+    s.set_marked(["a","c"])
     s.apply(.Pair(.Toggle))
     assert s.pair.active && s.pair.requested == "c" && s.mode == .Loupe && s.pair.locked
     s.pair.record = fixture("c")
@@ -30,7 +30,7 @@ test "compare chooses marked IDs and keeps pan aligned through swap, relock and 
     assert s.edits[0].photo_id == "c" && s.edits[1].photo_id == "a"
     s.key(.Escape)
     assert !s.pair.active && s.mode == .Grid && s.pair.release && s.release_pixels
-    s.marked.clear()
+    s.clear_marks()
     s.apply(.Pair(.Toggle))
     assert s.pair.requested == "b"
     let edge = sample_state()
@@ -56,7 +56,7 @@ test "auto advance targets the original ID for flags and stars, preserves batch 
         assert s.id() == "c" && s.edits.len() == 3
     }
     let b = sample_state()
-    b.marked = ["a","b"]
+    b.set_marked(["a","b"])
     b.apply(.Advance)
     b.apply(.Rate(0))
     assert b.id() == "a" && b.edits.is_empty() && b.past.is_empty()
@@ -64,7 +64,7 @@ test "auto advance targets the original ID for flags and stars, preserves batch 
 
 test "grid filters, date counts, stack membership and smart albums queue the intended catalog operations" {
     let s = sample_state()
-    s.marked = ["a","b"]
+    s.set_marked(["a","b"])
     s.apply(.Library(.Stack))
     assert s.edits.len() == 4 && s.marked.is_empty()
     assert s.edits[1].kind == .SetStackCover(true) && s.edits[3].kind == .SetStackCover(false)
@@ -169,7 +169,7 @@ test "selective paste snapshots its mask for off-page destinations and preserves
     s.apply(.Selective)
     assert s.record.state.recipe.crop.turns == 2 && s.record.state.recipe.color.bw
     assert s.record.state.recipe.detail.grain_amount == 0.0
-    s.marked = ["a","d"]
+    s.set_marked(["a","d"])
     s.apply(.Selective)
     let .Some(req) = std.mem.replace(mut s.paste_request,.None) else { fail bad("Expected off-page target") }
     assert req.ids.len() == 2 && req.ids.contains("d")
@@ -179,7 +179,7 @@ test "selective paste snapshots its mask for off-page destinations and preserves
     other.detail.grain_amount = 12.0
     s.finish_paste(req,[Snapshot { id: "a",recipe: s.record.state.recipe.clone() },Snapshot { id: "d", recipe: move other }])
     assert s.edits[s.edits.len()-1].kind is .SetRecipe(r) && r.crop.turns == 1 && r.detail.grain_amount == 12.0 && r.color.bw
-    s.marked.clear()
+    s.clear_marks()
     s.apply(.Paste)
     src.crop.turns = 2
     assert s.record.state.recipe == src
@@ -298,7 +298,7 @@ test "export presets merge, strip flags persist, external editor arguments stay 
         b.checkpoint(2)?
         s.restore("prefs")
         assert s.export_presets.is_empty()
-        s.marked = ["a","b"]
+        s.set_marked(["a","b"])
         s.apply(.Export)
         assert s.exports.opts.dir == soret.catalog.join_path("home", "Pictures") && s.exports.opts.strip_metadata && s.exports.opts.strip_gps
         s.complete_export("","no space")
@@ -516,7 +516,7 @@ test "standalone import, virtual copy, metadata and batch TIFF export use the op
             s.apply(.Deliver(.Strip))
             s.fields[5] = "out"
             s.apply(.Export)
-            s.marked.clear()
+            s.clear_marks()
             s.sync = false
             for item in s.items { s.tiles.push(Tile { key: tile_key(item),texture: Texture {} }) }
             for i in 0..2u64 {

@@ -70,7 +70,7 @@ priv fn preview_local(mut s: State, mut slot: Slot, mut win: ui.Window, view: st
     s.record.state.recipe = move r
     s.local.mattes_for = .None
     let pic = slot.render(s.mode,s.viewport,s.record.state.recipe,s.render_flags(),s.ruby_index(),Catalog.lut(s.record.state.recipe.color.lut_key)?)?
-    s.settle(mut win,Result { generation: s.generation,value: .Ok(.Picture(s.id(),s.mode,move pic)) },now_ms())
+    s.settle(mut win,Result { generation: s.generation,value: .Ok(.Picture(s.id(),s.mode,move pic)) },mono_ms())
     if s.notice != "" { fail bad(s.notice.clone()) }
     if s.ruby_index() is .Some && s.overlay.handle.is_none() { fail bad("No ruby texture") }
 }
@@ -111,9 +111,9 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     defer peer.close()
     let sample_history = view == "history"
     let sample_edit = view == "optical-split" || view == "film"
-    while s.take_work(now_ms()) is .Some(work) {
+    while s.take_work(mono_ms(),.Some(now_ms())) is .Some(work) {
         let result = dispatch(mut slot, mut peer, work, stop)
-        s.settle(mut win, move result, now_ms())
+        s.settle(mut win, move result, mono_ms())
         if sample_history && s.timeline.loaded {
             sample_history = false
             if s.timeline.steps.len() == 1 && s.record.state.snapshots.is_empty() { example_history(mut s)? }
@@ -134,9 +134,9 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
     if s.local_mode() {
         preview_local(mut s,mut slot,mut win,view)?
         // The mattes follow the sample mask.
-        while s.take_work(now_ms()) is .Some(work) {
+        while s.take_work(mono_ms(),.Some(now_ms())) is .Some(work) {
             let result = dispatch(mut slot,mut peer,work,stop)
-            s.settle(mut win,move result,now_ms())
+            s.settle(mut win,move result,mono_ms())
             if s.notice != "" { fail bad(s.notice.clone()) }
         }
     }

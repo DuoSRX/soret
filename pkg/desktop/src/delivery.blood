@@ -46,6 +46,7 @@ priv fn valid_executable(flavor: std.path.PathFlavor, name: str) -> bool {
     let absolute = std.path.is_abs_in(flavor, name)
     let windows = flavor == .Windows
     if name == "." || name.starts_with("-") || name.ends_with("/") || name.contains("//") { return false }
+    if windows && name.ends_with("\\") { return false }
     if !absolute && (name.contains("/") || name.contains("\\") || name.contains(" ")) { return false }
     if windows {
         if absolute && !std.path.is_fully_qualified_win(name) { return false }
@@ -56,7 +57,8 @@ priv fn valid_executable(flavor: std.path.PathFlavor, name: str) -> bool {
         let letter = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 128
         let digit = c >= 48 && c <= 57
         let separator = c == 47 || windows && (c == 92 || c == 58 && absolute && i == 1)
-        if !letter && !digit && !separator && c != 32 && c != 45 && c != 46 && c != 95 && c != 43 { return false }
+        let parens = windows && absolute && (c == 40 || c == 41)
+        if !letter && !digit && !separator && !parens && c != 32 && c != 45 && c != 46 && c != 95 && c != 43 { return false }
         i += 1
     }
     true

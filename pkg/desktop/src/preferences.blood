@@ -94,8 +94,17 @@ pub fn State.preferences_due(mut s: State, ms: u64) -> bool {
 }
 
 pub fn State.save_preferences(mut s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.cache == "" { return }
     let prefs = s.preferences()
-    if s.cache == "" || s.saved_preferences == .Some(prefs.clone()) || prefs.width < 1180 || prefs.height < 720 { return }
+    if prefs.width < 1180 {
+        let prev = if s.saved_preferences is .Some(p) { p.width } else { 0u64 }
+        prefs.width = std.num.max(prev,1180u64)
+    }
+    if prefs.height < 720 {
+        let prev = if s.saved_preferences is .Some(p) { p.height } else { 0u64 }
+        prefs.height = std.num.max(prev,720u64)
+    }
+    if s.saved_preferences == .Some(prefs.clone()) { return }
     std.sys.Fs.make_dir_all(s.cache)?
     let path = soret.catalog.join_path(s.cache,"preferences.json")
     std.sys.Fs.write_atomic(path,std.json.encode(prefs))?

@@ -156,7 +156,7 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
             s.import_request = .Some((move path,false))
         },
         .Relocate(path) => {
-            if s.server != "" || s.importing() { return }
+            if s.server != "" || s.importing() || s.picker_busy { return }
             s.relocating = move path
             s.picker = .Some(.Relocate)
         },
@@ -226,6 +226,7 @@ pub fn State.library_action(mut s: State, move action: LibraryAction) {
             s.fields[9] = ""
         },
         .Choose(picker) => {
+            if s.picker_busy { return }
             if picker != .Destination {
                 if s.importing() { return }
                 s.in_place = picker == .Add

@@ -104,6 +104,7 @@ pub struct State {
     offline: bool = false,
     import_bar: bool = false,
     picker: Option<Picker> = .None,
+    picker_busy: bool = false,
     imports: ImportQueue = ImportQueue {},
     save_bar: bool = false,
     import_request: Option<(str, bool)> = .None,
@@ -194,6 +195,7 @@ pub struct State {
     crop_on_open: bool = false,
     draft: CropDraft = CropDraft {},
     marked: Vec<str> = [],
+    marked_set: Set<str> = Set.new<str>(),
     offpage: Map<str,CullValues> = Map.new<str,CullValues>(),
     anchor: str = "",
     panel: u64 = 0,
@@ -439,7 +441,7 @@ pub fn State.select(mut s: State, i: u64) {
     if i >= s.items.len() { return }
     s.optical.grab = .None
     if s.history_focus != s.items[i].id { s.history_focus = "" }
-    if !s.marked.contains(s.items[i].id) { s.clear_marks(); s.anchor = "" }
+    if !s.is_marked(s.items[i].id) { s.clear_marks(); s.anchor = "" }
     if s.record.meta.id != s.items[i].id {
         if s.ai_view is .Some { s.ai_cancel = true }
         s.finish_number(true)
@@ -977,7 +979,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Search(text) => s.search(move text,s.collapse),
         .Select(i, twice) => {
             if s.navigating || i >= s.items.len() { return }
-            if (!s.marked.contains(s.items[i].id) || s.marked.len() < 2) { s.clear_marks(); s.anchor = "" }
+            if (!s.is_marked(s.items[i].id) || s.marked.len() < 2) { s.clear_marks(); s.anchor = "" }
             s.select(i)
             if twice { s.switch_mode(.Loupe) }
         },

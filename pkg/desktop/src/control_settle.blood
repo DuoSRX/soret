@@ -40,6 +40,9 @@ priv fn finish_work(mut s: State, mut p: Waiting, move done: ControlDone) -> Opt
     match move done {
         .Failed(code,message) => return .Some(rejected(p.req_id,code,message)),
         .Refreshed(record) => {
+            if s.settings is .Some {
+                return .Some(rejected(p.req_id,"BUSY","Close Settings before automating the window"))
+            }
             if !loaded(s) || s.id() != record.meta.id || s.cursor.epoch != p.epoch || gesturing(s)
                 || s.cropping || s.pair.active || !s.edits.is_empty() || s.reload {
                 return .Some(busy(p.req_id))
@@ -60,6 +63,9 @@ priv fn finish_work(mut s: State, mut p: Waiting, move done: ControlDone) -> Opt
             p.result = .Some(move result)
         },
         .Located(page,offset,index) => {
+            if s.settings is .Some {
+                return .Some(rejected(p.req_id,"BUSY","Close Settings before automating the window"))
+            }
             if gesturing(s) || s.navigating || p.expected_photo != "" && s.id() != p.expected_photo || s.cropping { return .Some(busy(p.req_id)) }
             if p.args.mode == "compare" && p.args.compare_photo_id == "" && page.total < 2 {
                 return .Some(rejected(p.req_id,"INVALID_PARAMS","Choose two photos to compare"))

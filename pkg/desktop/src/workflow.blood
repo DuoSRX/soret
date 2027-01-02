@@ -90,26 +90,26 @@ pub fn State.mark(mut s: State, index: u64, range: bool) {
         s.clear_marks()
         let anchor = pin(s.items, s.anchor, s.selected)
         s.anchor = s.items[anchor].id.clone()
-        for k in std.num.min(i,anchor)..std.num.max(i,anchor)+1 { s.marked.push(s.items[k].id.clone()) }
+        for k in std.num.min(i,anchor)..std.num.max(i,anchor)+1 { s.mark_push(s.items[k].id.clone()) }
     } else {
-        if s.marked.is_empty() { s.marked.push(s.id()) }
+        if s.marked.is_empty() { s.mark_push(s.id()) }
         let id = s.items[i].id.clone()
-        if s.marked.contains(id) {
-            s.marked.retain { x => x != id }
+        if s.is_marked(id) {
+            s.mark_remove(id)
             if !s.marked.is_empty() {
                 i = pin(s.items,s.marked[0],i)
-                if !s.marked.contains(s.items[i].id) {
-                    for j in 0..s.items.len() { if s.marked.contains(s.items[j].id) { i = j; break } }
+                if !s.is_marked(s.items[i].id) {
+                    for j in 0..s.items.len() { if s.is_marked(s.items[j].id) { i = j; break } }
                 }
             }
-        } else { s.marked.push(move id) }
+        } else { s.mark_push(move id) }
         s.anchor = s.items[i].id.clone()
     }
     s.select(i)
 }
 
 pub fn State.targets(s: State) -> Vec<str> {
-    if s.marked.len() > 1 && s.marked.contains(s.id()) { return s.marked.clone() }
+    if s.marked.len() > 1 && s.is_marked(s.id()) { return s.marked.clone() }
     [s.id()]
 }
 
@@ -122,7 +122,7 @@ pub fn State.batch(mut s: State, move kind: soret.catalog.SyncOpKind) {
 pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.RecipeMask.without_crop()) {
     if s.navigating || s.id() == "" || s.paste_request is .Some || s.preparing_paste { return }
     if !(mask.wb || mask.tone || mask.curves || mask.color || mask.bw || mask.hsl || mask.grade
-        || mask.defringe || mask.denoise || mask.detail || mask.grain || mask.optics || mask.crop || mask.spots || mask.masks) {
+        || mask.defringe || mask.denoise || mask.detail || mask.grain || mask.optics || mask.crop || mask.spots || mask.masks || mask.film) {
         s.notice = "Choose at least one adjustment to paste"
         return
     }
@@ -296,8 +296,8 @@ pub fn State.verify_epoch(mut s: State, actual: str) {
     s.outbox_epoch = actual.clone()
 }
 
-pub fn State.checkpoint(mut s: State, ms: u64, closing: bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if (closing || s.preferences_due(ms)) && (try s.save_preferences()) is .Err { s.notice = "Cannot save preferences.json" }
+pub fn State.checkpoint(mut s: State, ms: u64, closing: bool = false, pref_tick: Option<u64> = .None) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (closing || s.preferences_due(pref_tick ?? ms)) && (try s.save_preferences()) is .Err { s.notice = "Cannot save preferences.json" }
     if (try s.save_presets()) is .Err { s.notice = "Cannot save presets.json" }
     if (try s.save_exports()) is .Err { s.notice = "Cannot save export-presets.json" }
     if s.outbox_dirty && s.server != "" {

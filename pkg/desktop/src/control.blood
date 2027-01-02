@@ -20,7 +20,7 @@ priv struct Inspection {
     mode: str, photo_id: str, loaded: bool, compare_photo_id: str, marked_ids: Vec<str>,
     panel: str, tool: str, query: str, sort: str, collapse_stacks: bool, rail: bool, inspector: bool,
     before: bool, split: bool, clipping: bool, bw: bool, flag: soret.catalog.Flag, rating: u8, zoom: ZoomRect,
-    undo_depth: u64, redo_depth: u64, busy: bool, notice: str, recipe_rev: u64, generation: u64,
+    undo_depth: u64, redo_depth: u64, busy: bool, settings_open: bool = false, notice: str, recipe_rev: u64, generation: u64,
 }
 
 priv fn gesturing(s: State) -> bool {
@@ -59,7 +59,7 @@ priv fn inspect(s: State) -> Inspection {
             width: if s.area.horizontal.count > 0 { s.area.horizontal.count.to_u32() } else { s.viewport.w },
             height: if s.area.vertical.count > 0 { s.area.vertical.count.to_u32() } else { s.viewport.h } },
         undo_depth: s.past.len(), redo_depth: s.future.len(),
-        busy: !settled(s), notice: s.notice.clone(), recipe_rev: s.record.state.recipe_rev, generation: s.generation }
+        busy: !settled(s), settings_open: s.settings is .Some, notice: s.notice.clone(), recipe_rev: s.record.state.recipe_rev, generation: s.generation }
 }
 
 priv fn validate_view(a: UiArgs) fails { soret.catalog.Error } {
@@ -83,9 +83,10 @@ priv fn navigate_view(mut s: State, a: UiArgs) {
     }
     if a.mode == "compare" || a.compare_photo_id != "" {
         if a.compare_photo_id != "" {
-            let marks = std.mem.replace(mut s.marked,[s.id(),a.compare_photo_id.clone()])
+            let marks = s.marked.clone()
+            s.set_marked([s.id(),a.compare_photo_id.clone()])
             s.enter_pair()
-            s.marked = move marks
+            s.set_marked(move marks)
         } else { s.enter_pair() }
     }
     let tool = if a.panel == "spots" || a.panel == "masks" { a.panel.clone() } else { a.tool.clone() }
@@ -195,6 +196,9 @@ priv fn begin_control(mut s: State, mut runner: ui.app.Runner<ui.app.Main,Msg>, 
     }
     if parked.len() >= CONTROL_SLOTS-2 { return .Some(busy(id)) }
     if !screenshot {
+        if s.settings is .Some {
+            return .Some(rejected(id,"BUSY","Close Settings before automating the window"))
+        }
         if gesturing(s) || s.navigating || s.paste_request is .Some || s.preparing_paste
             || parked.any({ p => p.method != "ui_screenshot" }) || s.control_work is .Some || s.control_running
             || !history && !loaded(s) && !(r.method == "ui_navigate" && s.items.is_empty() && s.cursor.epoch != "")

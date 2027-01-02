@@ -142,7 +142,7 @@ priv fn photo_badge(mut v: ui.View<Msg>, key: str, icon: str, text: str, r: ui.R
 
 priv fn grid_tile(mut v: ui.View<Msg>, i: u64, p: soret.catalog.PhotoSummary, s: State, t: Theme, w: f32, h: f32, copies: u64) {
     let active = p.id == s.id()
-    let on = active || s.marked.contains(p.id)
+    let on = active || s.is_marked(p.id)
     let opened = s.unfolded_here()
     let stack = if p.stack_count > 1 && (s.collapse || opened || p.stack_cover) { p.stack_id.clone() } else { Option<str>.None }
     // Slivers mean photos are tucked behind this one.

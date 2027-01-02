@@ -116,6 +116,8 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1000000 }
 
+priv fn mono_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
 priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Runner<ui.app.Main, Msg>,
     c: Config)
     needs { heme.gpu.metal.Native, ui.MacUnsafeHost, Surfaces, soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, ui.WindowHost, FilePicker, Catalog, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Process, std.sys.Signals, std.os.Libc, Pinch, WinOwner, CatalogApi } {
@@ -147,6 +149,10 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
     let model_replies = std.sync.Channel.new<ModelReply>(1)
     defer std.sync.Channel.release(move model_jobs)
     defer std.sync.Channel.release(move model_replies)
+    let picker_jobs = std.sync.Channel.new<Picker>(1)
+    let picker_replies = std.sync.Channel.new<PickerReply>(1)
+    defer std.sync.Channel.release(move picker_jobs)
+    defer std.sync.Channel.release(move picker_replies)
     let model_cancel = std.sync.Atomic.new(false)
     let model_percent = std.sync.Atomic.new(0u64)
     let server = s.server.clone()
@@ -157,6 +163,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
         let catalog_api = fork { api_worker(api,c.roots,events) }
         let installer = fork { model_worker(server,stop.token(),model_jobs,model_replies,model_cancel,model_percent) }
         let inference = fork { ai_worker(ai_jobs,ai_replies,cancel_ai,ai_percent) }
+        let picker_task = fork { picker_worker(picker_jobs,picker_replies) }
         let task = fork { worker(jobs, results, notices, stop.token(),cancel_export) }
         let listener = fork { listen(server, stop.token(), events) }
         let spec = ui.app.WindowSpec {
@@ -207,7 +214,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                         if connected { s.sync = true; s.push_retry.after = 0 }
                         changed = true
                     }
-                    let tick = std.sys.Clock.now()/1000000
+                    let tick = mono_ms()
                     if s.expire_toast(tick) { changed = true }
                     if s.exports.cancelling || s.imports.scanning && s.imports.cancelling { cancel_export.store(true,.Release) }
                     if s.reveal != "" {
@@ -215,10 +222,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                         if !reveal_export(path) { s.notice = "Could not reveal $path" }
                         changed = true
                     }
-                    if s.picker is .Some {
-                        s.pick_path()
-                        changed = true
-                    }
+                    if s.tick_picker(picker_jobs,picker_replies) { changed = true }
                     if controlled && take_calls(mut s,mut runner,mut parked,session.input,session.replies,tick) { changed = true }
                     if runner.window(ui.app.MAIN) is .Some(info) {
                         if runner.find_slot(ui.app.MAIN) is .Some(ix) {
@@ -245,7 +249,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                                 } else { s.resize(info) }
                                 if pump_pinch(mut s,lw.session.scene,lw.sh.ui_scale()) { changed = true }
                                 if results.try_recv() is .Ok(result) {
-                                    s.settle(mut lw.sh, move result, ms)
+                                    s.settle(mut lw.sh, move result, tick)
                                     changed = true
                                 }
                                 if notices.try_recv() is .Ok(message) {
@@ -262,18 +266,18 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                             }
                         }
                     }
-                    if !s.dragging && (try s.checkpoint(ms)) is .Err(err) {
+                    if !s.dragging && (try s.checkpoint(ms,false,.Some(tick))) is .Err(err) {
                         s.notice = "Cannot save pending changes to ${err.path}"
                         changed = true
                     }
                     if s.tick_models(model_jobs,model_replies,model_cancel,model_percent) { changed = true }
                     if s.tick_ai(ai_jobs,ai_replies,cancel_ai,ai_percent) { changed = true }
-                    if s.take_work(ms) is .Some(work) {
+                    if s.take_work(tick,.Some(ms)) is .Some(work) {
                         if work.job is .Export | .Folder { cancel_export.store(false,.Release) }
                         if !(work.job is .WarmPan) { changed = true }
                         let _ = jobs.try_send(move work)
                     }
-                    let pending = s.models.task is .Some || s.ai_view is .Some || ms < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
+                    let pending = s.models.task is .Some || s.ai_view is .Some || s.picker_busy || tick < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
                     let starting = enabled && !controlled
                     runner.set_idle_wait_ms(if s.busy { 4 } else if retiring || starting || s.panning || s.card_drag is .Some || s.card_scroll is .Some { 12 } else if controlled { if parked.is_empty() { 25 } else { 16 } } else if pending { 25 }
                         else if server != "" || s.toast.text != "" || s.hover.title != "" { 70 } else { idle })
@@ -296,10 +300,12 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
         cancel_ai.store(true,.Release)
         stop.cancel()
         std.sync.Channel.close(ai_jobs)
+        std.sync.Channel.close(picker_jobs)
         std.sync.Channel.close(jobs)
         std.tasks.Task.join_ok(move catalog_api)
         std.tasks.Task.join_ok(move installer)
         std.tasks.Task.join_ok(move inference)
+        std.tasks.Task.join_ok(move picker_task)
         std.tasks.Task.join_ok(move listener)
         std.tasks.Task.join_ok(move task)
     }

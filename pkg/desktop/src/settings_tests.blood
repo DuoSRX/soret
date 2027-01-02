@@ -237,3 +237,34 @@ test "MCP preference fails closed for legacy and malformed values and round trip
         }
     }
 }
+
+test "preferences still save below minimum window dimensions while preserving valid saved size" {
+    provide { std.sys.MemFs() } {
+        let s = State { cache: "prefs" }
+        s.resize(ui.WindowInfo { w: 1320.0,h: 812.0,scale: 2.0 })
+        s.save_preferences()?
+        s.resize(ui.WindowInfo { w: 1180.0,h: 640.0,scale: 2.0 })
+        s.dark = !s.dark
+        s.apply(.Field(13,"Small Window Editor"))
+        s.save_preferences()?
+        let restored = State { cache: "prefs" }
+        restored.restore_preferences()
+        assert restored.dark == s.dark && restored.fields[13] == "Small Window Editor"
+        assert restored.window.w == 1180.0 && restored.window.h == 812.0
+        // Minimizing to 0x0 still preserves valid dimensions and saves setting changes.
+        s.resize(ui.WindowInfo { w: 0.0,h: 0.0,scale: 2.0 })
+        s.apply(.Sort(2))
+        s.save_preferences()?
+        let after_min = State { cache: "prefs" }
+        after_min.restore_preferences()
+        assert after_min.sort == 2 && after_min.window.w == 1180.0 && after_min.window.h == 812.0
+        // Fresh state with no prior saved preferences clamps below-minimum dimensions instead of skipping save.
+        let fresh = State { cache: "fresh-prefs" }
+        fresh.resize(ui.WindowInfo { w: 960.0,h: 640.0,scale: 2.0 })
+        fresh.dark = !fresh.dark
+        fresh.save_preferences()?
+        let reopened = State { cache: "fresh-prefs" }
+        reopened.restore_preferences()
+        assert reopened.dark == fresh.dark && reopened.window.w == 1180.0 && reopened.window.h == 720.0
+    }
+}

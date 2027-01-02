@@ -237,7 +237,7 @@ test "words after export fill in the sentence and a selection can shrink to one 
     assert s.format_text() == "JPEG 92"
     s.apply(.Line(.Close))
     s.mode = .Grid
-    s.marked = ["a","b","c"]
+    s.set_marked(["a","b","c"])
     s.apply(.Line(.Export))
     assert s.export_count() == 3 && s.sentence()[1].text == "3 selected"
     s.apply(.Line(.Cycle(.Photos)))

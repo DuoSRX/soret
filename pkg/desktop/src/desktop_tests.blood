@@ -54,7 +54,7 @@ test "loopback server, SSE cancellation, sync cursor and immutable downloads" {
                     if health is .Some { break }
                     if stop.token().wait_timeout(20000000) { break }
                 }
-                let page = Catalog.page(Query { text: "raw:false" })?
+                let page = Catalog.page(Query { text: "raw:false", with_facets: true })?
                 assert page.total == 1 && page.facets.total == 1
                 let item = page.items[0]
                 let at = Cursor {}
@@ -1142,4 +1142,48 @@ test "Info shortens long Unicode paths in the middle and retains the leaf name" 
     }
     let id = ui.Id.root().child("panel").child("storage")
     assert hover_info(scene,id,0,meta).title == (meta.linked_path ?? "")
+}
+
+test "Remote.page skips /api/facets unless with_facets is true" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let photos_hits = std.sync.Atomic.new(0u64)
+        let facets_hits = std.sync.Atomic.new(0u64)
+        let page_json = std.json.encode(soret.catalog.Page { total: 0,limit: 12,items: [],facets: soret.catalog.Facets {},offset: 0,seq: 1 })
+        let facets_json = std.json.encode(soret.catalog.Facets { total: 7 })
+        scope {
+            let server = fork {
+                for _i in 0..3u64 {
+                    let conn = std.sys.Net.accept(listener) ?? break
+                    defer std.sys.Net.close_quiet(move conn)
+                    let req = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv(conn,mut req) ?? continue
+                    let text = std.text.from_utf8_slice(req.view_of()) ?? ""
+                    let body = if text.starts_with("GET /api/facets") {
+                        facets_hits.store(facets_hits.load(.Acquire)+1,.Release)
+                        facets_json.clone()
+                    } else {
+                        photos_hits.store(photos_hits.load(.Acquire)+1,.Release)
+                        page_json.clone()
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                    std.sys.Net.send(conn,std.bytes.of_str(reply)) ?? ()
+                }
+            }
+            errdefer std.tasks.Task.cancel(move server)
+            provide { Remote(url.clone(),"",stop) } {
+                let without = Catalog.page(Query { text: "a" })?
+                assert without.facets.total == 0
+                assert photos_hits.load(.Acquire) == 1 && facets_hits.load(.Acquire) == 0
+                let with = Catalog.page(Query { text: "a",with_facets: true })?
+                assert with.facets.total == 7
+                assert photos_hits.load(.Acquire) == 2 && facets_hits.load(.Acquire) == 1
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+    }
 }

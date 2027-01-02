@@ -176,23 +176,23 @@ test "native picker requests distinguish upload folder and export and cancellati
     let s = State {}
     provide { FixedPicker(.None, true) } {
         s.apply(.Library(.Choose(.Folder)))
-        s.pick_path()
+        pick_path(mut s)
         assert s.import_request is .None && !s.import_bar
     }
     provide { FixedPicker(.Some("Photos"), true) } {
         s.apply(.Library(.Choose(.Folder)))
-        s.pick_path()
+        pick_path(mut s)
         assert s.import_request == .Some(("Photos",false))
     }
     provide { FixedPicker(.Some("Output"), true) } {
         s.apply(.Library(.Choose(.Destination)))
-        s.pick_path()
+        pick_path(mut s)
         assert s.fields[5] == "Output"
     }
     provide { FixedPicker(.Some("one.jpg"), false) } {
         let remote = State { server: "http://server" }
         remote.apply(.Library(.Choose(.File)))
-        remote.pick_path()
+        pick_path(mut remote)
         assert remote.import_request == .Some(("one.jpg",true))
     }
 }
@@ -314,4 +314,45 @@ test "standard shortcuts focus Search and respect the active text editor" {
     assert s.clipboard is .Some
     route(mut scene,mut s,mut shell,.Key { key: .Char { ch: 105 },mods: ui.Mods { cmd: true,shift: true } })
     assert s.picker == .Some(.Folder)
+}
+
+test "Windows external editor validation allows Program Files (x86) paths and rejects trailing backslashes" {
+    let win = "C:\\My Pictures\\my photo.tiff"
+    let x86 = "C:\\Program Files (x86)\\App\\editor.exe"
+    assert valid_executable(.Windows,x86)
+    let cmd = editor_command_for(.Windows,x86,win)?
+    assert cmd.program == x86 && cmd.args.len() == 1 && cmd.args[0] == win
+    assert !valid_executable(.Windows,"editor(1).exe")
+    assert !valid_executable(.Windows,"C:\\Program Files\\")
+    assert !valid_executable(.Posix,"/opt/App (x86)/editor")
+}
+
+test "async file picker worker dispatches off the UI loop, ignores duplicate opens and applies replies" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, FixedPicker(.Some("Photos"), true) } {
+        let jobs = std.sync.Channel.new<Picker>(1)
+        let replies = std.sync.Channel.new<PickerReply>(1)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move replies)
+        let s = State {}
+        scope {
+            let task = fork { picker_worker(jobs,replies) }
+            defer std.tasks.Task.join_ok(move task)
+            defer std.sync.Channel.close(jobs)
+            s.apply(.Library(.Choose(.Folder)))
+            assert s.tick_picker(jobs,replies) && s.picker_busy && s.picker is .None
+            // Duplicate open requests while a native picker is already open are ignored.
+            s.apply(.Library(.Choose(.Destination)))
+            assert s.picker is .None
+            let until = std.sys.Clock.now()+3000000000
+            while s.picker_busy && std.sys.Clock.now() < until {
+                let _ = s.tick_picker(jobs,replies)
+            }
+            assert !s.picker_busy && s.import_request == .Some(("Photos",false)) && !s.import_bar
+        }
+        s.import_bar = true
+        s.apply_picked_path(.Folder,.Ok(.None))
+        assert !s.import_bar
+        s.apply_picked_path(.Destination,.Err(bad("unavailable")))
+        assert s.notice.contains("File chooser unavailable")
+    }
 }

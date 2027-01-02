@@ -591,3 +591,36 @@ test "MCP startup failure shows Off and preserves the saved preference across ex
         })?
     }
 }
+
+test "control API reports settings_open and rejects mutations while Settings modal is open" {
+    provide { ui.WindowHost, std.sys.Random.Live } {
+        let runner = ui.app.Runner.open<ui.app.Main,Msg>()
+        defer runner.close()
+        let s = sample_state()
+        s.cursor.epoch = "catalog"
+        assert !inspect(s).settings_open
+        s.apply(.Settings(.Open))
+        assert inspect(s).settings_open
+        let parked: Vec<Waiting> = []
+        let insp = begin_control(mut s,mut runner,mut parked,test_call("ui_inspect","{}")?,0)? ?? fail std.NotFound {}
+        assert !insp.error && insp.json.contains("\"settings_open\":true")
+        assert begin_control(mut s,mut runner,mut parked,test_call("ui_screenshot","{}")?,0)? is .None
+        assert parked.len() == 1
+        parked.clear()
+        for (method,args) in [
+            ("ui_navigate","{\"mode\":\"loupe\"}"),
+            ("ui_apply_recipe","{\"recipe\":{}}"),
+            ("ui_undo","{}"),
+            ("ui_redo","{}"),
+            ("ui_trigger","{\"action\":\"toggle_pick\"}"),
+        ] {
+            let reply = begin_control(mut s,mut runner,mut parked,test_call(method,args)?,0)? ?? fail std.NotFound {}
+            assert reply.error && reply.json.contains("BUSY") && reply.json.contains("Close Settings")
+            assert parked.is_empty() && s.edits.is_empty() && s.past.is_empty() && s.control_work is .None
+        }
+        s.apply(.Settings(.Close))
+        assert !inspect(s).settings_open
+        assert begin_control(mut s,mut runner,mut parked,test_call("ui_navigate","{\"mode\":\"loupe\"}")?,0)? is .None
+        assert parked.len() == 1 && s.mode == .Loupe
+    }
+}

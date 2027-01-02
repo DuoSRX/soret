@@ -165,7 +165,9 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             let changed = pull(mut at)?
             if !changed && !force { return .Page(move at, .None) }
             if at.epoch != cursor.epoch { slot.select("") }
-            let page = Catalog.page(q)?
+            let page_q = q.clone()
+            page_q.with_facets = true
+            let page = Catalog.page(page_q)?
             if work.history_focus != "" && !page.items.any({ p => p.id == work.history_focus })
                 && page.total > page.items.len() && locate(q,work.history_focus,"",stop)? is .Located(found,_,_) {
                 page = move found
@@ -289,7 +291,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             let pos = Option.Some(req.adjacent.offset)
             if req.locate {
                 let query = Query { offset: 0,limit: 500,..req.adjacent.clone() }
-                if locate(query,id,"",stop)? is .Located(_,offset,index) { pos = .Some(offset+index) } else { pos = .None }
+                if locate(query,id,"",stop,false)? is .Located(_,offset,index) { pos = .Some(offset+index) } else { pos = .None }
             }
             if id == "" {
                 let page = Catalog.page(req.adjacent)?
@@ -627,14 +629,14 @@ pub fn State.render_flags(s: State) -> RenderFlags {
     RenderFlags { external: s.external && !s.clipping,split: s.split,need_before: s.before || s.split,interactive: s.panning,matte: s.local.cover == .Matte }
 }
 
-priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
+priv fn next_job(mut s: State, ms: u64, wall_ms: Option<u64> = .None) -> Option<Job> {
     if std.mem.replace(mut s.lut_request,.None) is .Some((id,path)) { return .Some(.Cube(move id,move path)) }
     if std.mem.replace(mut s.control_work,.None) is .Some(work) {
         // A control request can sit behind a slow foreground render. Recheck
         // the selection and gesture immediately before submitting a write.
-        if work is .Save(id,input) && (!loaded(s) || gesturing(s) || s.id() != id || s.cropping
+        if work is .Save(id,input) && (!loaded(s) || gesturing(s) || s.settings is .Some || s.id() != id || s.cropping
             || !s.edits.is_empty() || s.record.state.recipe_rev != input.expected_recipe_rev || s.cursor.epoch != input.epoch) {
-            s.control_done = .Some(.Failed("BUSY","Active edit changed before submission"))
+            s.control_done = .Some(.Failed("BUSY",if s.settings is .Some { "Close Settings before automating the window" } else { "Active edit changed before submission" }))
             return .None
         }
         s.control_running = true
@@ -672,7 +674,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     let verified = s.server == "" || s.cursor.epoch != "" && s.cursor.epoch == s.outbox_epoch
     let ready = !s.edits.is_empty() && verified && ms >= s.push_retry.after && (!recipe || !s.dragging && ms >= s.save_at)
     let retrying = s.push_retry.message != ""
-    if ready && !retrying { return .Some(.Push(pending_batch(mut s,ms))) }
+    if ready && !retrying { return .Some(.Push(pending_batch(mut s,wall_ms ?? ms))) }
     if s.reload && (s.edits.is_empty() || !verified || retrying || s.navigating) && ms >= s.browse_retry.after {
         s.reload = false
         s.sync = false
@@ -730,7 +732,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
         s.preparing_paste = true
         return .Some(.PreparePaste(move req))
     }
-    if ready { return .Some(.Push(pending_batch(mut s,ms))) }
+    if ready { return .Some(.Push(pending_batch(mut s,wall_ms ?? ms))) }
     if s.sync && !s.reload && !s.navigating && (s.edits.is_empty() || retrying) && ms >= s.browse_retry.after {
         s.sync = false
         s.keep_id = true
@@ -764,7 +766,7 @@ priv fn next_job(mut s: State, ms: u64) -> Option<Job> {
     .None
 }
 
-pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
+pub fn State.take_work(mut s: State, ms: u64, wall_ms: Option<u64> = .None) -> Option<Work> {
     if s.slider_press is .Some {
         if s.slider_deadline == 0 { s.slider_deadline = ms+400 }
         else if ms > s.slider_deadline { s.commit_slider() }
@@ -774,7 +776,7 @@ pub fn State.take_work(mut s: State, ms: u64) -> Option<Work> {
         else if ms >= s.pan_deadline { s.end_pan() }
     }
     if s.busy { return .None }
-    let job = next_job(mut s, ms) ?? return .None
+    let job = next_job(mut s, ms, wall_ms) ?? return .None
     s.busy = !(job is .WarmPan)
     let linked: Option<PeerRequest> = if job is .Render && s.pair.active && s.pair.locked
         && s.pair.pending && s.pair.record.meta.id != "" && ms >= s.pair.retry.after {
@@ -931,7 +933,15 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                     s.stacking_seq = 0
                     s.copy_source = .None
                     s.shift = .None
+                    s.lut_request = .None
+                    s.ai_queue = .None
+                    if s.ai_view is .Some { s.ai_cancel = true }
+                    s.sample = .None
+                    s.auto = .None
+                    s.unfolded = .None
                     if s.pair.active { s.leave_pair() }
+                    if s.proof.active { s.leave_proof() }
+                    if s.optical.open { s.close_optical() }
                     s.reset_local()
                     s.cancel_history()
                     s.timeline = HistoryPanel {}
@@ -939,10 +949,15 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                     s.batches.clear()
                     s.toast = Toast {}
                     s.history_focus = ""
+                    s.keep_id = false
+                    s.pinned = ""
+                    s.selection = .None
+                    s.bypass.clear()
                     s.past.clear()
                     s.future.clear()
                     s.last_seen.clear()
                     s.clear_marks()
+                    s.anchor = ""
                     s.cropping = false
                 }
                 for t in s.tiles { win.release_image(t.texture.handle) }

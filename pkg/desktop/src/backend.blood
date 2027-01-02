@@ -13,6 +13,7 @@ priv struct Query {
     offset: u64 = 0,
     limit: u64 = 12,
     collapse_stacks: bool = false,
+    with_facets: bool = false,
 }
 
 priv struct Cursor { seq: u64 = 0, epoch: str = "" }
@@ -413,7 +414,9 @@ priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource):
     fn page(q: Query) -> soret.catalog.Page fails { soret.catalog.Error, Transient } {
         let query = component(q.text)
         let p = json<soret.catalog.Page>("$base/api/photos?q=$query&sort=${q.sort}&offset=${q.offset}&limit=${q.limit}&collapse_stacks=${q.collapse_stacks}", stop.token())?
-        p.facets = json<soret.catalog.Facets>("$base/api/facets?q=$query", stop.token())?
+        if q.with_facets {
+            p.facets = json<soret.catalog.Facets>("$base/api/facets?q=$query", stop.token())?
+        }
         move p
     }
 

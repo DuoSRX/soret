@@ -3,12 +3,12 @@ namespace soret.desktop
 @derive(Copy, Eq)
 priv enum Picker { Cube, Add, Relocate, Folder, File, Destination }
 
-priv extern service WinPicker {
+priv shareable extern service WinPicker {
     @target(os: "windows")
     fn pick(title: [u8], folder: i32, mut out: [u8]) -> i32 = "soret_pick_path"
 }
 
-priv service FilePicker {
+priv shareable service FilePicker {
     fn pick(title: str, folder: bool) -> Option<str> fails { soret.catalog.Error }
 }
 
@@ -60,11 +60,30 @@ priv fn choose_path(picker: Picker) -> Option<str> needs { FilePicker } fails { 
     FilePicker.pick(title, folder)?
 }
 
-pub fn State.pick_path(mut s: State) needs { FilePicker } {
-    let picker = std.mem.replace(mut s.picker,.None) ?? return
-    let path = choose_path(picker) ?? {
-        s.notice = "File chooser unavailable. Enter a path instead."
-        return
+priv struct PickerReply {
+    picker: Picker,
+    result: std.Result<Option<str>, soret.catalog.Error>,
+}
+
+priv fn picker_worker(jobs: std.sync.Channel<Picker>, replies: std.sync.Channel<PickerReply>) needs { FilePicker } {
+    loop {
+        let picker = jobs.recv() ?? break
+        let result: std.Result<Option<str>, soret.catalog.Error> = try {
+            std.Result.Ok(choose_path(picker)?)
+        } catch {
+            err => .Err(err),
+        }
+        let _ = replies.try_send(PickerReply { picker, result: move result })
+    }
+}
+
+pub fn State.apply_picked_path(mut s: State, picker: Picker, move result: std.Result<Option<str>, soret.catalog.Error>) {
+    let path = match move result {
+        .Ok(found) => move found,
+        .Err(_) => {
+            s.notice = "File chooser unavailable. Enter a path instead."
+            return
+        },
     }
     let selected = path ?? { if picker != .Destination { s.import_bar = false }; return }
     if picker == .Cube { s.lut_request = .Some((s.id(),move selected)); return }
@@ -77,6 +96,35 @@ pub fn State.pick_path(mut s: State) needs { FilePicker } {
     s.fields[11] = selected.clone()
     s.import_request = .Some((move selected,s.server != ""))
     s.import_bar = false
+}
+
+priv fn pick_path(mut s: State) needs { FilePicker } {
+    let picker = std.mem.replace(mut s.picker,.None) ?? return
+    let result: std.Result<Option<str>, soret.catalog.Error> = try {
+        std.Result.Ok(choose_path(picker)?)
+    } catch {
+        err => .Err(err),
+    }
+    s.apply_picked_path(picker, move result)
+}
+
+pub fn State.tick_picker(mut s: State, jobs: std.sync.Channel<Picker>, replies: std.sync.Channel<PickerReply>) -> bool {
+    if s.picker_busy {
+        if s.picker is .Some { s.picker = .None }
+        if replies.try_recv() is .Ok(reply) {
+            s.picker_busy = false
+            s.apply_picked_path(reply.picker, move reply.result)
+            return true
+        }
+        return false
+    }
+    let picker = std.mem.replace(mut s.picker,.None) ?? return false
+    if jobs.try_send(picker) is .Ok {
+        s.picker_busy = true
+    } else {
+        s.notice = "File chooser unavailable. Enter a path instead."
+    }
+    true
 }
 
 priv struct ImportQueue {

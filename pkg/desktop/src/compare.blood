@@ -42,7 +42,7 @@ pub fn State.enter_pair(mut s: State) {
     }
     s.close_optical()
     let other = ""
-    if s.marked.len() == 2 && s.marked.contains(s.id()) {
+    if s.marked.len() == 2 && s.is_marked(s.id()) {
         for id in s.marked { if id != s.id() { other = id.clone() } }
     } else if s.selected+1 < s.items.len() { other = s.items[s.selected+1].id.clone() }
     else if s.offset+s.selected+1 >= s.total && s.selected > 0 { other = s.items[s.selected-1].id.clone() }

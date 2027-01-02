@@ -192,3 +192,30 @@ test "selected RAW grid meter exactly matches the Fit histogram and clipping cou
         })?
     }
 }
+
+test "marked and marked_set stay synchronized across mark, unmark, range, install_ids, retain_culling and clear_marks" {
+    let s = State { reload: false,sync: false }
+    s.browse(burst(0,PAGE_SIZE,300))
+    assert s.marked.is_empty() && s.marked_set.is_empty()
+    s.mark(2,false)
+    assert s.marked.len() == 2 && s.marked_set.len() == 2 && s.is_marked("photo0") && s.is_marked("photo2") && !s.is_marked("photo1")
+    s.mark(0,false)
+    assert s.marked.len() == 1 && s.marked_set.len() == 1 && !s.is_marked("photo0") && s.is_marked("photo2")
+    s.mark(5,true)
+    assert s.marked.len() == 4 && s.marked_set.len() == 4
+    for i in 2..6u64 { assert s.is_marked("photo$i") }
+    assert !s.is_marked("photo1") && !s.is_marked("photo6")
+    s.retain_culling()
+    for i in 2..6u64 { assert s.offpage.lookup("photo$i") is .Some }
+    s.apply(.MarkAll)
+    let .Some(.SelectIds(q,serial)) = s.selection_job() else { fail bad("Missing selection job") }
+    s.install_ids(serial,burst(q.offset,q.limit,300))
+    assert s.marked.len() == 300 && s.marked_set.len() == 300 && s.is_marked("photo0") && s.is_marked("photo299")
+    s.install_window(s.window_epoch,burst(256,PAGE_SIZE,300))
+    s.apply(.Choose(299,false,true,false))
+    assert s.marked.len() == 299 && s.marked_set.len() == 299 && !s.is_marked("photo299")
+    s.set_marked(["photo1","photo1","photo3"])
+    assert s.marked.len() == 2 && s.marked_set.len() == 2 && s.is_marked("photo1") && s.is_marked("photo3") && !s.is_marked("photo0")
+    s.clear_marks()
+    assert s.marked.is_empty() && s.marked_set.is_empty() && !s.is_marked("photo1") && !s.is_marked("photo3")
+}
