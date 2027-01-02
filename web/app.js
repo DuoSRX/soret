@@ -757,7 +757,7 @@ function connection() {
 
 // A grid snapshot already includes the entire history. Probe the log head
 // once, then subscribe so "connected" covers changes during the probe.
-let starting = false, syncRequest, syncRetry, streamOpen = false, unsubscribe, retryWrites = false;
+let starting = false, syncRequest, syncRetry, streamOpen = false, unsubscribe, retryWrites = false, seenConnected = false, checkEpoch = false;
 async function start() {
   if (starting) return;
   starting = true;
@@ -766,13 +766,15 @@ async function start() {
     const { epoch, seq } = await fetchSync(0, null, undefined, 1);
     state.epoch = epoch;
     state.cursor = state.head = seq;
-    outbox = new Outbox(epoch, { status: writeStatus, settled });
+    seenConnected = checkEpoch = false;
+    outbox = new Outbox(epoch, { status: writeStatus, settled, epochChanged: () => reset() });
     $('#empty').hidden = true;
     loadGrid();
     facets();
     outbox.flush();
     unsubscribe = subscribeEvents(onEvent, () => {
       streamOpen = state.connected = false;
+      checkEpoch = true;
       connection();
     });
   } catch (reason) {
@@ -784,13 +786,16 @@ async function start() {
 }
 
 function reset() {
-  unsubscribe();
+  if (!state.epoch) return;
+  unsubscribe?.();
+  unsubscribe = null;
   syncRequest?.abort();
   syncRequest = null;
-  streamOpen = state.connected = retryWrites = false;
+  clearTimeout(syncRetry);
+  streamOpen = state.connected = retryWrites = seenConnected = checkEpoch = false;
   connection();
   for (const modal of document.querySelectorAll('dialog[open]')) modal.close();
-  outbox.close();
+  outbox?.close();
   history.clear();
   back();
   state.epoch = firstSnapshot = null;
@@ -802,6 +807,7 @@ function reset() {
   reorder = false;
   facetRequest?.controller.abort();
   facetRequest = null;
+  $('#status').textContent = '';
   $('#undo').hidden = $('#toast').hidden = $('#write-retry').hidden = true;
   grid.reset();
   start();
@@ -812,29 +818,44 @@ function onEvent(seq, type) {
   if (type === 'connected') {
     if (seq < state.cursor) return reset();
     grid.retryThumbs();
-    // If the head advanced, check the epoch before replaying offline edits.
-    if (seq === state.cursor) outbox.flush();
-    else retryWrites = true;
+    // On reconnect, always verify the catalog epoch before replaying offline
+    // edits, even when the replacement catalog happens to have the same seq.
+    const reconnected = seenConnected || checkEpoch;
+    seenConnected = true;
+    if (seq === state.cursor && !reconnected) outbox.flush();
+    else {
+      retryWrites = true;
+      if (seq === state.cursor) checkEpoch = true;
+    }
   }
   state.head = Math.max(state.head, seq);
   drain();
 }
 
 async function drain() {
-  if (syncRequest || firstSnapshot == null) return;
+  if (syncRequest || firstSnapshot == null || !state.epoch) return;
   const request = syncRequest = new AbortController();
   clearTimeout(syncRetry);
+  let probing = false;
   try {
-    while (state.cursor < state.head) {
-      const page = await fetchSync(state.cursor, state.epoch, request.signal);
+    while (state.cursor < state.head || checkEpoch) {
+      probing = checkEpoch;
+      checkEpoch = false;
+      const page = await fetchSync(state.cursor, state.epoch, request.signal,
+        probing && state.cursor >= state.head ? 1 : 500);
+      probing = false;
       if (request.signal.aborted) return;
       if (page.reset_required) return reset();
-      if (retryWrites) {
+      if (retryWrites && !checkEpoch) {
         retryWrites = false;
         outbox.flush();
       }
+      if (page.seq > state.head) state.head = page.seq;
       // The envelope seq is the head, not necessarily the last op on this page.
-      if (!page.ops.length) throw new Error('Missing sync page');
+      if (!page.ops.length) {
+        if (state.cursor < state.head) throw new Error('Missing sync page');
+        continue;
+      }
       let refreshPhoto = false;
       for (const op of page.ops) {
         if (op.seq > firstSnapshot) {
@@ -850,6 +871,7 @@ async function drain() {
     connection();
   } catch {
     if (request.signal.aborted) return;
+    if (probing) checkEpoch = true;
     state.connected = false;
     connection();
     syncRetry = setTimeout(drain, 2000);

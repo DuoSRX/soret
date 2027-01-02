@@ -98,6 +98,7 @@ export class Outbox {
   }
 
   flush() {
+    if (this.controller.signal.aborted) return;
     for (const id of this.sending) this.retry.add(id);
     this.failed.clear();
     this.events.status(this);
@@ -120,6 +121,16 @@ export class Outbox {
     try {
       batch = await submitOps(ops, AbortSignal.any([signal, AbortSignal.timeout(45000)]), this.epoch);
     } catch (error) {
+      if (error.status === 409) {
+        for (const op of ops) {
+          this.sending.delete(op.photo_id);
+          this.retry.delete(op.photo_id);
+        }
+        if (signal.aborted) return;
+        this.close();
+        this.events.epochChanged?.();
+        return;
+      }
       batch = error.data; // All-rejected batches still carry a final result on HTTP 400.
       if (!batch?.results && [400, 413, 422].includes(error.status)) {
         if (ops.length > 1) {
@@ -133,7 +144,13 @@ export class Outbox {
         batch = { results: [{ op_id: ops[0].op_id, status: 'rejected', error: error.message }] };
       }
     }
-    if (signal.aborted) return;
+    if (signal.aborted) {
+      for (const op of ops) {
+        this.sending.delete(op.photo_id);
+        this.retry.delete(op.photo_id);
+      }
+      return;
+    }
     const unresolved = [];
     for (const [i, op] of ops.entries()) {
       const result = batch?.results?.[i], id = op.photo_id;

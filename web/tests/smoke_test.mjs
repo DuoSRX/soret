@@ -256,6 +256,40 @@ async function outboxRegression() {
     assert.deepEqual(done.filter(([id]) => id === 'bad'), [['bad','rejected'],['bad','applied']]);
     assert.ok(sizes.every(n => n <= 2 * 1024 ** 2) && sizes.reduce((sum, n) => sum + n, 0) > 8 * 1024 ** 2);
     console.log('PASS large UTF-8 curve paste and isolated 413 rejection');
+
+    let epochChanged = 0, posts409 = 0;
+    const resolvers = [];
+    globalThis.fetch = async (url, { signal }) => {
+      posts409++;
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(signal.reason);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        resolvers.push(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve(Response.json({ error: 'catalog_changed', message: 'Catalog epoch changed' }, { status: 409 }));
+        });
+      });
+    };
+    const stale = new Outbox('stale-epoch', { status() {}, settled() {}, epochChanged: () => epochChanged++ });
+    try {
+      stale.add('p1', 'SetRating', 5);
+      stale.add('p2', 'SetFlag', 'Pick');
+      for (let i = 0; resolvers.length < 2 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
+      const waiting = stale.saved(['p1', 'p2']);
+      for (const finish of resolvers) finish();
+      await assert.rejects(waiting, err => err?.name === 'AbortError');
+      for (let i = 0; stale.sending.size && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(epochChanged, 1);
+      assert.equal(stale.failed.size, 0);
+      assert.equal(stale.sending.size, 0);
+      assert.equal(stale.waiters.size, 0);
+      assert.equal(stale.controller.signal.aborted, true);
+      stale.flush();
+      assert.equal(posts409, 2);
+      console.log('PASS Outbox HTTP 409 catalog_changed invokes epochChanged once without failed loop');
+    } finally {
+      stale.close();
+    }
   } finally {
     box.close();
     globalThis.fetch = previous;
