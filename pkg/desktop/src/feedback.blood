@@ -52,7 +52,7 @@ priv fn tooltip_text(id: ui.Id) -> str {
         if id == strip.child("navigation").child(key) { return text.clone() }
     }
     for (key,text) in [("Edit","Develop settings"),("Spots","Remove spots   Q"),("Masks","Local adjustments   M"),
-        ("Info","Metadata and tags   ${mod_key}I"),("Export","Export options   ${mod_key}E")] {
+        ("History","Edit history and snapshots"),("Info","Metadata and tags   ${mod_key}I"),("Export","Export options   ${mod_key}E")] {
         if id == rack.child("panels").child("primary").child(key) { return text.clone() }
     }
     for tools in [actions,strip.child("edits")] {

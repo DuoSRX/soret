@@ -164,6 +164,7 @@ pub fn State.time_action(mut s: State, action: TimeAction) {
 priv fn density(mut v: ui.View<Msg>, s: State, line: Timeline, span: Option<(u64,u64)>, w: f32, t: Theme) {
     let n = line.counts.len()
     let h = BAR_H-8.0
+    if w <= 0.0 || h <= 0.0 { return }
     v.stack("density",ui.Box.fixed(w,h)) { mut v =>
         if n == 0 { return }
         let step = w/n.to_f32()
@@ -174,8 +175,9 @@ priv fn density(mut v: ui.View<Msg>, s: State, line: Timeline, span: Option<(u64
         let dim = hex(t.p.edge,if t.p.dark { 0.95 } else { 0.8 })
         let lit = hex(t.p.text,if t.p.dark { 0.82 } else { 0.7 })
         // Long archives merge months into bars that stay visible.
-        let group = std.num.max(1u64,std.f32.ceil(3.0/step).to_u64())
-        while (n+group-1)/group > 240 { group += 1 }
+        let raw_group = std.f32.ceil(3.0/step)
+        let group = if !std.f32.is_finite(raw_group) || raw_group >= n.to_f32() { n } else { std.num.max(1u64,raw_group.to_u64()) }
+        group = std.num.max(group,(n+239)/240)
         v.canvas_static("bars",ui.Size { w,h }) { mut c =>
             let i = 0u64
             while i < n {
@@ -202,7 +204,7 @@ priv fn density(mut v: ui.View<Msg>, s: State, line: Timeline, span: Option<(u64
             let near = i == 0 && month%12 != 0 && (12-month%12).to_f32()*step < 34.0
             // The last year moves left rather than losing its label.
             x = std.f32.min(x,w-28.0)
-            if near || x < free { continue }
+            if near || x < 0.0 || x < free { continue }
             free = x+38.0
             v.col_at("year",month/12,at(x,h-12.0)) { mut v => v.text_box("label","${month/12}",fixed(28.0),fixed(12.0),ink(mut v,t.p.soft,10.0)) }
         }

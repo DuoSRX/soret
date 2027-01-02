@@ -59,7 +59,7 @@ priv fn options(args: [str]) -> Config needs { std.sys.Env, std.sys.Fs } fails {
             "--cache" => c.cache = expand_home(value, home),
             "--external-editor" => { c.editor = value.clone(); c.editor_override = true },
             "--export-dir" => c.export_dir = expand_home(value, home),
-            "--headless-render" => c.out = value.clone(),
+            "--headless-render" => c.out = expand_home(value, home),
             "--headless-focus" => {
                 let pair = value.split_once(",") ?? fail bad("Expected U,V")
                 let u = std.num.parse_f64(pair.before) ?? fail bad("Invalid focus")
@@ -160,6 +160,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
     let ai_percent = std.sync.Atomic.new(0u64)
     let cancel_export = std.sync.Atomic.new(false)
     let cancel_work = std.sync.Atomic.new(false)
+    let queued: Option<Work> = .None
     scope {
         let catalog_api = fork { api_worker(api,c.roots,events) }
         let installer = fork { model_worker(server,stop.token(),model_jobs,model_replies,model_cancel,model_percent) }
@@ -275,14 +276,7 @@ priv fn drive(mut s: State, stop: std.tasks.CancelSource, mut runner: ui.app.Run
                     }
                     if s.tick_models(model_jobs,model_replies,model_cancel,model_percent) { changed = true }
                     if s.tick_ai(ai_jobs,ai_replies,cancel_ai,ai_percent) { changed = true }
-                    if s.take_work(tick,.Some(ms)) is .Some(work) {
-                        if work.job is .Export | .Folder | .Scan { cancel_export.store(false,.Release) }
-                        if !(work.job is .WarmPan) {
-                            cancel_work.store(false,.Release)
-                            changed = true
-                        }
-                        let _ = jobs.try_send(move work)
-                    }
+                    if submit_work(mut s,mut queued,jobs,cancel_export,cancel_work,tick,ms) { changed = true }
                     let pending = s.models.task is .Some || s.ai_view is .Some || s.picker_busy || tick < s.preferences_at || !s.edits.is_empty() || s.warm_at is .Some || s.slider_press is .Some
                     let starting = enabled && !controlled
                     runner.set_idle_wait_ms(if s.busy { 4 } else if retiring || starting || s.panning || s.card_drag is .Some || s.card_scroll is .Some { 12 } else if controlled { if parked.is_empty() { 25 } else { 16 } } else if pending { 25 }

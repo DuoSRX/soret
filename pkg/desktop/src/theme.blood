@@ -250,7 +250,7 @@ priv fn display_button(mut v: ui.View<Msg>, s: State, t: Theme) {
 
 priv fn sidebar_button(mut v: ui.View<Msg>, left: bool, shown: bool, t: Theme) {
     icon_button(mut v,if left { "library" } else { "inspector" },if left { "sidebar.left" } else { "sidebar.right" },
-        if left { "Toggle library" } else { "Toggle inspector" },if left { Msg.ToggleRail } else { Msg.ToggleInspector },t,false,true,16.0)
+        if left { "Toggle library" } else { "Toggle inspector" },if left { Msg.ToggleRail } else { Msg.ToggleInspector },t,shown,true,16.0)
 }
 
 // Presets toggle and the current look. Both open the drawer.

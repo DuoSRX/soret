@@ -24,6 +24,7 @@ priv struct Optical {
     original: Vec<u8> = [],
     uploaded_cut: u32 = 0,
     photo: str = "",
+    retry: Backoff = Backoff {},
 }
 
 @derive(Copy)
@@ -127,6 +128,7 @@ pub fn State.close_optical(mut s: State) {
     s.optical.wheel_travel = 0.0
     s.pinch_travel = 0.0
     s.optical.pending = false
+    s.optical.retry.clear(mut s.notice)
     // Compare and the optical crop are mutually exclusive. The second
     // worker slot holds the original and full-resolution AI derivative.
     s.pair.release = true
@@ -146,6 +148,7 @@ pub fn State.toggle_optical(mut s: State) {
     s.eye = false
     s.optical.open = true
     s.optical.pending = true
+    s.optical.retry.clear(mut s.notice)
 }
 
 pub fn State.toggle_lens_split(mut s: State) {

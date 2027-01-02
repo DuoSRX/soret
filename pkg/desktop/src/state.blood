@@ -474,6 +474,7 @@ pub fn State.select(mut s: State, i: u64) {
     s.card_drag = .None
     s.open_retry.clear(mut s.notice)
     s.render_retry.clear(mut s.notice)
+    s.optical.retry.clear(mut s.notice)
     s.unload_record()
     s.before = false
     s.shown = ""
@@ -1369,9 +1370,13 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             set_wheel(mut r.color.grade, zone, w)
             s.held = .Some(.Wheel(zone))
             s.curving = false
+            if !s.dragging && !s.cropping { s.slider_start = .Some(.Wheel(zone)) }
             s.dragging = true
-            if s.mode == .Grid { s.switch_mode(.Loupe) }
-            if r != s.record.state.recipe { s.edit(.SetRecipe(move r)) }
+            if r != s.record.state.recipe {
+                if s.mode == .Grid { s.switch_mode(.Loupe) }
+                s.edit(.SetRecipe(move r))
+            }
+            s.slider_start = .None
             s.slider_edit = if s.drag_recorded { .Some((.Wheel(zone),s.serial)) } else { .None }
         },
         .ResetCurve | .DeletePoint => {

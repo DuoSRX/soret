@@ -432,9 +432,11 @@ priv fn look_card(mut v: ui.View<Msg>, s: State, i: u64, name: str, t: Theme) {
             v.row("photo",ui.Box { w: fixed(w-7.0),h: fixed(h-7.0),align: .Center,justify: .Center,style: face }) { mut v =>
                 if s.look_tile(look_key(i,name)) is .Some(at) && !s.look_tiles[at].texture.handle.is_none() {
                     let tex = s.look_tiles[at].texture
-                    // Cover the frame. Portraits keep their width.
-                    let k = std.f32.max((w-7.0)/tex.w.to_f32(),(h-7.0)/tex.h.to_f32())
-                    v.image("image",ui.Size { w: tex.w.to_f32()*k,h: tex.h.to_f32()*k },tex.handle)
+                    if tex.w > 0 && tex.h > 0 {
+                        // Cover the frame. Portraits keep their width.
+                        let k = std.f32.max((w-7.0)/tex.w.to_f32(),(h-7.0)/tex.h.to_f32())
+                        v.image("image",ui.Size { w: tex.w.to_f32()*k,h: tex.h.to_f32()*k },tex.handle)
+                    }
                 }
             }
             if i >= LOOKS.len() {

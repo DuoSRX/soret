@@ -293,7 +293,10 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
                 .Smart => if item.has_smart_preview { intact_hsp(hit) } else { hit.view_of().starts_with(b"\xff\xd8") },
                 .Thumb => heme.codecs.sniff_format(hit) is .Some,
             }
-            if valid { return move hit }
+            if valid {
+                std.sys.Fs.set_times(path, .Omit, .At { value: std.sys.Clock.wall() }) ?? ()
+                return move hit
+            }
         }
     }
     let transfer = if kind == .Original { Transfer.Original } else { Transfer.Normal }

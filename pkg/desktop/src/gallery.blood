@@ -42,6 +42,7 @@ priv fn count_copies(mut counts: Map<str,u64>, items: [soret.catalog.PhotoSummar
 // A photo under edit can be a hair off its row's shape. Cover small
 // differences and only letterbox shapes the row had to clamp.
 priv fn cover(texture: Texture, w: f32, h: f32) -> ui.Size {
+    if texture.w == 0 || texture.h == 0 || w <= 0.0 || h <= 0.0 { return ui.Size { w: 0.0,h: 0.0 } }
     let tw = texture.w.to_f32()
     let th = texture.h.to_f32()
     let off = (tw/th)/(w/h)

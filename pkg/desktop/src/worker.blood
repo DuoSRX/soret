@@ -78,7 +78,7 @@ priv enum Done {
     Prepared(PasteRequest, Vec<Snapshot>),
 }
 
-priv enum Retry { None, History(str), Window, Versions, Selection(u64), Meter(str), Peer, Batch(BatchRequest), Paste(PasteRequest), Browse(bool), Open(str), Render(str, Mode) }
+priv enum Retry { None, History(str), Window, Versions, Selection(u64), Meter(str), Peer, Lens(str), Batch(BatchRequest), Paste(PasteRequest), Browse(bool), Open(str), Render(str, Mode) }
 
 priv struct Result {
     retry: Retry = .None,
@@ -384,6 +384,7 @@ priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
                 .SelectIds(_,serial) => .Selection(serial),
                 .Meter(key,_,_) => .Meter(key.clone()),
                 .Peer(_) => .Peer,
+                .Lens(r,_,_) => .Lens(r.meta.id.clone()),
                 .Batch(req) => Retry.Batch(req.clone()),
                 .PreparePaste(req) => Retry.Paste(req.clone()),
                 .Browse(_, _, reload) => Retry.Browse(reload),
@@ -720,7 +721,7 @@ priv fn next_job(mut s: State, ms: u64, wall_ms: Option<u64> = .None) -> Option<
     if s.history_open() && !s.timeline.loaded && s.edits.is_empty() && ms >= s.timeline.retry.after {
         return .Some(.History(s.id()))
     }
-    if s.optical.open && s.optical.pending && !s.navigating && s.record.meta.id != "" {
+    if s.optical.open && s.optical.pending && !s.navigating && s.record.meta.id != "" && ms >= s.optical.retry.after {
         return .Some(s.optical_job())
     }
     if s.pair.active && s.pair.pending && !s.navigating && ms >= s.pair.retry.after { return .Some(.Peer(s.peer_request())) }
@@ -804,8 +805,63 @@ pub fn State.take_work(mut s: State, ms: u64, wall_ms: Option<u64> = .None) -> O
         && s.pair.pending && s.pair.record.meta.id != "" && ms >= s.pair.retry.after {
         .Some(s.peer_request())
     } else { .None }
-    let optical: Option<Job> = if job is .Render && s.optical.open { .Some(s.optical_job()) } else { .None }
+    let optical: Option<Job> = if job is .Render && s.optical.open && ms >= s.optical.retry.after { .Some(s.optical_job()) } else { .None }
     .Some(Work { optical: move optical,history_focus: if s.mode == .Grid { s.history_focus.clone() } else { "" },job: move job, ruby: s.ruby_index(), linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone(), derivative_gen: s.ai_derivative_gen })
+}
+
+pub fn State.abort_work(mut s: State, detail: str) {
+    s.busy = false
+    s.adjusting = false
+    s.preparing_batch = false
+    s.worker_edit_seq = 0
+    s.preparing_paste = false
+    s.shifting = false
+    s.stack_running = false
+    s.local.awaiting_pick = .None
+    if s.control_running {
+        s.control_running = false
+        s.control_done = .Some(.Failed("UNAVAILABLE",detail.clone()))
+    }
+    if s.imports.running || s.imports.scanning {
+        s.imports.scanning = false
+        s.imported(soret.catalog.IngestReport { failed: 1,errors: [detail.clone()] })
+        return
+    }
+    if s.exports.in_flight { s.complete_export("",detail); return }
+    if s.sending > 0 { s.sending = 0 }
+    s.notice = detail.clone()
+}
+
+priv fn submit_work(mut s: State, mut queued: Option<Work>, jobs: std.sync.Channel<Work>,
+    cancel_export: std.sync.Atomic<bool>, cancel_work: std.sync.Atomic<bool>, tick: u64, ms: u64) -> bool {
+    if std.mem.replace(mut queued,.None) is .Some(work) {
+        match move jobs.try_send(move work) {
+            .Ok(_) => return true,
+            .Err(.Full { item }) => {
+                if !(item.job is .WarmPan) { queued = .Some(move item) }
+                return false
+            },
+            .Err(.Closed { item }) => {
+                if !(item.job is .WarmPan) { s.abort_work("Background worker unavailable") }
+                return true
+            },
+        }
+    }
+    let work = s.take_work(tick,.Some(ms)) ?? return false
+    let warm = work.job is .WarmPan
+    if work.job is .Export | .Folder | .Scan { cancel_export.store(false,.Release) }
+    if !warm { cancel_work.store(false,.Release) }
+    match move jobs.try_send(move work) {
+        .Ok(_) => !warm,
+        .Err(.Full { item }) => {
+            if !warm { queued = .Some(move item) }
+            !warm
+        },
+        .Err(.Closed { .. }) => {
+            if !warm { s.abort_work("Background worker unavailable") }
+            !warm
+        },
+    }
 }
 
 pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
@@ -895,6 +951,11 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                         s.pair.pending = true
                         s.pair.reload = true
                         s.pair.retry.wait(ms,detail)
+                    },
+                    .Lens(id) => {
+                        if !s.optical.open || s.id() != id { return }
+                        s.optical.pending = true
+                        s.optical.retry.wait(ms,detail)
                     },
                     .Batch(req) => {
                         s.batches.insert(0,req.clone()) ?? return
@@ -1082,6 +1143,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         .Look(photo,key,version,px) => { let state = s.install_look(mut win,photo,move key,version,move px); s.note_preview(state,ms) },
         .Lens(id,px,original) => {
             if !s.optical.open || id != s.id() { return }
+            s.optical.retry.clear(mut s.notice)
             s.optical.original = if original is .Some(before) && before.w == px.w && before.h == px.h { move before.rgba } else { [] }
             s.optical.clean = move px.rgba
             s.optical.texture = Texture { handle: s.optical.texture.handle,w: px.w,h: px.h }

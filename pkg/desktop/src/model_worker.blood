@@ -75,11 +75,22 @@ pub fn State.tick_models(mut s: State,jobs: std.sync.Channel<ModelTask>,replies:
     if !s.models.sent {
         cancel.store(s.models.cancel,.Release)
         percent.store(0,.Release)
-        s.models.sent = jobs.try_send(task) is .Ok
-        return true
+        match jobs.try_send(task) {
+            .Ok(_) => { s.models.sent = true; return true },
+            .Err(.Full { .. }) => return false,
+            .Err(.Closed { .. }) => {
+                s.finish_model(task,ModelReply { status: .None,error: "AI model worker unavailable." })
+                return true
+            },
+        }
     }
     if s.models.cancel { cancel.store(true,.Release) }
-    if replies.try_recv() is .Ok(reply) { s.finish_model(task,move reply); return true }
+    let recv = replies.try_recv()
+    if recv is .Err(.Closed) {
+        s.finish_model(task,ModelReply { status: .None,error: "AI model worker unavailable." })
+        return true
+    }
+    if move recv is .Ok(reply) { s.finish_model(task,move reply); return true }
     let n = std.num.min(99u64,percent.load(.Acquire))
     if n == s.models.percent { return false }
     s.models.percent = n

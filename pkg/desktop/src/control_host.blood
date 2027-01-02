@@ -175,6 +175,15 @@ priv fn serve_control(session: ControlSession,c: Config,host: ApiHost) needs {
     let _ = session.ready.try_send(move message)
 }
 
+priv fn same_windows_path(a: str, b: str) -> bool {
+    std.path.normalize_in(.Windows,a).lower() == std.path.normalize_in(.Windows,b).lower()
+}
+
+priv fn custom_discovery_path(path: str, current: str, specific: str) -> str {
+    if path == "auto" || same_windows_path(path,current) || same_windows_path(path,specific) { "" }
+    else { path.clone() }
+}
+
 priv fn host_control(session: ControlSession,c: Config,host: ApiHost) needs {
     std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinOwner,
 } fails { soret.catalog.Error, std.sys.IoError } {
@@ -191,7 +200,7 @@ priv fn host_control(session: ControlSession,c: Config,host: ApiHost) needs {
     std.sys.Fs.make_dir_all(c.cache)?
     let current = soret.catalog.join_path(c.cache,"agent-control.json")
     let specific = soret.catalog.join_path(c.cache,"agent-control-${e.pid}.json")
-    let custom = if std.os.windows() && path != "auto" && path != current && path != specific { path.clone() } else { "" }
+    let custom = if std.os.windows() { custom_discovery_path(path,current,specific) } else { "" }
     if custom != "" { reserve_discovery(custom,e)? }
     defer { if custom != "" { withdraw(custom,e) } }
     announce(specific,e)?

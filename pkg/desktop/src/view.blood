@@ -102,6 +102,7 @@ priv fn library(mut v: ui.View<Msg>, s: State, t: Theme) {
 }
 
 priv fn fit(texture: Texture, w: f32, h: f32, scale: f32) -> ui.Size {
+    if texture.w == 0 || texture.h == 0 || (scale <= 0.0 && (w <= 0.0 || h <= 0.0)) { return ui.Size { w: 0.0,h: 0.0 } }
     let k = if scale > 0.0 { 1.0 / scale } else {
         std.f32.min(w / texture.w.to_f32(), h / texture.h.to_f32())
     }

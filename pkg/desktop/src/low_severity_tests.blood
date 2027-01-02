@@ -1,0 +1,313 @@
+namespace soret.desktop
+
+priv fn frame_with_optics(width: u32 = 160, height: u32 = 120) -> heme.raw.Frame {
+    let f = synthetic_frame(width, height)
+    f.probe.lens_profile = heme.raw.LensProfile {
+        distortion: [1.0, 1.03, 1.06, 1.09, 1.12],
+        ca_red: [1.0, 1.004, 1.008, 1.012, 1.016],
+        ca_blue: [1.0, 0.996, 0.992, 0.988, 0.984],
+        distortion_recommended: true,
+        ca_recommended: true,
+    }
+    move f
+}
+
+test "1:1 film_proxy is cached per slot and cleared when source resets" {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let preview_meta = heme.core.ImageMeta.rgb_u8(64, 48)?
+        let preview = heme.core.RasterImage.from_u8(preview_meta, Vec.filled<u8>(64 * 48 * 3, 200))?
+        let src_meta = heme.core.ImageMeta.new(128, 96, .F32, .LinearDisplayP3, .Rgb)?
+        let src = heme.core.RasterImage.from_f32(src_meta, Vec.filled<f32>(src_meta.total_samples(), 0.25))?
+        let slot = Slot { id: "a", source: rgb_source(move src), preview: .Some(move preview) }
+        defer slot.close()
+        let r = soret.catalog.Recipe { film: stock_recipe(.Halation800T) }
+        let v = Viewport { w: 64, h: 48, x: 16, y: 12 }
+        let _ = slot.render(.Pixels, v, r)?
+        let cached = std.mem.replace(mut slot.film_proxy, .None) ?? fail bad("Expected cached film_proxy")
+        assert cached.meta.format == .F32 && cached.meta.color_space.is_linear()
+        // Plant a sentinel to verify subsequent frames reuse the cached proxy without rebuilding.
+        cached.tile.f32_data[0] = 42.0
+        slot.film_proxy = .Some(move cached)
+        r.tone.exposure_ev = 0.25
+        let _ = slot.render(.Pixels, v, r)?
+        assert slot.film_proxy is .Some(p) && p.tile.f32_data[0] == 42.0
+        slot.release_pixels()
+        assert slot.film_proxy is .None
+    }
+}
+
+test "1:1 RAW Before does not reuse edited optics so lens and CA edits stay visibly distinct" {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let frame = frame_with_optics()
+        let v = Viewport { w: 64, h: 48, x: 0, y: 0 }
+        let baseline = Slot { id: "a", source: raw_source(frame.clone()) }
+        defer baseline.close()
+        let expected = baseline.render(.Pixels, v, soret.catalog.Recipe {})?
+        for optics in [
+            soret.catalog.Optics { lens_correction: false, remove_ca: true },
+            soret.catalog.Optics { lens_correction: true, remove_ca: false },
+            soret.catalog.Optics { lens_correction: false, remove_ca: false },
+        ] {
+            let slot = Slot { id: "a", source: raw_source(frame.clone()) }
+            defer slot.close()
+            let r = soret.catalog.Recipe { optics }
+            let pic = slot.render(.Pixels, v, r, RenderFlags { need_before: true })?
+            let before = pic.original ?? fail bad("Expected Before pixels for optics edit")
+            assert before.rgba == expected.developed.rgba
+            assert before.rgba != pic.developed.rgba
+        }
+    }
+}
+
+test "remote disk cache hit refreshes mtime so trim evicts the least-recently-used entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("soret-lru", { root =>
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let base = "http://127.0.0.1:9"
+            let epoch = "e1"
+            let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(4, 4)?, Vec.filled<u8>(48, 128))?
+            let png = heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+            let dir = soret.catalog.join_path(root, "thumbs")
+            std.sys.Fs.make_dir_all(dir)?
+            let a = soret.catalog.summary(fixture("0000000000000000000000000000000000000000000000000000000000000001"))
+            let b = soret.catalog.summary(fixture("0000000000000000000000000000000000000000000000000000000000000002"))
+            let pa = soret.catalog.join_path(dir, "${cache_key(base, a, .Thumb, epoch)}.soret")
+            let pb = soret.catalog.join_path(dir, "${cache_key(base, b, .Thumb, epoch)}.soret")
+            std.sys.Fs.write_atomic(pa, png)?
+            std.sys.Fs.write_atomic(pb, png)?
+            let now_ns = std.sys.Clock.wall().ns
+            // Make a older than b, then hit a so it becomes most-recently-used.
+            std.sys.Fs.set_times(pa, .Omit, .At { value: std.time.Timestamp { ns: now_ns - 60_000_000_000 } })?
+            std.sys.Fs.set_times(pb, .Omit, .At { value: std.time.Timestamp { ns: now_ns - 30_000_000_000 } })?
+            let hit = cached(base, root, stop.token(), a, .Thumb, epoch)?
+            assert hit == png
+            assert std.sys.Fs.stat(pa)?.modified.ns > std.sys.Fs.stat(pb)?.modified.ns
+            trim(dir, 100_000, 1)?
+            assert std.sys.Fs.exists(pa)? && !std.sys.Fs.exists(pb)?
+        })?
+    }
+}
+
+test "install_pan preserves DevelopCache and Before for slider edits without serving stale pixels after panning" {
+    provide { NoSurfaces, heme.develop.gpu.ComputeSim, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let frame = synthetic_frame(420, 320)
+        let slot = Slot { id: "a", source: raw_source(move frame) }
+        defer slot.close()
+        let v = Viewport { w: 96, h: 72, x: 40, y: 30 }
+        let r = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.4 } }
+        let first = slot.render(.Pixels, v, r, RenderFlags { need_before: true })?
+        assert first.original is .Some && slot.before is .Some
+        let marked = std.mem.replace(mut slot.before, .None) ?? fail bad("Missing Before")
+        marked.pixels.rgba[3] = 0
+        slot.before = .Some(move marked)
+        let hits_before = if slot.stages.edited.cache is .Some(c) { c.stats().c3_hits } else { 0u64 }
+        warm_test_slot(mut slot)?
+        assert slot.before is .Some
+        r.tone.contrast = 18.0
+        let edited = slot.render(.Pixels, v, r, RenderFlags { need_before: true })?
+        assert edited.engine == "1:1 RAW cached"
+        assert slot.stages.edited.cache is .Some(c) && c.stats().c3_hits > hits_before
+        assert edited.original is .Some(before) && before.rgba[3] == 0
+        // Panning to the overscan origin must not falsely hit the old Before rect.
+        let panned = slot.render(.Pixels, Viewport { x: 0, y: 0, ..v }, r, RenderFlags { need_before: true })?
+        assert panned.area.source != first.area.source
+        assert panned.original is .Some(fresh) && fresh.rgba[3] == 255
+    }
+}
+
+priv layer TransientCatalog: Catalog {
+    fn lut(_key: Option<str>) -> Option<heme.ops.CubeLut> fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn import_lut(_bytes: [u8]) -> str fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn folder(_job: FolderJob, _stop: std.tasks.CancelToken, _cancel: std.sync.Atomic<bool>) -> Done fails { soret.catalog.Error } { fail bad("offline") }
+    fn offline(_meta: soret.catalog.PhotoMeta) -> bool { false }
+    fn tree() -> Vec<soret.catalog.FolderFacet> { [] }
+    fn predict(_id: str, _q: soret.ai.Request, _cancel: std.sync.Atomic<bool>, _percent: std.sync.Atomic<u64>) -> soret.ai.Prediction fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn derivative(_meta: soret.catalog.PhotoMeta, _d: soret.catalog.Denoise, _full: bool) -> Vec<u8> { [] }
+    fn commit(_id: str, _input: soret.automation.ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn auto_stack(_client: str) -> soret.catalog.StackResult fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn import_path(_path: str, _upload: bool, _cancel: std.tasks.CancelToken) -> soret.catalog.IngestReport fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn page(_q: Query) -> soret.catalog.Page fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn photo(_id: str) -> soret.catalog.PhotoRecord fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn history(_id: str) -> Vec<soret.catalog.HistoryEntry> fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn push(_ops: [soret.catalog.SyncOp], _epoch: str) -> soret.catalog.Applied fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn delta(_at: Cursor) -> soret.catalog.Delta fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+    fn asset(_item: soret.catalog.PhotoSummary, _kind: Asset, _epoch: str) -> Vec<u8> fails { soret.catalog.Error, Transient } { fail Transient { detail: "offline" } }
+}
+
+test "transient Lens failures back off and retry instead of stalling" {
+    provide { ui.MacUnsafeHost, NoSurfaces, heme.develop.gpu.ComputeSim, soret.ingest.CpuExport, soret.ingest.WithoutLibRaw, ui.WindowHost, std.sys.MemFs(), std.sys.Clock.Live, std.tasks.PoolTasks, TransientCatalog } {
+        let win = ui.Window.open(480.0, 480.0, "Lens", .Dark, .Headless {})
+        defer win.close()
+        if !win.is_open() { return }
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let s = local_state()
+        s.render = false
+        s.toggle_optical()
+        let work = s.take_work(100) ?? fail bad("Expected Lens job")
+        assert work.job is .Lens
+        let slot = Slot {}
+        defer slot.close()
+        let res = run_job(mut slot, work, stop.token())
+        assert res.retry is .Lens(id) && id == "a"
+        s.settle(mut win, move res, 100)
+        assert !s.busy && s.optical.pending && s.optical.retry.after == 350 && s.notice == "offline"
+        assert next_job(mut s, 349) is .None
+        assert next_job(mut s, 350) is .Some(.Lens)
+        let px = Pixels { w: 2, h: 2, rgba: Vec.filled<u8>(16, 255), histogram: heme.develop.Histogram {} }
+        s.settle(mut win, Result { generation: s.generation, value: .Ok(.Lens("a", move px, .None)) }, 360)
+        assert s.optical.retry.message == "" && s.notice == ""
+    }
+}
+
+test "submit_work and tick_models handle Full and Closed channels without wedging or spinning" {
+    let cancel_export = std.sync.Atomic.new(false)
+    let cancel_work = std.sync.Atomic.new(false)
+    let jobs = std.sync.Channel.new<Work>(1)
+    defer std.sync.Channel.release(move jobs)
+    let _ = jobs.try_send(Work { generation: 0, epoch: "", job: .WarmPan })
+    let s = local_state()
+    s.render = true
+    let queued: Option<Work> = .None
+    assert submit_work(mut s, mut queued, jobs, cancel_export, cancel_work, 10, 10)
+    assert s.busy && queued is .Some
+    assert !submit_work(mut s, mut queued, jobs, cancel_export, cancel_work, 20, 20)
+    assert s.busy && queued is .Some
+    let _ = jobs.try_recv()
+    assert submit_work(mut s, mut queued, jobs, cancel_export, cancel_work, 30, 30)
+    assert queued is .None && jobs.try_recv() is .Ok(w) && w.job is .Render
+
+    jobs.close()
+    s.busy = false
+    s.render = true
+    assert submit_work(mut s, mut queued, jobs, cancel_export, cancel_work, 40, 40)
+    assert !s.busy && queued is .None && s.notice == "Background worker unavailable"
+
+    let mjobs = std.sync.Channel.new<ModelTask>(1)
+    let mreplies = std.sync.Channel.new<ModelReply>(1)
+    defer std.sync.Channel.release(move mjobs)
+    defer std.sync.Channel.release(move mreplies)
+    let mcancel = std.sync.Atomic.new(false)
+    let mpercent = std.sync.Atomic.new(0u64)
+    let _ = mjobs.try_send(.Refresh)
+    s.models.task = .Some(.Refresh)
+    s.models.sent = false
+    assert !s.tick_models(mjobs, mreplies, mcancel, mpercent) && !s.models.sent
+    let _ = mjobs.try_recv()
+    assert s.tick_models(mjobs, mreplies, mcancel, mpercent) && s.models.sent
+    mreplies.close()
+    assert s.tick_models(mjobs, mreplies, mcancel, mpercent) && s.models.task is .None && s.models.error
+    mjobs.close()
+    s.models.task = .Some(.Refresh)
+    s.models.sent = false
+    assert s.tick_models(mjobs, mreplies, mcancel, mpercent) && s.models.task is .None && s.models.error
+}
+
+test "zero-dimension guards and narrow viewports avoid NaN, Inf and clamp traps" {
+    let zero_tex = Texture { w: 0, h: 0 }
+    assert cover(zero_tex, 100.0, 80.0) == ui.Size { w: 0.0, h: 0.0 }
+    assert cover(Texture { w: 100, h: 80 }, 0.0, 80.0) == ui.Size { w: 0.0, h: 0.0 }
+    assert cover(Texture { w: 100, h: 80 }, 100.0, -5.0) == ui.Size { w: 0.0, h: 0.0 }
+    assert fit(zero_tex, 100.0, 80.0, 0.0) == ui.Size { w: 0.0, h: 0.0 }
+    assert fit(Texture { w: 100, h: 80 }, -10.0, 80.0, 0.0) == ui.Size { w: 0.0, h: 0.0 }
+
+    let (x_top, y_top) = popup_origin(ui.Rect.new(20.0, 30.0, 80.0, 24.0), 172.0, 200.0, ui.Size { w: 400.0, h: 200.0 }, false)
+    assert x_top >= 8.0 && y_top == 8.0
+    let (x_narrow, y_narrow) = popup_origin(ui.Rect.new(20.0, 10.0, 80.0, 24.0), 224.0, 94.0, ui.Size { w: 120.0, h: 300.0 }, false)
+    assert x_narrow == 8.0 && y_narrow == 38.0
+
+    // Render density with w <= 0, look_card/matte_image with 0x0 texture, and narrow line_popover.
+    let s = local_state()
+    s.dates = [soret.catalog.Facet { name: "2025-01", count: 3 }, soret.catalog.Facet { name: "2025-02", count: 5 }]
+    s.line.open = true
+    let narrow = ui.Scene.open<Msg>(4096, 300.0, 240.0)
+    defer narrow.close()
+    let shell = ui.FakeShell {}
+    let _ = narrow.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v =>
+        let t = theme(mut v, 2.0, s.palette())
+        density(mut v, s, timeline(s.dates), .None, -12.0, t)
+        density(mut v, s, timeline(s.dates), .None, 0.0, t)
+        density(mut v, s, timeline(s.dates), .None, 12.0, t)
+        matte_image(mut v, s, "m0", "mask/0", 0.0, 0.0, true, t)
+        line_popover(mut v, s, t)
+    }
+    s.line.text = "export"
+    s.line.export = true
+    let _ = narrow.step_outline_with(s, mut shell, ui.OutlineText {}) { s, mut v =>
+        let t = theme(mut v, 2.0, s.palette())
+        line_popover(mut v, s, t)
+    }
+}
+
+test "Windows discovery path matching is case-insensitive and --headless-render expands home" {
+    let cur = "C:\\Users\\Ada\\AppData\\Local\\soret-desktop\\agent-control.json"
+    let spec = "C:\\Users\\Ada\\AppData\\Local\\soret-desktop\\agent-control-42.json"
+    assert custom_discovery_path("auto", cur, spec) == ""
+    assert custom_discovery_path("c:/users/ada/appdata/local/soret-desktop/AGENT-CONTROL.JSON", cur, spec) == ""
+    assert custom_discovery_path("C:\\Users\\Ada\\AppData\\Local\\soret-desktop\\AGENT-CONTROL-42.JSON", cur, spec) == ""
+    let other = "C:\\Temp\\custom-control.json"
+    assert custom_discovery_path(other, cur, spec) == other
+
+    provide { std.sys.Env.Test(), std.sys.MemFs() } {
+        let home = if std.os.windows() { "D:\\Users\\Ada" } else { "/home/ada" }
+        if std.os.windows() {
+            std.sys.Env.Test.set("USERPROFILE", home)
+        } else {
+            std.sys.Env.Test.set("HOME", home)
+        }
+        let cfg = options(["--data", "db", "--headless-render", "~/renders/out.png"])?
+        assert cfg.out == soret.catalog.join_path(home, "renders/out.png")
+    }
+}
+
+priv fn is_lit(sc: ui.Scene<Msg>, id: ui.Id) -> bool {
+    let n = sc.slab.v.decl.find(id) ?? return false
+    let st = sc.slab.v.decl.styles[sc.slab.v.decl.style[n.to_u64()].to_u64()]
+    st.bg is .Some(c) && c.a > 0.0
+}
+
+test "UI polish: scope_title unescaping, neutral wheel double-click preserves Redo, History tooltip and sidebar_button state" {
+    let s = sample_state()
+    s.query = "tag:\"5\\\" print\" album:\"Proofs\\\\5\\\" print\""
+    assert scope_title(s) == "Tag: 5\" print · Album: Proofs\\5\" print"
+    s.query = "folder:\"C:\\\\Users\\\\Photos\\\\Day 1\""
+    assert scope_title(s) == "Folder: Day 1"
+    s.query = "lens:\"50mm \\\"Pro\\\"\""
+    assert scope_title(s) == "Lens: 50mm \"Pro\""
+
+    let history_tab = window_root().child("root").child("body").child("rack").child("panels").child("primary").child("History")
+    assert tooltip_text(history_tab) == "Edit history and snapshots"
+
+    // Double-clicking an already-neutral grading wheel must be a no-op and preserve Redo.
+    let g = local_state()
+    g.show_card(GRADING)
+    g.apply(.Set(.Exposure, 1.5))
+    g.undo(false)
+    assert g.future.len() == 1 && g.past.is_empty() && g.record.state.recipe.is_default()
+    let scene = ui.Scene.open<Msg>(4096, 1440.0, 920.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(g, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    let wheel_rect = panel_rect(scene, ["root", "body", "rack", "controls", "grading", "body", "wheels", "Shadows", "wheel"])
+    assert wheel_rect.w > 0.0
+    // Click off-center twice (double-click) on the already-neutral wheel.
+    clicks_at(mut scene, mut g, mut shell, wheel_rect, 2)
+    assert g.record.state.recipe.is_default() && g.past.is_empty() && g.future.len() == 1 && g.slider_press is .None
+    g.undo(true)
+    assert g.record.state.recipe.tone.exposure_ev == 1.5
+
+    // sidebar_button reflects shown state via active background.
+    let lib_id = window_root().child("root").child("header").child("library")
+    let ins_id = window_root().child("root").child("header").child("inspector")
+    g.rail = true
+    g.inspector = true
+    scene.invalidate()
+    let _ = scene.step_outline_with(g, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    assert is_lit(scene, lib_id) && is_lit(scene, ins_id)
+    g.rail = false
+    g.inspector = false
+    scene.invalidate()
+    let _ = scene.step_outline_with(g, mut shell, ui.OutlineText {}) { s, mut v => draw(s, mut v) }
+    assert !is_lit(scene, lib_id) && !is_lit(scene, ins_id)
+}

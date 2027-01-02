@@ -214,15 +214,18 @@ pub fn State.line_options(s: State) -> Vec<Suggestion> {
         for i in 0..9u64 { out.push(suggestion(verbs[i])) }
         return move out
     }
-    let params = out.len()
-    for score in 0..4u64 {
-        for verb in verbs {
-            if out.len() >= 8 { break }
-            if match_score(verb.title,verb.words,typed,phrase) != .Some(score) { continue }
-            // A command typed in full goes ahead of sliders that share its start.
-            if score == 0 { out.insert(0,suggestion(verb)) ?? {} } else { out.push(suggestion(verb)) }
+    let buckets: [Vec<u64>; 4] = [[],[],[],[]]
+    for i in 0..verbs.len() {
+        if match_score(verbs[i].title,verbs[i].words,typed,phrase) is .Some(score) {
+            buckets[score].push(i)
         }
-        if score == 0 && out.len() > params { params = 0 }
+    }
+    for score in 0..4u64 {
+        for i in buckets[score] {
+            if out.len() >= 8 { break }
+            // A command typed in full goes ahead of sliders that share its start.
+            if score == 0 { out.insert(0,suggestion(verbs[i])) ?? {} } else { out.push(suggestion(verbs[i])) }
+        }
     }
     out.push(move search)
     move out
@@ -550,14 +553,15 @@ priv fn line_popover(mut v: ui.View<Msg>, s: State, t: Theme) {
     let vp = v.vp()
     let sentence = s.sentence_open()
     let anchor = s.line.rect
-    let w = std.f32.max(460.0,anchor.w)
+    let max_w = std.f32.max(120.0,vp.w-24.0)
+    let w = std.f32.min(std.f32.max(460.0,anchor.w),max_w)
     if sentence {
         let words = 37.0f32
         for piece in s.sentence() { words += piece_width(mut v,piece)+6.0 }
-        w = std.f32.min(std.f32.max(420.0,std.f32.ceil(words)),std.f32.min(760.0,vp.w-24.0))
+        w = std.f32.min(std.f32.max(420.0,std.f32.ceil(words)),std.f32.min(760.0,max_w))
     }
     let middle = if anchor.w > 0.0 { anchor.x+anchor.w/2.0 } else { vp.w/2.0 }
-    let x = std.f32.clamp(middle-w/2.0,12.0,vp.w-w-12.0)
+    let x = std.f32.clamp(middle-w/2.0,12.0,std.f32.max(12.0,vp.w-w-12.0))
     // The header stays live, so its field can keep the caret.
     v.col("line",at(0.0,HEADER_H)) { mut v =>
         let layer = v.style(ui.Style { overlay: true,blocks_input: true })

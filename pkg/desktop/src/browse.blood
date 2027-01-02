@@ -118,6 +118,23 @@ priv fn toggle_term(terms: [str], term: str) -> str {
     std.text.join(next," ")
 }
 
+priv fn unquote_term(raw: str) -> str {
+    let out = ""
+    let quoted = false
+    let escape = false
+    for c: u32 in raw.chars() {
+        if escape {
+            if c != 34 && c != 92 { out.push("\\") }
+            out.push_scalar(c)
+            escape = false
+        } else if quoted && c == 92 { escape = true }
+        else if c == 34 { quoted = !quoted }
+        else { out.push_scalar(c) }
+    }
+    if escape { out.push("\\") }
+    move out
+}
+
 priv fn scope_title(s: State) -> str {
     if s.query == "" { return "All Photos" }
     for album in s.facets.smart_albums {
@@ -129,8 +146,7 @@ priv fn scope_title(s: State) -> str {
         for i in 0..FILTERS.len() { if term == FILTERS[i] { name = FILTER_NAMES[i].clone() } }
         for i in 0..QUICK.len() { if term == QUICK[i] { name = QUICK_LABELS[i].clone() } }
         if (try term.split_once(":")) is .Ok(pair) {
-            let value = pair.after.strip_prefix("\"") ?? pair.after.clone()
-            let text = value.strip_suffix("\"") ?? value.clone()
+            let text = unquote_term(pair.after)
             match pair.before {
                 "folder" => name = "Folder: ${folder_basename(text)}",
                 "tag" => name = "Tag: $text",

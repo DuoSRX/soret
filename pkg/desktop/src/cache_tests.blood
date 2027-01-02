@@ -153,7 +153,8 @@ test "DSC07311 stage cache slider and RAW draft lens timings" {
                 let tile = pan_sensor(frame,plan.source,neutral,.Bilinear,.None,lens)?
                 let edits = soret.ingest.edits(neutral)
                 let stages = TileStages {}
-                let px = render_region(mut stages,"",tile,mut edits,plan,false,false,tile_options(plan))?
+                let opts = tile_options(plan)
+                let px = render_region(mut stages,"",tile,mut edits,plan,false,false,mut opts)?
                 let cache = PanCache { recipe: neutral.clone(),window,pixels: move px }
                 let shown = visible_pixels(cache,visible,true)
                 let elapsed = std.sys.Clock.now()-start

@@ -241,7 +241,7 @@ priv fn grade_wheel(mut v: ui.View<Msg>, s: State, zone: u64, t: Theme) {
             .Pass
         }
         v.on_drag { ev =>
-            if ev.kind is .End | .Cancel { return .Some(Msg.Blur) }
+            if ev.kind is .End | .Cancel { return .Some(Msg.SliderEnd) }
             let k = d/2.0/reach
             .Some(Msg.Wheel(zone,k*(2.0*ev.ratio_x()-1.0), k*(2.0*ev.ratio_y()-1.0)))
         }
