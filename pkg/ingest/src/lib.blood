@@ -424,19 +424,25 @@ pub fn ingest_file(path: str, options: Options = Options {}) -> soret.catalog.In
     move report
 }
 
-pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}, stop: Option<std.tasks.CancelToken> = .None) -> soret.catalog.IngestReport
+priv fn stop_requested(stop: Option<std.tasks.CancelToken>, extra: Option<std.tasks.CancelToken>) -> bool
+    needs { std.tasks.Tasks } {
+    (stop is .Some(token) && token.is_cancelled()) || (extra is .Some(token) && token.is_cancelled())
+}
+
+pub fn ingest_folder(dir: str, recursive: bool, options: Options = Options {}, stop: Option<std.tasks.CancelToken> = .None, request_stop: Option<std.tasks.CancelToken> = .None) -> soret.catalog.IngestReport
     needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
-    if options.mode == .InPlace { return add_folder(dir,options,stop) }
+    if stop_requested(stop, request_stop) { return soret.catalog.IngestReport {} }
+    if options.mode == .InPlace { return add_folder(dir, options, if stop is .Some { stop } else { request_stop }) }
     let report = soret.catalog.IngestReport {}
     let dirs: Vec<str> = [dir.clone()]
     while !dirs.is_empty() {
-        if stop is .Some(token) && token.is_cancelled() { break }
+        if stop_requested(stop, request_stop) { break }
         let path = dirs.pop() ?? break
         try {
             let entries = std.sys.Fs.list(path)?
             if catalog_directory(entries) { continue }
             for entry in entries {
-                if stop is .Some(token) && token.is_cancelled() { return move report }
+                if stop_requested(stop, request_stop) { return move report }
                 if entry.name.starts_with(".") { continue }
                 let file = soret.catalog.join_path(path, entry.name)
                 if entry.kind == .Dir && recursive { dirs.push(move file) }

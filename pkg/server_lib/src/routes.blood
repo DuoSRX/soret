@@ -36,8 +36,10 @@ priv const LUT_UPLOAD: u32 = 33
 priv const LUT_READ: u32 = 34
 priv const HISTORY: u32 = 35
 priv const MAX_BODY: u64 = 268435456
+priv const MAX_OPS_BATCH: u64 = 2000
 
 priv shareable service Api {
+    fn track(id: u64)
     fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response
     fn disconnect(id: u64)
 }
@@ -139,8 +141,9 @@ priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub,
         if tracked_request(meta.route_id) { Api.disconnect(meta.request_id) }
     }
 
-    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if !trusted_request(req, addr, port) { return .Reply(http.Response.status_json(403)) }
+        if tracked_request(req.route_id()) { Api.track(meta.request_id) }
         .Proceed
     }
 
@@ -462,7 +465,7 @@ priv fn public_ops(mut ops: Vec<soret.catalog.SyncOp>) {
     }
 }
 
-priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tasks.CancelToken>) -> http.Response
+priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tasks.CancelToken>, req_cancel: Option<std.tasks.CancelSource>) -> http.Response
     needs { soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, soret.catalog.Library, soret.catalog.BlobStore, Previews, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, soret.automation.Progress }
     fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError, std.json.Bad } {
     let route = req.route_id()
@@ -556,7 +559,10 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
         let arr = root.field("ops")?
         let valid_ops: Vec<soret.catalog.SyncOp> = []
         let slots: Vec<Option<soret.catalog.OpResult>> = []
+        let count = 0u64
         while arr.next_elem()? is .Some(elem) {
+            count += 1
+            if count > MAX_OPS_BATCH { fail bad("too many operations in batch (max $MAX_OPS_BATCH)") }
             match try elem.decode<soret.catalog.SyncOp>() {
                 .Ok(op) => {
                     if soret.catalog.folder_op(op.kind) || (op.kind is .UpsertPhoto(m) && m.linked_path is .Some) {
@@ -612,7 +618,13 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
         let input = std.json.decode_bytes<FolderInput>(req.body_bytes())?
         if roots.is_empty() && (input.scan_only || input.selected_file is .Some) { fail bad("import roots required") }
         let report = if roots.is_empty() && input.allowed_roots is .None {
-            soret.ingest.ingest_folder(input.path, input.recursive, soret.ingest.Options { restore_deleted: input.restore_deleted },stop)
+            let opts = soret.ingest.Options { restore_deleted: input.restore_deleted }
+            let result = match req_cancel {
+                .Some(source) => soret.ingest.ingest_folder(input.path, input.recursive, opts, stop, .Some(source.token())),
+                .None => soret.ingest.ingest_folder(input.path, input.recursive, opts, stop),
+            }
+            if soret.automation.Progress.cancelled() { return http.Response.status_json(503) }
+            move result
         } else {
             let dir = soret.automation.confined_dir(input.path, roots, true)?
             if input.allowed_roots is .Some(extra) {
@@ -645,11 +657,54 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
 @std.Json(deny_unknown_fields)
 priv struct CancelInput { job_id: str = "" }
 
+priv enum TrackAdmission {
+    Admitted(std.tasks.CancelSource),
+    Cancelled,
+    Busy,
+}
+
+priv struct TrackedToken {
+    id: u64,
+    cancel: std.tasks.CancelSource,
+}
+
 priv struct Requests {
-    ids: Set<u64>,
+    tokens: Vec<TrackedToken>,
     inference: Option<u64> = .None,
     job_id: str = "",
     cancel: std.tasks.CancelSource,
+}
+
+priv fn close_cancel(move source: Option<std.tasks.CancelSource>) {
+    match move source {
+        .Some(s) => s.close(),
+        .None => {},
+    }
+}
+
+priv fn take_token(mut tokens: Vec<TrackedToken>, id: u64) -> Option<std.tasks.CancelSource> {
+    for i in 0..tokens.len() {
+        if tokens[i].id == id {
+            let entry = tokens.swap_remove(i) ?? return .None
+            return .Some(move entry.cancel)
+        }
+    }
+    .None
+}
+
+priv fn admit_tracked(mut requests: Requests, id: u64, inference: bool, job_id: str) -> TrackAdmission {
+    for i in 0..requests.tokens.len() {
+        if requests.tokens[i].id != id { continue }
+        if requests.tokens[i].cancel.is_cancelled() { return .Cancelled }
+        if inference && requests.inference is .Some { return .Busy }
+        let source = requests.tokens[i].cancel.share()
+        if inference {
+            requests.inference = .Some(id)
+            requests.job_id = job_id.clone()
+        }
+        return .Admitted(move source)
+    }
+    .Cancelled
 }
 
 priv fn cancel_inference(requests: Requests, job_id: str) -> bool {
@@ -660,19 +715,22 @@ priv fn cancel_inference(requests: Requests, job_id: str) -> bool {
 }
 
 // A normal TCP close may go unnoticed until after a worker returns.
-priv layer RequestProgress(stop: std.tasks.CancelSource, active: std.sync.Mutex<Requests>, id: u64): soret.automation.Progress
+priv layer RequestProgress(stop: std.tasks.CancelSource, req_cancel: Option<std.tasks.CancelSource>,
+    active: std.sync.Mutex<Requests>, id: u64): soret.automation.Progress
     needs { std.tasks.Tasks } {
     fn advance(_done: u64, _total: u64) {}
     fn cancelled() -> bool {
         if stop.is_cancelled() { return true }
+        if req_cancel is .Some(source) && source.is_cancelled() { return true }
         active.with { mut requests =>
-            !requests.ids.contains(id) || (requests.inference == .Some(id) && requests.cancel.is_cancelled())
+            requests.inference == .Some(id) && requests.cancel.is_cancelled()
         }
     }
 }
 
 priv fn release_requests(move active: std.sync.Mutex<Requests>) {
     let requests = std.sync.Mutex.into_inner(move active)
+    requests.tokens.drain_with { move entry => entry.cancel.close() }
     requests.cancel.close()
 }
 
@@ -681,11 +739,32 @@ priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, mov
 } {
     let exporting: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
 
-    let active: std.sync.Mutex<Requests> = std.sync.Mutex.new(Requests { ids: Set.new<u64>(), cancel: std.tasks.CancelSource.new() })
+    let active: std.sync.Mutex<Requests> = std.sync.Mutex.new(Requests {
+        tokens: Vec.new_linear<TrackedToken>(),
+        cancel: std.tasks.CancelSource.new(),
+    })
     defer std.tasks.CancelSource.close(move stop)
     defer release_requests(move active)
 
-    fn disconnect(id: u64) { let _ = active.with { mut requests => requests.ids.remove(id) } }
+    fn track(id: u64) {
+        let previous = active.with { mut requests =>
+            let old = take_token(mut requests.tokens, id)
+            requests.tokens.push_linear(TrackedToken { id, cancel: std.tasks.CancelSource.new() })
+            move old
+        }
+        close_cancel(move previous)
+    }
+
+    fn disconnect(id: u64) {
+        let removed = active.with { mut requests => take_token(mut requests.tokens, id) }
+        match move removed {
+            .Some(source) => {
+                source.cancel()
+                source.close()
+            },
+            .None => {},
+        }
+    }
 
     fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
         if meta.cancelled || stop.is_cancelled() { return http.Response.status_json(503) }
@@ -705,33 +784,34 @@ priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, mov
         }
         let inference = req.route_id() == AI
         let tracked = tracked_request(req.route_id())
-        if tracked {
+        let req_cancel: Option<std.tasks.CancelSource> = if tracked {
             let job_id = req.header("X-Soret-Job-Id") ?? ""
-            let admitted = active.with { mut requests =>
-                if inference {
-                    if requests.inference is .Some { return false }
-                    requests.inference = .Some(meta.request_id)
-                    requests.job_id = job_id.clone()
-                }
-                let _ = requests.ids.insert(meta.request_id)
-                true
+            let outcome = active.with { mut requests => admit_tracked(mut requests, meta.request_id, inference, job_id) }
+            match move outcome {
+                .Admitted(source) => .Some(move source),
+                .Cancelled => return http.Response.status_json(503),
+                .Busy => return http.Response.status_json(503).with_header("Retry-After", "2"),
             }
-            if !admitted { return http.Response.status_json(503).with_header("Retry-After", "2") }
-        }
+        } else { .None }
         defer {
+            close_cancel(move req_cancel)
             if tracked {
-                active.with { mut requests =>
-                    let _ = requests.ids.remove(meta.request_id)
+                let removed = active.with { mut requests =>
+                    let old = take_token(mut requests.tokens, meta.request_id)
                     if inference {
                         requests.inference = .None
                         requests.job_id = ""
                         std.tasks.CancelSource.close(std.mem.replace(mut requests.cancel,std.tasks.CancelSource.new()))
                     }
+                    move old
                 }
+                close_cancel(move removed)
             }
         }
         try {
-            provide { RequestProgress(stop,active,meta.request_id) } { dispatch(req, web, roots,.Some(stop.token()))? }
+            provide { RequestProgress(stop,req_cancel,active,meta.request_id) } {
+                dispatch(req, web, roots,.Some(stop.token()),req_cancel)?
+            }
         } catch {
             soret.catalog.Error.MissingPhoto => http.Response.status_json(404),
             soret.catalog.Error.InvalidParameter { detail } => if detail.starts_with("Original offline:") {

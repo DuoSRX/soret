@@ -594,6 +594,13 @@ test "missing and damaged HSP1 bypass warm render caches and repair invalidates 
 
 priv layer PausedOriginal(started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>): std.sys.Fs
     needs { std.sys.Fs, std.sys.Clock } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.replace("\\", "/").ends_with("original/one.jpg") {
+            started.store(true, .Release)
+            if !wait_flag(resume) { fail std.sys.io(.TimedOut, "export admission blocked") }
+        }
+        std.sys.Fs.open(path, how)?
+    }
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
         if path.replace("\\", "/").ends_with("original/one.jpg") {
             started.store(true, .Release)
@@ -1253,5 +1260,145 @@ test "HTTP rejects unknown LUT writes and renders saved edits across LUT loss an
             assert soret.catalog.import_lut(cube)? == key
             assert revalidate("$path/preview",missing.header("ETag") ?? "").body == red.body
         }
+    }
+}
+
+test "HTTP rejects oversized /api/ops and /api/sync batches before applying" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews, Handlers("", [],true,std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let id = soret.ingest.ingest_bytes(sample()?, "one.jpg").photo_ids[0]
+            let before = soret.catalog.Library.stats()
+            let empty_batch = "{\"ops\":["
+            for i in 0..MAX_OPS_BATCH + 1 {
+                if i > 0 { empty_batch.push(",") }
+                empty_batch.push("{}")
+            }
+            empty_batch.push("]}")
+            let mixed_batch = "{\"ops\":[${std.json.encode(edit_op(id, "first", 5, .SetRating(5)))}"
+            for _ in 0..MAX_OPS_BATCH {
+                mixed_batch.push(",{}")
+            }
+            mixed_batch.push("]}")
+            for endpoint in ["/api/ops", "/api/sync"] {
+                for payload in [empty_batch.clone(), mixed_batch.clone()] {
+                    let res = post(endpoint, payload)
+                    assert res.status == 400 && res.body_text()?.contains("too many operations")
+                }
+            }
+            assert soret.catalog.Library.stats() == before
+            assert soret.catalog.Library.photo(id)?.state.rating == 0
+        }
+    }
+}
+
+priv layer DisconnectBeforeReply: Api needs { Api } {
+    fn track(id: u64) {
+        Api.track(id)
+        Api.disconnect(id)
+    }
+    fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
+        Api.reply(meta, req)
+    }
+    fn disconnect(id: u64) { Api.disconnect(id) }
+}
+
+test "pre-reply disconnect cancels tracked requests before dispatch or admission" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all("import")?
+        std.sys.Fs.write(soret.catalog.join_path("import", "one.jpg"), sample()?)?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews,
+            Handlers("", [], true, std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            provide { DisconnectBeforeReply, Routes(http.LOOPBACK, 8090) } {
+                let folder = post("/api/import/folder", "{\"path\":\"import\",\"recursive\":true}")
+                assert folder.status == 503 && folder.header("Retry-After") is .None
+                assert soret.catalog.Library.stats().0 == 0
+                let batch = post("/api/export/batch", "{\"photo_ids\":[\"missing\"]}")
+                assert batch.status == 503 && batch.header("Retry-After") is .None
+                let ai = post("/api/photos/missing/ai", "{\"kind\":\"sky\"}")
+                assert ai.status == 503 && ai.header("Retry-After") is .None
+            }
+            let ok = post("/api/import/folder", "{\"path\":\"import\",\"recursive\":true}")
+            assert ok.status == 200 && ok.json<soret.catalog.IngestReport>()?.added == 1
+            assert post("/api/export/batch", "{\"photo_ids\":[\"missing\"]}").status == 404
+            assert post("/api/photos/missing/ai", "{\"kind\":\"sky\"}").status == 404
+        }
+    }
+}
+
+priv fn sample_variant(bias: u8) -> Vec<u8> fails { heme.core.HemeError } {
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(48, 32)?)?
+    for i in 0..image.tile.u8_data.len() { image.tile.u8_data[i] = ((i + bias.to_u64() * 31) % 155).to_u8() }
+    heme.codecs.encode_jpeg(image, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?
+}
+
+priv layer RecordTracked(last_id: std.sync.Atomic<u64>): Api needs { Api } {
+    fn track(id: u64) {
+        last_id.store(id, .Release)
+        Api.track(id)
+    }
+    fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
+        Api.reply(meta, req)
+    }
+    fn disconnect(id: u64) { Api.disconnect(id) }
+}
+
+priv layer PausedImportStat(started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>): std.sys.Fs
+    needs { std.sys.Fs, std.sys.Clock } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.replace("\\", "/").starts_with("import/") {
+            let (_, first) = started.compare_exchange(false, true, .Acquire, .Relaxed)
+            if first {
+                if !wait_flag(resume) { fail std.sys.io(.TimedOut, "import disconnect waited too long") }
+            }
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+priv fn check_folder_disconnect(move log: soret.catalog.SyncLog,
+    started: std.sync.Atomic<bool>, resume: std.sync.Atomic<bool>, last_id: std.sync.Atomic<u64>)
+    needs { soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { heme.core.HemeError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("import")?
+    for i in 0..3u8 {
+        std.sys.Fs.write(soret.catalog.join_path("import", "photo-$i.jpg"), sample_variant(i)?)?
+    }
+    provide {
+        PausedImportStat(started, resume), http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+        soret.catalog.Database(move log), CachedPreviews,
+        Handlers("", [], true, std.tasks.CancelSource.new()), RecordTracked(last_id), Workers,
+    } {
+        scope {
+            let import_req = fork {
+                provide { Routes(http.LOOPBACK, 8090) } {
+                    post("/api/import/folder", "{\"path\":\"import\",\"recursive\":true}").status
+                }
+            }
+            let waiting = wait_flag(started)
+            Api.disconnect(last_id.load(.Acquire))
+            resume.store(true, .Release)
+            let status = std.tasks.Task.join_ok(move import_req)
+            assert waiting && status == 503
+            assert soret.catalog.Library.stats().0 == 1
+        }
+    }
+}
+
+test "unrestricted folder import stops on client disconnect" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let started = std.sync.Atomic.new(false)
+        let resume = std.sync.Atomic.new(false)
+        let last_id = std.sync.Atomic.new(0u64)
+        check_folder_disconnect(move log, started, resume, last_id)?
     }
 }
