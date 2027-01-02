@@ -57,7 +57,9 @@ pub fn State.finish_ai(mut s: State, move reply: AiReply) {
     }
     let r = soret.ai.apply(base,q,p) ?? { s.notice = "Cannot add AI edit. Check mask limits."; return }
     s.notice = ""
-    if q.kind != "denoise" {
+    if q.kind == "denoise" {
+        s.ai_derivative_gen += 1
+    } else {
         s.local.mask = q.mask_index ?? r.masks.len()-1
         s.local.component = r.masks[s.local.mask].components.len()-1
         s.local.cover = .Ruby

@@ -70,6 +70,8 @@ pub struct State {
     adjusting: bool = false,
     control_done: Option<ControlDone> = .None,
     control_running: bool = false,
+    cancel_control: bool = false,
+    ai_derivative_gen: u64 = 0,
     server: str = "",
     live: bool = false,
     client: str = "",
@@ -161,6 +163,7 @@ pub struct State {
     saved_preferences: Option<Preferences> = .None,
     editor_before_override: Option<str> = .None,
     saved_panes: (bool,bool) = default_panes(),
+    saved_drawer: bool = false,
     popup: Option<Popup> = .None,
     line: Line = Line {},
     hints: bool = false,
@@ -262,6 +265,7 @@ pub struct State {
     film_scroll: f32 = 0.0,
     bar_grab: f32 = 0.0,
     pages: Vec<Chunk> = [],
+    copy_counts_cache: Map<str,u64> = Map.new<str,u64>(),
     window_epoch: u64 = 0,
     anchor_pos: u64 = 0,
     selection: Option<SelectionLoad> = .None,
@@ -354,6 +358,7 @@ priv fn State.begin_navigation(mut s: State) {
 pub fn State.set_query(mut s: State, move text: str, collapse: bool, sort: u64) {
     if text == s.query && collapse == s.collapse && sort == s.sort { return }
     s.pages.clear()
+    s.refresh_copy_counts()
     s.forget_shapes()
     s.window_epoch += 1
     s.query = move text
@@ -499,8 +504,9 @@ pub fn State.browse(mut s: State, move page: soret.catalog.Page) {
     if s.pair.active { s.pair.reload = true; s.pair.pending = true }
     s.retain_culling()
     s.items = move page.items
+    s.refresh_copy_counts()
     if s.pair.active { s.locate_candidate() }
-    for op in s.edits { s.overlay_summary(op.photo_id,op.kind) }
+    s.overlay_batch(0)
     s.learn_shapes(s.offset,s.items)
     s.arrange(false)
     let i = pin(s.items, id, s.target)
@@ -654,41 +660,112 @@ pub fn State.edit(mut s: State, move kind: soret.catalog.SyncOpKind, source: Edi
     } else { s.enqueue(id, move kind, source) }
 }
 
+priv struct EditIndex {
+    slots: Map<str, u64>,
+    lists: Vec<Vec<u64>>,
+}
+
+priv fn index_edits(edits: [soret.catalog.SyncOp]) -> EditIndex {
+    let slots = Map.new<str, u64>()
+    let lists: Vec<Vec<u64>> = []
+    for i in 0..edits.len() {
+        let id = edits[i].photo_id
+        if slots.lookup(id) is .Some(at) {
+            lists[at].push(i)
+        } else {
+            let at = lists.len()
+            slots.insert(id.clone(), at)
+            lists.push([i])
+        }
+    }
+    EditIndex { slots: move slots, lists: move lists }
+}
+
+priv fn affects_summary(kind: soret.catalog.SyncOpKind) -> bool {
+    kind is .SetTitle | .SetCaption | .SetCapturedAt | .SetStack | .SetStackCover | .SetRating | .SetColorLabel | .SetFlag
+}
+
+priv fn apply_cull_op(mut cull: CullValues, kind: soret.catalog.SyncOpKind) {
+    match kind {
+        .SetStack(stack) => { cull.stack = stack.clone(); cull.cover = false },
+        .SetStackCover(cover) => cull.cover = cover,
+        .SetRating(n) => cull.rating = n,
+        .SetColorLabel(c) => cull.color = c,
+        .SetFlag(f) => cull.flag = f,
+        _ => {},
+    }
+}
+
+priv fn apply_summary_op(mut item: soret.catalog.PhotoSummary, kind: soret.catalog.SyncOpKind) {
+    match kind {
+        .SetTitle(text) => item.title = text.clone(),
+        .SetCaption(text) => item.caption = text.clone(),
+        .SetCapturedAt(date) => item.captured_at = date.clone(),
+        .SetStack(stack) => { item.stack_id = stack.clone(); item.stack_cover = false },
+        .SetStackCover(cover) => item.stack_cover = cover,
+        .SetRating(n) => item.rating = n,
+        .SetColorLabel(c) => item.color_label = c,
+        .SetFlag(f) => item.flag = f,
+        _ => {},
+    }
+}
+
 pub fn State.overlay_summary(mut s: State, id: str, kind: soret.catalog.SyncOpKind) {
+    if !affects_summary(kind) { return }
     if s.offpage.lookup(id) is .Some(base) {
         let cull = base.clone()
-        match kind {
-            .SetStack(stack) => { cull.stack = stack.clone(); cull.cover = false },
-            .SetStackCover(cover) => cull.cover = cover,
-            .SetRating(n) => cull.rating = n,
-            .SetColorLabel(c) => cull.color = c,
-            .SetFlag(f) => cull.flag = f,
-            _ => {},
-        }
+        apply_cull_op(mut cull,kind)
         s.offpage.insert(id.clone(),cull)
     }
     overlay_items(mut s.items,id,kind)
     for i in 0..s.pages.len() { overlay_items(mut s.pages[i].items,id,kind) }
 }
 
-priv fn overlay_items(mut items: Vec<soret.catalog.PhotoSummary>, id: str, kind: soret.catalog.SyncOpKind) {
-    for i in 0..items.len() {
-        if items[i].id != id { continue }
-        match kind {
-            .SetTitle(text) => items[i].title = text.clone(),
-            .SetCaption(text) => items[i].caption = text.clone(),
-            .SetCapturedAt(date) => items[i].captured_at = date.clone(),
-            .SetStack(stack) => { items[i].stack_id = stack.clone(); items[i].stack_cover = false },
-            .SetStackCover(cover) => items[i].stack_cover = cover,
-            .SetRating(n) => items[i].rating = n,
-            .SetColorLabel(c) => items[i].color_label = c,
-            .SetFlag(f) => items[i].flag = f,
-            _ => {},
+pub fn State.overlay_batch(mut s: State, start: u64) {
+    if start >= s.edits.len() { return }
+    let slots = Map.new<str, u64>()
+    let lists: Vec<Vec<u64>> = []
+    for i in start..s.edits.len() {
+        let kind = s.edits[i].kind
+        if !affects_summary(kind) { continue }
+        let id = s.edits[i].photo_id
+        if s.offpage.lookup(id) is .Some(base) {
+            let cull = base.clone()
+            apply_cull_op(mut cull,kind)
+            s.offpage.insert(id.clone(),cull)
+        }
+        if slots.lookup(id) is .Some(at) {
+            lists[at].push(i)
+        } else {
+            let at = lists.len()
+            slots.insert(id.clone(),at)
+            lists.push([i])
+        }
+    }
+    if lists.is_empty() { return }
+    for i in 0..s.items.len() {
+        if slots.lookup(s.items[i].id) is .Some(at) {
+            for j in lists[at] { apply_summary_op(mut s.items[i],s.edits[j].kind) }
+        }
+    }
+    for p in 0..s.pages.len() {
+        for i in 0..s.pages[p].items.len() {
+            if slots.lookup(s.pages[p].items[i].id) is .Some(at) {
+                for j in lists[at] { apply_summary_op(mut s.pages[p].items[i],s.edits[j].kind) }
+            }
         }
     }
 }
 
-pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind, source: EditSource = .Normal) {
+priv fn overlay_items(mut items: Vec<soret.catalog.PhotoSummary>, id: str, kind: soret.catalog.SyncOpKind) {
+    if !affects_summary(kind) { return }
+    for i in 0..items.len() {
+        if items[i].id != id { continue }
+        apply_summary_op(mut items[i],kind)
+    }
+}
+
+pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind, source: EditSource = .Normal, overlay: bool = true) {
     if s.edits.is_empty() { s.outbox_epoch = s.cursor.epoch.clone() }
     let loaded = s.record.meta.id == id
     // A local multi-photo paste can change an inactive photo before it is reopened.
@@ -701,7 +778,7 @@ pub fn State.enqueue(mut s: State, id: str, move kind: soret.catalog.SyncOpKind,
         s.facets.smart_albums.push(soret.catalog.SmartAlbum { name: name.clone(),query: query.clone() })
     }
     if kind is .DeleteSmartAlbum(name) { s.facets.smart_albums.retain { item => item.name != name } }
-    s.overlay_summary(id,kind)
+    if overlay { s.overlay_summary(id,kind) }
     if s.pair.active && s.pair.record.meta.id == id {
         overlay_op(mut s.pair.record.state, kind)
         if kind is .SetRecipe | .ResetRecipe { s.pair.pending = true }
@@ -900,7 +977,7 @@ pub fn State.apply(mut s: State, move msg: Msg) {
         .Settings(action) => s.settings_action(action),
         .Key(k) => s.key(k),
         .Local(action) => {
-            if action is .CommitName { s.typing = false }
+            if action is .CommitName | .CancelName { s.typing = false }
             s.local_action(move action)
         },
         .Library(action) => s.library_action(move action),
@@ -948,13 +1025,44 @@ pub fn State.apply(mut s: State, move msg: Msg) {
             if s.pair.active && m == .Grid { s.leave_pair() }
             s.switch_mode(m)
         },
-        .ToggleRail => s.panes(!s.rail,s.inspector),
+        .ToggleRail => {
+            if s.drawer_open() {
+                s.drawer = false
+                s.clear_look_hover()
+                s.naming = false
+                s.typing = false
+                if s.panel == 4 { s.panel = 0 }
+                s.rail = true
+                s.reflow()
+            } else {
+                s.panes(!s.rail,s.inspector)
+            }
+        },
         .ToggleInspector => s.panes(s.rail,!s.inspector),
         .TogglePanes => {
-            if s.rail || s.inspector {
+            if s.rail || s.inspector || s.drawer_open() {
                 s.saved_panes = (s.rail,s.inspector)
-                s.panes(false,false)
-            } else { s.panes(s.saved_panes.0,s.saved_panes.1) }
+                s.saved_drawer = s.drawer_open()
+                if s.saved_drawer {
+                    s.drawer = false
+                    s.clear_look_hover()
+                    s.naming = false
+                    s.typing = false
+                    if s.panel == 4 { s.panel = 0 }
+                }
+                s.rail = false
+                if s.inspector { s.cancel_history() }
+                s.inspector = false
+                s.reflow()
+            } else {
+                if s.saved_drawer && s.darkroom() && !s.local_mode() {
+                    s.drawer = true
+                    s.saved_drawer = false
+                }
+                s.rail = s.saved_panes.0
+                s.inspector = s.saved_panes.1
+                s.reflow()
+            }
         },
         .Hints => s.hints = !s.hints,
         .Header(twice) => s.zoom.header(twice),
@@ -1327,7 +1435,7 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let line = msg is .Line && s.line.open
     if msg is .FieldTab(id) { s.finish_number(true); cmds.focus(id); return }
     if msg is .NumberDone | .SliderEnd | .DiscardMetadata | .Popup | .Dismiss | .MenuItem { cmds.focus(ui.Id.none()) }
-    if msg is .Blur | .SliderReset | .Membership | .SavePreset | .Library | .Deliver | .Export { cmds.focus(ui.Id.none()) }
+    if msg is .Blur | .SliderReset | .Membership | .SavePreset | .Library | .Deliver | .Export | .Local(.CancelName) { cmds.focus(ui.Id.none()) }
     s.apply(move msg)
     if line && !s.line.open || editing_snapshot && s.timeline.draft is .None { cmds.focus(ui.Id.none()) }
     if !editing_snapshot && s.timeline.draft is .Some { cmds.focus(rack_id().child("snapshot-editor").child("name")) }

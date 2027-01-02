@@ -269,3 +269,26 @@ test "selective paste accepts Film as the only enabled module" {
     assert s.record.state.recipe.film == stock_recipe(.Halation800T)
     assert s.record.state.recipe.tone.contrast == 0.0
 }
+
+test "disabled Film settings are excluded from edited counts and Edited view while LUTs count and CONTROL_COUNT is 104" {
+    assert CONTROL_COUNT == 104
+    let r = soret.catalog.Recipe { film: stock_recipe(.Halation800T) }
+    r.film.format = .Medium120
+    assert card_edits(r,FILM) > 0
+    r.film.enabled = false
+    assert card_edits(r,FILM) == 0 && edited_controls(r) == 0
+    r.color.lut_key = .Some(soret.catalog.lut_key(b"cube"))
+    assert card_edits(r,FILM) == 1
+    r.color.lut_strength = 0.5
+    assert card_edits(r,FILM) == 2
+    let s = local_state()
+    s.record.state.recipe = move r
+    s.edited_only = true
+    s.resize(ui.WindowInfo { w: 1440.0,h: 900.0,scale: 2.0 })
+    let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    frame(mut scene,s,mut shell)
+    assert row_height(scene,FILM,"Strength") > 0.0
+    assert row_height(scene,FILM,"Grain") == 0.0 && row_height(scene,FILM,"Halation") == 0.0
+}

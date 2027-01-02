@@ -134,7 +134,10 @@ priv fn advance_control(mut s: State, mut p: Waiting, win: ui.Window, now: u64, 
         if !p.work && !p.args.wait_settled { return .Some(complete(p,s)) }
     }
     if now >= p.deadline {
-        if p.work { s.control_work = .None }
+        if p.work {
+            s.control_work = .None
+            if p.method == "ui_navigate" { s.cancel_control = true }
+        }
         if acknowledged(p,s) { return .Some(complete(p,s)) }
         return .Some(rejected(p.req_id,if unconfirmed(p,s) { "OUTCOME_UNKNOWN" } else { "TIMEOUT" },"Desktop did not settle before the deadline"))
     }
@@ -177,7 +180,7 @@ priv fn tick_calls(mut s: State, mut parked: Vec<Waiting>, win: ui.Window, now: 
     while i > 0 {
         i -= 1
         let slot = parked[i].slot
-        if advance_control(mut s,mut parked[i],win,now,dirty || redraw) is .Some(answer) {
+        if advance_control(mut s,mut parked[i],win,now,dirty) is .Some(answer) {
             let _ = replies[slot].try_send(move answer)
             let _ = parked.remove(i) ?? return true
         } else if parked[i].stage == .Rendered { redraw = true }

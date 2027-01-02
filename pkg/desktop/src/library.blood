@@ -49,7 +49,10 @@ priv fn State.stack_change(s: State, id: str, next: Option<str>) -> Option<Chang
 
 pub fn State.apply_stack(mut s: State, move title: str, move changes: Vec<Change>) {
     if changes.is_empty() { s.toast = Toast { text: "No stacks changed" }; return }
-    for c in changes { s.enqueue(c.id,c.after.clone()) }
+    let start = s.edits.len()
+    let batch = changes.len() > 1
+    for c in changes { s.enqueue(c.id,c.after.clone(),.Normal,!batch) }
+    if batch { s.overlay_batch(start) }
     s.record_action(Action { title: move title,changes: move changes })
 }
 
@@ -80,19 +83,20 @@ priv fn stack_history(report: soret.catalog.StackResult, epoch: str, stop: std.t
 }
 
 // Resolve each selected cover independently of filters and page boundaries.
-priv fn stack_members(ids: [str], stop: std.tasks.CancelToken) -> Vec<Change>
+priv fn stack_members(ids: [str], stop: std.tasks.CancelToken,
+    cancel: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Vec<Change>
     needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
     let members: Vec<Change> = []
     let seen = Set.new<str>()
     for id in ids {
-        if stop.is_cancelled() { fail bad("Unstack cancelled") }
+        if stop.is_cancelled() || cancel.load(.Acquire) { fail bad("Unstack cancelled") }
         let record = Catalog.photo(id)?
         let stack = record.state.stack_id ?? continue
         if seen.contains(stack) { continue }
         seen.insert(stack.clone())
         let offset = 0u64
         loop {
-            if stop.is_cancelled() { fail bad("Unstack cancelled") }
+            if stop.is_cancelled() || cancel.load(.Acquire) { fail bad("Unstack cancelled") }
             let page = Catalog.page(Query { text: "stack:$stack deleted:all", offset, limit: 500 })?
             for item in page.items {
                 if item.stack_id is .Some(key) && key == stack { members.push(membership(item.id,item.stack_id,item.stack_cover,.None)) }

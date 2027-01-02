@@ -641,3 +641,206 @@ test "monotonic tick drives deadlines and backoffs independently of wall clock" 
         assert !s.preferences_due(tick+249) && s.preferences_due(tick+250)
     }
 }
+
+priv layer CountingDerivative(calls: std.sync.Atomic<u64>): Catalog needs { Catalog } {
+    fn derivative(_meta: soret.catalog.PhotoMeta,_d: soret.catalog.Denoise,_full: bool) -> Vec<u8> {
+        let _ = calls.fetch_add(1,.AcqRel)
+        []
+    }
+    ..
+}
+
+@timeout(ms: 10000)
+test "remote 404 LUTs and missing AI derivatives are negatively cached and Slot clears blend buffers" {
+    provide { heme.develop.gpu.ComputeSim,soret.ingest.WithoutLibRaw,std.sys.Host,std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let hits = std.sync.Atomic.new(0u64)
+        let key = soret.catalog.lut_key(b"missing-remote-lut")
+        provide { Remote(move url,"",stop) } {
+            scope {
+                let server = fork {
+                    match try std.sys.Net.accept(listener) {
+                        .Ok(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let buf = std.bytes.Bytes.new()
+                            let _ = try std.sys.Net.recv(conn,mut buf)
+                            let _ = hits.fetch_add(1,.AcqRel)
+                            let _ = try std.sys.Net.send(conn,b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        },
+                        .Err(_) => {},
+                    }
+                }
+                errdefer std.tasks.Task.cancel(move server)
+                assert Catalog.lut(.Some(key.clone()))? is .None
+                assert Catalog.lut(.Some(key.clone()))? is .None
+                std.tasks.Task.join_ok(move server)
+            }
+        }
+        assert hits.load(.Acquire) == 1
+    }
+    provide { heme.develop.gpu.ComputeSim,soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let calls = std.sync.Atomic.new(0u64)
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            check_derivative_cache(calls)
+        }
+    }
+}
+
+priv fn check_derivative_cache(calls: std.sync.Atomic<u64>)
+    needs { Catalog, heme.develop.gpu.ComputeBackend } {
+    provide { CountingDerivative(calls) } {
+        let slot = Slot { id: "a" }
+        defer slot.close()
+        let meta = fixture("a").meta
+        let d = soret.catalog.Denoise { ai_model: "denoise-rgb",ai_strength: 60.0 }
+        slot.load_derivative(meta,d,.Loupe)
+        slot.load_derivative(meta,d,.Loupe)
+        assert calls.load(.Acquire) == 1 && slot.ai_attempted == "denoise-rgb"
+        slot.load_derivative(meta,d,.Pixels)
+        assert calls.load(.Acquire) == 2
+        let other = soret.catalog.Denoise { ai_model: "denoise-rawnind-bayer",ai_strength: 60.0 }
+        slot.load_derivative(meta,other,.Pixels)
+        assert calls.load(.Acquire) == 3 && slot.ai_attempted == "denoise-rawnind-bayer"
+        slot.blend.key = "warm-blend"
+        slot.load_derivative(meta,soret.catalog.Denoise { ai_model: "denoise-rawnind-bayer",ai_strength: 0.0 },.Pixels)
+        assert slot.blend.key == ""
+        slot.blend.key = "warm-blend-2"
+        slot.set_source(.None)
+        assert slot.blend.key == "" && slot.ai_attempted == ""
+    }
+}
+
+test "scan_import and multi-photo worker reads respect cancellation atomics" {
+    provide { NoSurfaces,heme.develop.gpu.ComputeSim,soret.ingest.CpuExport,soret.ingest.WithoutLibRaw,
+        std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            std.sys.Fs.make_dir_all("in")?
+            std.sys.Fs.write_atomic("in/a.jpg",example()?)?
+            let live = std.tasks.CancelSource.new()
+            defer live.close()
+            let cancelled = std.sync.Atomic.new(true)
+            let q = scan_import("in",live.token(),cancelled)?
+            assert q.files.is_empty() && q.total == 0
+            let slot = Slot {}
+            defer slot.close()
+            let clear = std.sync.Atomic.new(false)
+            let jobs: Vec<Job> = [
+                Job.Batch(BatchRequest { seq: 1,ids: ["a","b"],kind: .AddTag("t") }),
+                .PreparePaste(PasteRequest { seq: 2,mask: soret.catalog.RecipeMask.without_crop(),ids: ["a","b"],recipe: look(1) }),
+                .Shift(["a","b"],3600),
+                .Unstack(["a","b"]),
+            ]
+            for job in move jobs {
+                let res = run_job(mut slot,Work { generation: 0,epoch: "",job: move job },live.token(),clear,cancelled)
+                assert res.value is .Err(.InvalidParameter { detail }) && detail.contains("cancelled")
+            }
+        }
+    }
+}
+
+test "single-photo and batch paste re-center crop, recall look, and index batch edits cleanly" {
+    provide { ui.MacUnsafeHost,NoSurfaces,ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = sample_state()
+        s.mode = .Pixels
+        s.viewport = Viewport { w: 800,h: 600,x: 120,y: 90 }
+        let copied = look(2)
+        copied.crop.left = 0.2
+        s.clipboard = .Some(move copied)
+        s.paste(soret.catalog.RecipeMask {})
+        assert s.viewport.x == -1 && s.viewport.y == -1
+        assert s.marked_look() == .Some(2)
+        let batch = sample_state()
+        batch.apply(.MarkAll)
+        batch.apply(.Rate(4))
+        assert batch.items[0].rating == 4 && batch.items[1].rating == 4 && batch.items[2].rating == 4
+        let changes = [
+            Change { id: "a",before: .RemoveTag("x"),after: .AddTag("x") },
+            Change { id: "b",before: .RemoveTag("x"),after: .AddTag("x") },
+        ].to_vec()
+        batch.enqueue("b",.AddTag("x"))
+        batch.settle(mut win,Result { generation: 0,value: .Ok(.Batch(move changes)) },10)
+        // Pending edit on "b" already added "x", so only "a" is submitted.
+        assert batch.past.len() == 2 && batch.past[1].changes.len() == 1 && batch.past[1].changes[0].id == "a"
+    }
+}
+
+test "needs_prune covers closed Presets look_tiles and Grid Loupe textures" {
+    let s = local_state()
+    s.drawer = false
+    s.look_tiles.push(LookTile { photo: "a",key: "built-in/Natural",version: 1 })
+    assert s.needs_prune(false)
+    s.look_tiles.clear()
+    assert !s.needs_prune(false)
+    s.mode = .Grid
+    assert !s.developed.handle.is_none() && s.needs_prune(false)
+}
+
+test "headless survey and settings_sample_color handle offscreen height below 1000 px without underflow" {
+    let s = sample_state()
+    let p = s.palette()
+    let r = ((p.tile / 65536) % 256).to_u8()
+    let g = ((p.tile / 256) % 256).to_u8()
+    let b = (p.tile % 256).to_u8()
+    for (w,h) in [(100u32,80u32),(1440u32,920u32)] {
+        let rgb = Vec.with_capacity<u8>(w.to_u64()*h.to_u64()*3)
+        for _ in 0..w.to_u64()*h.to_u64() { rgb.push(r); rgb.push(g); rgb.push(b) }
+        let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(w,h)?,move rgb)?
+        let _ = survey(img,p,1.0)
+        assert settings_sample_color(img,ui.Size { w: 1440.0,h: 920.0 }) == .Some(p.tile)
+    }
+}
+
+test "out-of-bounds export preset index, zero-dimension crop helpers and unloaded compare pan are safe" {
+    let s = sample_state()
+    s.format = 2
+    s.apply(.Deliver(.Preset(999)))
+    assert s.format == 2
+    let zero_meta = soret.catalog.PhotoMeta { id: "z",filename: "z.jpg",width: 0,height: 0 }
+    assert pixel_ratio(soret.catalog.Crop {},zero_meta) == 1.0
+    let draft = CropDraft {}
+    lock_aspect(mut draft,2,0,0)
+    assert std.f32.is_finite(draft.ratio) && draft.ratio == 1.0 && draft.box.right > draft.box.left
+    let area = viewport_region(4000,3000,soret.catalog.Crop {},Viewport { w: 1000,h: 800,x: 1500,y: 1100 })
+    let v = Viewport { w: 1000,h: 800,zoom_scale: 1.0,x: 1500,y: 1100 }
+    let peer = matched_view(v,area,Region {})
+    assert peer.x == -1 && peer.y == -1 && std.f32.abs(peer.u-0.5) < 0.001 && std.f32.abs(peer.v-0.5) < 0.001
+}
+
+test "Presets drawer yields to ToggleRail and participates in TogglePanes hide and restore" {
+    let s = local_state()
+    s.rail = false
+    s.drawer = true
+    assert s.drawer_open()
+    s.apply(.ToggleRail)
+    assert !s.drawer_open() && s.rail
+    s.apply(.Drawer(.Toggle))
+    s.rail = false
+    s.inspector = false
+    assert s.drawer_open()
+    s.apply(.TogglePanes)
+    assert !s.drawer_open() && !s.rail && !s.inspector
+    s.apply(.TogglePanes)
+    assert s.drawer_open() && !s.rail && !s.inspector
+}
+
+test "cached copy_counts tracks browse, window install and query resets" {
+    let s = State { reload: false,sync: false }
+    let p0 = burst(0,PAGE_SIZE,256)
+    p0.items[2].source_id = .Some("photo0")
+    s.browse(move p0)
+    assert s.copy_counts_cache.lookup("photo0") == .Some(1)
+    let p1 = burst(PAGE_SIZE,PAGE_SIZE,256)
+    p1.items[0].source_id = .Some("photo0")
+    s.install_window(s.window_epoch,move p1)
+    assert s.copy_counts_cache.lookup("photo0") == .Some(2)
+    s.set_query("raw:true",false,0)
+    assert s.copy_counts_cache.lookup("photo0") == .Some(1)
+}

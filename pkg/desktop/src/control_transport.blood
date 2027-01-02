@@ -199,19 +199,87 @@ priv fn connection(fd: std.os.Fd, e: soret.automation.Endpoint, stop: std.tasks.
     let _ = soret.automation.write_frame(fd,serialize(answer),stop)
 }
 
+@derive(Copy, Eq)
+priv enum AcceptStep { Again, Backoff, Fatal }
+
+priv fn classify_errno(code: i32) -> AcceptStep {
+    if code == std.os.EAGAIN || code == std.os.EINTR || code == std.os.ECONNABORTED { .Again }
+    else if code == std.os.EMFILE || code == std.os.ENFILE { .Backoff }
+    else if code == std.os.EBADF || code == std.os.EINVAL { .Fatal }
+    else { .Again }
+}
+
+priv fn classify_io(err: std.sys.IoError) -> AcceptStep {
+    if err.kind.is_interrupted() { return .Again }
+    match err.kind {
+        .WouldBlock | .TimedOut => .Again,
+        .Invalid => .Fatal,
+        .Other { code } => {
+            // Winsock WSAEMFILE (10024), WSAEBADF (10009), WSAEINVAL (10022), WSAENOTSOCK (10038).
+            if code == 10024 { .Backoff }
+            else if code == 10009 || code == 10022 || code == 10038 { .Fatal }
+            else { classify_errno(code) }
+        },
+        .NotFound | .Denied | .Exists | .NotDir | .IsDir | .NotEmpty | .BrokenPipe | .UnexpectedEof | .NotPermitted => .Fatal,
+    }
+}
+
 priv fn control_listener(listener: std.os.Fd, stop: std.tasks.CancelToken, sockets: std.sync.Channel<std.os.Fd>)
-    needs { std.sys.Net, std.os.Libc, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks } {
     defer sockets.close()
-    while !stop.is_cancelled() {
-        let fd = if std.os.windows() {
-            std.sys.Net.accept_nonblocking(listener) ?? { let _ = stop.wait_timeout(5000000); continue }
+    let poller: Option<std.sys.Poller> = try {
+        let p = std.sys.Poll.open()?
+        if (try std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Ok {
+            Option.Some(move p)
         } else {
-            std.os.unix_accept(listener) ?? { let _ = stop.wait_timeout(5000000); continue }
+            std.sys.Poll.close(mut p) ?? ()
+            .None
         }
-        match move sockets.try_send(move fd) {
-            .Ok(_) => {},
-            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
-            .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); return },
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    defer { if std.mem.replace(mut poller, .None) is .Some(p) { std.sys.Poll.close(mut p) ?? () } }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(4)
+    while !stop.is_cancelled() {
+        let step = AcceptStep.Again
+        let accepted: Option<std.os.Fd> = if std.os.windows() {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => .Some(move fd),
+                .Err(err) => { step = classify_io(err); .None },
+            }
+        } else {
+            match try std.os.unix_accept(listener) {
+                .Ok(fd) => .Some(move fd),
+                .Err(std.os.Errno { code }) => { step = classify_errno(code); .None },
+            }
+        }
+        if move accepted is .Some(fd) {
+            match move sockets.try_send(move fd) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); return },
+            }
+            continue
+        }
+        match step {
+            .Fatal => return,
+            .Backoff => { let _ = stop.wait_timeout(100000000) },
+            .Again => {
+                if std.mem.replace(mut poller, .None) is .Some(p) {
+                    ready.clear()
+                    let waited = try {
+                        let _ = std.sys.Poll.wait(mut p, mut ready, .Some(20000000))?
+                        AcceptStep.Again
+                    } catch {
+                        err => classify_io(err),
+                    }
+                    poller = .Some(move p)
+                    if waited == .Fatal { return }
+                    if waited == .Backoff { let _ = stop.wait_timeout(100000000) }
+                } else {
+                    let _ = stop.wait_timeout(20000000)
+                }
+            },
         }
     }
 }

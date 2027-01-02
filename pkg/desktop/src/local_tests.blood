@@ -846,3 +846,24 @@ test "local Loupe status fits export progress, cancel and notices at the minimum
         }
     }
 }
+
+test "pressing Escape in mask name field cancels the rename without committing or leaving Masks" {
+    let s = local_state()
+    let scene = ui.Scene.open<Msg>(4096,WINDOW_W,WINDOW_H)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    s.apply(.Local(.Masks))
+    s.apply(.Local(.Create(.Linear)))
+    let original = s.record.state.recipe.masks[0].name.clone()
+    let edits_before = s.edits.len()
+    frame(mut scene,s,mut shell)
+    let field = panel_rect(scene,["root","body","rack","panel10","rename","name0"])
+    clicks_at(mut scene,mut s,mut shell,field,1)
+    assert s.typing
+    route(mut scene,mut s,mut shell,.Commit { text: "Discarded Name" })
+    assert s.local.name_draft is .Some(draft) && draft.contains("Discarded Name")
+    route(mut scene,mut s,mut shell,.Key { key: .Escape })
+    assert s.panel == MASKS && !s.typing && s.local.name_draft is .None
+    assert scene.focused().is_none()
+    assert s.record.state.recipe.masks[0].name == original && s.edits.len() == edits_before
+}

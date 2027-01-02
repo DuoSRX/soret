@@ -212,7 +212,13 @@ pub fn State.deliver(mut s: State, action: Delivery) {
         .Gps => s.strip_gps = !s.strip_gps,
         .Strip => s.strip_metadata = !s.strip_metadata,
         .Preset(i) => {
-            let p = if i < EXPORT_NAMES.len() { built_in_export(i) } else { s.export_presets[i-EXPORT_NAMES.len()].clone() }
+            let p = if i < EXPORT_NAMES.len() {
+                built_in_export(i)
+            } else {
+                let custom = i - EXPORT_NAMES.len()
+                if custom >= s.export_presets.len() { return }
+                s.export_presets[custom].clone()
+            }
             s.format = p.format
             s.fields[3] = "${p.quality}"
             s.fields[4] = if p.edge == 0 { "" } else { "${p.edge}" }

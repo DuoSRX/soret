@@ -423,6 +423,8 @@ priv fn original_tile(src: Original, rect: heme.core.TileRect, recipe: soret.cat
 pub struct Slot {
     blend: BlendCache = BlendCache {},
     ai_model: str = "",
+    ai_attempted: str = "",
+    ai_gen: u64 = 0,
     ai_full: bool = false,
     ai_frame: Option<heme.raw.Frame> = .None,
     ai_tile: Option<(u64,heme.core.TileRect,heme.core.RasterImage)> = .None,
@@ -448,10 +450,21 @@ pub struct Slot {
     before: Option<Before> = .None,
 }
 
-pub fn Slot.load_derivative(mut s: Slot,meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,mode: Mode) needs { Catalog } {
+pub fn Slot.load_derivative(mut s: Slot,meta: soret.catalog.PhotoMeta,d: soret.catalog.Denoise,mode: Mode) needs { heme.develop.gpu.ComputeBackend, Catalog } {
     let full = mode == .Pixels
-    if s.ai_full != full { s.ai_image = .None; s.ai_frame = .None; s.ai_tile = .None; s.ai_model = "" }
-    if d.ai_strength <= 0.0 || d.ai_model == "" || s.ai_model == d.ai_model { return }
+    if s.ai_full != full {
+        s.ai_image = .None
+        s.ai_frame = .None
+        s.ai_tile = .None
+        s.ai_model = ""
+        s.ai_attempted = ""
+    }
+    if d.ai_strength <= 0.0 || d.ai_model == "" {
+        s.blend.clear()
+        if d.ai_model == "" { s.ai_attempted = "" }
+        return
+    }
+    if s.ai_model == d.ai_model || s.ai_attempted == d.ai_model { return }
     let bytes = Catalog.derivative(meta,d,full)
     s.ai_full = full
     s.ai_tile = .None
@@ -459,7 +472,13 @@ pub fn Slot.load_derivative(mut s: Slot,meta: soret.catalog.PhotoMeta,d: soret.c
         source.with { src => if src is .Raw(frame) { soret.ingest.decode_cfa(bytes,frame.probe) } else { .None } }
     } else { .None }
     s.ai_image = soret.ingest.derivative(bytes,full)
-    s.ai_model = if s.ai_frame is .Some || s.ai_image is .Some { d.ai_model.clone() } else { "" }
+    if s.ai_frame is .Some || s.ai_image is .Some {
+        s.ai_model = d.ai_model.clone()
+        s.ai_attempted = ""
+    } else {
+        s.ai_model = ""
+        s.ai_attempted = d.ai_model.clone()
+    }
 }
 
 pub fn Slot.select(mut s: Slot, id: str) needs { heme.develop.gpu.ComputeBackend } {
@@ -479,9 +498,11 @@ pub fn Slot.close(move s: Slot) needs { heme.develop.gpu.ComputeBackend } {
 
 pub fn Slot.set_source(mut s: Slot, move next: Option<std.sync.Shared<Original>>) needs { heme.develop.gpu.ComputeBackend } {
     if std.mem.replace(mut s.source,move next) is .Some(source) { std.sync.Shared.release(move source) }
+    s.blend.clear()
     s.warm = .None
     s.tile = .None
     s.ai_tile = .None
+    s.ai_attempted = ""
     if s.ai_full { s.ai_image = .None; s.ai_frame = .None; s.ai_model = "" }
     s.tile_gen += 1
     s.stages.edited.reset()

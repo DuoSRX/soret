@@ -28,11 +28,11 @@ pub fn State.fold(mut s: State) {
 priv fn copies_query(root: str) -> str { "source:$root" }
 
 // Masters among the loaded photos, with how many copies each one has.
-pub fn State.copy_counts(s: State) -> Map<str,u64> {
+pub fn State.refresh_copy_counts(mut s: State) {
     let counts = Map.new<str,u64>()
     count_copies(mut counts,s.items)
     for page in s.pages { count_copies(mut counts,page.items) }
-    move counts
+    s.copy_counts_cache = move counts
 }
 
 priv fn count_copies(mut counts: Map<str,u64>, items: [soret.catalog.PhotoSummary]) {
@@ -283,7 +283,6 @@ priv fn grid_window(mut v: ui.View<Msg>, s: State, g: Justified, l: Layout, t: T
     let top = if span.first < g.rows.len() { g.rows[span.first].y-s.scroll } else { 0.0f32 }
     let visible = ui.ListAt { first: span.first,end: span.end,anchor: span.first,top,count: g.rows.len(),sticky: .None }
     let clip = v.style(ui.Style { clip_children: true })
-    let copies = s.copy_counts()
     v.row("window",ui.Box { h: .Fill }) { mut v =>
         v.list("photos",ui.Box { h: .Fill,style: clip },visible) { mut v =>
             for at in span.first..span.end {
@@ -293,7 +292,7 @@ priv fn grid_window(mut v: ui.View<Msg>, s: State, g: Justified, l: Layout, t: T
                     for k in 0..row.count {
                         let (_,w) = edges[k]
                         if s.photo_at(row.first+k) is .Some(item) {
-                            grid_tile(mut v,row.first+k,item,s,t,w,row.h,if item.source_id is .None { copies.lookup(item.id) ?? 0 } else { 0 })
+                            grid_tile(mut v,row.first+k,item,s,t,w,row.h,if item.source_id is .None { s.copy_counts_cache.lookup(item.id) ?? 0 } else { 0 })
                         } else {
                             let blank = v.style(ui.Style { bg: .Some(hex(t.p.tile)),radius: 3.0 })
                             v.rect("loading$k",ui.Box.fixed(w,row.h).with_style(blank))

@@ -230,7 +230,10 @@ pub fn State.submit_changes(mut s: State, move changes: Vec<Change>) {
     if changes.is_empty() { return }
     let what = if changes.len() == 1 { s.photo_name(changes[0].id) } else { "${changes.len()} photos" }
     let title = action_title(changes[0].after,what)
-    for change in changes { s.enqueue(change.id,change.after.clone()) }
+    let start = s.edits.len()
+    let batch = changes.len() > 1
+    for change in changes { s.enqueue(change.id,change.after.clone(),.Normal,!batch) }
+    if batch { s.overlay_batch(start) }
     s.record_action(Action { title: move title,changes: move changes })
 }
 
@@ -310,6 +313,8 @@ pub fn State.undo(mut s: State, redo: bool) {
     if action.preset is .Some(change) { s.replay_preset(change,redo) }
     if !redo && action.undo_focus != "" { s.focus_action(action.undo_focus) }
     else if !action.changes.is_empty() { s.focus_action(action.changes[0].id) }
+    let start = s.edits.len()
+    let batch = action.changes.len() > 1
     for change in action.changes {
         let op = if redo { change.after.clone() } else { change.before.clone() }
         if change.id == s.record.meta.id {
@@ -318,10 +323,12 @@ pub fn State.undo(mut s: State, redo: bool) {
             if op is .SetCaption(caption) { s.fields[7] = caption.clone() }
         }
         let recipe = change.id == s.record.meta.id && op is .SetRecipe | .ResetRecipe
-        s.enqueue(change.id,move op)
+        s.enqueue(change.id,move op,.Normal,!batch)
+        if s.edits.len() < start { start = s.edits.len() }
         if recipe { s.recall_look() }
-        if !redo && change.restore_cover { s.enqueue(change.id,.SetStackCover(true)) }
+        if !redo && change.restore_cover { s.enqueue(change.id,.SetStackCover(true),.Normal,!batch) }
     }
+    if batch { s.overlay_batch(start) }
     s.slider_edit = .None
     s.toast = Toast { text: if redo { "Redid · ${action.title}" } else { "Undid · ${action.title}" },undo: redo }
     if redo {

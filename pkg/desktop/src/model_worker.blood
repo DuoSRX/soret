@@ -17,7 +17,7 @@ priv struct Manager {
     message: str = "", error: bool = false,
 }
 
-priv struct ModelReply { status: ModelStatus, error: str = "" }
+priv struct ModelReply { status: Option<ModelStatus>, error: str = "" }
 
 @derive(std.Json)
 priv struct ServerHealth { capabilities: soret.automation.Capabilities }
@@ -43,8 +43,8 @@ priv fn model_worker(server: str,stop: std.tasks.CancelToken,jobs: std.sync.Chan
         let task = jobs.recv() ?? break
         if server != "" {
             let health: Option<ServerHealth> = try json<ServerHealth>("$server/health",stop)
-            let reply = if health is .Some(h) { ModelReply { status: ModelStatus { caps: h.capabilities.ai.clone() } } }
-                else { ModelReply { status: ModelStatus {},error: "Could not check the server’s AI models." } }
+            let reply = if health is .Some(h) { ModelReply { status: .Some(ModelStatus { caps: h.capabilities.ai.clone() }) } }
+                else { ModelReply { status: .None,error: "Could not check the server’s AI models." } }
             let _ = replies.try_send(move reply)
             continue
         }
@@ -54,7 +54,7 @@ priv fn model_worker(server: str,stop: std.tasks.CancelToken,jobs: std.sync.Chan
                 error = if err is .InvalidParameter { detail } { detail.clone() } else { "Could not update AI models." }
             }
         }
-        let _ = replies.try_send(ModelReply { status: local_models(),error: move error })
+        let _ = replies.try_send(ModelReply { status: .Some(local_models()),error: move error })
     }
 }
 
@@ -65,7 +65,8 @@ pub fn State.finish_model(mut s: State,task: ModelTask,move reply: ModelReply) {
     if text == "" && task is .Download(i) { text = "${AI_NAMES[i]} is ready" }
     if text != "" { s.toast = Toast { text: text.clone() } }
     if task == .Refresh && text == "" { text = s.models.message.clone() }
-    s.models = Manager { status: move reply.status,message: move text,error }
+    let status = move reply.status ?? std.mem.replace(mut s.models.status,ModelStatus {})
+    s.models = Manager { status: move status,message: move text,error }
 }
 
 pub fn State.tick_models(mut s: State,jobs: std.sync.Channel<ModelTask>,replies: std.sync.Channel<ModelReply>,

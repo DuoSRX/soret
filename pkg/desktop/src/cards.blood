@@ -81,12 +81,16 @@ priv fn wheel_edited(w: soret.catalog.GradeWheel) -> bool { w.saturation != 0.0 
 priv fn card_edits(r: soret.catalog.Recipe, card: u64) -> u64 {
     let neutral = soret.catalog.Recipe {}
     let n = 0u64
-    for p in card_params(card) { if p.value(r) != p.value(neutral) { n += 1 } }
+    if card != FILM || r.film.enabled {
+        for p in card_params(card) { if p.value(r) != p.value(neutral) { n += 1 } }
+    }
     match card {
         FILM => {
-            if r.film.enabled { n += 1 }
-            if r.film.process != neutral.film.process { n += 1 }
-            if r.film.format != neutral.film.format { n += 1 }
+            if r.film.enabled {
+                n += 1
+                if r.film.process != neutral.film.process { n += 1 }
+                if r.film.format != neutral.film.format { n += 1 }
+            }
             if r.color.lut_key is .Some {
                 n += 1
                 if r.color.lut_strength != 1.0 { n += 1 }
@@ -119,7 +123,7 @@ priv fn card_edits(r: soret.catalog.Recipe, card: u64) -> u64 {
 }
 
 // Sliders, curve channels, wheels and toggles across all nine cards.
-priv const CONTROL_COUNT: u64 = 103
+priv const CONTROL_COUNT: u64 = 104
 
 priv fn edited_controls(r: soret.catalog.Recipe) -> u64 {
     let n = 0u64

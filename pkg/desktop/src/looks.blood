@@ -100,7 +100,7 @@ priv fn look_mask() -> soret.catalog.RecipeMask {
 
 priv fn look_params() -> Vec<Param> {
     let list: Vec<Param> = [Param.Temp,.Tint,.Exposure,.Contrast,.Highlights,.Shadows,.Whites,.Blacks,.Vibrance,.Saturation,
-        .Texture,.Clarity,.Dehaze,.Sharpen,.Radius,.Masking,.Vignette,.Grain,.Size,.Roughness,.Balance]
+        .Texture,.Clarity,.Dehaze,.Sharpen,.Radius,.Masking,.Vignette,.Grain,.Size,.Roughness,.Balance,.Blending]
     for p in film_params() { list.push(p) }
     for i in 0..24u64 { list.push(mixer_param(i/8,i%8)) }
     for i in 0..8u64 { list.push(.Mix(i)) }
@@ -147,7 +147,7 @@ priv fn apply_look(base: soret.catalog.Recipe, preset: soret.catalog.Recipe, amo
         w.luminance = wheel(r.color.grade,i).luminance
         set_wheel(mut r.color.grade,i,w)
     }
-    if amount == 0.0 { r.color.bw = false; r.color.grade.blending = neutral.color.grade.blending }
+    if amount == 0.0 { r.color.bw = false }
     move r
 }
 
@@ -211,28 +211,40 @@ priv fn look_pulls(r: soret.catalog.Recipe, preset: soret.catalog.Recipe) -> Opt
     .Some(move out)
 }
 
-// Recognize a preset after reopening a photo or replaying history. Work out
-// the strength from the adjustment that tells it most precisely, then try
-// every strength outward from there and require an exact match.
+// Recognize a preset after reopening a photo or replaying history. Intersect
+// the feasible integer bounds implied by each non-clamped control, then test
+// candidates outward from the sharpest estimate and require an exact match.
 priv fn look_amount(r: soret.catalog.Recipe, preset: soret.catalog.Recipe) -> Option<f32> {
     // Every preset fades into an unedited photo. That is no match.
     if apply_look(r,preset,0.0) == r { return .None }
     if apply_look(r,preset) == r { return .Some(1.0) }
     let pulls = look_pulls(r,preset) ?? return .None
+    let lo = 1i64
+    let hi = 200i64
     let reach = 0.0f32
     let guess = 1.0f32
     for a in pulls {
         // A clamped value no longer tells how far the preset was pushed.
-        if a.steps <= reach || a.ratio <= 0.0 || a.clamped { continue }
-        reach = a.steps
-        guess = a.ratio
-    }
-    let center = std.f32.clamp(std.f32.round(guess*100.0),1.0,200.0)
-    for step in 0..200u64 {
-        for n in [center-step.to_f32(),center+step.to_f32()] {
-            if n < 1.0 || n > 200.0 { continue }
-            if apply_look(r,preset,n/100.0) == r { return .Some(n/100.0) }
+        if a.steps <= 0.0 || a.clamped { continue }
+        let half = 0.5/a.steps+0.0001
+        let min_pct = std.f32.ceil((a.ratio-half)*100.0).to_i64()
+        let max_pct = std.f32.floor((a.ratio+half)*100.0).to_i64()
+        lo = std.num.max(lo,min_pct)
+        hi = std.num.min(hi,max_pct)
+        if lo > hi { return .None }
+        if a.steps > reach && a.ratio > 0.0 {
+            reach = a.steps
+            guess = a.ratio
         }
+    }
+    let center = std.num.clamp(std.f32.round(guess*100.0).to_i64(),lo,hi)
+    if apply_look(r,preset,center.to_f32()/100.0) == r { return .Some(center.to_f32()/100.0) }
+    let span = std.num.max(center-lo,hi-center)
+    for step in 1..span+1 {
+        let down = center-step
+        if down >= lo && apply_look(r,preset,down.to_f32()/100.0) == r { return .Some(down.to_f32()/100.0) }
+        let up = center+step
+        if up <= hi && apply_look(r,preset,up.to_f32()/100.0) == r { return .Some(up.to_f32()/100.0) }
     }
     .None
 }

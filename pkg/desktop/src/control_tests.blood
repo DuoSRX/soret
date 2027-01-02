@@ -624,3 +624,40 @@ test "control API reports settings_open and rejects mutations while Settings mod
         assert parked.len() == 1 && s.mode == .Loupe
     }
 }
+
+test "tick_calls does not propagate redraw across parked calls and accept errors classify cleanly" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.headless(.Dark)
+        defer win.close()
+        let s = State { sync: false,reload: false }
+        let replies = Vec.new_linear<std.sync.Channel<Answer>>()
+        for _ in 0..2u64 { replies.push_linear(std.sync.Channel.new<Answer>(1)) }
+        defer { for r in move replies { std.sync.Channel.release(move r) } }
+        let older = Waiting { req_id: 1,slot: 0,method: "ui_navigate",args: UiArgs {},expected_photo: "",target_gen: 0,stage: .Rendered,deadline: 100 }
+        let newer = Waiting { req_id: 2,slot: 1,method: "ui_navigate",args: UiArgs {},expected_photo: "",target_gen: 0,stage: .Saved,deadline: 100 }
+        let parked = [move older,move newer].to_vec()
+        let redraw = tick_calls(mut s,mut parked,win,10,false,replies)
+        assert redraw && parked.len() == 1 && parked[0].req_id == 2 && parked[0].stage == .Rendered
+        assert replies[0].try_recv() is .Ok(ans) && ans.id == 1 && !ans.error
+    }
+    assert classify_errno(std.os.EAGAIN) == .Again && classify_errno(std.os.EINTR) == .Again
+    assert classify_errno(std.os.EMFILE) == .Backoff && classify_errno(std.os.ENFILE) == .Backoff
+    assert classify_errno(std.os.EBADF) == .Fatal && classify_errno(std.os.EINVAL) == .Fatal
+    assert classify_io(std.sys.io(.WouldBlock,"")) == .Again
+    assert classify_io(std.sys.io(.Invalid,"")) == .Fatal
+    assert classify_io(std.sys.io(.Other { code: 10024 },"")) == .Backoff
+    assert classify_io(std.sys.io(.Other { code: 10009 },"")) == .Fatal
+}
+
+test "locate cancels promptly when cancel_work is set" {
+    provide { soret.ingest.WithoutLibRaw,std.sys.MemFs(),std.sys.Clock.Live,std.sys.Random.Live,std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet,soret.catalog.LocalBlobStore("db"),soret.catalog.Database(move log),Local } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let cancel = std.sync.Atomic.new(true)
+            let done = locate(Query {},"missing","",stop.token(),true,cancel)?
+            assert done is .Failed(code,_) && code == "TIMEOUT"
+        }
+    }
+}

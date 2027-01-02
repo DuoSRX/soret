@@ -97,8 +97,12 @@ pub fn State.note_dates(mut s: State) {
 
 // The months on screen when sorted by date, or the filtered range.
 pub fn State.time_span(s: State) -> Option<(u64,u64)> {
+    s.time_span_with(date_span(s.query))
+}
+
+priv fn State.time_span_with(s: State, span: Option<(u64,u64)>) -> Option<(u64,u64)> {
     if s.time_drag is .Some((a,b)) { return .Some((std.num.min(a,b),std.num.max(a,b))) }
-    if date_span(s.query) is .Some(range) { return .Some(range) }
+    if span is .Some(range) { return .Some(range) }
     if s.sort > 1 || s.total == 0 { return .None }
     let seen = s.window_span(0)
     let first = seen.first
@@ -157,8 +161,7 @@ pub fn State.time_action(mut s: State, action: TimeAction) {
     }
 }
 
-priv fn density(mut v: ui.View<Msg>, s: State, w: f32, t: Theme) {
-    let line = timeline(s.dates)
+priv fn density(mut v: ui.View<Msg>, s: State, line: Timeline, span: Option<(u64,u64)>, w: f32, t: Theme) {
     let n = line.counts.len()
     let h = BAR_H-8.0
     v.stack("density",ui.Box.fixed(w,h)) { mut v =>
@@ -166,7 +169,7 @@ priv fn density(mut v: ui.View<Msg>, s: State, w: f32, t: Theme) {
         let step = w/n.to_f32()
         let top = 1u64
         for c in line.counts { top = std.num.max(top,c) }
-        let active = s.time_span()
+        let active = s.time_span_with(span)
         let plot = 17.0f32
         let dim = hex(t.p.edge,if t.p.dark { 0.95 } else { 0.8 })
         let lit = hex(t.p.text,if t.p.dark { 0.82 } else { 0.7 })
@@ -207,7 +210,7 @@ priv fn density(mut v: ui.View<Msg>, s: State, w: f32, t: Theme) {
             let from = std.num.max(a,line.first)-line.first
             let to = if b < line.first { 0u64 } else { std.num.min(n,b+1-line.first) }
             if from < to {
-                let chosen = s.time_drag is .Some || date_span(s.query) is .Some
+                let chosen = s.time_drag is .Some || span is .Some
                 let left = from.to_f32()*step
                 let width = std.f32.max(6.0,(to-from).to_f32()*step)
                 if left+width > w { left = std.f32.max(0.0,w-width) }
@@ -244,8 +247,9 @@ priv fn timeline_bar(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
             cancel_button(mut v,s,t)
         } else {
             let line = timeline(s.dates)
+            let span = date_span(s.query)
             let n = line.counts.len()
-            let chosen = if s.time_drag is .Some { s.time_span() } else { date_span(s.query) }
+            let chosen = if s.time_drag is .Some { s.time_span_with(span) } else { span }
             let label = if chosen is .Some((a,b)) { span_label(a,b) } else if n == 0 { "No capture dates" }
                 else { span_label(line.first,line.first+n-1) }
             let width = 138.0f32
@@ -260,7 +264,7 @@ priv fn timeline_bar(mut v: ui.View<Msg>, s: State, t: Theme, l: Layout) {
                 v.describe(0,"Show every date")
             }
             let timing_w = if s.show_timing && s.engine != "" && l.w >= 640.0 { 96.0f32 } else { 0.0 }
-            density(mut v,s,l.w-24.0-size-width-24.0-(if timing_w > 0.0 { timing_w+12.0 } else { 0.0 }),t)
+            density(mut v,s,line,span,l.w-24.0-size-width-24.0-(if timing_w > 0.0 { timing_w+12.0 } else { 0.0 }),t)
             if timing_w > 0.0 {
                 v.row("timing",ui.Box { w: fixed(timing_w),justify: .End }) { mut v =>
                     v.text("value","${s.engine} · ${ms(s.elapsed)} ms",v.style(ui.Style { color: .Some(hex(t.p.soft)),font: numeric_font(.Right,11.5) }))

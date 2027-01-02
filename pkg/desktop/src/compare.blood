@@ -103,6 +103,15 @@ priv fn matched_axis(value: f32, limit: f32, other: f32) -> f32 {
 priv fn matched_view(v: Viewport, area: Region, other: Region) -> Viewport {
     let w = v.w.to_f32()/v.zoom_scale
     let h = v.h.to_f32()/v.zoom_scale
+    if other.source.is_empty() {
+        let cw = area.max_x.to_f32()+(if area.horizontal.count > 0 { area.horizontal.count.to_f32() } else { w })
+        let ch = area.max_y.to_f32()+(if area.vertical.count > 0 { area.vertical.count.to_f32() } else { h })
+        let u = if v.x >= 0 { if cw > w { unit((v.x.to_f32()+v.fx+w*0.5)/cw) } else { 0.5 } }
+            else if v.u >= 0.0 { unit(v.u) } else { 0.5 }
+        let t = if v.y >= 0 { if ch > h { unit((v.y.to_f32()+v.fy+h*0.5)/ch) } else { 0.5 } }
+            else if v.v >= 0.0 { unit(v.v) } else { 0.5 }
+        return Viewport { w: v.w,h: v.h,zoom_scale: v.zoom_scale,x: -1,y: -1,fx: 0.0,fy: 0.0,u,v: t }
+    }
     let x = matched_axis(v.x.to_f32()+v.fx,pan_range(area.max_x,area.horizontal,w),pan_range(other.max_x,other.horizontal,w))
     let y = matched_axis(v.y.to_f32()+v.fy,pan_range(area.max_y,area.vertical,h),pan_range(other.max_y,other.vertical,h))
     panned_view(v,other,x,y)

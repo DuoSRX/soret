@@ -310,19 +310,43 @@ priv fn cached(base: str, root: str, stop: std.tasks.CancelToken, item: soret.ca
     move reply.data
 }
 
+priv struct RemoteLutCache {
+    tables: soret.catalog.LutCache = soret.catalog.LutCache {},
+    missing: Set<str> = Set.new<str>(),
+    epoch: str = "",
+}
+
+priv fn close_remote_luts(move tables: std.sync.Mutex<RemoteLutCache>) {
+    let _ = std.sync.Mutex.into_inner(move tables)
+}
+
 priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource): Catalog
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
-    let tables: std.sync.Mutex<soret.catalog.LutCache> = std.sync.Mutex.new(soret.catalog.LutCache {})
-    defer soret.catalog.close_luts(move tables)
+    let tables: std.sync.Mutex<RemoteLutCache> = std.sync.Mutex.new(RemoteLutCache {})
+    defer close_remote_luts(move tables)
 
     fn lut(key: Option<str>) -> Option<heme.ops.CubeLut> fails { soret.catalog.Error, Transient } {
         let path = key ?? return .None
         if !soret.catalog.valid_lut_key(path) { fail bad("Invalid LUT key") }
-        if tables.with({ c => c.lookup(path) }) is .Some(hit) { return .Some(move hit) }
+        let cached: Option<Option<heme.ops.CubeLut>> = tables.with { c =>
+            if c.tables.lookup(path) is .Some(hit) { .Some(.Some(move hit)) }
+            else if c.missing.contains(path) { .Some(.None) }
+            else { .None }
+        }
+        if move cached is .Some(hit) { return move hit }
         let id = path.get_view(5,69) ?? fail bad("Invalid LUT ID")
         let reply = fetch("$base/api/luts/$id",stop.token(),.Lookup,"",soret.catalog.MAX_LUT_BYTES)?
-        if reply.status == 404 { return .None }
-        let parsed = tables.with { mut c => try c.install(path,reply.data) }
+        if reply.status == 404 {
+            tables.with { mut c =>
+                if c.missing.len() >= 256 { c.missing.clear() }
+                let _ = c.missing.insert(path.clone())
+            }
+            return .None
+        }
+        let parsed = tables.with { mut c =>
+            let _ = c.missing.remove(path)
+            try c.tables.install(path,reply.data)
+        }
         match move parsed { .Ok(table) => .Some(move table), .Err(err) => fail err }
     }
 
@@ -333,6 +357,7 @@ priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource):
         let reply = send(move req,stop.token(),.Normal,512)?
         let path = std.json.decode_bytes<str>(reply.data) ?? fail bad("Invalid LUT response")
         if path != soret.catalog.lut_key(bytes) { fail bad("LUT identity mismatch") }
+        tables.with { mut c => let _ = c.missing.remove(path) }
         move path
     }
 
@@ -451,7 +476,14 @@ priv layer Remote(move base: str, move root: str, stop: std.tasks.CancelSource):
     fn delta(at: Cursor) -> soret.catalog.Delta fails { soret.catalog.Error, Transient } {
         let epoch = if at.epoch == "" { "" } else { "&epoch=${component(at.epoch)}" }
         let limit = if at.epoch == "" { 1u64 } else { 128u64 }
-        json<soret.catalog.Delta>("$base/api/sync?since=${at.seq}&limit=$limit$epoch", stop.token())?
+        let d = json<soret.catalog.Delta>("$base/api/sync?since=${at.seq}&limit=$limit$epoch", stop.token())?
+        tables.with { mut c =>
+            if d.reset_required || (c.epoch != "" && d.epoch != "" && c.epoch != d.epoch) {
+                c.missing.clear()
+            }
+            if d.epoch != "" { c.epoch = d.epoch.clone() }
+        }
+        move d
     }
 
     fn asset(item: soret.catalog.PhotoSummary, kind: Asset, epoch: str) -> Vec<u8> fails { soret.catalog.Error, Transient } {

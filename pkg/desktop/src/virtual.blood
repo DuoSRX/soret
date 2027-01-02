@@ -131,6 +131,7 @@ pub fn State.install_window(mut s: State, epoch: u64, move page: soret.catalog.P
     s.pages.retain { p => p.offset != page.offset }
     s.learn_shapes(page.offset,page.items)
     s.pages.push(Chunk { epoch,offset: page.offset,items: move page.items })
+    s.refresh_copy_counts()
     s.arrange(false)
 }
 
@@ -217,7 +218,7 @@ pub fn State.install_ids(mut s: State, serial: u64, move page: soret.catalog.Pag
     if load.first+load.ids.len() < load.end { s.selection = .Some(move load); return }
     if load.bases.lookup(s.id()) is .None { s.notice = "Results changed. Select again."; return }
     s.offpage = move load.bases
-    for op in s.edits { s.overlay_summary(op.photo_id,op.kind) }
+    s.overlay_batch(0)
     s.set_marked(move load.ids)
     for edit in move load.queued { s.apply(move edit.msg) }
 }

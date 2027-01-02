@@ -154,6 +154,7 @@ priv fn stop_calls(session: ControlSession,mut s: State,mut parked: Vec<Waiting>
     needs { std.tasks.Tasks } {
     s.control_active = false
     s.control_work = .None
+    if s.control_running { s.cancel_control = true }
     if cancel_calls(s,mut parked,session.input,session.replies) {
         // Let waiting writers send their final frames before cancellation.
         let _ = session.stop.token().wait_timeout(30000000)
@@ -162,7 +163,7 @@ priv fn stop_calls(session: ControlSession,mut s: State,mut parked: Vec<Waiting>
 }
 
 priv fn serve_control(session: ControlSession,c: Config,host: ApiHost) needs {
-    std.sys.Net, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinOwner,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinOwner,
 } {
     defer session.ready.close()
     if c.out != "" || session.replies.is_empty() { return }
@@ -175,7 +176,7 @@ priv fn serve_control(session: ControlSession,c: Config,host: ApiHost) needs {
 }
 
 priv fn host_control(session: ControlSession,c: Config,host: ApiHost) needs {
-    std.sys.Net, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinOwner,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process, std.tasks.Tasks, WinOwner,
 } fails { soret.catalog.Error, std.sys.IoError } {
     let path = if c.control == "" { "auto" } else { c.control.clone() }
     let e = soret.automation.Endpoint { pid: std.sys.Process.pid(), http_url: c.server.clone(),

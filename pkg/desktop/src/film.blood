@@ -125,14 +125,16 @@ priv fn film_body(mut v: ui.View<Msg>, s: State, t: Theme) {
             }
         }
     }
-    for key in EVERYDAY { param_row(mut v,s,.FilmValue(key),r,t) }
+    if !audit || f.enabled {
+        for key in EVERYDAY { param_row(mut v,s,.FilmValue(key),r,t) }
+    }
     if !audit {
         v.row("actions",row_box(s)) { mut v =>
             small_button(mut v,"compare","Compare Stocks",.Fill,false,.Emulsion(.Compare),t)
             small_button(mut v,"lab",if s.film_lab { "Lab  ▴" } else { "Lab  ▾" },fixed(74.0),s.film_lab,.Emulsion(.Lab),t)
         }
     }
-    if s.film_lab || audit {
+    if !audit && s.film_lab || audit && f.enabled {
         if !audit { v.text("lights","Printer Lights",t.note) }
         for key in LAB {
             if key == .ToneWarmth && !audit { v.text("tones","Selenium  ↔  Sepia",t.note) }

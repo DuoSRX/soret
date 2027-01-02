@@ -131,7 +131,7 @@ test "stacks and copies show slivers and a count that opens and closes them" {
     s.browse(move page)
     s.receive_record(fixture("photo0"))
     s.arrange()
-    assert s.copy_counts().lookup("photo2") == .Some(1)
+    assert s.copy_counts_cache.lookup("photo2") == .Some(1)
     let scene = ui.Scene.open<Msg>(4096,1440.0,900.0)
     defer scene.close()
     let shell = ui.FakeShell {}

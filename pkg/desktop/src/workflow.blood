@@ -131,9 +131,12 @@ pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.
     if ids.len() == 1 && s.record.meta.id == ids[0] {
         let next = s.record.state.recipe.apply_masked(recipe,mask)
         if next == s.record.state.recipe { return }
+        let crop_changed = next.crop != s.record.state.recipe.crop
         s.record_action(Action { title: "Pasted settings to ${s.photo_name(ids[0])}",
             changes: [recipe_change(ids[0],s.record.state.recipe,next)] })
-        s.enqueue(ids[0],.SetRecipe(move next))
+        s.enqueue(ids[0],.SetRecipe(move next),.Normal,false)
+        if crop_changed { s.center() }
+        s.recall_look()
         return
     }
     // Even the loaded target may have been superseded by an HTTP edit.
@@ -143,15 +146,20 @@ pub fn State.paste(mut s: State, mask: soret.catalog.RecipeMask = soret.catalog.
 }
 
 pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapshot]) {
+    let prev_map = Map.new<str, u64>()
+    for i in 0..previous.len() {
+        if prev_map.lookup(previous[i].id) is .None { prev_map.insert(previous[i].id.clone(),i) }
+    }
+    let edit_idx = index_edits(s.edits)
     let originals: Vec<Snapshot> = []
     for id in request.ids {
-        let original: Option<soret.catalog.Recipe> = .None
-        for item in previous { if item.id == id { original = .Some(item.recipe.clone()); break } }
-        let old = original ?? { s.notice = "Could not read all paste targets"; return }
-        for op in s.edits {
-            if op.photo_id != id { continue }
-            if op.kind is .SetRecipe(r) { old = r.clone() }
-            if op.kind is .ResetRecipe { old = soret.catalog.Recipe {} }
+        let pi = prev_map.lookup(id) ?? { s.notice = "Could not read all paste targets"; return }
+        let old = previous[pi].recipe.clone()
+        if edit_idx.slots.lookup(id) is .Some(at) {
+            for j in edit_idx.lists[at] {
+                if s.edits[j].kind is .SetRecipe(r) { old = r.clone() }
+                if s.edits[j].kind is .ResetRecipe { old = soret.catalog.Recipe {} }
+            }
         }
         originals.push(Snapshot { id: id.clone(), recipe: move old })
     }
@@ -159,13 +167,15 @@ pub fn State.finish_paste(mut s: State, request: PasteRequest, previous: [Snapsh
     for item in originals {
         if item.id == s.record.meta.id {
             if s.record.state.recipe != item.recipe { s.remember(item.id,s.record.state.recipe,item.recipe) }
-        } else if pop_for(mut s.last_seen,item.id) is .Some(seen) && seen.recipe != item.recipe {
+        } else if !s.last_seen.is_empty() && pop_for(mut s.last_seen,item.id) is .Some(seen) && seen.recipe != item.recipe {
             s.remember(item.id,seen.recipe,item.recipe)
         }
         let next = item.recipe.apply_masked(request.recipe,request.mask)
         if next == item.recipe { continue }
+        let crop_changed = item.id == s.record.meta.id && next.crop != item.recipe.crop
         changes.push(recipe_change(item.id,item.recipe,next))
-        s.enqueue(item.id,.SetRecipe(move next))
+        s.enqueue(item.id,.SetRecipe(move next),.Normal,false)
+        if crop_changed { s.center() }
         if item.id == s.record.meta.id { s.recall_look() }
     }
     if changes.is_empty() { return }

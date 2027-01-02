@@ -155,17 +155,17 @@ test "Settings download progress survives dismissal, cancellation, completion an
     clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","cards","denoise-rawnind-bayer","transfer","cancel"]),1)
     let _ = s.tick_models(jobs,replies,cancel,percent)
     assert cancel.load(.Acquire)
-    assert replies.try_send(ModelReply { status: ModelStatus {},error: "Download cancelled" }) is .Ok
+    assert replies.try_send(ModelReply { status: .Some(ModelStatus {}),error: "Download cancelled" }) is .Ok
     assert s.tick_models(jobs,replies,cancel,percent) && s.models.task is .None && !s.denoise_ready()
     s.apply(.Settings(.Start(.Download(1))))
     assert s.tick_models(jobs,replies,cancel,percent) && !cancel.load(.Acquire) && jobs.try_recv() is .Ok(.Download(1))
     let caps = soret.ai.Capabilities { ort_available: true,models_installed: ["denoise-rawnind-bayer"] }
-    assert replies.try_send(ModelReply { status: ModelStatus { caps: move caps,bytes: 60000000 } }) is .Ok
+    assert replies.try_send(ModelReply { status: .Some(ModelStatus { caps: move caps,bytes: 60000000 }) }) is .Ok
     assert s.tick_models(jobs,replies,cancel,percent) && s.denoise_title() == "Run AI Denoise" && s.toast.text == "AI Denoise is ready"
     frame(mut scene,s,mut shell)
     clicks_at(mut scene,mut s,mut shell,panel_rect(scene,["settings","center","panel","cards","denoise-rawnind-bayer","remove"]),1)
     assert s.tick_models(jobs,replies,cancel,percent) && jobs.try_recv() is .Ok(.Remove(1))
-    assert replies.try_send(ModelReply { status: ModelStatus { engine: 123 } }) is .Ok
+    assert replies.try_send(ModelReply { status: .Some(ModelStatus { engine: 123 }) }) is .Ok
     assert s.tick_models(jobs,replies,cancel,percent) && !s.denoise_ready()
     frame(mut scene,s,mut shell)
     assert panel_rect(scene,["settings","center","panel","footer","cleanup"]).w > 0.0
@@ -267,4 +267,14 @@ test "preferences still save below minimum window dimensions while preserving va
         reopened.restore_preferences()
         assert reopened.dark == fresh.dark && reopened.window.w == 1180.0 && reopened.window.h == 720.0
     }
+}
+
+test "transient remote health failure preserves cached server AI capabilities" {
+    let s = line_state()
+    s.server = "http://localhost"
+    s.models.status = ModelStatus { caps: soret.ai.Capabilities { ort_available: true,models_installed: ["denoise-rawnind-bayer","sky-skyseg"] } }
+    assert s.denoise_ready()
+    s.finish_model(.Refresh,ModelReply { status: .None,error: "Could not check the server’s AI models." })
+    assert s.models.error && s.models.message.contains("Could not check")
+    assert s.denoise_ready() && s.models.status.caps.models_installed.len() == 2
 }

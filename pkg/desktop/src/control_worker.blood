@@ -15,8 +15,10 @@ priv enum ControlDone {
     Failed(str,str),
 }
 
-priv fn locate(q: Query, id: str, peer: str, stop: std.tasks.CancelToken, need_facets: bool = true) -> ControlDone
+priv fn locate(q: Query, id: str, peer: str, stop: std.tasks.CancelToken, need_facets: bool = true,
+    cancel: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> ControlDone
     needs { Catalog, std.tasks.Tasks } fails { soret.catalog.Error, Transient } {
+    if stop.is_cancelled() || cancel.load(.Acquire) { return .Failed("TIMEOUT","Navigation cancelled") }
     if peer != "" { let _ = Catalog.photo(peer)? }
     let query = q.clone()
     if id == "" {
@@ -26,7 +28,7 @@ priv fn locate(q: Query, id: str, peer: str, stop: std.tasks.CancelToken, need_f
     query.offset = 0
     query.limit = 500
     query.with_facets = false
-    while !stop.is_cancelled() {
+    while !stop.is_cancelled() && !cancel.load(.Acquire) {
         let page = Catalog.page(query)?
         for i in 0..page.items.len() {
             if page.items[i].id != id { continue }
@@ -34,6 +36,7 @@ priv fn locate(q: Query, id: str, peer: str, stop: std.tasks.CancelToken, need_f
             query.offset = pos/q.limit*q.limit
             query.limit = q.limit
             query.with_facets = need_facets
+            if stop.is_cancelled() || cancel.load(.Acquire) { return .Failed("TIMEOUT","Navigation cancelled") }
             let selected = Catalog.page(query)?
             let index = pin(selected.items,id,0)
             if !selected.items.is_empty() && selected.items[index].id == id {
@@ -44,13 +47,15 @@ priv fn locate(q: Query, id: str, peer: str, stop: std.tasks.CancelToken, need_f
         query.offset += page.items.len()
         if page.items.is_empty() || query.offset >= page.total { break }
     }
+    if stop.is_cancelled() || cancel.load(.Acquire) { return .Failed("TIMEOUT","Navigation cancelled") }
     .Failed("NOT_FOUND","Photo is outside the requested query")
 }
 
-priv fn perform_control(job: ControlWork, stop: std.tasks.CancelToken) -> ControlDone needs { Catalog, std.tasks.Tasks } {
+priv fn perform_control(job: ControlWork, stop: std.tasks.CancelToken,
+    cancel: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> ControlDone needs { Catalog, std.tasks.Tasks } {
     try {
         match job {
-            .Locate(query,id,peer) => locate(query,id,peer,stop)?,
+            .Locate(query,id,peer) => locate(query,id,peer,stop,true,cancel)?,
             .Refresh(id) => .Refreshed(Catalog.photo(id)?),
             .Save(id,input) => .Saved(id.clone(),input.clone(),Catalog.commit(id,input)?),
         }

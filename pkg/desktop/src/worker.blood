@@ -46,6 +46,7 @@ priv enum Job {
 
 priv struct Work {
     generation: u64, epoch: str, job: Job,
+    derivative_gen: u64 = 0,
     history_focus: str = "",
     ruby: Option<u64> = .None,
     optical: Option<Job> = .None,
@@ -142,8 +143,13 @@ priv fn acknowledgement(ops: [soret.catalog.SyncOp], reply: soret.catalog.Applie
 }
 
 priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
-    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Done
+    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    cancel_work: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Done
     needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { soret.catalog.Error, Transient } {
+    if work.derivative_gen != slot.ai_gen {
+        slot.ai_gen = work.derivative_gen
+        slot.ai_attempted = ""
+    }
     match work.job {
         .Cube(id,path) => {
             let loaded: std.Result<(str,str),str> = try {
@@ -154,7 +160,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             }
             .Cube(id.clone(),move loaded)
         },
-        .Control(job) => .Control(perform_control(job,stop)),
+        .Control(job) => .Control(perform_control(job,stop,cancel_work)),
         .WarmPan => .Released,
         .ReleasePixels => {
             slot.release_pixels()
@@ -163,13 +169,14 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
         .Browse(q, cursor, force) => {
             let at = cursor.clone()
             let changed = pull(mut at)?
+            if changed { slot.ai_attempted = "" }
             if !changed && !force { return .Page(move at, .None) }
             if at.epoch != cursor.epoch { slot.select("") }
             let page_q = q.clone()
             page_q.with_facets = true
             let page = Catalog.page(page_q)?
             if work.history_focus != "" && !page.items.any({ p => p.id == work.history_focus })
-                && page.total > page.items.len() && locate(q,work.history_focus,"",stop)? is .Located(found,_,_) {
+                && page.total > page.items.len() && locate(q,work.history_focus,"",stop,true,cancel_work)? is .Located(found,_,_) {
                 page = move found
             }
             page.facets.folders = Catalog.tree()
@@ -188,6 +195,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
         .History(id) => .History(id.clone(),Catalog.history(id)?),
         .Open(id) => {
             slot.select(id)
+            slot.ai_attempted = ""
             let r = Catalog.photo(id)?
             if Catalog.offline(r.meta) { .Offline(move r) } else { .Record(move r) }
         },
@@ -291,7 +299,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             let pos = Option.Some(req.adjacent.offset)
             if req.locate {
                 let query = Query { offset: 0,limit: 500,..req.adjacent.clone() }
-                if locate(query,id,"",stop,false)? is .Located(_,offset,index) { pos = .Some(offset+index) } else { pos = .None }
+                if locate(query,id,"",stop,false,cancel_work)? is .Located(_,offset,index) { pos = .Some(offset+index) } else { pos = .None }
             }
             if id == "" {
                 let page = Catalog.page(req.adjacent)?
@@ -319,18 +327,18 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
             .Saved(export_image(r, work.epoch, opts,cancel_export)?)
         },
         .Folder(job) => Catalog.folder(job,stop,cancel_export)?,
-        .Scan(path) => .Scanned(scan_import(path,stop)?),
+        .Scan(path) => .Scanned(scan_import(path,stop,cancel_export)?),
         .Import(path,upload) => .Imported(Catalog.import_path(path,upload,stop)?),
         .AutoStack(client) => {
             let report = Catalog.auto_stack(client)?
             .Stacked(Action { title: "Created ${report.stacks_created} stacks with ${report.photos_stacked} photos",
                 changes: stack_history(report,work.epoch,stop)? })
         },
-        .Unstack(ids) => .Members(stack_members(ids,stop)?),
+        .Unstack(ids) => .Members(stack_members(ids,stop,cancel_work)?),
         .Shift(ids,seconds) => {
             let dates: Vec<Change> = []
             for id in ids {
-                if stop.is_cancelled() { fail bad("Shift cancelled") }
+                if stop.is_cancelled() || cancel_work.load(.Acquire) { fail bad("Shift cancelled") }
                 let r = Catalog.photo(id)?
                 let date = soret.catalog.effective_capture(r) ?? continue
                 let shifted = soret.catalog.shift_iso_timestamp(date,seconds) ?? continue
@@ -342,7 +350,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
         .Batch(req) => {
             let changes: Vec<Change> = []
             for id in req.ids {
-                if stop.is_cancelled() { fail bad("Edit cancelled") }
+                if stop.is_cancelled() || cancel_work.load(.Acquire) { fail bad("Edit cancelled") }
                 let r = Catalog.photo(id)?
                 changes.push(Change { id: id.clone(),before: previous_value(r.state,req.kind),after: req.kind.clone() })
             }
@@ -351,7 +359,7 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
         .PreparePaste(req) => {
             let previous: Vec<Snapshot> = []
             for id in req.ids {
-                if stop.is_cancelled() { fail bad("Paste cancelled") }
+                if stop.is_cancelled() || cancel_work.load(.Acquire) { fail bad("Paste cancelled") }
                 let r = Catalog.photo(id)?
                 previous.push(Snapshot { id: id.clone(), recipe: move r.state.recipe })
             }
@@ -361,11 +369,12 @@ priv fn perform(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
 }
 
 priv fn run_job(mut slot: Slot, work: Work, stop: std.tasks.CancelToken,
-    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result
+    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    cancel_work: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result
     needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let generation = work.generation
     try {
-        Result { generation, value: .Ok(perform(mut slot, work, stop,cancel_export)?) }
+        Result { generation, value: .Ok(perform(mut slot, work, stop,cancel_export,cancel_work)?) }
     } catch {
         Transient { detail } => {
             let retry: Retry = match work.job {
@@ -413,19 +422,21 @@ priv fn receive_work(jobs: std.sync.Channel<Work>, mut editors: Vec<Editor>, not
 }
 
 priv fn worker(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, notices: std.sync.Channel<str>, stop: std.tasks.CancelToken,
-    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    cancel_work: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
     needs { heme.gpu.metal.Native, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     if std.os.target() is .MacOs {
         if Surfaces.enabled() {
-            provide { heme.gpu.metal.Metal, DisplayHistogram } { worker_loop(jobs,results,notices,stop,cancel_export) }
+            provide { heme.gpu.metal.Metal, DisplayHistogram } { worker_loop(jobs,results,notices,stop,cancel_export,cancel_work) }
             return
         }
     }
-    provide { heme.develop.gpu.ComputeSim } { worker_loop(jobs,results,notices,stop,cancel_export) }
+    provide { heme.develop.gpu.ComputeSim } { worker_loop(jobs,results,notices,stop,cancel_export,cancel_work) }
 }
 
 priv fn worker_loop(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Result>, notices: std.sync.Channel<str>, stop: std.tasks.CancelToken,
-    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
+    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    cancel_work: std.sync.Atomic<bool> = std.sync.Atomic.new(false))
     needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Process } {
     let slot = Slot {}
     defer slot.close()
@@ -454,7 +465,7 @@ priv fn worker_loop(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Resu
                 continue
             }
             active.store(ticket+1,.Release)
-            let result = dispatch(mut slot,mut peer,work,stop,cancel_export)
+            let result = dispatch(mut slot,mut peer,work,stop,cancel_export,cancel_work)
             if work.job is .Export(_,_,opts) && opts.edit_in && result.value is .Ok(.Saved(file)) && !stop.is_cancelled() {
                 let full = std.sys.Fs.resolve(file.path) ?? ""
                 if (try launch_editor(opts.editor,full,mut editors)) is .Err(err) { result.value = .Err(err) }
@@ -470,22 +481,23 @@ priv fn worker_loop(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Resu
 }
 
 priv fn dispatch(mut slot: Slot, mut peer: Slot, work: Work, stop: std.tasks.CancelToken,
-    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result
+    cancel_export: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
+    cancel_work: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Result
     needs { heme.develop.gpu.ComputeBackend, Surfaces, soret.ingest.ExportEngine, soret.ingest.LibRaw, Catalog, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     if work.job is .ReleasePixels { peer.release_pixels() }
-    if work.job is .Peer | .ReleasePeer | .Lens { return run_job(mut peer,work,stop) }
-    let result = run_job(mut slot,work,stop,cancel_export)
+    if work.job is .Peer | .ReleasePeer | .Lens { return run_job(mut peer,work,stop,cancel_export,cancel_work) }
+    let result = run_job(mut slot,work,stop,cancel_export,cancel_work)
     // Keep edits in sync once the original is resident. On navigation
     // return Fit before starting the full-resolution download and decode.
     if work.optical is .Some(job) && job is .Lens(r,_,_) && peer.id == r.meta.id
         && peer.source is .Some && !stop.is_cancelled() {
-        let other = Work { job: job.clone(),generation: work.generation,epoch: work.epoch.clone() }
-        let frame = run_job(mut peer,other,stop)
+        let other = Work { job: job.clone(),generation: work.generation,epoch: work.epoch.clone(),derivative_gen: work.derivative_gen }
+        let frame = run_job(mut peer,other,stop,cancel_export,cancel_work)
         result.linked = .Some((move frame.retry,move frame.value))
     }
     if work.linked is .Some(req) && !stop.is_cancelled() {
-        let other = Work { job: .Peer(req.clone()), generation: work.generation, epoch: work.epoch.clone() }
-        let frame = run_job(mut peer,other,stop)
+        let other = Work { job: .Peer(req.clone()), generation: work.generation, epoch: work.epoch.clone(), derivative_gen: work.derivative_gen }
+        let frame = run_job(mut peer,other,stop,cancel_export,cancel_work)
         result.linked = .Some((move frame.retry,move frame.value))
     }
     move result
@@ -504,6 +516,14 @@ priv fn State.visible_keys(s: State) -> Set<str> {
     }
     if s.mode == .Grid && s.selected < s.items.len() { keys.insert(tile_key(s.items[s.selected])) }
     move keys
+}
+
+pub fn State.needs_prune(s: State, changed: bool) -> bool {
+    changed || s.pair.release || !s.optical.open && !s.optical.texture.handle.is_none()
+        || !s.overlay.handle.is_none() || !s.mattes.is_empty() || !s.proof.tiles.is_empty()
+        || s.mode != .Grid && !s.tiles.is_empty()
+        || !s.drawer_open() && !s.look_tiles.is_empty()
+        || s.mode == .Grid && (!s.developed.handle.is_none() || !s.original.handle.is_none())
 }
 
 // Physical GPU ownership stays on the window thread. Only the rows in the
@@ -525,7 +545,9 @@ pub fn State.prune(mut s: State, mut win: ui.Window) needs { Surfaces, ui.Window
         s.local.overlay_for = .None
     }
     let span = s.window_span(3)
+    let page_count = s.pages.len()
     s.pages.retain { page => page.offset < span.end && page.offset+page.items.len() > span.first }
+    if s.pages.len() != page_count { s.refresh_copy_counts() }
     let keys = s.visible_keys()
     let i = s.tiles.len()
     while i > 0 {
@@ -783,7 +805,7 @@ pub fn State.take_work(mut s: State, ms: u64, wall_ms: Option<u64> = .None) -> O
         .Some(s.peer_request())
     } else { .None }
     let optical: Option<Job> = if job is .Render && s.optical.open { .Some(s.optical_job()) } else { .None }
-    .Some(Work { optical: move optical,history_focus: if s.mode == .Grid { s.history_focus.clone() } else { "" },job: move job, ruby: s.ruby_index(), linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone() })
+    .Some(Work { optical: move optical,history_focus: if s.mode == .Grid { s.history_focus.clone() } else { "" },job: move job, ruby: s.ruby_index(), linked: move linked, generation: s.generation, epoch: s.cursor.epoch.clone(), derivative_gen: s.ai_derivative_gen })
 }
 
 pub fn State.settle(mut s: State, mut win: ui.Window, move result: Result, ms: u64)
@@ -963,6 +985,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 for t in s.tiles { win.release_image(t.texture.handle) }
                 s.tiles.clear()
                 s.pages.clear()
+                s.refresh_copy_counts()
                 s.meter = ""
                 s.grid_hist = .None
                 s.shown = ""
@@ -972,6 +995,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         },
         .FolderChanged => {
             s.pages.clear()
+            s.refresh_copy_counts()
             if s.query.starts_with("folder:") { s.search("",s.collapse) }
             else { s.refresh(true,s.selected) }
             s.open = true
@@ -986,6 +1010,7 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
                 if op.photo_id == r.meta.id { overlay_op(mut r.state, op.kind) }
             }
             if s.record.meta.linked_hash != r.meta.linked_hash || s.record.state.recipe != r.state.recipe || s.record.meta.smart_preview_key != r.meta.smart_preview_key || s.shown != r.meta.id {
+                s.ai_derivative_gen += 1
                 s.stale()
             }
             s.receive_record(move r)
@@ -1170,12 +1195,22 @@ pub fn State.settle_one(mut s: State, mut win: ui.Window, move result: Result, m
         .Batch(changes) => {
             s.batch_retry.clear(mut s.notice)
             // Edits made while the worker read these records still precede this batch.
-            for i in 0..changes.len() {
-                if s.edits.is_empty() { break }
-                let state = soret.catalog.PhotoState {}
-                overlay_op(mut state,changes[i].before)
-                for op in s.edits { if op.photo_id == changes[i].id { overlay_op(mut state,op.kind) } }
-                changes[i].before = previous_value(state,changes[i].after)
+            if !s.edits.is_empty() {
+                if changes.len() > 1 {
+                    let idx = index_edits(s.edits)
+                    for i in 0..changes.len() {
+                        let at = idx.slots.lookup(changes[i].id) ?? continue
+                        let state = soret.catalog.PhotoState {}
+                        overlay_op(mut state,changes[i].before)
+                        for j in idx.lists[at] { overlay_op(mut state,s.edits[j].kind) }
+                        changes[i].before = previous_value(state,changes[i].after)
+                    }
+                } else if changes.len() == 1 {
+                    let state = soret.catalog.PhotoState {}
+                    overlay_op(mut state,changes[0].before)
+                    for op in s.edits { if op.photo_id == changes[0].id { overlay_op(mut state,op.kind) } }
+                    changes[0].before = previous_value(state,changes[0].after)
+                }
             }
             changes.retain { c => c.before != c.after }
             s.submit_changes(move changes)

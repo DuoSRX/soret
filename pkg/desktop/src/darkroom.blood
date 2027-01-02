@@ -128,10 +128,11 @@ priv struct CropDraft {
 
 priv fn lock_aspect(mut draft: CropDraft, i: u64, width: u32, height: u32) {
     draft.aspect = i
+    if i == 0 || i >= ASPECTS.len() { draft.ratio = 0.0; return }
     let c = draft.box
-    let source = if c.turns % 2 == 0 { width.to_f32()/height.to_f32() } else { height.to_f32()/width.to_f32() }
+    let source = if width == 0 || height == 0 { 1.0f32 }
+        else if c.turns % 2 == 0 { width.to_f32()/height.to_f32() } else { height.to_f32()/width.to_f32() }
     let ratios = [0.0f32, source, 1.0, 1.5, 2.0/3.0, 4.0/3.0, 0.8, 16.0/9.0]
-    if i == 0 { draft.ratio = 0.0; return }
     draft.ratio = (if draft.swapped { 1.0/ratios[i] } else { ratios[i] })/source
     let w = std.f32.min(1.0, draft.ratio)
     let h = std.f32.min(1.0, 1.0/draft.ratio)
@@ -208,6 +209,7 @@ priv fn crop_space(c: soret.catalog.Crop, ratio: f32, inverse: bool) -> soret.ca
 }
 
 priv fn pixel_ratio(c: soret.catalog.Crop, m: soret.catalog.PhotoMeta) -> f32 {
+    if m.width == 0 || m.height == 0 { return 1.0 }
     if c.turns%2 == 0 { m.height.to_f32()/m.width.to_f32() } else { m.width.to_f32()/m.height.to_f32() }
 }
 
@@ -225,7 +227,7 @@ priv fn constrain_crop(c: soret.catalog.Crop, m: soret.catalog.PhotoMeta) -> sor
     // a small margin for integer rounding and interpolation at preview size.
     let u = std.f32.max(w,cos*w+sin*h*ratio)
     let v = std.f32.max(h,cos*h+sin*w/ratio)
-    let margin = std.f32.min(0.02,1.5/std.f32.min(400.0,std.num.max(m.width,m.height).to_f32()))
+    let margin = std.f32.min(0.02,1.5/std.f32.min(400.0,std.num.max(1u32,std.num.max(m.width,m.height)).to_f32()))
     let mx = std.f32.max(0.45,0.5-margin*std.f32.max(1.0,ratio))
     let my = std.f32.max(0.45,0.5-margin*std.f32.max(1.0,1.0/ratio))
     let k = std.f32.min(1.0,std.f32.min(mx/u,my/v))

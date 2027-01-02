@@ -11,12 +11,16 @@ priv struct Survey {
 
 // Check the header against the active theme. It is present in every view,
 // while the photo below may be black, white or missing entirely.
-priv fn survey(img: heme.core.RasterImage, p: Palette) -> Survey {
+priv fn survey(img: heme.core.RasterImage, p: Palette, scale: f32 = 2.0) -> Survey {
     let n = img.meta.bounds().area()
     let data = img.tile.u8_data.view_of()
+    if n == 0 || data.len() < n * 3 {
+        return Survey { deviation: 0.0, chrome_per_mille: 0, header_ink: 0 }
+    }
     let sum = 0u64
     let squares = 0u64
-    let header_end = img.meta.width.to_u64()*(HEADER_H*2.0).to_u64()
+    let header_rows = std.num.min(img.meta.height.to_u64(), std.f32.round(HEADER_H * std.f32.max(0.5, scale)).to_u64())
+    let header_end = img.meta.width.to_u64() * header_rows
     let base = [((p.chrome/65536)%256).to_i64(),((p.chrome/256)%256).to_i64(),(p.chrome%256).to_i64()]
     let chrome = 0u64
     let marks = 0u64
@@ -93,6 +97,19 @@ pub fn State.restore_headless(mut s: State,cache: str) needs { std.sys.Fs } {
     s.drawer = prefs.drawer
     s.rail = prefs.rail
     s.other_rail = prefs.other_rail
+}
+
+priv fn settings_sample_color(img: heme.core.RasterImage, size_pt: ui.Size) -> Option<u32> {
+    let w = img.meta.width.to_u64()
+    let h = img.meta.height.to_u64()
+    if w == 0 || h == 0 { return .None }
+    let scale = if size_pt.h > 0.0 { h.to_f32() / size_pt.h } else { 2.0 }
+    let offset_y = std.f32.round(250.0 * std.f32.max(0.5, scale)).to_u64()
+    let x = std.num.min(w - 1, w / 2)
+    let y = std.num.min(h - 1, (h / 2).saturating_sub(offset_y))
+    let i = (y * w + x) * 3
+    if i + 2 >= img.tile.u8_data.len() { return .None }
+    .Some(img.tile.u8_data[i].to_u32()*65536+img.tile.u8_data[i+1].to_u32()*256+img.tile.u8_data[i+2].to_u32())
 }
 
 priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str, size_pt: ui.Size) -> u8
@@ -175,13 +192,11 @@ priv fn headless(mut s: State, out: str, stop: std.tasks.CancelToken, view: str,
         rgb.push(pixels[4*i])
     }
     let img = heme.core.RasterImage.from_u8(heme.core.ImageMeta.rgb_u8(size.w, size.h)?, move rgb)?
-    let look = survey(img,s.palette())
+    let scale = if size_pt.h > 0.0 { size.h.to_f32() / size_pt.h } else { 2.0 }
+    let look = survey(img,s.palette(),scale)
     // Settings dims the header. Check the panel surface and contrast instead.
     if s.settings is .Some {
-        let x = size.w.to_u64()/2
-        let y = size.h.to_u64()/2-500
-        let i = (y*size.w.to_u64()+x)*3
-        let color = img.tile.u8_data[i].to_u32()*65536+img.tile.u8_data[i+1].to_u32()*256+img.tile.u8_data[i+2].to_u32()
+        let color = settings_sample_color(img,size_pt) ?? fail bad("Missing Settings panel")
         if look.deviation <= 2.0 || color != s.palette().tile { fail bad("Missing Settings panel: $color") }
     } else if !look.is_sound() { fail bad("Blank GPU frame: $look") }
     let png = heme.codecs.encode_png(img, heme.codecs.ImageMetadata.empty(), heme.codecs.EncodeOptions {})?

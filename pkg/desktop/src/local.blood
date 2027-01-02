@@ -10,7 +10,7 @@ priv enum LocalAction {
     Semantic(u64,bool), Neural, Spots, Masks, Group(u64), Ruby, Pins, Size(bool), Pointer(ui.InputEvent),
     Cover(Cover), Tool(ShapeKind), Retouch(soret.catalog.SpotMode), Done,
     Mode(soret.catalog.SpotMode), AutoSource, DeleteSpot, ClearSpots,
-    Create(ShapeKind), Choose(u64), Enable(u64), Name(str), CommitName, Invert, Duplicate, DeleteMask,
+    Create(ShapeKind), Choose(u64), Enable(u64), Name(str), CommitName, CancelName, Invert, Duplicate, DeleteMask,
     Operation(soret.catalog.MaskOp), Append(ShapeKind), Component(u64), Reverse(u64), Remove(u64),
     Pick, Adjust(LocalParam, f32, bool), Reset,
 }
@@ -276,6 +276,11 @@ pub fn State.local_action(mut s: State, move action: LocalAction) {
             return
         },
         .CommitName => return,
+        .CancelName => {
+            s.local.name_draft = .None
+            s.typing = false
+            return
+        },
         .Pointer(ev) => { s.pointer(ev); return },
         .Ruby => {
             s.local_action(.Cover(if s.local.cover == .Off { s.local.last_cover } else { .Off }))

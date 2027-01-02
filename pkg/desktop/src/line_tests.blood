@@ -319,3 +319,18 @@ test "the sentence never claims to keep what metadata stripping removes" {
         s.exports = ExportQueue {}
     }
 }
+
+test "Command Palette Copy settings stays in Compare mode and copies the focused pane" {
+    let s = line_state()
+    s.record.state.recipe = look(1)
+    s.enter_pair()
+    let peer = fixture("b")
+    peer.state.recipe = look(3)
+    s.pair.record = move peer
+    s.pair.focus_peer = true
+    command(mut s,"copy settings")
+    assert s.pair.active && s.clipboard == .Some(look(3))
+    s.pair.focus_peer = false
+    command(mut s,"copy settings")
+    assert s.pair.active && s.clipboard == .Some(look(1))
+}

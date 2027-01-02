@@ -438,3 +438,30 @@ test "virtual copies are found by their original, not by a shared file name" {
         }
     }
 }
+
+test "Color Grading blending scales with preset amount, interpolates in blend and look_amount recognizes scaled presets" {
+    let preset = soret.catalog.Recipe {}
+    preset.tone.contrast = 40.0
+    preset.color.grade.blending = 90.0
+    let half = apply_look(soret.catalog.Recipe {},preset,0.5)
+    assert half.color.grade.blending == 70.0 && half.tone.contrast == 20.0
+    let zero = apply_look(soret.catalog.Recipe {},preset,0.0)
+    assert zero.color.grade.blending == 50.0 && zero.is_default()
+    let blended = blend(soret.catalog.Recipe {},preset,0.5)
+    assert blended.color.grade.blending == 70.0
+    let shifts = recipe_shifts(soret.catalog.Recipe {},preset)
+    let blend_count = 0u64
+    for sh in shifts { if sh.label == "Blending" { blend_count += 1 } }
+    assert blend_count == 1
+    for i in 0..LOOKS.len() {
+        let p = look(i)
+        for pct in [25u64,50,75,100,150,200] {
+            let scaled = apply_look(soret.catalog.Recipe {},p,pct.to_f32()/100.0)
+            let found = look_amount(scaled,p) ?? fail bad("Expected match for look $i at $pct%")
+            assert apply_look(soret.catalog.Recipe {},p,found) == scaled
+        }
+    }
+    let mismatch = apply_look(soret.catalog.Recipe {},look(1),0.5)
+    mismatch.tone.highlights = 20.0
+    assert look_amount(mismatch,look(1)) is .None
+}

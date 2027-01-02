@@ -144,14 +144,16 @@ priv struct ImportQueue {
     issue: str = "",
 }
 
-priv fn scan_import(path: str, stop: std.tasks.CancelToken) -> ImportQueue
+priv fn scan_import(path: str, stop: std.tasks.CancelToken,
+    cancel: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> ImportQueue
     needs { std.sys.Fs,std.tasks.Tasks } fails { soret.catalog.Error } {
+    if stop.is_cancelled() || cancel.load(.Acquire) { return ImportQueue {} }
     let stat = std.sys.Fs.stat(path) ?? fail bad("Cannot read $path")
     if stat.kind == .File { return ImportQueue { files: [path.clone()],total: 1 } }
     if stat.kind != .Dir { fail bad("Choose a file or folder") }
     let q = ImportQueue {}
     let dirs = [path.clone()].to_vec()
-    while !stop.is_cancelled() {
+    while !stop.is_cancelled() && !cancel.load(.Acquire) {
         let dir = dirs.pop() ?? break
         let entries = std.sys.Fs.list(dir) ?? {
             q.failed += 1
@@ -160,7 +162,7 @@ priv fn scan_import(path: str, stop: std.tasks.CancelToken) -> ImportQueue
         }
         if soret.ingest.catalog_directory(entries) { continue }
         for entry in entries {
-            if stop.is_cancelled() { break }
+            if stop.is_cancelled() || cancel.load(.Acquire) { break }
             if entry.name.starts_with(".") { continue }
             let file = soret.catalog.join_path(dir,entry.name)
             if entry.kind == .Dir { dirs.push(move file) }
@@ -181,7 +183,7 @@ pub fn State.finish_import(mut s: State) {
     s.import_request = .None
     let detail = if q.issue == "" { "" } else { " · ${q.issue}" }
     let prefix = if q.cancelling { "Import cancelled · " } else { "" }
-    if q.linked || q.updated > 0 { s.pages.clear() }
+    if q.linked || q.updated > 0 { s.pages.clear(); s.refresh_copy_counts() }
     let message = if q.linked { "${prefix}Added ${q.added} · Updated ${q.updated} · Skipped ${q.skipped} · Offline ${q.offline} · Failed ${q.failed}$detail" }
         else { "${prefix}Imported ${q.added+q.updated}, skipped ${q.skipped}, failed ${q.failed}$detail" }
     if q.failed == 0 { s.toast = Toast { text: move message } } else { s.notice = move message }

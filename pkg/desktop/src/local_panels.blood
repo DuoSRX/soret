@@ -190,7 +190,7 @@ priv fn mask_panel(mut v: ui.View<Msg>, s: State, t: Theme) {
         }
         field_shortcuts(mut v)
         v.on_key(.Enter,ui.Mods {},.Blur)
-        v.on_key(.Escape,ui.Mods {},.Blur)
+        v.on_key(.Escape,ui.Mods {},.Local(.CancelName))
         v.button_box("Invert","Invert",fixed(62.0),fixed(27.0),if m.invert { t.on } else { t.quiet },.Local(.Invert))
         mask_eye(mut v,index,m.enabled,t)
     }
