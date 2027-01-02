@@ -12,11 +12,12 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 ## Later
 
 ### GPU & RAW format coverage
-- **GPU pipeline on more platforms** — Extend the [GPU pipeline](GPU-PIPELINE-PLAN.md) to Vulkan, DX12, and WebGPU while maintaining CPU parity within one 8-bit level.
+- **GPU pipeline on more platforms** — Extend the GPU pipeline to Vulkan, DX12, and WebGPU while maintaining CPU parity within one 8-bit level.
 - **Native `heme.raw` decoders** — Gradually promote camera formats off the runtime LibRaw fallback into pure-Blood `heme.raw` decoders: LinearRaw/ProRAW/JXL DNG and DNG lens opcodes, Canon CR2/CR3, Nikon NEF, Fujifilm RAF (Bayer and X-Trans), Olympus ORF, Panasonic RW2, Pentax PEF, and Samsung SRW.
 - **Automatic Lens & Camera Profiles** — Lensfun distortion/vignette/CA lookup for non-Sony cameras and Camera Profile (`.dcp`/`.icc`) selection.
 
 ### Darkroom & retouching depth
+- **Interactive Test Strip tuning** — Make the per-strip diff bars directly draggable right inside Test Strip (or clearly styled as read-only deltas).
 - **Advanced removal & dust cleanup** — Freehand brush/lasso spot removal, PatchMatch content-aware fill, Visualize Spots dust overlay, and red/pet eye removal.
 - **Precision color & tone** — Point Color / Color Editor with hue/sat/luma range feathering, parametric tone curve splits, and RGB Primary Camera Calibration.
 - **Lens Blur** — Synthetic depth-of-field bokeh with depth/mask refinement.
@@ -43,4 +44,4 @@ Planned work across the Soret desktop app, catalog server, browser editor, and a
 - **Local AI tools & automatic installer:** Subject, Sky, Background, and click-to-select Object masks (zero-download Apple Vision on macOS 14.4+), editable raster mattes with log-luminance edge refinement and feathering, cached Bayer and RGB neural RAW denoise, and one-click in-app model & runtime downloads in Settings → AI Models.
 - **Core darkroom & library:** Linear Display P3 F32 pipeline, `HSP1` HDR smart previews, 1:1–8:1 RAW rendering, Tone, RGB/Master Curves, 8-band HSL, 3-way Color Grading, B&W mix, Texture/Clarity/Dehaze/Grain/Defringe/Keystone, WB Eyedropper, Heal/Clone spots, 6 composable mask types with 15 local adjustments, Virtual Copies, Burst Stacks, Smart Albums, structured search, and JPEG/PNG/WebP/AVIF/JXL/16-bit TIFF/ZIP export.
 - **RAW support:** Pure-Blood `heme.raw` for Sony ARW (with embedded lens/CA correction) and Bayer DNG, plus zero-compile-dependency MIT-safe runtime LibRaw fallback (`pkg/libraw`) for Canon, Fujifilm (Bayer & X-Trans), Nikon, Olympus, Panasonic, Leica, Pentax, Hasselblad, Samsung, Phase One, Sigma, and ProRAW/LinearRaw DNG.
-- **Cross-platform & agent automation:** Native macOS arm64 (`Soret.app` with bundled `soret-mcp`), Linux x86_64 (Vulkan), Windows x86_64 (D3D12), self-hosted server, and 0-host-import WebAssembly browser editor. 37 MCP tools (`soret-mcp`), `soret-cli`, live Desktop control toggle + one-click config copy in Settings → Integrations, compare-and-set recipes, and native Undo ([AGENT-AUTOMATION-PLAN.md](AGENT-AUTOMATION-PLAN.md)).
+- **Cross-platform & agent automation:** Native macOS arm64 (`Soret.app` with bundled `soret-mcp`), Linux x86_64 (Vulkan), Windows x86_64 (D3D12), self-hosted server, and 0-host-import WebAssembly browser editor. 37 MCP tools (`soret-mcp`), `soret-cli`, live Desktop control toggle + one-click config copy in Settings → Integrations, compare-and-set recipes, and native Undo.

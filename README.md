@@ -16,8 +16,8 @@
 <p align="center">
   <a href="#download-and-run"><b>Get Soret</b></a> ·
   <a href="#screenshots">Screenshots</a> ·
-  <a href="#performance">Performance</a> ·
   <a href="#features">Features</a> ·
+  <a href="#performance">Performance</a> ·
   <a href="#camera-raw-support">RAW support</a> ·
   <a href="#agent-and-cli-automation">MCP &amp; CLI</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -69,35 +69,6 @@ Its [Heme](https://github.com/DuoSRX/heme) imaging engine runs a linear Display 
     <td valign="top"><b>Presets</b> <kbd>⇧</kbd><kbd>P</kbd><br><sub>Built-in and custom presets rendered on the active photo, with a 0–200% Amount slider.</sub></td>
   </tr>
 </table>
-
-## Performance
-
-Measured on an Apple M4 with 61 MP Sony A7R IV `.ARW` files (9504 × 6336). Slider timings are medians of 11 warm frames (shown as the range across repeated runs) and include the histogram and display handoff.
-
-| Interactive editing | Metal | CPU |
-| --- | --- | --- |
-| Drag a slider at Fit (1066 × 1600) | 2.4–3.1 ms | 6.3–7.0 ms |
-| Same edit with the full film stack (halation, bloom, grain) | 4.6–4.9 ms | 43–46 ms |
-| Drag a slider at 1:1 (1800 × 1632, cached tile) | 3.6–4.0 ms | 10.6–10.7 ms |
-| Same 1:1 edit with the full film stack | 29–31 ms | 81 ms |
-
-| Full-resolution export | Metal | CPU |
-| --- | --- | --- |
-| Develop 61 MP with tone, clarity, dehaze, denoise, sharpening, and grain | 1.5 s | 1.9 s |
-| Complete 61 MP RAW → JPEG export with the same edit | 3.0 s | 3.4 s |
-
-| Library | Result |
-| --- | --- |
-| Import a mixed 1,000-photo folder with thumbnails, previews, and hashes | 41 s (24 photos/s) |
-| Search or sort that catalog | 0.24–0.43 ms median |
-
-| Size | Result |
-| --- | --- |
-| `soret-desktop` executable | 10.8 MB |
-| `Soret.app` with the bundled MCP server | 18 MB |
-| `web/soret.wasm` browser engine | 1.8 MB, no host imports |
-
-Large exports are tiled to stay within a 384 MiB GPU buffer budget. Linux and Windows run development and export on the CPU; macOS uses Metal by default, falls back to the CPU if a GPU operation fails, and accepts `SORET_GPU=0` to force CPU execution. **Settings → Display** includes a toggle to show per-frame render times and the active engine.
 
 ## Features
 
@@ -177,6 +148,35 @@ Every photo and virtual copy persists its edit log across restarts, with the lat
 - Export JPEG, PNG, WebP, AVIF, JPEG XL, or 16-bit TIFF with quality and maximum-edge controls, saved presets, and GPS or full metadata stripping.
 - Run `soret-server` to open the same library in a browser or connect multiple desktop clients with live sync; browser edits made offline queue locally until the connection returns.
 - The browser client renders slider adjustments locally in WebAssembly and downloads batch exports as a ZIP archive.
+
+## Performance
+
+Measured on an Apple M4 with 61 MP Sony A7R IV `.ARW` files (9504 × 6336). Slider timings are medians of 11 warm frames (shown as the range across repeated runs) and include the histogram and display handoff.
+
+| Interactive editing | Metal | CPU |
+| --- | --- | --- |
+| Drag a slider at Fit (1066 × 1600) | 2.4–3.1 ms | 6.3–7.0 ms |
+| Same edit with the full film stack (halation, bloom, grain) | 4.6–4.9 ms | 43–46 ms |
+| Drag a slider at 1:1 (1800 × 1632, cached tile) | 3.6–4.0 ms | 10.6–10.7 ms |
+| Same 1:1 edit with the full film stack | 29–31 ms | 81 ms |
+
+| Full-resolution export | Metal | CPU |
+| --- | --- | --- |
+| Develop 61 MP with tone, clarity, dehaze, denoise, sharpening, and grain | 1.5 s | 1.9 s |
+| Complete 61 MP RAW → JPEG export with the same edit | 3.0 s | 3.4 s |
+
+| Library | Result |
+| --- | --- |
+| Import a mixed 1,000-photo folder with thumbnails, previews, and hashes | 41 s (24 photos/s) |
+| Search or sort that catalog | 0.24–0.43 ms median |
+
+| Size | Result |
+| --- | --- |
+| `soret-desktop` executable | 10.8 MB |
+| `Soret.app` with the bundled MCP server | 18 MB |
+| `web/soret.wasm` browser engine | 1.8 MB, no host imports |
+
+Large exports are tiled to stay within a 384 MiB GPU buffer budget. Linux and Windows run development and export on the CPU; macOS uses Metal by default, falls back to the CPU if a GPU operation fails, and accepts `SORET_GPU=0` to force CPU execution. **Settings → Display** includes a toggle to show per-frame render times and the active engine.
 
 ## Download and run
 
@@ -415,8 +415,6 @@ Run `make build CPU=generic && scripts/package-release.sh` to assemble a portabl
 
 - [Desktop guide and keyboard shortcuts](pkg/desktop/README.md)
 - [Server setup and HTTP API](pkg/server/README.md)
-- [Agent automation design](AGENT-AUTOMATION-PLAN.md)
-- [GPU pipeline design](GPU-PIPELINE-PLAN.md)
 - [Roadmap](ROADMAP.md)
 
 ## License
