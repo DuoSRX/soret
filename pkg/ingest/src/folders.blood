@@ -55,6 +55,13 @@ pub fn relocate_folder(old: str, path: str) needs { soret.catalog.Library,std.sy
     change_folder(.RelocateFolder { old_root: old.clone(), new_root: move root })?
 }
 
+priv fn check_register(path: str) -> Option<str> needs { soret.catalog.Library,std.sys.Fs } fails { soret.catalog.Error } {
+    let root = std.sys.Fs.resolve(path) ?? fail folder_error("Cannot resolve $path")
+    if !soret.catalog.folder_online(root) { fail folder_error("Choose an existing folder") }
+    if existing_root(root)? is .Some { return .None }
+    .Some(move root)
+}
+
 priv fn register(path: str) -> str needs { soret.catalog.Library,std.sys.Fs } fails { soret.catalog.Error } {
     let root = std.sys.Fs.resolve(path) ?? fail folder_error("Cannot resolve $path")
     if !soret.catalog.folder_online(root) { fail folder_error("Choose an existing folder") }
@@ -121,12 +128,14 @@ pub fn scan_folder(path: str, rescan: bool, stop: Option<std.tasks.CancelToken> 
 }
 
 // Return true when a missing entry counted during discovery was relinked.
-priv fn link_file(mut report: soret.catalog.IngestReport,path: str,options: Options) -> bool
+priv fn link_file(mut report: soret.catalog.IngestReport,path: str,options: Options,register_root: Option<str> = .None) -> bool
     needs { LibRaw, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore } {
     let name = std.path.file_name_in(std.path.host_flavor(),path) ?? return false
     try {
-        let root = soret.catalog.folder_for(soret.catalog.Library.folders(),path)
-            ?? fail folder_error("Choose a file inside a registered folder")
+        let root = if register_root is .Some(dir) { dir.clone() } else {
+            soret.catalog.folder_for(soret.catalog.Library.folders(),path)
+                ?? fail folder_error("Choose a file inside a registered folder")
+        }
         let info = std.sys.Fs.lstat(path)?
         if info.kind != .File || !soret.catalog.same_resolved_path(std.sys.Fs.resolve(path)?,path) {
             fail folder_error("Original is not a regular file inside the folder")
@@ -144,30 +153,45 @@ priv fn link_file(mut report: soret.catalog.IngestReport,path: str,options: Opti
         let bytes = read_candidate(path,opts)? ?? { report.ignored += 1; return false }
         let hash = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
         let id = if prior is .Some(r) { r.meta.id.clone() } else { soret.catalog.Library.content_id(hash) }
-        if prior is .None && soret.catalog.Library.contains(id) {
+        if soret.catalog.Library.contains(id) {
             let old = soret.catalog.Library.photo(id)?
-            // An online duplicate stays a duplicate. Only a missing original
-            // in this tree can be claimed by a matching file at another path.
-            if !old.state.deleted && old.meta.linked_path is .Some(previous)
-                && soret.catalog.inside_folder(previous,root) && old.meta.linked_hash == .Some(hash.clone())
-                && (try std.sys.Fs.lstat(previous)) is .Err(err) && err.kind == .NotFound {
-                let meta = old.meta.clone()
-                meta.linked_path = .Some(path.clone())
-                meta.filename = name.clone()
-                meta.linked_mtime_ns = .Some(mtime)
-                let moved = soret.catalog.Library.update_link(old.meta,meta,[],false)?
-                if moved { report.updated += 1 } else { report.skipped += 1 }
-                report.photo_ids.push(move id)
-                return moved
+            if old.meta.source_id is .Some {
+                fail soret.catalog.Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
             }
-            if !old.state.deleted || old.meta.linked_path is .None || !options.restore_deleted {
+            if prior is .None {
+                // An online duplicate stays a duplicate. Only a missing original
+                // in this tree can be claimed by a matching file at another path.
+                if register_root is .None && !old.state.deleted && old.meta.linked_path is .Some(previous)
+                    && soret.catalog.inside_folder(previous,root) && old.meta.linked_hash == .Some(hash.clone())
+                    && (try std.sys.Fs.lstat(previous)) is .Err(err) && err.kind == .NotFound {
+                    let meta = old.meta.clone()
+                    meta.linked_path = .Some(path.clone())
+                    meta.filename = name.clone()
+                    meta.linked_mtime_ns = .Some(mtime)
+                    let moved = soret.catalog.Library.update_link(old.meta,meta,[],false)?
+                    if moved { report.updated += 1 } else { report.skipped += 1 }
+                    report.photo_ids.push(move id)
+                    return moved
+                }
+                if !old.state.deleted || old.meta.linked_path is .None || !options.restore_deleted {
+                    report.skipped += 1
+                    report.photo_ids.push(move id)
+                    return false
+                }
+            } else if old.state.deleted && !options.restore_deleted {
                 report.skipped += 1
                 report.photo_ids.push(move id)
                 return false
             }
         }
         let file = Link { path: path.clone(),mtime,hash: move hash }
-        let added = store_photo(bytes.view_of(),name,.None,id,options.restore_deleted,.Some(move file))?
+        let added = if register_root is .Some(dir) {
+            let prepared = prepare_photo(bytes.view_of(),name,.None,id,.Some(move file))?
+            let _ = register(dir) ?? fail folder_error("Cannot register parent folder")
+            soret.catalog.Library.ingest(prepared.meta,bytes.view_of(),prepared.preview,prepared.thumb,prepared.smart,options.restore_deleted)?
+        } else {
+            store_photo(bytes.view_of(),name,.None,id,options.restore_deleted,.Some(move file))?
+        }
         if added { report.added += 1 } else { report.updated += 1 }
         report.photo_ids.push(move id)
     } catch {
@@ -202,11 +226,11 @@ pub fn ingest_file_in_place(path: str,options: Options = Options {}) -> soret.ca
         rejected(mut report,path,"File resolves outside the registered folder")
         return move report
     }
-    if soret.catalog.folder_for(roots,resolved) is .None {
+    let pending_root: Option<str> = if soret.catalog.folder_for(roots,resolved) is .None {
         let dir = std.path.parent_in(std.path.host_flavor(),resolved) ?? ""
-        let _ = register(dir) ?? { rejected(mut report,path,"Cannot register parent folder"); return move report }
-    }
-    let _ = link_file(mut report,resolved,options)
+        check_register(dir) ?? { rejected(mut report,path,"Cannot register parent folder"); return move report }
+    } else { .None }
+    let _ = link_file(mut report,resolved,options,pending_root)
     move report
 }
 

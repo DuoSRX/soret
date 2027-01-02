@@ -239,13 +239,16 @@ priv fn newer(op: SyncOp, prev: SyncOp) -> bool {
     op.timestamp_ms > prev.timestamp_ms || (op.timestamp_ms == prev.timestamp_ms && op.op_id > prev.op_id)
 }
 
-priv fn wins(mut log: SyncLog, op: SyncOp, field: str) -> bool {
-    let key = "${op.photo_id}/$field"
+priv fn wins_key(mut log: SyncLog, key: str, op: SyncOp) -> bool {
     if log.winners.lookup(key) is .Some(i) {
         if !newer(op, log.ops[i]) { return false }
     }
-    log.winners.insert(move key, log.ops.len())
+    log.winners.insert(key.clone(), log.ops.len())
     true
+}
+
+priv fn wins(mut log: SyncLog, op: SyncOp, field: str) -> bool {
+    wins_key(mut log, "${op.photo_id}/$field", op)
 }
 
 priv fn membership(mut values: Vec<str>, value: str, add: bool) {

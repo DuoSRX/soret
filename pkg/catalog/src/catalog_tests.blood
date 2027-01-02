@@ -1810,3 +1810,47 @@ test "LutCache evicts least-recently-used entries and LocalBlobStore validates L
         assert mismatch
     }
 }
+
+test "RemoveFolder advances audit winner so superseded ops cannot overwrite updated_at_ms or updated_by" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("rm-audit")?
+        let root = if std.path.host_flavor() == .Windows { "C:\\photos" } else { "/photos" }
+        let m = example(1).meta
+        m.original_key = ""
+        m.linked_path = .Some(join_path(root, "a.jpg"))
+        let c1 = example(2).meta.id
+        let c2 = example(3).meta.id
+        let _ = log.append([targeted(CATALOG_OP_ID, "add-root", 1, .AddFolder(root.clone()))])?
+        let _ = log.append([
+            targeted(m.id, "m1", 2, .UpsertPhoto(m.clone())),
+            targeted(c1, "c1", 3, .CreateVirtualCopy { source_id: m.id.clone(), copy_label: "A" }),
+            targeted(c2, "c2", 3, .CreateVirtualCopy { source_id: m.id.clone(), copy_label: "B" }),
+            SyncOp { op_id: "trash-c2", client_id: "alice", timestamp_ms: 4, photo_id: c2.clone(), kind: .SetDeleted(true) },
+        ])?
+        let _ = log.append([SyncOp {
+            op_id: "rm-root", client_id: "soret", timestamp_ms: 10, photo_id: CATALOG_OP_ID.clone(),
+            kind: .RemoveFolder(root.clone()),
+        }])?
+        assert log.photo(m.id)?.state.deleted
+        assert log.photo(m.id)?.state.updated_at_ms == 10 && log.photo(m.id)?.state.updated_by == "soret"
+        assert log.photo(c1)?.state.deleted
+        assert log.photo(c1)?.state.updated_at_ms == 10 && log.photo(c1)?.state.updated_by == "soret"
+        // Individually trashed copy keeps its original audit stamp.
+        assert log.photo(c2)?.state.updated_at_ms == 4 && log.photo(c2)?.state.updated_by == "alice"
+        // A superseded op arriving after RemoveFolder cannot overwrite updated_at_ms / updated_by.
+        let _ = log.append([SyncOp {
+            op_id: "late-rate", client_id: "late-client", timestamp_ms: 8, photo_id: m.id.clone(), kind: .SetRating(3),
+        }])?
+        assert log.photo(m.id)?.state.rating == 3
+        assert log.photo(m.id)?.state.updated_at_ms == 10 && log.photo(m.id)?.state.updated_by == "soret"
+        let replay = SyncLog.open("rm-audit")?
+        assert replay.photo(m.id)?.state.updated_at_ms == 10 && replay.photo(m.id)?.state.updated_by == "soret"
+        assert replay.photo(c1)?.state.updated_at_ms == 10 && replay.photo(c1)?.state.updated_by == "soret"
+        assert replay.photo(c2)?.state.updated_at_ms == 4 && replay.photo(c2)?.state.updated_by == "alice"
+        // A strictly newer op still advances the audit stamp.
+        let _ = replay.append([SyncOp {
+            op_id: "newer-rate", client_id: "newer-client", timestamp_ms: 12, photo_id: m.id.clone(), kind: .SetRating(5),
+        }])?
+        assert replay.photo(m.id)?.state.updated_at_ms == 12 && replay.photo(m.id)?.state.updated_by == "newer-client"
+    }
+}

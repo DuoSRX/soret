@@ -129,8 +129,13 @@ priv fn apply_folder(mut log: SyncLog, op: SyncOp, indexing: bool = true) {
             // Keep the deletion winner for individually trashed copies.
             // A restored master needs the removal ID to find its copies.
             if log.records[i].state.deleted && log.records[i].meta.source_id is .Some { continue }
+            let id = log.records[i].meta.id
             log.records[i].state.deleted = true
-            log.winners.insert("${log.records[i].meta.id}/deleted",log.seq())
+            log.winners.insert("$id/deleted",log.seq())
+            if wins_key(mut log,"$id/audit",op) {
+                log.records[i].state.updated_at_ms = op.timestamp_ms
+                log.records[i].state.updated_by = op.client_id.clone()
+            }
         }
         refresh_row(mut log,i,indexing)
     }

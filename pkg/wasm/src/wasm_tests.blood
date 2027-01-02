@@ -322,3 +322,84 @@ test "session helper exports match proxy ABI, validate early, and reject closed 
     assert session_mask_overlay_rgba(handle, recipe, 0, mut rgba[..], mut out[..]) == -3
     assert session_color_pick(handle, recipe, 0.6, 0.5, -1, mut out[..]) == -3
 }
+
+priv fn custom_swapped_rb_icc() -> Vec<u8> {
+    // Minimal v4 RGB matrix ICC profile with sRGB red & blue primaries swapped
+    // so parse_icc_profile_kind classifies it as .Custom and pure red maps to blue in sRGB.
+    let keys = [0x7258595au32, 0x6758595au32, 0x6258595au32, 0x72545243u32, 0x67545243u32, 0x62545243u32, 0x77747074u32]
+    let curve = std.text.from_hex("706172610000000000030000000266660000f2a700000d59000013d000000a5b") ?? []
+    let tags = [
+        // rXYZ <- sRGB blue (0.14305, 0.06061, 0.71391)
+        std.text.from_hex("58595a20000000000000249f00000f840000b6c3") ?? [],
+        // gXYZ <- sRGB green (0.38511, 0.71690, 0.09707)
+        std.text.from_hex("58595a2000000000000062970000b787000018da") ?? [],
+        // bXYZ <- sRGB red (0.43604, 0.22248, 0.01392)
+        std.text.from_hex("58595a200000000000006fa0000038f500000390") ?? [],
+        curve.clone(), curve.clone(), move curve,
+        // wtpt D50
+        std.text.from_hex("58595a20000000000000f6d6000100000000d32d") ?? [],
+    ]
+    let data = Vec.filled<u8>(132 + keys.len() * 12, 0u8)
+    data[8] = 4
+    std.bytes.store_u32_be_slice(mut data[..], 16, 0x52474220)
+    std.bytes.store_u32_be_slice(mut data[..], 20, 0x58595a20)
+    std.bytes.store_u32_be_slice(mut data[..], 36, 0x61637370)
+    std.bytes.store_u32_be_slice(mut data[..], 64, 1)
+    std.bytes.store_u32_be_slice(mut data[..], 68, 0xf6d6)
+    std.bytes.store_u32_be_slice(mut data[..], 72, 0x10000)
+    std.bytes.store_u32_be_slice(mut data[..], 76, 0xd32d)
+    std.bytes.store_u32_be_slice(mut data[..], 128, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let at = 132 + 12 * i
+        let start = data.len().to_u32()
+        std.bytes.store_u32_be_slice(mut data[..], at, keys[i])
+        std.bytes.store_u32_be_slice(mut data[..], at + 4, start)
+        std.bytes.store_u32_be_slice(mut data[..], at + 8, tags[i].len().to_u32())
+        data.push_bytes(tags[i])
+        while data.len() % 4 != 0 { data.push(0u8) }
+    }
+    let size = data.len().to_u32()
+    std.bytes.store_u32_be_slice(mut data[..], 0, size)
+    move data
+}
+
+test "decode converts custom embedded ICC profiles to sRGB" {
+    let icc = custom_swapped_rb_icc()
+    assert heme.ops.parse_icc_profile_kind(icc) == .Custom
+    let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(4, 4)?)?
+    for i in 0..16u64 { image.tile.u8_data[3 * i] = 255 }
+    let md = heme.codecs.ImageMetadata.empty()
+    md.icc = move icc
+    let png = heme.codecs.encode_png(image, md, heme.codecs.EncodeOptions {})?
+    let decoded = decode(png)?
+    assert decoded.meta.color_space == .Srgb && decoded.meta.icc == .Srgb
+    // Swapped R/B primaries turn pure red input into blue in sRGB.
+    assert decoded.tile.u8_data[0] < 10 && decoded.tile.u8_data[1] < 10 && decoded.tile.u8_data[2] > 245
+    let rgba = Vec.filled<u8>(64, 0)
+    let meta = Vec.filled<u8>(16384, 0)
+    assert soret_develop_rgba(png, "{}", 4, mut rgba[..], mut meta[..]) == 64
+    assert rgba[0] < 10 && rgba[1] < 10 && rgba[2] > 245 && rgba[3] == 255
+}
+
+test "proxy rejects non-finite SPRX floats across session and stateless exports" {
+    let base = Vec.filled<u8>(16 + 2 * 2 * 12, 0)
+    let _ = std.slice.copy_bytes(mut base[..4], b"SPRX")
+    std.bytes.store_u32_le_slice(mut base[..], 4, 2)
+    std.bytes.store_u32_le_slice(mut base[..], 8, 2)
+    std.bytes.store_u32_le_slice(mut base[..], 12, 1)
+    for i in 0..12u64 { std.bytes.store_u32_le_slice(mut base[..], 16 + 4 * i, 0.5f32.to_bits()) }
+    assert (try proxy(base)) is .Ok
+    let rgba = Vec.filled<u8>(16, 0)
+    let meta = Vec.filled<u8>(16384, 0)
+    let out = Vec.filled<u8>(1024, 0)
+    for bad_val in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] {
+        let bad = base.clone()
+        std.bytes.store_u32_le_slice(mut bad[..], 16 + 4 * 5, bad_val.to_bits())
+        assert (try proxy(bad)) is .Err
+        assert session_open(bad) == 0
+        assert soret_develop_proxy_rgba(bad, "{}", mut rgba[..], mut meta[..]) == -1
+        assert soret_wb_eyedropper(bad, "{}", 0.5, 0.5, mut out[..]) == -1
+        assert soret_suggest_spot_source(bad, "{}", 0.5, 0.5, 0.1, mut out[..]) == -1
+        assert soret_color_pick(bad, "{}", 0.5, 0.5, -1, mut out[..]) == -1
+    }
+}

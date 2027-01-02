@@ -1504,3 +1504,89 @@ test "validated_edits validates and converts raster mattes in one pass" {
     bad_adj.masks[0].adjustments.exposure_ev = 5.0
     assert (try validated_edits(bad_adj)) is .Err
 }
+
+test "export_exif handles in-place patch, rebuild fallback without double parse, and malformed EXIF" {
+    // 1. Source without 0xA001 falls back to rebuild, strips MakerNote, sets ColorSpace = 1.
+    let no_cs = heme.codecs.ExifDocument.empty()
+    no_cs.set_make("FUJIFILM")
+    no_cs.set_model("X-T5")
+    no_cs.set_tag(.ExifIFD, 0x927c, .Undefined(b"maker-note".to_vec()))
+    let raw_no_cs = heme.codecs.serialize_exif(no_cs, true)?
+    let rebuilt = export_exif(raw_no_cs, false)?
+    let parsed_rebuilt = heme.codecs.parse_exif(rebuilt)?
+    assert parsed_rebuilt.camera_make() == .Some("FUJIFILM") && parsed_rebuilt.model() == .Some("X-T5")
+    assert parsed_rebuilt.get_tag(.ExifIFD, 0xa001) == .Some(.Short([1u16].to_vec()))
+    assert parsed_rebuilt.get_tag(.ExifIFD, 0x927c) is .None
+
+    // 2. Source with 0xA001 = 65535 patches in place and preserves MakerNote.
+    let with_cs = heme.codecs.ExifDocument.empty()
+    with_cs.set_make("SONY")
+    with_cs.set_tag(.ExifIFD, 0xa001, .Short([65535u16].to_vec()))
+    with_cs.set_tag(.ExifIFD, 0x927c, .Undefined(b"maker-note".to_vec()))
+    let raw_with_cs = heme.codecs.serialize_exif(with_cs, true)?
+    let patched = export_exif(raw_with_cs, false)?
+    assert patched.len() == raw_with_cs.len()
+    let parsed_patched = heme.codecs.parse_exif(patched)?
+    assert parsed_patched.get_tag(.ExifIFD, 0xa001) == .Some(.Short([1u16].to_vec()))
+    assert parsed_patched.get_tag(.ExifIFD, 0x927c) is .Some
+
+    // 3. Malformed EXIF yields empty bytes without error.
+    assert export_exif(b"not-valid-exif", false)?.is_empty()
+}
+
+test "preview_exif skips repeated 0xFF JPEG fill bytes and handles truncated markers" {
+    let doc = heme.codecs.ExifDocument.empty()
+    doc.set_make("FUJIFILM")
+    doc.set_model("GFX100")
+    let payload = heme.codecs.serialize_exif(doc, true)?
+    let jpeg: Vec<u8> = b"\xff\xd8"
+    // APP0 preceded by repeated 0xFF fill bytes.
+    jpeg.push_bytes(b"\xff\xff\xff\xe0\x00\x04\x00\x00")
+    // APP1 EXIF preceded by repeated 0xFF fill bytes.
+    jpeg.push_bytes(b"\xff\xff\xff\xff\xe1")
+    let seg_len = (payload.len() + 2).to_u16()
+    jpeg.push((seg_len >> 8).to_u8())
+    jpeg.push((seg_len & 255).to_u8())
+    jpeg.push_bytes(payload)
+    jpeg.push_bytes(b"\xff\xd9")
+    let extracted = preview_exif(jpeg) ?? fail soret.catalog.Error.InvalidParameter { detail: "missing exif" }
+    assert extracted.camera_make() == .Some("FUJIFILM") && extracted.model() == .Some("GFX100")
+    // Trailing repeated 0xFF fill bytes at EOF terminate cleanly without OOB.
+    assert preview_exif(b"\xff\xd8\xff\xff\xff") is .None
+}
+
+test "render_developed_preview skips JPEG pass-through when an explicit CubeLut is supplied" {
+    provide { std.tasks.PoolTasks } {
+        let src = jpeg_bytes(pattern()?, 90)?
+        let recipe = soret.catalog.Recipe {}
+        assert recipe.is_default()
+        // Without a LUT, default recipe takes the unmodified JPEG pass-through.
+        assert render_developed_preview(src, recipe, 200)? == src
+        // With an explicit LUT, pass-through must be bypassed and pixels modified.
+        let lut = heme.ops.CubeLut.parse(b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n")?
+        let rendered = render_developed_preview(src, recipe, 200, .Some(move lut))?
+        assert rendered != src
+        let dec = heme.codecs.decode_jpeg(rendered, heme.codecs.DecodeOptions {})?
+        assert dec.image.tile.u8_data[0] > 240 && dec.image.tile.u8_data[1] < 20 && dec.image.tile.u8_data[2] < 20
+    }
+}
+
+test "ingest_file_in_place verifies image validity before registering the parent folder root" {
+    let drive = if std.path.host_flavor() == .Windows { "C:" } else { "" }
+    let dir = "$drive/unregistered"
+    provide { WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/notes.txt", b"just plain text")?
+        std.sys.Fs.write("$dir/corrupt.jpg", b"\xff\xd8\xff\xe0\x00\x10JFIF\x00corrupt-body")?
+        std.sys.Fs.write("$dir/good.jpg", jpeg_bytes(pattern()?, 90)?)?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            let txt = ingest_file_in_place("$dir/notes.txt")
+            assert txt.ignored == 1 && txt.added == 0 && soret.catalog.Library.folders().is_empty()
+            let corrupt = ingest_file_in_place("$dir/corrupt.jpg")
+            assert corrupt.failed == 1 && corrupt.added == 0 && soret.catalog.Library.folders().is_empty()
+            let good = ingest_file_in_place("$dir/good.jpg")
+            assert good.added == 1 && good.failed == 0 && soret.catalog.Library.folders() == [dir.clone()]
+        }
+    }
+}

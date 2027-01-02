@@ -50,14 +50,13 @@ priv fn patch_color_space_in_place(mut buf: Vec<u8>) -> bool {
 // original bytes intact when patching 0xA001 in place; drop MakerNote (0x927C)
 // whenever rebuilding shifts directory offsets.
 priv fn export_exif(exif: [u8], strip_gps: bool) -> Vec<u8> fails { heme.core.HemeError } {
+    let doc = if exif.is_empty() { heme.codecs.ExifDocument.empty() }
+        else { heme.codecs.parse_exif(exif) ?? return [] }
     if !strip_gps && !exif.is_empty() {
         let copy = Vec.new<u8>()
         copy.push_bytes(exif)
-        if (try heme.codecs.parse_exif(exif)) is .Err { return [] }
         if patch_color_space_in_place(mut copy) { return move copy }
     }
-    let doc = if exif.is_empty() { heme.codecs.ExifDocument.empty() }
-        else { heme.codecs.parse_exif(exif) ?? return [] }
     if strip_gps {
         doc.tags.retain { t => t.ifd != .GpsIFD && t.tag != 0x8825 && descriptive(t) }
     }

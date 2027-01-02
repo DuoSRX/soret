@@ -209,3 +209,43 @@ test "install_engine cleans up newly written files when library install or load 
         }
     }
 }
+
+priv fn oversized_bayer_dng_fixture() -> Vec<u8> {
+    let data = bayer_dng_fixture()
+    // Patch IFD0 image width (tag 256, entry 0) and height (tag 257, entry 1) to 20000x10000 (> 160 MP).
+    std.bytes.store_u32_le_slice(mut data[..], 18, 20000)
+    std.bytes.store_u32_le_slice(mut data[..], 30, 10000)
+    move data
+}
+
+test "predict preserves UnsupportedFormat (LIBRAW_MISSING) and LimitExceeded errors" {
+    assert denoise_error(.UnsupportedFormat { detail: soret.ingest.LIBRAW_MISSING })
+        == .InvalidParameter { detail: soret.ingest.LIBRAW_MISSING }
+    assert denoise_error(.LimitExceeded { detail: "RAW exceeds the pixel limit" })
+        == .InvalidParameter { detail: "RAW exceeds the pixel limit" }
+    assert denoise_error(.InvalidParameter { detail: "bad input" })
+        == .InvalidParameter { detail: "bad input" }
+    assert denoise_error(.MalformedInput { detail: "corrupt" })
+        == .InvalidParameter { detail: "Cannot develop AI derivative" }
+    provide { Native, Quiet, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        if Native.enabled() == 0 { return }
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            let id = std.enc.hex_32(std.hash.blake3("oversized-dng"))
+            let key = soret.catalog.blob_key("originals", id, "dng")?
+            soret.catalog.BlobStore.put(key.clone(), oversized_bayer_dng_fixture())?
+            let meta = soret.catalog.PhotoMeta {
+                id, filename: "huge.dng", width: 20000, height: 10000, is_raw: true,
+                original_key: key,
+            }
+            let got_limit = try {
+                let _ = predict(meta, Request { kind: "denoise" })?
+                false
+            } catch {
+                soret.catalog.Error.InvalidParameter { detail } => detail != "Cannot develop AI derivative" && detail != "A Bayer RAW is required",
+                err => fail err,
+            }
+            assert got_limit
+        }
+    }
+}

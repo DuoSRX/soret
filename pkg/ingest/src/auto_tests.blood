@@ -47,3 +47,24 @@ priv fn check_auto_raw(name: str, src: heme.core.RasterImage)
     if name == "DSC01459" { assert wb.wb.temp > -20.0 && wb.color.vibrance == 0.0 }
     if name == "DSC06767" { assert r.tone.exposure_ev < 1.25 }
 }
+
+test "meter guards non-finite crop coordinates without crashing or corrupting output" {
+    let img = heme.core.RasterImage.zeros(heme.core.ImageMeta.new(16, 16, .F32, .LinearSrgb, .Rgb)?)?
+    for i in 0..256u64 {
+        img.tile.f32_data[3*i] = 0.2
+        img.tile.f32_data[3*i+1] = 0.2
+        img.tile.f32_data[3*i+2] = 0.2
+    }
+    for crop in [
+        soret.catalog.Crop { angle_deg: std.f32.NAN },
+        soret.catalog.Crop { angle_deg: std.f32.INFINITY },
+        soret.catalog.Crop { left: std.f32.NAN },
+        soret.catalog.Crop { top: std.f32.NAN },
+    ] {
+        let base = soret.catalog.Recipe { crop }
+        let tone = auto_tone(img, base)
+        let wb = auto_wb(img, base)
+        assert tone.tone == base.tone && tone.color == base.color
+        assert wb.wb == base.wb
+    }
+}

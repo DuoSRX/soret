@@ -242,23 +242,15 @@ priv fn intact_smart(meta: soret.catalog.PhotoMeta) -> bool
         && data.load_u32_le(12) == std.hash.crc32_from(std.hash.crc32(data[..12]), data[16..])
 }
 
-priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, restore_deleted: bool, link: Option<Link> = .None) -> bool
-    needs { LibRaw, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore }
-    fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
-    let repair: Option<soret.catalog.PhotoMeta> = .None
-    if soret.catalog.Library.contains(id) {
-        let old = soret.catalog.Library.photo(id)?
-        if old.meta.source_id is .Some {
-            fail soret.catalog.Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
-        }
-        if old.state.deleted && !restore_deleted { return false }
-        if link is .None && intact_smart(old.meta)? && old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
-            && intact(old.meta.thumb_key, old.meta.thumb_size)? && intact(old.meta.preview_key, old.meta.preview_size)? {
-            if !old.state.deleted { return false }
-            return soret.catalog.Library.restore(id)?
-        }
-        if link is .None { repair = .Some(move old.meta) }
-    }
+priv struct PreparedPhoto {
+    meta: soret.catalog.PhotoMeta,
+    preview: Vec<u8>,
+    thumb: Vec<u8>,
+    smart: Vec<u8>,
+}
+
+priv fn prepare_photo(bytes: [u8], filename: str, path: Option<str>, id: str, link: Option<Link> = .None, repair: Option<soret.catalog.PhotoMeta> = .None)
+    -> PreparedPhoto needs { LibRaw, std.tasks.Tasks, std.sys.Clock } fails { heme.core.HemeError, soret.catalog.Error } {
     let meta = soret.catalog.PhotoMeta {
         id: id.clone(), filename: filename.clone(), source_path: path.clone(), width: 0, height: 0,
         ingested_at_ms: std.sys.Clock.wall().ns.to_u64() / 1000000, byte_size: bytes.len(),
@@ -307,7 +299,28 @@ priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, rest
     let small = jpeg_bytes(thumb, 82)?
     meta.thumb_size = small.len()
     meta.preview_size = encoded.len()
-    soret.catalog.Library.ingest(meta, bytes, encoded, small, smart, restore_deleted)?
+    PreparedPhoto { meta: move meta, preview: move encoded, thumb: move small, smart: move smart }
+}
+
+priv fn store_photo(bytes: [u8], filename: str, path: Option<str>, id: str, restore_deleted: bool, link: Option<Link> = .None) -> bool
+    needs { LibRaw, std.tasks.Tasks, std.sys.Clock, soret.catalog.Library, soret.catalog.BlobStore }
+    fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
+    let repair: Option<soret.catalog.PhotoMeta> = .None
+    if soret.catalog.Library.contains(id) {
+        let old = soret.catalog.Library.photo(id)?
+        if old.meta.source_id is .Some {
+            fail soret.catalog.Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
+        }
+        if old.state.deleted && !restore_deleted { return false }
+        if link is .None && intact_smart(old.meta)? && old.meta.byte_size == bytes.len() && intact(old.meta.original_key, bytes.len())?
+            && intact(old.meta.thumb_key, old.meta.thumb_size)? && intact(old.meta.preview_key, old.meta.preview_size)? {
+            if !old.state.deleted { return false }
+            return soret.catalog.Library.restore(id)?
+        }
+        if link is .None { repair = .Some(move old.meta) }
+    }
+    let prepared = prepare_photo(bytes, filename, path, id, link, repair)?
+    soret.catalog.Library.ingest(prepared.meta, bytes, prepared.preview, prepared.thumb, prepared.smart, restore_deleted)?
 }
 
 // A linked photo already has valid derivatives. Copy the verified bytes

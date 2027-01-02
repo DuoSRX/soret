@@ -478,7 +478,7 @@ pub fn render_developed_preview(source_bytes: [u8], recipe: soret.catalog.Recipe
     } else {
         let decoded = heme.codecs.decode_image_parallel(source_bytes, heme.codecs.DecodeOptions { max_pixels: MAX_PREVIEW_PIXELS })?
         let m = decoded.image.meta
-        if recipe.is_default() && decoded.format == .Jpeg && m.orientation == .Normal && m.layout == .Rgb
+        if lut is .None && recipe.is_default() && decoded.format == .Jpeg && m.orientation == .Normal && m.layout == .Rgb
             && m.color_space == .Srgb && (m.icc is .None | .Srgb) && std.num.max(m.width, m.height) <= max_edge {
             return source_bytes.to_vec()
         }

@@ -12,6 +12,13 @@ pub struct Prediction {
     pub shape: Option<soret.catalog.MaskShape> = .None, pub model: str = "",
 }
 
+priv fn denoise_error(err: heme.core.HemeError) -> soret.catalog.Error {
+    match err {
+        .InvalidParameter { detail } | .UnsupportedFormat { detail } | .LimitExceeded { detail } => bad(detail.clone()),
+        _ => bad("Cannot develop AI derivative"),
+    }
+}
+
 pub fn predict(meta: soret.catalog.PhotoMeta,q: Request) -> Prediction
     needs { Native,Progress,std.sys.Fs,soret.catalog.Library,soret.catalog.BlobStore,soret.ingest.LibRaw,std.tasks.Tasks }
     fails { soret.catalog.Error } {
@@ -19,7 +26,9 @@ pub fn predict(meta: soret.catalog.PhotoMeta,q: Request) -> Prediction
     if q.kind == "denoise" {
         if !(q.strength >= 0.0 && q.strength <= 100.0) { fail bad("Invalid AI strength") }
         let id = try { denoise(meta,q.model)? } catch {
-            heme.core.HemeError.InvalidParameter { detail } => fail bad(move detail),
+            heme.core.HemeError.InvalidParameter { detail } => fail denoise_error(.InvalidParameter { detail }),
+            heme.core.HemeError.UnsupportedFormat { detail } => fail denoise_error(.UnsupportedFormat { detail }),
+            heme.core.HemeError.LimitExceeded { detail } => fail denoise_error(.LimitExceeded { detail }),
             soret.catalog.Error.InvalidParameter { detail } => fail bad(move detail),
             _ => fail bad("Cannot develop AI derivative"),
         }

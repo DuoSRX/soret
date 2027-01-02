@@ -31,13 +31,18 @@ pub layer WithoutLibRaw: LibRaw {
 priv fn preview_exif(jpeg: [u8]) -> Option<heme.codecs.ExifDocument> {
     if !jpeg.starts_with(b"\xff\xd8") { return .None }
     let p = 2u64
-    while p + 4 <= jpeg.len() && jpeg[p] == 255 {
-        if jpeg[p+1] == 0xda || jpeg[p+1] == 0xd9 { break }
-        let size = jpeg.load_u16_be(p+2).to_u64()
-        let end = p + 2 + size
+    while p < jpeg.len() && jpeg[p] == 255 {
+        while p < jpeg.len() && jpeg[p] == 255 { p += 1 }
+        if p >= jpeg.len() { break }
+        let marker = jpeg[p]
+        if marker == 0x00 || marker == 0xda || marker == 0xd9 { break }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) { p += 1; continue }
+        if p + 3 > jpeg.len() { break }
+        let size = jpeg.load_u16_be(p + 1).to_u64()
+        let end = p + 1 + size
         if size < 2 || end > jpeg.len() { break }
-        if jpeg[p+1] == 0xe1 && jpeg[p+4..end].starts_with(b"Exif\x00\x00") {
-            return .Some(heme.codecs.parse_exif(jpeg[p+4..end]) ?? return .None)
+        if marker == 0xe1 && jpeg[p + 3..end].starts_with(b"Exif\x00\x00") {
+            return .Some(heme.codecs.parse_exif(jpeg[p + 3..end]) ?? return .None)
         }
         p = end
     }

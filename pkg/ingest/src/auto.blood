@@ -76,6 +76,8 @@ priv fn measure(mut stats: Meter, r: f32, g: f32, b: f32, wb: bool) {
 priv fn meter(width: u32, height: u32, stride: u64, p3: bool, data: [f32], packed: [u8],
     c: soret.catalog.Crop, wb: bool) -> Meter {
     let stats = Meter {}
+    if !std.f32.is_finite(c.left) || !std.f32.is_finite(c.right) || !std.f32.is_finite(c.top)
+        || !std.f32.is_finite(c.bottom) || !std.f32.is_finite(c.angle_deg) { return move stats }
     let odd = c.turns%2 == 1
     let w = if odd { height } else { width }
     let h = if odd { width } else { height }
@@ -93,7 +95,7 @@ priv fn meter(width: u32, height: u32, stride: u64, p3: bool, data: [f32], packe
             let dx = ((i.to_f32()+0.5)/nx.to_f32()-0.5)*cw
             let u = left+cw*0.5+cos*dx+sin*dy
             let v = top+ch*0.5-sin*dx+cos*dy
-            if u < 0.0 || u >= w.to_f32() || v < 0.0 || v >= h.to_f32() { continue }
+            if !(u >= 0.0 && u < w.to_f32() && v >= 0.0 && v < h.to_f32()) { continue }
             let x = u.to_u64()
             let y = v.to_u64()
             if c.flip_h { x = w.to_u64()-1-x }
