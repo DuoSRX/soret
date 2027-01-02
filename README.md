@@ -180,7 +180,7 @@ Every photo and virtual copy persists its edit log across restarts, with the lat
 
 ## Download and run
 
-Prebuilt archives for macOS arm64, Linux x86_64, and Windows x86_64 are not published on [GitHub Releases](https://github.com/DuoSRX/soret/releases) yet; [build from source](#build-from-source) for now.
+Download the prebuilt archive for macOS arm64, Linux x86_64, or Windows x86_64 from [GitHub Releases](https://github.com/DuoSRX/soret/releases), or [build from source](#build-from-source).
 
 | Platform | Start Soret |
 | --- | --- |
