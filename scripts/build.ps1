@@ -1,4 +1,4 @@
-# Run in PowerShell on Windows x86_64 with Blood 0.0.28 and the Windows SDK.
+# Run in PowerShell on Windows x86_64 with Blood 0.0.30 and the Windows SDK.
 [CmdletBinding()]
 param([switch]$Wasm, [switch]$Package, [string]$Version = $env:SORET_VERSION)
 

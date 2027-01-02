@@ -342,7 +342,7 @@ Pass a registered path to `rescan` to scan a single root. `remove-folder PATH` u
 
 ## Build from source
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), then run `blood pkg fetch` once in the repository root.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), then run `blood pkg fetch` once in the repository root.
 
 ### macOS
 

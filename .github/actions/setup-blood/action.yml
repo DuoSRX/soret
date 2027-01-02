@@ -49,12 +49,49 @@ runs:
         brew list --versions lld || brew install lld
         echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
 
-    - name: Install Blood 0.0.28 on Unix
+    - name: Install Blood 0.0.30 on Unix
       if: runner.os != 'Windows'
       shell: bash
       run: |
-        set -eo pipefail
-        curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+        set -euo pipefail
+        case "$(uname -sm)" in
+          "Darwin arm64")
+            archive="blood-0.0.30-macos-arm64.tar.gz"
+            sha="302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
+            ;;
+          "Linux x86_64")
+            archive="blood-0.0.30-linux-x86_64.tar.gz"
+            sha="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+            ;;
+          "Linux aarch64")
+            archive="blood-0.0.30-linux-arm64.tar.gz"
+            sha="db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387"
+            ;;
+          *)
+            echo "Unsupported Unix host: $(uname -sm)" >&2
+            exit 1
+            ;;
+        esac
+        tmp="$RUNNER_TEMP/$archive"
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-delay 5 --retry-all-errors \
+          -o "$tmp" "https://github.com/anomalyco/blood/releases/download/v0.0.30/$archive"
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual=$(sha256sum "$tmp" | awk '{print tolower($1)}')
+        else
+          actual=$(shasum -a 256 "$tmp" | awk '{print tolower($1)}')
+        fi
+        if [ "$actual" != "$sha" ]; then
+          echo "SHA-256 mismatch for $archive: got $actual, expected $sha" >&2
+          exit 1
+        fi
+        dest="$HOME/.blood/toolchains/v0.0.30"
+        rm -rf "$dest"
+        mkdir -p "$dest" "$HOME/.blood/bin"
+        tar -xzf "$tmp" -C "$dest"
+        rm -f "$tmp"
+        chmod +x "$dest/blood"
+        ln -sfn "toolchains/v0.0.30" "$HOME/.blood/default"
+        ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
     - name: Activate x64 Visual Studio C++ tools and Windows SDK
@@ -63,14 +100,14 @@ runs:
       with:
         arch: x64
 
-    - name: Install Blood 0.0.28 on Windows and verify SDK and LLVM
+    - name: Install Blood 0.0.30 on Windows and verify SDK and LLVM
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        $zip = Join-Path $env:RUNNER_TEMP 'blood-0.0.28-windows-x86_64.zip'
-        $dest = Join-Path $env:USERPROFILE '.blood\toolchains\v0.0.28'
-        Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip" -OutFile $zip
-        if ((Get-FileHash $zip).Hash -ne '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b') {
+        $zip = Join-Path $env:RUNNER_TEMP 'blood-0.0.30-windows-x86_64.zip'
+        $dest = Join-Path $env:USERPROFILE '.blood\toolchains\v0.0.30'
+        Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-windows-x86_64.zip" -OutFile $zip
+        if ((Get-FileHash $zip).Hash -ne 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec') {
           throw 'Unexpected Blood archive checksum'
         }
         Expand-Archive -Path $zip -DestinationPath $dest -Force
