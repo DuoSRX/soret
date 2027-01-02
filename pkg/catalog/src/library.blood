@@ -251,6 +251,11 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
     }
 
     fn ingest_checked(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart_preview: [u8], restore_deleted: bool) -> bool fails { Error, std.sys.IoError } {
+        if !valid_id(meta.id) || meta.source_id is .Some || meta.copy_label != ""
+            || meta.width == 0 || meta.height == 0 || meta.orientation < 1 || meta.orientation > 8
+            || !valid_key(meta.thumb_key) || !valid_key(meta.preview_key) || !valid_storage(meta) {
+            fail .InvalidParameter { detail: "invalid photo metadata" }
+        }
         if meta.smart_preview_key is .Some(key) && key != blob_key("smart", meta.linked_hash ?? meta.id.clone(), "hsp1")? {
             fail .InvalidParameter { detail: "invalid smart preview key" }
         }
@@ -258,49 +263,72 @@ pub layer Database(move initial: SyncLog): Library needs { std.sys.Fs, std.sys.C
             || (meta.smart_preview_size ?? 0) != smart_preview.len() {
             fail .InvalidParameter { detail: "smart preview size or key mismatch" }
         }
+        if meta.original_key != "" && (original.is_empty() || (meta.byte_size != 0 && original.len() != meta.byte_size)) {
+            fail .InvalidParameter { detail: "original size mismatch" }
+        }
+        if preview.is_empty() || (meta.preview_size != 0 && preview.len() != meta.preview_size) {
+            fail .InvalidParameter { detail: "preview size mismatch" }
+        }
+        if thumb.is_empty() || (meta.thumb_size != 0 && thumb.len() != meta.thumb_size) {
+            fail .InvalidParameter { detail: "thumb size mismatch" }
+        }
         let (seq, added) = publishing.with({ mut _gate =>
-            let fresh = db.with({ mut log =>
-                if log.slots.lookup(meta.id) is .Some(i) && log.records[i].meta.source_id is .Some {
-                    fail Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
-                }
-                if !valid_storage(meta) || (meta.linked_path is .Some(p) && folder_for(log.roots,p) is .None) {
+            let (fresh, skip) = db.with({ mut log =>
+                if meta.linked_path is .Some(p) && folder_for(log.roots,p) is .None {
                     fail Error.InvalidParameter { detail: "invalid original storage" }
                 }
-                !log.contains(meta.id)
+                if log.slots.lookup(meta.id) is .Some(i) {
+                    let existing = log.records[i]
+                    if existing.meta.source_id is .Some {
+                        fail Error.InvalidParameter { detail: "photo ID belongs to a virtual copy" }
+                    }
+                    if existing.meta.linked_path is .None {
+                        if meta.linked_path is .Some || meta.original_key != existing.meta.original_key
+                            || meta.preview_key != existing.meta.preview_key || meta.thumb_key != existing.meta.thumb_key {
+                            fail Error.InvalidParameter { detail: "existing blob keys are immutable" }
+                        }
+                        if existing.meta.byte_size != 0 && original.len() != existing.meta.byte_size {
+                            fail Error.InvalidParameter { detail: "original size mismatch" }
+                        }
+                    }
+                    if !restore_deleted && existing.state.deleted { return (false, true) }
+                    return (false, false)
+                }
+                (true, false)
             })
+            if skip { return (0u64, false) }
             // Cleanup is safe only for blobs created by this publication.
             let created: Vec<str> = []
-            if fresh {
-                for key in [meta.original_key.clone(), meta.preview_key.clone(), meta.thumb_key.clone()] {
-                    if key != "" && !BlobStore.exists(key)? { created.push(key.clone()) }
-                }
+            for key in [meta.original_key.clone(), meta.preview_key.clone(), meta.thumb_key.clone()] {
+                if key != "" && !BlobStore.exists(key)? { created.push(key.clone()) }
             }
             if meta.smart_preview_key is .Some(key) {
                 if !BlobStore.exists(key)? { created.push(key.clone()) }
             }
-            try {
-                if meta.original_key != "" { BlobStore.put_durable(meta.original_key, original)? }
-                BlobStore.put(meta.preview_key, preview)?
-                BlobStore.put(meta.thumb_key, thumb)?
-                if meta.smart_preview_key is .Some(key) { BlobStore.put_durable(key, smart_preview)? }
-                db.with({ mut log =>
-                    // A user can trash a duplicate during derivative repair.
-                    // Recheck the opt-in under the commit lock.
-                    if !fresh && !restore_deleted && log.photo(meta.id)?.state.deleted { return (0u64,false) }
-                    let added = fresh || log.photo(meta.id)?.state.deleted
-                    if !record_ingest(mut log, meta)? { return (0u64, false) }
-                    photo_count.store(log.count(), .Release)
-                    head_seq.store(log.seq(), .Release)
-                    (log.seq(), added)
-                })
-            } catch {
-                err => {
-                    if !db.with({ mut log => log.is_poisoned() }) {
-                        for key in created { BlobStore.delete(key) ?? () }
-                    }
-                    fail err
-                },
+            let published = false
+            defer {
+                if !published && !db.with({ mut log => log.is_poisoned() }) {
+                    for key in created.clone() { BlobStore.delete(key) ?? () }
+                }
             }
+            if meta.original_key != "" && (fresh || BlobStore.size(meta.original_key)? != .Some(original.len())) {
+                BlobStore.put_durable(meta.original_key, original)?
+            }
+            BlobStore.put(meta.preview_key, preview)?
+            BlobStore.put(meta.thumb_key, thumb)?
+            if meta.smart_preview_key is .Some(key) { BlobStore.put_durable(key, smart_preview)? }
+            let (head, was_added, committed) = db.with({ mut log =>
+                // A user can trash a duplicate during derivative repair.
+                // Recheck the opt-in under the commit lock.
+                if !fresh && !restore_deleted && log.photo(meta.id)?.state.deleted { return (0u64, false, false) }
+                let was_added = fresh || log.photo(meta.id)?.state.deleted
+                if !record_ingest(mut log, meta)? { return (0u64, false, true) }
+                photo_count.store(log.count(), .Release)
+                head_seq.store(log.seq(), .Release)
+                (log.seq(), was_added, true)
+            })
+            published = committed
+            (head, was_added)
         })
         if seq == 0 { return false }
         Changes.notify(seq)

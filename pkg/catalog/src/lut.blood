@@ -18,7 +18,10 @@ pub fn import_lut(bytes: [u8]) -> str needs { BlobStore } fails { Error } {
 
 priv fn lut_path(root: str, key: str) -> str needs { std.sys.Fs } fails { Error } {
     if !valid_lut_key(key) { fail .InvalidParameter { detail: "Invalid LUT key" } }
-    local_path(root,key) ?? fail .InvalidParameter { detail: "Invalid LUT path" }
+    try { local_path(root,key)? } catch {
+        std.sys.IoError { .. } => fail .InvalidParameter { detail: "Invalid LUT path" },
+        err => fail err,
+    }
 }
 
 // A missing catalog asset is recoverable. Keep unsafe paths, I/O failures

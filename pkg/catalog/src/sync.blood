@@ -396,6 +396,11 @@ priv fn epoch_for(dir: str, file: str) -> str needs { std.sys.Fs, std.sys.Random
     move id
 }
 
+@derive(std.Json)
+priv struct SyncBatch {
+    batch: Vec<SyncOp>,
+}
+
 pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
     std.sys.Fs.make_dir_all(dir)?
     let path = join_path(dir, "sync.ndjson")
@@ -410,12 +415,25 @@ pub fn SyncLog.open(dir: str) -> SyncLog needs { std.sys.Fs, std.sys.Random } fa
     for i in 0..data.len() {
         if data[i] != 10 { continue }
         let line = log.seq() + 1
-        let op = std.json.decode_bytes<SyncOp>(data.view_of()[start..i]) ?? fail .CorruptLog { line }
-        normalize_names(mut op)
-        if op.seq != line || log.seen.contains(op.op_id)
-            || (try validate_new(log, op, created, false, std.u64.MAX)).is_err() { fail .CorruptLog { line } }
-        if (try prepare_snapshot(log, [], mut snapshot_edits, op, true)).is_err() { fail .CorruptLog { line } }
-        let _ = apply_logged(mut log, move op)
+        let raw = data.view_of()[start..i]
+        let ops: Vec<SyncOp> = if raw.starts_with(b"{\"batch\":") {
+            let envelope = std.json.decode_bytes<SyncBatch>(raw) ?? fail .CorruptLog { line }
+            if envelope.batch.is_empty() { fail .CorruptLog { line } }
+            move envelope.batch
+        } else {
+            [std.json.decode_bytes<SyncOp>(raw) ?? fail .CorruptLog { line }]
+        }
+        let multi = ops.len() > 1
+        for j in 0..ops.len() {
+            let op = ops[j].clone()
+            let next = log.seq() + 1
+            if multi && folder_op(op.kind) { fail .CorruptLog { line: next } }
+            normalize_names(mut op)
+            if op.seq != next || log.seen.contains(op.op_id)
+                || (try validate_new(log, op, created, false, std.u64.MAX)).is_err() { fail .CorruptLog { line: next } }
+            if (try prepare_snapshot(log, [], mut snapshot_edits, op, true)).is_err() { fail .CorruptLog { line: next } }
+            let _ = apply_logged(mut log, move op)
+        }
         start = i + 1
     }
     // Newline commits the record. Remove any torn tail before the next append.
@@ -477,7 +495,8 @@ priv fn validate_new(log: SyncLog, op: SyncOp, created: Map<str, str>, client: b
     } else if !catalog_op(op.kind) && !log.contains(op.photo_id) && !created.contains(op.photo_id) {
         fail .MissingPhoto
     }
-    if client && (op.op_id.starts_with("restore-") || op.op_id.starts_with("repair-") || op.op_id.starts_with("auto-stack-")) {
+    if client && (op.op_id.starts_with("restore-") || op.op_id.starts_with("repair-")
+        || op.op_id.starts_with("auto-stack-") || op.op_id.starts_with("folder-")) {
         fail .InvalidParameter { detail: "reserved server operation ID" }
     }
 }
@@ -540,7 +559,6 @@ priv fn commit(mut log: SyncLog, ops: [SyncOp], client: bool, ceiling: u64) -> A
     let pending = Set.new<str>()
     let created = Map.new<str, str>()
     let edits = Map.new<str, u64>()
-    let lines = ""
     for op in ops {
         let result = OpResult { op_id: op.op_id.clone(), status: "duplicate" }
         if !log.seen.contains(op.op_id) && !pending.contains(op.op_id) {
@@ -555,8 +573,6 @@ priv fn commit(mut log: SyncLog, ops: [SyncOp], client: bool, ceiling: u64) -> A
                 pending.insert(op.op_id.clone())
                 entry.seq = log.seq() + accepted.len() + 1
                 result.seq = .Some(entry.seq)
-                lines.push(std.json.encode(entry))
-                lines.push("\n")
                 accepted.push(move entry)
             } catch {
                 Error.MissingPhoto => {
@@ -574,7 +590,12 @@ priv fn commit(mut log: SyncLog, ops: [SyncOp], client: bool, ceiling: u64) -> A
         results.push(move result)
     }
     if !accepted.is_empty() {
-        persist(mut log, lines)?
+        let payload = if accepted.len() == 1 {
+            "${std.json.encode(accepted[0])}\n"
+        } else {
+            "${std.json.encode(SyncBatch { batch: accepted.clone() })}\n"
+        }
+        persist(mut log, payload)?
         let i = 0u64
         for j in 0..results.len() {
             if results[j].seq is .None { continue }

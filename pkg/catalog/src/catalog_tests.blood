@@ -1136,3 +1136,345 @@ test "history limits keep the predecessor label, collapse repeated values and is
         assert SyncLog.open("timeline")?.history(id)? == steps
     }
 }
+
+priv fn expect_symlink_err(ok: bool) { assert ok }
+
+test "LocalBlobStore rejects leaf, dangling, intermediate and LUT symlinks and non-regular blobs" {
+    provide { std.sys.MemFs(), LocalBlobStore("root") } {
+        std.sys.Fs.write("/secret.txt", b"secret")?
+        std.sys.Fs.make_dir_all("/escape")?
+        std.sys.Fs.write("/escape/payload.jpg", b"payload")?
+        let cube = b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n"
+        std.sys.Fs.write("/escape/ext.cube", cube.to_vec())?
+        std.sys.Fs.make_dir_all(join_path("root", "thumbs"))?
+        std.sys.Fs.symlink("/secret.txt", join_path(join_path("root", "thumbs"), "leaf.jpg"))?
+        std.sys.Fs.symlink("/missing.txt", join_path(join_path("root", "thumbs"), "dangling.jpg"))?
+        std.sys.Fs.symlink("/escape", join_path("root", "originals"))?
+        std.sys.Fs.make_dir_all(join_path(join_path("root", "thumbs"), "dir.jpg"))?
+        for key in ["thumbs/leaf.jpg", "thumbs/dangling.jpg", "originals/payload.jpg"] {
+            expect_symlink_err(try { let _ = BlobStore.get(key)?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+            expect_symlink_err(try { let _ = BlobStore.size(key)?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+            expect_symlink_err(try { let _ = BlobStore.exists(key)?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+            expect_symlink_err(try { BlobStore.put(key, b"x")?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+            expect_symlink_err(try { BlobStore.put_durable(key, b"x")?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+            expect_symlink_err(try { BlobStore.delete(key)?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+        }
+        let dir_size = try { let _ = BlobStore.size("thumbs/dir.jpg")?; false } catch {
+            Error.InvalidParameter { detail } => detail == "expected regular blob", err => fail err,
+        }
+        let dir_get: Option<Vec<u8>> = try BlobStore.get("thumbs/dir.jpg")
+        assert dir_size && dir_get is .None
+        let lkey = import_lut(cube)?
+        assert BlobStore.lut(.Some(lkey.clone()))? is .Some
+        let lpath = local_path("root", lkey)?
+        std.sys.Fs.remove(lpath)?
+        std.sys.Fs.symlink("/escape/ext.cube", lpath)?
+        expect_symlink_err(try { let _ = BlobStore.lut(.Some(lkey.clone()))?; false } catch {
+            Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+        })
+        expect_symlink_err(try { let _ = BlobStore.lut_bytes(lkey.clone())?; false } catch {
+            Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+        })
+        provide { LocalBlobStore("root2") } {
+            std.sys.Fs.make_dir_all("root2")?
+            std.sys.Fs.symlink("/escape", join_path("root2", "luts"))?
+            expect_symlink_err(try { let _ = BlobStore.lut(.Some(lkey.clone()))?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+            expect_symlink_err(try { let _ = BlobStore.lut_bytes(lkey.clone())?; false } catch {
+                Error.InvalidParameter { detail } => detail == "symlink in blob path", err => fail err,
+            })
+            assert (try import_lut(cube)).is_err()
+        }
+    }
+}
+
+test "client operations reject reserved folder- and other server operation ID prefixes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        provide { Quiet, LocalBlobStore("db"), Database(move log) } {
+            assert Library.ingest(example(1).meta, b"original", b"preview", b"thumb", b"")?
+            let applied = Library.apply([
+                operation("folder-spoof", 10, .SetRating(3)),
+                operation("restore-spoof", 11, .SetRating(3)),
+                operation("repair-spoof", 12, .SetRating(3)),
+                operation("auto-stack-spoof", 13, .SetRating(3)),
+            ])?
+            assert applied.applied.is_empty() && applied.results.len() == 4
+            for res in applied.results {
+                assert res.status == "rejected" && res.error == .Some("reserved server operation ID")
+            }
+            let root = if std.path.host_flavor() == .Windows { "C:\\photos" } else { "/photos" }
+            Library.change_folder(.AddFolder(root.clone()))?
+            assert Library.folders() == [root]
+        }
+    }
+}
+
+test "RelocateFolder rejects no-op moves and keeps master linked index intact with virtual copies" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let root = if std.path.host_flavor() == .Windows { "C:\\photos" } else { "/photos" }
+        let nested = join_path(root, "sub")
+        let m1 = example(1).meta
+        m1.original_key = ""
+        m1.linked_path = .Some(join_path(root, "a.jpg"))
+        let m2 = example(2).meta
+        m2.original_key = ""
+        m2.linked_path = .Some(join_path(nested, "b.jpg"))
+        let c1 = example(3).meta.id
+        let c2 = example(4).meta.id
+        let _ = log.append([targeted(CATALOG_OP_ID, "add-root", 1, .AddFolder(root.clone()))])?
+        let _ = log.append([
+            targeted(m1.id, "m1", 2, .UpsertPhoto(m1.clone())),
+            targeted(m2.id, "m2", 3, .UpsertPhoto(m2.clone())),
+            targeted(c1, "c1", 4, .CreateVirtualCopy { source_id: m1.id.clone(), copy_label: "Copy 1" }),
+            targeted(c2, "c2", 5, .CreateVirtualCopy { source_id: m2.id.clone(), copy_label: "Copy 2" }),
+        ])?
+        provide { Quiet, LocalBlobStore("db"), Database(move log) } {
+            let noop: Option<()> = try Library.change_folder(.RelocateFolder { old_root: root.clone(), new_root: root.clone() })
+            assert noop is .None
+            Library.change_folder(.RelocateFolder { old_root: root.clone(), new_root: nested.clone() })?
+            let p1 = join_path(nested, "a.jpg")
+            let p2 = join_path(join_path(nested, "sub"), "b.jpg")
+            assert Library.linked_photo(p1) is .Some(r1) && r1.meta.id == m1.id && r1.meta.source_id is .None
+            assert Library.linked_photo(p2) is .Some(r2) && r2.meta.id == m2.id && r2.meta.source_id is .None
+            assert Library.linked_photo(join_path(root, "a.jpg")) is .None
+            if std.path.host_flavor() == .Windows {
+                Library.change_folder(.RelocateFolder { old_root: nested.clone(), new_root: "C:\\Photos\\Sub" })?
+                assert Library.linked_photo("C:\\Photos\\Sub\\a.jpg") is .Some(rc1) && rc1.meta.id == m1.id
+                assert Library.linked_photo("C:\\Photos\\Sub\\sub\\b.jpg") is .Some(rc2) && rc2.meta.id == m2.id
+            }
+        }
+        let replay = SyncLog.open("db")?
+        let expected_root = if std.path.host_flavor() == .Windows { "C:\\Photos\\Sub" } else { nested.clone() }
+        let k1 = resolved_path_key(join_path(expected_root, "a.jpg"), std.path.host_flavor())
+        let k2 = resolved_path_key(join_path(join_path(expected_root, "sub"), "b.jpg"), std.path.host_flavor())
+        assert replay.linked.lookup(k1) is .Some(i1) && replay.records[i1].meta.id == m1.id
+        assert replay.linked.lookup(k2) is .Some(i2) && replay.records[i2].meta.id == m2.id
+    }
+}
+
+test "valid_absolute, relocated_path and folder_tree normalize separators, slashes and case" {
+    for good in ["/", "/photos", "/photos/Day 1/a.jpg"] {
+        assert valid_absolute(good, .Posix)
+    }
+    for bad in ["", "relative", "//", "//photos", "/photos/", "/photos//Day", "/photos/./a", "/photos/../a", "/photos/a\x00b"] {
+        assert !valid_absolute(bad, .Posix)
+    }
+    for good in ["C:\\", "C:/", "C:\\Photos", "C:/Photos/Day 1", "\\\\?\\C:\\Photos\\a.jpg", "\\\\?\\C:\\",
+        "\\\\server\\share", "\\\\server\\share\\photos", "\\\\?\\UNC\\server\\share\\photos"] {
+        assert valid_absolute(good, .Windows)
+    }
+    for bad in ["", "relative", "C:", "C:photos", "\\photos", "C:\\Photos\\", "C:/Photos/",
+        "C:\\Photos\\\\Day", "C:\\Photos\\/Day", "\\\\?\\C:\\\\", "\\\\?\\C:\\Photos\\",
+        "\\\\server\\share\\", "\\\\server\\share\\\\a", "///server/share", "\\\\?\\UNC\\server\\share\\",
+        "C:\\Photos\\..\\a", "C:\\Photos\\.\\a"] {
+        assert !valid_absolute(bad, .Windows)
+    }
+    assert relocated_path("/photos//Day/a.jpg", "/photos", "/moved", .Posix) == "/moved/Day/a.jpg"
+    assert relocated_path("/photos///a.jpg", "/photos", "/moved", .Posix) == "/moved/a.jpg"
+    assert relocated_path("C:\\Photos\\\\Day\\a.jpg", "C:\\Photos", "D:\\Moved", .Windows) == "D:\\Moved\\Day\\a.jpg"
+    assert relocated_path("C:\\Photos\\/Day\\a.jpg", "C:\\Photos", "D:\\Moved", .Windows) == "D:\\Moved\\Day\\a.jpg"
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let win = SyncLog.open("win-tree")?
+        win.roots = ["C:/Photos"]
+        let r1 = example(1)
+        r1.meta.original_key = ""
+        r1.meta.linked_path = .Some("C:\\PHOTOS\\Day 1\\a.jpg")
+        let r2 = example(2)
+        r2.meta.original_key = ""
+        r2.meta.linked_path = .Some("C:/photos/day 1/b.jpg")
+        let r3 = example(3)
+        r3.meta.original_key = ""
+        r3.meta.linked_path = .Some("C:\\photos\\c.jpg")
+        win.records = [move r1, move r2, move r3]
+        let facets = folder_tree_in(win, .Windows)
+        assert facets.len() == 2
+        assert facets[0].path == "C:/Photos" && facets[0].root && facets[0].count == 3
+        assert !facets[1].root && facets[1].count == 2 && same_resolved_path(facets[1].path, "C:/Photos/Day 1", .Windows)
+        let posix = SyncLog.open("posix-tree")?
+        posix.roots = ["/"]
+        let p1 = example(1)
+        p1.meta.original_key = ""
+        p1.meta.linked_path = .Some("/a.jpg")
+        let p2 = example(2)
+        p2.meta.original_key = ""
+        p2.meta.linked_path = .Some("/sub/b.jpg")
+        posix.records = [move p1, move p2]
+        let pfacets = folder_tree_in(posix, .Posix)
+        assert pfacets.len() == 2
+        assert pfacets[0].path == "/" && pfacets[0].root && pfacets[0].count == 2
+        assert pfacets[1].path == "/sub" && !pfacets[1].root && pfacets[1].count == 1
+    }
+}
+
+priv layer PauseSmartPut(started: std.sync.Channel<bool>, resume: std.sync.Channel<bool>): BlobStore needs { BlobStore } {
+    fn put_durable(key: str, bytes: [u8]) fails { std.sys.IoError, Error } {
+        BlobStore.put_durable(key, bytes)?
+        if key.ends_with(".hsp1") {
+            let _ = started.try_send(true)
+            let _ = resume.recv_timeout(5000000000)
+        }
+    }
+    ..
+}
+
+priv fn ingest_rejected(meta: PhotoMeta, original: [u8], preview: [u8], thumb: [u8], smart: [u8]) -> bool needs { Library } {
+    let res: Option<bool> = try Library.ingest(meta, original, preview, thumb, smart)
+    res is .None
+}
+
+test "ingest_checked validates byte lengths, preserves intact originals and cleans up aborted writes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = SyncLog.open("db")?
+        let started = std.sync.Channel.new<bool>(1)
+        let resume = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move started)
+        defer std.sync.Channel.release(move resume)
+        provide { Quiet, LocalBlobStore("db"), PauseSmartPut(started, resume), Database(move log) } {
+            let meta = example(1).meta
+            meta.byte_size = 8
+            meta.preview_size = 7
+            meta.thumb_size = 5
+            assert ingest_rejected(meta, b"short", b"preview", b"thumb", b"")
+            assert ingest_rejected(meta, b"original", b"short", b"thumb", b"")
+            assert ingest_rejected(meta, b"original", b"preview", b"sh", b"")
+            assert ingest_rejected(meta, b"", b"preview", b"thumb", b"")
+            let bad_meta = meta.clone()
+            bad_meta.width = 0
+            assert ingest_rejected(bad_meta, b"original", b"preview", b"thumb", b"")
+            assert !BlobStore.exists(meta.original_key)? && !BlobStore.exists(meta.preview_key)? && !BlobStore.exists(meta.thumb_key)?
+            assert Library.ingest(meta, b"original", b"preview", b"thumb", b"")?
+            // Intact original must not be overwritten on duplicate ingest.
+            assert !Library.ingest(meta, b"OVERWRIT", b"preview", b"thumb", b"")?
+            assert BlobStore.get(meta.original_key)? == b"original"
+            // Already-trashed photo with restore_deleted=false skips before touching any blobs.
+            let _ = Library.apply([operation("trash-1", 10, .SetDeleted(true))])?
+            let smart_key = blob_key("smart", meta.id, "hsp1")?
+            let upgraded = meta.clone()
+            upgraded.smart_preview_key = .Some(smart_key.clone())
+            upgraded.smart_preview_size = .Some(4)
+            assert !Library.ingest(upgraded, b"original", b"changed", b"small", b"HSP1", false)?
+            assert BlobStore.get(meta.preview_key)? == b"preview" && BlobStore.get(meta.thumb_key)? == b"thumb"
+            assert !BlobStore.exists(smart_key)?
+            // Concurrent trash mid-ingest cleans up newly created blobs on normal false return.
+            let m2 = example(2).meta
+            m2.original_key = "originals/two.arw"
+            m2.preview_key = "previews/two.jpg"
+            m2.thumb_key = "thumbs/two.jpg"
+            m2.byte_size = 8
+            m2.preview_size = 7
+            m2.thumb_size = 5
+            assert Library.ingest(m2, b"original", b"preview", b"thumb", b"")?
+            let smart2 = blob_key("smart", m2.id, "hsp1")?
+            let up2 = m2.clone()
+            up2.smart_preview_key = .Some(smart2.clone())
+            up2.smart_preview_size = .Some(4)
+            scope {
+                let task = fork {
+                    let res: Option<bool> = try Library.ingest(up2.clone(), b"original", b"newprev", b"newth", b"HSP1", false)
+                    res
+                }
+                errdefer { let _ = resume.try_send(true); std.tasks.Task.cancel(move task) }
+                defer { let _ = resume.try_send(true) }
+                assert started.recv_timeout(5000000000) is .Ok
+                assert BlobStore.exists(smart2)?
+                let _ = Library.apply([targeted(m2.id, "mid-trash", 20, .SetDeleted(true))])?
+                let _ = resume.try_send(true)
+                assert std.tasks.Task.join_ok(move task) == .Some(false)
+            }
+            assert !BlobStore.exists(smart2)?
+        }
+    }
+}
+
+priv layer TornBatchWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if bytes.len() > 1 { std.sys.Fs.write_all(fd, bytes[..(bytes.len() - 1)])? }
+        fail std.sys.io(.Invalid, "torn multi-op batch")
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "rollback failed")
+    }
+    ..
+}
+
+priv fn expect_corrupt_line(dir: str, expected: u64) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
+    let ok = try {
+        let _ = SyncLog.open(dir)?
+        false
+    } catch {
+        Error.CorruptLog { line } => line == expected,
+        err => fail err,
+    }
+    assert ok
+}
+
+test "multi-op batches commit atomically on one NDJSON line and roll back completely on torn writes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let log = SyncLog.open("db")?
+        let id = example(1).meta.id
+        let _ = log.append([operation("seed", 1, .UpsertPhoto(example(1).meta))])?
+        let first_bytes = std.sys.Fs.read(join_path("db", "sync.ndjson"))?
+        assert !first_bytes.view_of().starts_with(b"{\"batch\":")
+        let _ = log.append([
+            operation("r", 2, .SetRating(4)),
+            operation("t", 3, .AddTag("atomic")),
+            operation("f", 4, .SetFlag(.Pick)),
+        ])?
+        let raw = std.sys.Fs.read(join_path("db", "sync.ndjson"))?
+        let newlines = 0u64
+        for i in 0..raw.len() { if raw[i] == 10 { newlines += 1 } }
+        assert newlines == 2
+        let committed_len = raw.len()
+        let replayed = SyncLog.open("db")?
+        assert replayed.seq() == 4 && replayed.photo(id)?.state.rating == 4 && replayed.photo(id)?.state.tags == ["atomic"]
+        let torn_batch: Vec<SyncOp> = [
+            operation("b1", 5, .SetRating(1)),
+            operation("b2", 6, .AddTag("never")),
+            operation("b3", 7, .SetTitle("torn")),
+        ]
+        provide { TornBatchWrite } {
+            let res: Option<Vec<SyncOp>> = try log.append(torn_batch.clone())
+            assert res is .None
+        }
+        assert log.poisoned && std.sys.Fs.stat(join_path("db", "sync.ndjson"))?.len > committed_len
+        let recovered = SyncLog.open("db")?
+        assert recovered.seq() == 4 && std.sys.Fs.stat(join_path("db", "sync.ndjson"))?.len == committed_len
+        assert recovered.photo(id)?.state.rating == 4 && recovered.photo(id)?.state.tags == ["atomic"] && recovered.photo(id)?.state.title == ""
+        assert recovered.append(torn_batch)?.len() == 3
+        assert SyncLog.open("db")?.seq() == 7 && SyncLog.open("db")?.photo(id)?.state.title == "torn"
+        // Empty batches and corrupt batch entries must be rejected on open.
+        let empty = SyncLog.open("empty-batch")?
+        persist(mut empty, b"{\"batch\":[]}\n")?
+        expect_corrupt_line("empty-batch", 1)?
+        let bad_seq = SyncLog.open("bad-seq")?
+        let bad_op1 = operation("s1", 1, .UpsertPhoto(example(1).meta))
+        bad_op1.seq = 1
+        let bad_op2 = operation("s2", 2, .SetRating(3))
+        bad_op2.seq = 9
+        persist(mut bad_seq, "${std.json.encode(SyncBatch { batch: [move bad_op1, move bad_op2] })}\n")?
+        expect_corrupt_line("bad-seq", 2)?
+        let bad_folder = SyncLog.open("bad-folder")?
+        let root = if std.path.host_flavor() == .Windows { "C:\\photos" } else { "/photos" }
+        let f1 = targeted(CATALOG_OP_ID, "f1", 1, .AddFolder(root))
+        f1.seq = 1
+        let f2 = operation("f2", 2, .UpsertPhoto(example(1).meta))
+        f2.seq = 2
+        persist(mut bad_folder, "${std.json.encode(SyncBatch { batch: [move f1, move f2] })}\n")?
+        expect_corrupt_line("bad-folder", 1)?
+    }
+}
