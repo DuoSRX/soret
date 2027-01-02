@@ -4,11 +4,37 @@ priv struct Entry { key: str, data: Vec<u8> }
 priv struct Cache {
     entries: Vec<Entry> = [],
     bytes: u64 = 0,
+    verified: Vec<str> = [],
 }
 
 priv const RENDER_VERSION: str = "heme-develop-v1"
 priv const CACHE_BYTES: u64 = 33554432
 priv const CACHE_SLOTS: u64 = 64
+priv const VERIFIED_SLOTS: u64 = 256
+
+priv fn verified_get(mut cache: Cache, digest: str) -> bool {
+    for i in 0..cache.verified.len() {
+        if cache.verified[i] != digest { continue }
+        let hit = cache.verified.remove(i) ?? return false
+        cache.verified.insert(0, move hit) ?? return false
+        return true
+    }
+    false
+}
+
+priv fn verified_put(mut cache: Cache, digest: str) {
+    for i in 0..cache.verified.len() {
+        if cache.verified[i] == digest {
+            let hit = cache.verified.remove(i) ?? return
+            cache.verified.insert(0, move hit) ?? return
+            return
+        }
+    }
+    while cache.verified.len() >= VERIFIED_SLOTS {
+        let _ = cache.verified.pop() ?? return
+    }
+    cache.verified.insert(0, digest.clone()) ?? return
+}
 
 priv fn cache_get(mut cache: Cache, key: str) -> Option<Vec<u8>> {
     for i in 0..cache.entries.len() {
@@ -59,11 +85,12 @@ priv fn render_source(meta: soret.catalog.PhotoMeta, smart: Option<SmartPreview>
     -> Vec<u8> needs { soret.catalog.BlobStore, std.tasks.Tasks }
     fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
     if !derivative.is_empty() {
-        let image = if smart is .Some(s) { heme.develop.decode_smart_preview_with_limit(s.bytes,soret.ingest.MAX_PREVIEW_PIXELS)? }
-            else {
-                let dec = heme.codecs.decode_jpeg(soret.catalog.BlobStore.get(meta.preview_key)?,heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })?
-                move dec.image
-            }
+        let image = if smart is .Some(s) {
+            s.decoded ?? heme.develop.decode_smart_preview_with_limit(s.bytes,soret.ingest.MAX_PREVIEW_PIXELS)?
+        } else {
+            let dec = heme.codecs.decode_jpeg(soret.catalog.BlobStore.get(meta.preview_key)?,heme.codecs.DecodeOptions { max_pixels: soret.ingest.MAX_PREVIEW_PIXELS })?
+            move dec.image
+        }
         soret.ingest.blend_cached(mut image,derivative,recipe.denoise,false)
         return soret.ingest.render_preview_raster(image,recipe,edge,lut)?
     }
@@ -90,12 +117,14 @@ priv struct Lease {
 
 priv struct PreviewPool {
     busy: u64 = 0,
+    active_digests: Vec<str> = [],
     idle: Vec<Lease> = [],
 }
 
 priv fn checkout(mut pool: PreviewPool, digest: str) -> (bool,Option<Lease>) {
-    if pool.busy == LEASE_COUNT { return (false,.None) }
+    if pool.busy == LEASE_COUNT || pool.active_digests.contains(digest) { return (false,.None) }
     pool.busy += 1
+    pool.active_digests.push(digest.clone())
     for i in 0..pool.idle.len() {
         if pool.idle[i].digest == digest { return (true,try pool.idle.remove(i)) }
     }
@@ -103,9 +132,20 @@ priv fn checkout(mut pool: PreviewPool, digest: str) -> (bool,Option<Lease>) {
     (true,.None)
 }
 
-priv fn checkin(mut pool: PreviewPool, move lease: Option<Lease>) {
+priv fn checkin(mut pool: PreviewPool, digest: str, move lease: Option<Lease>) {
     pool.busy -= 1
-    if move lease is .Some(entry) { pool.idle.push(move entry) }
+    for i in 0..pool.active_digests.len() {
+        if pool.active_digests[i] == digest {
+            let _ = pool.active_digests.swap_remove(i) ?? break
+            break
+        }
+    }
+    if move lease is .Some(entry) {
+        let dup = for item in pool.idle.view_of() {
+            if item.digest == entry.digest { break true }
+        } else { false }
+        if !dup { pool.idle.push(move entry) }
+    }
 }
 
 priv fn close_pool(move pool: std.sync.Mutex<PreviewPool>) { let _ = std.sync.Mutex.into_inner(move pool) }
@@ -113,9 +153,10 @@ priv fn close_pool(move pool: std.sync.Mutex<PreviewPool>) { let _ = std.sync.Mu
 priv fn leased_preview(pool: std.sync.Mutex<PreviewPool>, move source: SmartPreview, recipe: soret.catalog.Recipe, edge: u32,
     lut: Option<heme.ops.CubeLut> = .None)
     -> Vec<u8> needs { std.tasks.Tasks } fails { heme.core.HemeError, soret.catalog.Error } {
-    let (reserved,slot) = pool.with { mut p => checkout(mut p,source.digest) }
+    let digest = source.digest.clone()
+    let (reserved,slot) = pool.with { mut p => checkout(mut p,digest) }
     defer {
-        if reserved { pool.with { mut p => checkin(mut p,std.mem.replace(mut slot,.None)) } }
+        if reserved { pool.with { mut p => checkin(mut p,digest,std.mem.replace(mut slot,.None)) } }
     }
     if slot is .None {
         let image = move source.decoded ?? heme.develop.decode_smart_preview_with_limit(source.bytes,soret.ingest.MAX_PREVIEW_PIXELS)?
@@ -133,7 +174,7 @@ priv shareable service Previews {
     fn smart(meta: soret.catalog.PhotoMeta) -> Option<SmartPreview> fails { soret.catalog.Error, std.sys.IoError }
     fn develop(meta: soret.catalog.PhotoMeta, move smart: Option<SmartPreview>, recipe: soret.catalog.Recipe, edge: u32) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError }
-    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str, lut: Option<heme.ops.CubeLut>) -> Vec<u8>
+    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str, lut_missing: bool) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError }
 }
 
@@ -154,7 +195,7 @@ priv layer CachedPreviews: Previews needs { soret.catalog.BlobStore, std.tasks.T
     }
 
     // Resolve the actual source before checking any validator or render cache.
-    // Memoize successful decodes by full content hash in the same bounded LRU.
+    // Memoize successful decodes by full content hash in a dedicated bounded LRU.
     fn smart(meta: soret.catalog.PhotoMeta) -> Option<SmartPreview> fails { soret.catalog.Error, std.sys.IoError } {
         let key = meta.smart_preview_key ?? return .None
         let bytes = try {
@@ -164,24 +205,26 @@ priv layer CachedPreviews: Previews needs { soret.catalog.BlobStore, std.tasks.T
             err => fail err,
         }
         let digest = "verified-${std.enc.hex_32(std.hash.blake3(bytes))}"
-        let known = cache.with { mut c => cache_get(mut c, digest) }
+        let known = cache.with { mut c => verified_get(mut c, digest) }
         let image: Option<heme.core.RasterImage> = .None
-        if known is .None {
+        if !known {
             image = try heme.develop.decode_smart_preview_with_limit(bytes, soret.ingest.MAX_PREVIEW_PIXELS)
             if image is .None { return .None }
-            cache.with { mut c => cache_put(mut c, digest, b"") }
+            cache.with { mut c => verified_put(mut c, digest) }
         }
         let crc = crc_hex(bytes.view_of().load_u32_le(12))
         .Some(SmartPreview { bytes: move bytes, crc, digest: move digest, decoded: move image })
     }
 
-    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str, lut: Option<heme.ops.CubeLut>) -> Vec<u8>
+    fn get(record: soret.catalog.PhotoRecord, edge: u32, smart: Option<SmartPreview>, derivative: [u8], version: str, lut_missing: bool) -> Vec<u8>
         fails { heme.core.HemeError, soret.catalog.Error, std.sys.IoError } {
         let key = "${record.meta.id}-${record.state.recipe_rev}-$edge-$version"
         let hit = cache.with { mut c => cache_get(mut c, key) }
         if hit is .Some { return hit.unwrap_or([]) }
+        let lut: Option<heme.ops.CubeLut> = if lut_missing { .None } else { soret.catalog.BlobStore.lut(record.state.recipe.color.lut_key)? }
         let bytes = render_source(record.meta, smart, record.state.recipe, edge, derivative, lut)?
-        cache.with { mut c => cache_put(mut c, key, bytes) }
+        let consistent = lut_missing || !(record.state.recipe.color.lut_key is .Some && lut is .None)
+        if consistent { cache.with { mut c => cache_put(mut c, key, bytes) } }
         move bytes
     }
 }

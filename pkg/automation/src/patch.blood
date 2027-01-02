@@ -146,6 +146,9 @@ pub fn apply_spot_ops(current: soret.catalog.Recipe, ops: [std.json.Value], prox
                 let _ = next.spots.remove(i) ?? fail bad("invalid spot")
             },
             "add" | "update" => {
+                if auto && (op.get_view("src_x") is .Some || op.get_view("src_y") is .Some) {
+                    fail bad("choose explicit source or auto_source")
+                }
                 let i = if action == "add" { next.spots.len() } else { index_of(op, "index", next.spots.len())? }
                 let spot = if action == "add" {
                     for key in ["x","y","radius","src_x","src_y"] {
@@ -155,16 +158,19 @@ pub fn apply_spot_ops(current: soret.catalog.Recipe, ops: [std.json.Value], prox
                     soret.catalog.Spot { x: 0.0, y: 0.0, src_x: 0.0, src_y: 0.0, radius: 0.025 }
                 } else { next.spots[i] }
                 spot = decode<soret.catalog.Spot>(merge(encoded(spot)?, changes)?)?
-                if i == next.spots.len() { next.spots.push(spot) } else { next.spots[i] = spot }
-                next.validate()?
                 if auto {
-                    if op.get_view("src_x") is .Some || op.get_view("src_y") is .Some { fail bad("choose explicit source or auto_source") }
+                    let check = next.clone()
+                    if i == check.spots.len() { check.spots.push(spot) } else { check.spots[i] = spot }
+                    check.validate()?
+                    let probe = next.clone()
+                    if action == "update" { let _ = probe.spots.remove(i) ?? fail bad("invalid spot") }
                     let .Some(image) = proxy else { fail bad("missing smart preview") }
-                    let (x,y) = soret.ingest.suggest_spot_source(image, next, spot.x, spot.y, spot.radius)
+                    let (x,y) = soret.ingest.suggest_spot_source(image, probe, spot.x, spot.y, spot.radius)
                         ?? fail bad("cannot find spot source")
-                    next.spots[i].src_x = x
-                    next.spots[i].src_y = y
+                    spot.src_x = x
+                    spot.src_y = y
                 }
+                if i == next.spots.len() { next.spots.push(spot) } else { next.spots[i] = spot }
             },
             _ => fail bad("invalid spot action"),
         }

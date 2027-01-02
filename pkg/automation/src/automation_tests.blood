@@ -256,3 +256,162 @@ test "LUT strength is editable while catalog blob identity stays read-only" {
         assert (try patch_recipe(r,v)) is .Err
     }
 }
+
+test "safe_stem strips repeated leading and trailing dots and whitespace" {
+    assert safe_stem("foo. .jpg") == "foo"
+    assert safe_stem("foo. . .jpg") == "foo"
+    assert safe_stem(" .foo. .jpg") == "foo"
+    assert safe_stem(" . . .jpg") == "photo"
+    assert safe_stem("CON . .jpg") == "_CON"
+    assert safe_stem("photo.v2.jpg") == "photo.v2"
+}
+
+test "selected_file enforces recursive flag and catalog directory filtering" {
+    provide { soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, Quiet } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all("photos/sub")?
+        std.sys.Fs.make_dir_all("photos/nested_cat")?
+        std.sys.Fs.make_dir_all("root_cat")?
+        let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(32,24)?)?
+        let bytes = heme.codecs.encode_jpeg(image,heme.codecs.ImageMetadata.empty(),heme.codecs.EncodeOptions {})?
+        std.sys.Fs.write_atomic("photos/sub/a.jpg",bytes)?
+        std.sys.Fs.write_atomic("photos/nested_cat/sync.ndjson",b"{}\n")?
+        std.sys.Fs.write_atomic("photos/nested_cat/b.jpg",bytes)?
+        std.sys.Fs.write_atomic("root_cat/sync.ndjson",b"{}\n")?
+        std.sys.Fs.write_atomic("root_cat/c.jpg",bytes)?
+        let photos = canonical_dir("photos")?
+        let root_cat = canonical_dir("root_cat")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log) } {
+            let non_rec_slash = Import { path: photos.clone(), allowed_roots: [photos.clone()], recursive: false, selected_file: .Some("sub/a.jpg") }
+            assert (try scan_import(non_rec_slash)) is .Err
+            assert (try restricted_import(non_rec_slash)) is .Err
+            let non_rec_bs = Import { path: photos.clone(), allowed_roots: [photos.clone()], recursive: false, selected_file: .Some("sub\\a.jpg") }
+            assert (try scan_import(non_rec_bs)) is .Err
+            assert (try restricted_import(non_rec_bs)) is .Err
+            let nested = Import { path: photos.clone(), allowed_roots: [photos.clone()], recursive: true, selected_file: .Some("nested_cat/b.jpg") }
+            assert (try scan_import(nested)) is .Err
+            assert (try restricted_import(nested)) is .Err
+            let in_root_cat = Import { path: root_cat.clone(), allowed_roots: [root_cat.clone()], recursive: true, selected_file: .Some("c.jpg") }
+            assert (try scan_import(in_root_cat)) is .Err
+            assert (try restricted_import(in_root_cat)) is .Err
+            let ok = Import { path: photos.clone(), allowed_roots: [photos.clone()], recursive: true, selected_file: .Some("sub/a.jpg") }
+            assert restricted_import(ok)?.added == 1
+        }
+    }
+}
+
+priv layer CancelAfter(limit: u64, count: std.sync.Atomic<u64>): Progress {
+    fn advance(done: u64, _total: u64) { count.store(done, .Release) }
+    fn cancelled() -> bool { count.load(.Acquire) >= limit }
+}
+
+priv fn call_cancel_after(limit: u64, seen: std.sync.Atomic<u64>, config: Config, epoch: str, tool: str, args: std.json.Value) -> Output
+    needs { Backend, Desktop, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { soret.catalog.Error } {
+    provide { CancelAfter(limit, seen) } { call(config, epoch, tool, args)? }
+}
+
+priv fn rpc_cancel_after(limit: u64, seen: std.sync.Atomic<u64>, empty: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    provide { CancelAfter(limit, seen) } {
+        try {
+            let _ = rpc(Endpoint {}, "", "ui_inspect", empty)?
+            ""
+        } catch {
+            RuntimeFailure { message, .. } => move message,
+        }
+    }
+}
+
+test "export_photos and copy_paste_recipe mark remaining items not_attempted and error on cancellation" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, Offline, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let epoch = log.epoch.clone()
+        std.sys.Fs.make_dir_all("exports/sub")?
+        let export_root = canonical_dir("exports")?
+        let export_sub = canonical_dir("exports/sub")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), Quiet, LocalBackend } {
+            let ids: Vec<str> = []
+            for i in 0..3u8 {
+                let image = heme.core.RasterImage.zeros(heme.core.ImageMeta.rgb_u8(24,16)?)?
+                for k in 0..image.tile.u8_data.len() { image.tile.u8_data[k] = ((k + i.to_u64() * 29) % 200).to_u8() }
+                let bytes = heme.codecs.encode_jpeg(image,heme.codecs.ImageMetadata.empty(),heme.codecs.EncodeOptions {})?
+                let report = soret.ingest.ingest_bytes(bytes,"p$i.jpg")
+                ids.push(report.photo_ids[0].clone())
+            }
+            let src_recipe = soret.catalog.Recipe {}
+            src_recipe.tone.exposure_ev = 1.0f32
+            let _ = soret.catalog.Library.apply([soret.catalog.SyncOp {
+                photo_id: ids[0].clone(), op_id: "src-edit", client_id: "test", timestamp_ms: 10, kind: .SetRecipe(move src_recipe),
+            }])?
+            let config = Config { exports: [export_root] }
+
+            let export_done = std.sync.Atomic.new(0u64)
+            let export_args = std.json.Value.parse("{\"photo_ids\":${std.json.encode(ids)},\"out_dir\":${std.json.encode(export_sub)},\"format\":\"jpeg\"}")?
+            let exp_out = call_cancel_after(1, export_done, config, epoch, "export_photos", export_args)?
+            assert exp_out.error && exp_out.json.contains("cancelled")
+            let exp_root = std.json.Value.parse(exp_out.json)?
+            let exp_results = decode<Vec<ExportResult>>(field(exp_root, "results")?)?
+            assert exp_results.len() == 3 && exp_results[0].status == "exported"
+            assert exp_results[1].status == "not_attempted" && exp_results[2].status == "not_attempted"
+
+            let paste_done = std.sync.Atomic.new(0u64)
+            let paste_args = std.json.Value.parse("{\"source_photo_id\":${std.json.encode(ids[0])},\"target_photo_ids\":${std.json.encode(ids)},\"modules\":{\"tone\":true}}")?
+            let paste_out = call_cancel_after(1, paste_done, config, epoch, "copy_paste_recipe", paste_args)?
+            assert paste_out.error && paste_out.json.contains("cancelled")
+            let paste_root = std.json.Value.parse(paste_out.json)?
+            let paste_results = decode<Vec<Outcome>>(field(paste_root, "results")?)?
+            assert paste_results.len() == 3 && paste_results[0].status == "applied"
+            assert paste_results[1].status == "not_attempted" && paste_results[2].status == "not_attempted"
+        }
+    }
+}
+
+test "apply_spot_ops auto_source probes without placeholder or stale spot" {
+    let m = heme.core.ImageMeta.new(64, 48, .F32, .LinearDisplayP3, .Rgb)?
+    let pixels = Vec.filled<f32>(m.total_samples(), 0.25f32)
+    // Make top-left corner starkly different from center so a placeholder spot
+    // at (0, 0) would alter the developed probe image around (0.5, 0.5).
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let idx = (y * 64 + x) * 3
+            pixels[idx] = 0.95f32
+            pixels[idx + 1] = 0.05f32
+            pixels[idx + 2] = 0.05f32
+        }
+    }
+    let proxy = heme.core.RasterImage.from_f32(m, move pixels)?
+    let base = soret.catalog.Recipe {}
+    let expected = soret.ingest.suggest_spot_source(proxy, base, 0.5f32, 0.5f32, 0.06f32)?
+    let add_op = std.json.Value.parse("{\"action\":\"add\",\"x\":0.5,\"y\":0.5,\"radius\":0.06,\"auto_source\":true}")?
+    let added = apply_spot_ops(base, [move add_op], .Some(proxy.clone()))?
+    assert added.spots.len() == 1 && (added.spots[0].src_x, added.spots[0].src_y) == expected
+
+    let stale = soret.catalog.Recipe { spots: [soret.catalog.Spot { x: 0.5, y: 0.5, src_x: 0.05, src_y: 0.05, radius: 0.06 }] }
+    let upd_op = std.json.Value.parse("{\"action\":\"update\",\"index\":0,\"auto_source\":true}")?
+    let updated = apply_spot_ops(stale, [move upd_op], .Some(proxy.clone()))?
+    assert updated.spots.len() == 1 && (updated.spots[0].src_x, updated.spots[0].src_y) == expected
+
+    let conflict_op = std.json.Value.parse("{\"action\":\"add\",\"x\":0.5,\"y\":0.5,\"radius\":0.06,\"src_x\":0.1,\"auto_source\":true}")?
+    assert (try apply_spot_ops(base, [move conflict_op], .Some(move proxy))) is .Err
+}
+
+test "LocalBackend.push reports CATALOG_CHANGED and rpc honors cancellation before dialing" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, Offline, std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Net.Live, std.os.Libc, Quiet } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide { soret.catalog.Quiet, soret.catalog.LocalBlobStore("db"), soret.catalog.Database(move log), LocalBackend } {
+            let err_code = try {
+                let _ = Backend.push("wrong-epoch", [])?
+                ""
+            } catch {
+                RuntimeFailure { code, .. } => move code,
+                err => fail err,
+            }
+            assert err_code == "CATALOG_CHANGED"
+        }
+        let cancelled = std.sync.Atomic.new(1u64)
+        let empty = std.json.Value.parse("{}")?
+        let rpc_code = rpc_cancel_after(1, cancelled, empty)
+        assert rpc_code == "cancelled"
+    }
+}

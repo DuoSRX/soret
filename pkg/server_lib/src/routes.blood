@@ -37,9 +37,11 @@ priv const LUT_READ: u32 = 34
 priv const HISTORY: u32 = 35
 priv const MAX_BODY: u64 = 268435456
 priv const MAX_OPS_BATCH: u64 = 2000
+priv const MAX_UPLOADS: u64 = 4
 
 priv shareable service Api {
     fn track(id: u64)
+    fn admit_upload(id: u64) -> bool
     fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response
     fn disconnect(id: u64)
 }
@@ -50,20 +52,37 @@ priv layer Workers: http.WorkerHandler needs { Api } {
     }
 }
 
-priv fn allowed_host(host: str, addr: u32, port: u16) -> bool {
+priv fn allowed_host(host: str, addr: u32, port: u16, allowed_hosts: [str] = []) -> bool {
     let suffix = ":$port"
-    let name = host.strip_suffix(suffix) ?? if port == 80 { host.clone() } else { return false }
-    if (addr == http.LOOPBACK || addr == 0u32) && (name == "localhost" || name == "[::1]" || name == "127.0.0.1") {
-        return true
+    let name: Option<str> = if (try host.strip_suffix(suffix)) is .Ok(stripped) {
+        .Some(move stripped)
+    } else if port == 80 {
+        .Some(host.clone())
+    } else {
+        .None
     }
-    name == "${addr >> 24}.${(addr >> 16) & 255}.${(addr >> 8) & 255}.${addr & 255}"
+    if name is .Some(n) {
+        if (addr == http.LOOPBACK || addr == 0u32) && (n == "localhost" || n == "[::1]" || n == "127.0.0.1") {
+            return true
+        }
+        if n == "${addr >> 24}.${(addr >> 16) & 255}.${(addr >> 8) & 255}.${addr & 255}" {
+            return true
+        }
+    }
+    for extra in allowed_hosts {
+        let allowed = extra.trim().lower()
+        if allowed == "" { continue }
+        if allowed == host { return true }
+        if name is .Some(n) && allowed == n { return true }
+    }
+    false
 }
 
 // Reject ambiguous duplicate security headers as well as conflicting absolute
 // request targets. The HTTP parser already enforces well-formed header lines.
-priv fn trusted_request(req: http.Request, addr: u32, port: u16) -> bool {
+priv fn trusted_request(req: http.Request, addr: u32, port: u16, allowed_hosts: [str] = []) -> bool {
     let host = (req.header("Host") ?? return false).lower()
-    if !allowed_host(host, addr, port) { return false }
+    if !allowed_host(host, addr, port, allowed_hosts) { return false }
     let modifying = match req.method() { .Post | .Put | .Delete | .Patch => true, _ => false }
     let span = req.head.headers
     let start = span.off.to_u64()
@@ -95,56 +114,82 @@ priv fn tracked_request(route: u32) -> bool {
     route == FOLDER || route == BATCH_EXPORT || route == AI
 }
 
-priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub, soret.catalog.Library } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let read = http.BodyPlan.Worker { max_bytes: .Some(0) }
-        let json = http.BodyPlan.Worker { max_bytes: .Some(8388608) }
-        b.add_with_plan(.Post, "/api/photos/{id}/ai", AI, json)?
-        // Keep cancellation on the reactor even when all workers are busy.
-        b.add_with_plan(.Post, "/api/ai/cancel", AI_CANCEL, .Buffer { max_bytes: .Some(4096) })?
-        b.add_with_plan(.Post, "/api/photos/{id}/ai-derivative", DERIVATIVE, json)?
-        b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
-        b.add_with_plan(.Get, "/api/facets", FACETS, read)?
-        b.add_with_plan(.Get, "/api/smart-albums", SMART_ALBUMS, read)?
-        b.add_with_plan(.Post, "/api/stacks/auto", AUTO_STACK, json)?
-        b.add_with_plan(.Post, "/api/export/batch", BATCH_EXPORT, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/wb-pick", WB_PICK, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/spot-source", SPOT_SOURCE, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/mask-overlay", MASK_OVERLAY, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/color-pick", COLOR_PICK, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/map-coords", MAP_COORDS, json)?
-        b.add_with_plan(.Get, "/api/photos", PHOTOS, read)?
-        b.add_with_plan(.Get, "/api/photos/{id}/history", HISTORY, read)?
-        b.add_with_plan(.Get, "/api/photos/{id}", PHOTO, read)?
-        b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
-        b.add_with_plan(.Get, "/api/photos/{id}/preview", PREVIEW, read)?
-        b.add_with_plan(.Get, "/api/photos/{id}/smart-preview", SMART_PREVIEW, read)?
-        b.add_with_plan(.Post, "/api/photos/{id}/recipe", RECIPE, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/render", RENDER, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/auto", AUTO, json)?
-        b.add_with_plan(.Post, "/api/photos/{id}/export", EXPORT, json)?
-        b.add_with_plan(.Get, "/api/photos/{id}/original", ORIGINAL, read)?
-        b.add_with_plan(.Get, "/api/photos/{id}/sidecar", SIDECAR, read)?
-        b.add_with_plan(.Post, "/api/photos/{id}/develop", DEVELOP, json)?
-        b.add_with_plan(.Get, "/api/sync", SYNC, read)?
-        b.add_with_plan(.Post, "/api/ops", OPS, json)?
-        b.add_with_plan(.Post, "/api/sync", SYNC_POST, json)?
-        b.add_with_plan(.Post, "/api/import/folder", FOLDER, json)?
-        b.add_with_plan(.Post, "/api/luts", LUT_UPLOAD, .Worker { max_bytes: .Some(soret.catalog.MAX_LUT_BYTES) })?
-        b.add_with_plan(.Get, "/api/luts/{id}", LUT_READ, read)?
-        b.add_with_plan(.Post, "/api/upload", UPLOAD, .Worker { max_bytes: .Some(MAX_BODY) })?
-        b.add_with_plan(.Get, "/api/events", EVENTS, .Discard)?
-        b.add_with_plan(.Get, "/*path", STATIC, read)?
+priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let read = http.BodyPlan.Worker { max_bytes: .Some(0) }
+    let json = http.BodyPlan.Worker { max_bytes: .Some(8388608) }
+    b.add_with_plan(.Post, "/api/photos/{id}/ai", AI, json)?
+    // Keep cancellation on the reactor even when all workers are busy.
+    b.add_with_plan(.Post, "/api/ai/cancel", AI_CANCEL, .Buffer { max_bytes: .Some(4096) })?
+    b.add_with_plan(.Post, "/api/photos/{id}/ai-derivative", DERIVATIVE, json)?
+    b.add_with_plan(.Get, "/health", HEALTH, read)?
+    b.add_with_plan(.Get, "/api/facets", FACETS, read)?
+    b.add_with_plan(.Get, "/api/smart-albums", SMART_ALBUMS, read)?
+    b.add_with_plan(.Post, "/api/stacks/auto", AUTO_STACK, json)?
+    b.add_with_plan(.Post, "/api/export/batch", BATCH_EXPORT, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/wb-pick", WB_PICK, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/spot-source", SPOT_SOURCE, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/mask-overlay", MASK_OVERLAY, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/color-pick", COLOR_PICK, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/map-coords", MAP_COORDS, json)?
+    b.add_with_plan(.Get, "/api/photos", PHOTOS, read)?
+    b.add_with_plan(.Get, "/api/photos/{id}/history", HISTORY, read)?
+    b.add_with_plan(.Get, "/api/photos/{id}", PHOTO, read)?
+    b.add_with_plan(.Get, "/api/photos/{id}/thumb", THUMB, read)?
+    b.add_with_plan(.Get, "/api/photos/{id}/preview", PREVIEW, read)?
+    b.add_with_plan(.Get, "/api/photos/{id}/smart-preview", SMART_PREVIEW, read)?
+    b.add_with_plan(.Post, "/api/photos/{id}/recipe", RECIPE, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/render", RENDER, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/auto", AUTO, json)?
+    b.add_with_plan(.Post, "/api/photos/{id}/export", EXPORT, json)?
+    b.add_with_plan(.Get, "/api/photos/{id}/original", ORIGINAL, read)?
+    b.add_with_plan(.Get, "/api/photos/{id}/sidecar", SIDECAR, read)?
+    b.add_with_plan(.Post, "/api/photos/{id}/develop", DEVELOP, json)?
+    b.add_with_plan(.Get, "/api/sync", SYNC, read)?
+    b.add_with_plan(.Post, "/api/ops", OPS, json)?
+    b.add_with_plan(.Post, "/api/sync", SYNC_POST, json)?
+    b.add_with_plan(.Post, "/api/import/folder", FOLDER, json)?
+    b.add_with_plan(.Post, "/api/luts", LUT_UPLOAD, .Worker { max_bytes: .Some(soret.catalog.MAX_LUT_BYTES) })?
+    b.add_with_plan(.Get, "/api/luts/{id}", LUT_READ, read)?
+    b.add_with_plan(.Post, "/api/upload", UPLOAD, .Worker { max_bytes: .Some(MAX_BODY) })?
+    b.add_with_plan(.Get, "/api/events", EVENTS, .Discard)?
+    b.add_with_plan(.Get, "/*path", STATIC, read)?
+}
+
+priv fn check_request_head(meta: http.RequestMeta, req: http.Request, addr: u32, port: u16, allowed_hosts: [str]) -> http.ExchangeHeadVerdict needs { Api } {
+    if !trusted_request(req, addr, port, allowed_hosts) { return .Reply(http.Response.status_json(403)) }
+    if req.route_id() == UPLOAD && !Api.admit_upload(meta.request_id) {
+        return .Reply(http.Response.status_json(503).with_header("Retry-After", "2"))
     }
+    if tracked_request(req.route_id()) { Api.track(meta.request_id) }
+    .Proceed
+}
+
+priv layer RoutesWithHosts(addr: u32, port: u16, move allowed_hosts: Vec<str>): http.Exchange needs { Api, http.SseHub, soret.catalog.Library } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_routes(mut b)? }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        if tracked_request(meta.route_id) { Api.disconnect(meta.request_id) }
+        if tracked_request(meta.route_id) || meta.route_id == UPLOAD { Api.disconnect(meta.request_id) }
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if !trusted_request(req, addr, port) { return .Reply(http.Response.status_json(403)) }
-        if tracked_request(req.route_id()) { Api.track(meta.request_id) }
-        .Proceed
+        check_request_head(meta, req, addr, port, allowed_hosts)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() == EVENTS && req.method() == .Get { return connect(meta.conn_id) }
+        .Reply(Api.reply(meta,req))
+    }
+}
+
+priv layer Routes(addr: u32, port: u16): http.Exchange needs { Api, http.SseHub, soret.catalog.Library } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_routes(mut b)? }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if tracked_request(meta.route_id) || meta.route_id == UPLOAD { Api.disconnect(meta.request_id) }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        check_request_head(meta, req, addr, port, [])
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -272,9 +317,15 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
     // Use one snapshot for validation, cache lookup and rendering. A pasted
     // recipe can acquire its derivative without a new recipe revision.
     let derivative = if route == ORIGINAL { [] } else { soret.ai.cached(r.meta,r.state.recipe.denoise,false) }
-    let lut: Option<heme.ops.CubeLut> = if route == ORIGINAL { .None } else { soret.catalog.BlobStore.lut(r.state.recipe.color.lut_key)? }
     let version = source_version(smart,derivative)
-    if route != ORIGINAL && r.state.recipe.color.lut_key is .Some && lut is .None { version.push("-missing-lut") }
+    let lut_missing = false
+    if route != ORIGINAL && r.state.recipe.color.lut_key is .Some(key) {
+        if !soret.catalog.valid_lut_key(key) { fail bad("Invalid LUT key") }
+        if soret.catalog.BlobStore.size(key)? is .None {
+            lut_missing = true
+            version.push("-missing-lut")
+        }
+    }
     if r.meta.linked_hash is .Some(hash) { version.push("-$hash") }
     let tag = if route == PREVIEW { "\"${r.meta.id}-preview-$rev-$edge-$version\"" }
         else if route == THUMB { "\"${r.meta.id}-thumb-$rev-$version\"" }
@@ -296,7 +347,7 @@ priv fn representation(req: http.Request, r: soret.catalog.PhotoRecord, edge: u3
         let mime = if r.meta.thumb_key.ends_with(".webp") { "image/webp" } else { "image/jpeg" }
         http.Response.bytes(200, soret.catalog.BlobStore.get(r.meta.thumb_key)?).with_content_type(mime)
     } else {
-        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge }, smart, derivative, version, lut)?).with_content_type("image/jpeg")
+        http.Response.bytes(200, Previews.get(r, if route == THUMB { 400 } else { edge }, smart, derivative, version, lut_missing)?).with_content_type("image/jpeg")
     }
     res.with_header("ETag", tag).with_header("Cache-Control", policy)
 }
@@ -626,13 +677,24 @@ priv fn dispatch(req: http.Request, web: str, roots: [str], stop: Option<std.tas
             if soret.automation.Progress.cancelled() { return http.Response.status_json(503) }
             move result
         } else {
-            let dir = soret.automation.confined_dir(input.path, roots, true)?
-            if input.allowed_roots is .Some(extra) {
+            let effective_roots: Vec<str> = if roots.is_empty() {
                 let narrowed: Vec<str> = []
-                for path in extra { narrowed.push(soret.automation.canonical_dir(path)?) }
-                let _ = soret.automation.confined_dir(dir, narrowed, true)?
+                if input.allowed_roots is .Some(extra) {
+                    for path in extra { narrowed.push(soret.automation.canonical_dir(path)?) }
+                }
+                move narrowed
+            } else if input.allowed_roots is .Some(extra) {
+                let narrowed: Vec<str> = []
+                for path in extra {
+                    let checked = soret.automation.confined_dir(path, roots, true) ?? fail bad("outside allowed roots")
+                    narrowed.push(move checked)
+                }
+                move narrowed
+            } else {
+                roots.to_vec()
             }
-            let request = soret.automation.Import { path: move dir, allowed_roots: roots.to_vec(),
+            let dir = soret.automation.confined_dir(input.path, effective_roots, true)?
+            let request = soret.automation.Import { path: move dir, allowed_roots: move effective_roots,
                 recursive: input.recursive, restore_deleted: input.restore_deleted, selected_file: move input.selected_file }
             if input.scan_only { return http.Response.json(200,soret.automation.scan_import(request)?) }
             soret.automation.restricted_import(request)?
@@ -670,9 +732,28 @@ priv struct TrackedToken {
 
 priv struct Requests {
     tokens: Vec<TrackedToken>,
+    uploads: Vec<u64> = [],
     inference: Option<u64> = .None,
     job_id: str = "",
     cancel: std.tasks.CancelSource,
+}
+
+priv fn try_admit_upload(mut requests: Requests, id: u64) -> bool {
+    for item in requests.uploads {
+        if item == id { return true }
+    }
+    if requests.uploads.len() >= MAX_UPLOADS { return false }
+    requests.uploads.push(id)
+    true
+}
+
+priv fn release_upload(mut requests: Requests, id: u64) {
+    for i in 0..requests.uploads.len() {
+        if requests.uploads[i] == id {
+            let _ = requests.uploads.swap_remove(i) ?? return
+            return
+        }
+    }
 }
 
 priv fn close_cancel(move source: Option<std.tasks.CancelSource>) {
@@ -755,8 +836,15 @@ priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, mov
         close_cancel(move previous)
     }
 
+    fn admit_upload(id: u64) -> bool {
+        active.with { mut requests => try_admit_upload(mut requests, id) }
+    }
+
     fn disconnect(id: u64) {
-        let removed = active.with { mut requests => take_token(mut requests.tokens, id) }
+        let removed = active.with { mut requests =>
+            release_upload(mut requests, id)
+            take_token(mut requests.tokens, id)
+        }
         match move removed {
             .Some(source) => {
                 source.cancel()
@@ -767,6 +855,12 @@ priv layer Handlers(move web: str, move roots: Vec<str>, unrestricted: bool, mov
     }
 
     fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
+        let upload = req.route_id() == UPLOAD
+        defer {
+            if upload {
+                active.with { mut requests => release_upload(mut requests, meta.request_id) }
+            }
+        }
         if meta.cancelled || stop.is_cancelled() { return http.Response.status_json(503) }
         if req.route_id() == FOLDER && !unrestricted && roots.is_empty() {
             return http.Response.error_json(403,"disabled","Desktop folder import requires --allow-import ROOT")

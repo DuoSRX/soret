@@ -220,25 +220,47 @@ priv fn export_photos(c: Config, a: std.json.Value) -> Output
         _ => fail bad("invalid export format"),
     }
     let results: Vec<ExportResult> = []
+    let cancelled = false
     for i in 0..ids.len() {
-        if Progress.cancelled() { break }
+        if Progress.cancelled() {
+            cancelled = true
+            for j in i..ids.len() {
+                results.push(ExportResult { photo_id: ids[j].clone(), status: "not_attempted" })
+            }
+            break
+        }
         let item = ExportResult { photo_id: ids[i].clone() }
+        let stopped = false
         try {
             let r = Backend.photo(ids[i])?
             if r.state.deleted { fail soret.catalog.Error.MissingPhoto }
             let data = Backend.export_one(r,input)?
-            if Progress.cancelled() { break }
-            let checked = confined_dir(dir,c.exports,false)?
-            if !soret.catalog.same_resolved_path(checked,dir) { fail runtime("export destination changed") }
-            item.path = write_exclusive(dir,r.meta.filename,input.format,data) ?? fail runtime("cannot save export")
-            item.bytes = data.len()
-            item.status = "exported"
+            if Progress.cancelled() {
+                stopped = true
+            } else {
+                let checked = confined_dir(dir,c.exports,false)?
+                if !soret.catalog.same_resolved_path(checked,dir) { fail runtime("export destination changed") }
+                item.path = write_exclusive(dir,r.meta.filename,input.format,data) ?? fail runtime("cannot save export")
+                item.bytes = data.len()
+                item.status = "exported"
+            }
         } catch {
             RuntimeFailure { message, .. } => item.error = .Some(move message),
             err => item.error = .Some(error_message(err)),
         }
+        if stopped {
+            cancelled = true
+            for j in i..ids.len() {
+                results.push(ExportResult { photo_id: ids[j].clone(), status: "not_attempted" })
+            }
+            break
+        }
         results.push(move item)
         Progress.advance(i+1,ids.len())
     }
-    Output { json: "{\"results\":${std.json.encode(results)}}", error: results.any { item => item.error is .Some } }
+    let extra = if cancelled { ",\"code\":\"RUNTIME_ERROR\",\"message\":\"cancelled\"" } else { "" }
+    Output {
+        json: "{\"results\":${std.json.encode(results)}$extra}",
+        error: cancelled || results.any { item => item.error is .Some },
+    }
 }

@@ -999,13 +999,16 @@ test "preview leases reuse decoded pixels, stay within budget and return on erro
                 assert total <= 134217728
             }
             let (a,first) = pool.with { mut p => checkout(mut p,key) }
-            let (b,second) = pool.with { mut p => checkout(mut p,key) }
-            assert a && b && first is .Some && second is .None
+            let (dup,dup_slot) = pool.with { mut p => checkout(mut p,key) }
+            assert a && !dup && first is .Some && dup_slot is .None
+            let other = "other-$i"
+            let (b,second) = pool.with { mut p => checkout(mut p,other) }
+            assert b && second is .None
             assert leased_preview(pool,source.clone(),recipe,48)? == expected
             assert pool.with({ mut p => p.busy }) == 2
             pool.with { mut p =>
-                checkin(mut p,std.mem.replace(mut first,.None))
-                checkin(mut p,std.mem.replace(mut second,.None))
+                checkin(mut p,key,std.mem.replace(mut first,.None))
+                checkin(mut p,other,std.mem.replace(mut second,.None))
             }
         }
         let bad = SmartPreview { bytes: [],digest: "damaged",crc: "" }
@@ -1300,6 +1303,7 @@ priv layer DisconnectBeforeReply: Api needs { Api } {
         Api.track(id)
         Api.disconnect(id)
     }
+    fn admit_upload(id: u64) -> bool { Api.admit_upload(id) }
     fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
         Api.reply(meta, req)
     }
@@ -1344,6 +1348,7 @@ priv layer RecordTracked(last_id: std.sync.Atomic<u64>): Api needs { Api } {
         last_id.store(id, .Release)
         Api.track(id)
     }
+    fn admit_upload(id: u64) -> bool { Api.admit_upload(id) }
     fn reply(meta: http.RequestMeta, req: http.Request) -> http.Response {
         Api.reply(meta, req)
     }
@@ -1400,5 +1405,185 @@ test "unrestricted folder import stops on client disconnect" {
         let resume = std.sync.Atomic.new(false)
         let last_id = std.sync.Atomic.new(0u64)
         check_folder_disconnect(move log, started, resume, last_id)?
+    }
+}
+
+test "folder import narrows roots without host path oracle and supports client roots on unrestricted server" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        std.sys.Fs.make_dir_all("allowed/sub")?
+        std.sys.Fs.make_dir_all("outside/dir")?
+        std.sys.Fs.write("outside/secret.txt", b"secret")?
+        std.sys.Fs.write("allowed/sub/a.jpg", sample_variant(1)?)?
+        std.sys.Fs.write("outside/dir/b.jpg", sample_variant(2)?)?
+        let allowed_root = soret.automation.canonical_dir("allowed")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews,
+            Handlers("", [allowed_root], false, std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let missing = post("/api/import/folder", "{\"path\":\"allowed\",\"allowed_roots\":[\"outside/no-such-path\"]}")
+            let file = post("/api/import/folder", "{\"path\":\"allowed\",\"allowed_roots\":[\"outside/secret.txt\"]}")
+            let dir = post("/api/import/folder", "{\"path\":\"allowed\",\"allowed_roots\":[\"outside/dir\"]}")
+            assert missing.status == 400 && file.status == 400 && dir.status == 400
+            let msg = missing.body_text()?
+            assert msg.contains("outside allowed roots") && file.body_text()? == msg && dir.body_text()? == msg
+            assert post("/api/import/folder", "{\"path\":\"allowed\",\"allowed_roots\":[\"allowed/sub\"]}").status == 400
+            let ok = post("/api/import/folder", "{\"path\":\"allowed/sub\",\"allowed_roots\":[\"allowed/sub\"]}")
+            assert ok.status == 200 && ok.json<soret.catalog.IngestReport>()?.added == 1
+        }
+        let log2 = soret.catalog.SyncLog.open("db2")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db2"),
+            soret.catalog.Database(move log2), CachedPreviews,
+            Handlers("", [], true, std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let ok = post("/api/import/folder", "{\"path\":\"outside/dir\",\"allowed_roots\":[\"outside/dir\"]}")
+            assert ok.status == 200 && ok.json<soret.catalog.IngestReport>()?.added == 1
+            assert post("/api/import/folder", "{\"path\":\"allowed\",\"allowed_roots\":[\"outside/dir\"]}").status == 400
+        }
+    }
+}
+
+test "upload concurrency gate caps in-flight uploads at MAX_UPLOADS and avoids double release" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews,
+            Handlers("", [], true, std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+        } {
+            let bytes = sample()?
+            for i in 0..MAX_UPLOADS { assert Api.admit_upload(1000 + i) }
+            assert !Api.admit_upload(2000)
+            let busy = http.call_exchange(http.TestReq.post("/api/upload?filename=busy.jpg").host("localhost:8090").header("X-Soret-Client", "1").body_bytes(bytes))
+            assert busy.status == 503 && busy.header("Retry-After") == .Some("2")
+            assert soret.catalog.Library.stats().0 == 0
+            // Disconnecting the same request ID twice must only release one slot.
+            Api.disconnect(1000)
+            Api.disconnect(1000)
+            assert Api.admit_upload(2001)
+            assert !Api.admit_upload(2002)
+            Api.disconnect(2001)
+            let first = http.call_exchange(http.TestReq.post("/api/upload?filename=ok1.jpg").host("localhost:8090").header("X-Soret-Client", "1").body_bytes(bytes))
+            assert first.status == 200
+            let second = http.call_exchange(http.TestReq.post("/api/upload?filename=ok2.jpg").host("localhost:8090").header("X-Soret-Client", "1").body_bytes(bytes))
+            assert second.status == 200
+            for i in 1..MAX_UPLOADS { Api.disconnect(1000 + i) }
+        }
+    }
+}
+
+test "verified smart-preview LRU isolates JPEGs, PreviewPool keeps Compare leases, and render_source reuses decoded rasters" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let cache = Cache {}
+        for i in 0..CACHE_SLOTS { cache_put(mut cache, "jpeg-$i", b"jpg") }
+        for i in 0..(VERIFIED_SLOTS + 10) { verified_put(mut cache, "verified-$i") }
+        for i in 0..CACHE_SLOTS { assert cache_get(mut cache, "jpeg-$i") is .Some }
+        assert cache.verified.len() == VERIFIED_SLOTS
+        assert !verified_get(mut cache, "verified-0") && !verified_get(mut cache, "verified-9")
+        assert verified_get(mut cache, "verified-10")
+
+        let pool = std.sync.Mutex.new(PreviewPool {})
+        defer close_pool(move pool)
+        let m = heme.core.ImageMeta.new(32, 16, .F32, .LinearDisplayP3, .Rgb)?
+        let recipe = soret.catalog.Recipe { tone: soret.catalog.Tone { exposure_ev: 0.25 } }
+        let img_a = heme.core.RasterImage.from_f32(m, Vec.filled<f32>(m.total_samples(), 0.2f32))?
+        let img_b = heme.core.RasterImage.from_f32(m, Vec.filled<f32>(m.total_samples(), 0.6f32))?
+        let bytes_a = heme.develop.encode_smart_preview(img_a, heme.develop.SmartPreviewOptions {})?
+        let bytes_b = heme.develop.encode_smart_preview(img_b, heme.develop.SmartPreviewOptions {})?
+        let ka = std.enc.hex_32(std.hash.blake3(bytes_a))
+        let kb = std.enc.hex_32(std.hash.blake3(bytes_b))
+        let src_a = SmartPreview { bytes: bytes_a.clone(), digest: ka.clone(), crc: crc_hex(bytes_a.view_of().load_u32_le(12)) }
+        let src_b = SmartPreview { bytes: bytes_b.clone(), digest: kb.clone(), crc: crc_hex(bytes_b.view_of().load_u32_le(12)) }
+        let _ = leased_preview(pool, src_a.clone(), recipe, 32)?
+        let _ = leased_preview(pool, src_b.clone(), recipe, 32)?
+        let (ok1, lease_a) = pool.with { mut p => checkout(mut p, ka) }
+        let (ok2, lease_dup) = pool.with { mut p => checkout(mut p, ka) }
+        assert ok1 && lease_a is .Some && !ok2 && lease_dup is .None
+        pool.with { mut p =>
+            assert p.busy == 1 && p.idle.len() == 1
+            for entry in p.idle.view_of() { assert entry.digest == kb }
+        }
+        pool.with { mut p => checkin(mut p, ka, std.mem.replace(mut lease_a, .None)) }
+        pool.with { mut p => assert p.busy == 0 && p.idle.len() == 2 }
+
+        provide { soret.catalog.LocalBlobStore("db") } {
+            let deriv = heme.develop.encode_smart_preview(img_b, heme.develop.SmartPreviewOptions {})?
+            let ai_recipe = soret.catalog.Recipe { denoise: soret.catalog.Denoise { ai_strength: 50.0, ai_model: "denoise-rgb" } }
+            let meta = soret.catalog.PhotoMeta { id: ka.clone(), filename: "a.jpg", width: 32, height: 16,
+                original_key: "o", preview_key: "p", thumb_key: "t" }
+            let predecoded = SmartPreview { bytes: [], crc: "00000000", digest: ka.clone(), decoded: .Some(img_a) }
+            let out = render_source(meta, .Some(move predecoded), ai_recipe, 32, deriv, .None)?
+            assert !out.is_empty()
+        }
+    }
+}
+
+priv layer CountingLutStore(loads: std.sync.Atomic<u64>): soret.catalog.BlobStore needs { soret.catalog.BlobStore } {
+    fn lut(key: Option<str>) -> Option<heme.ops.CubeLut> fails { soret.catalog.Error } {
+        if key is .Some { loads.store(loads.load(.Acquire) + 1, .Release) }
+        soret.catalog.BlobStore.lut(key)?
+    }
+    ..
+}
+
+priv fn check_lut_cache_loads(move log: soret.catalog.SyncLog, loads: std.sync.Atomic<u64>)
+    needs { soret.ingest.ExportEngine, soret.ai.Native, soret.ingest.LibRaw, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { soret.catalog.Error, std.sys.IoError, heme.core.HemeError } {
+    provide {
+        http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"), CountingLutStore(loads),
+        soret.catalog.Database(move log), CachedPreviews,
+        Handlers("", [], true, std.tasks.CancelSource.new()), Workers, Routes(http.LOOPBACK, 8090),
+    } {
+        let id = soret.ingest.ingest_bytes(sample()?, "one.jpg").photo_ids[0]
+        let cube = b"LUT_1D_SIZE 2\n1 0 0\n1 0 0\n"
+        let key = soret.catalog.import_lut(cube)?
+        let recipe = soret.catalog.Recipe {}
+        recipe.color.lut_key = .Some(key.clone())
+        let _ = soret.catalog.Library.apply([edit_op(id, "lut", 1, .SetRecipe(move recipe))])?
+        let url = "/api/photos/$id/preview"
+        let first = get(url)
+        assert first.status == 200 && loads.load(.Acquire) == 1
+        let etag = (first.header("ETag") ?? "").to_owned()
+        assert revalidate(url, etag).status == 304 && loads.load(.Acquire) == 1
+        assert get(url).body == first.body && loads.load(.Acquire) == 1
+        soret.catalog.BlobStore.delete(key)?
+        let missing = revalidate(url, etag)
+        assert missing.status == 200 && missing.body != first.body && loads.load(.Acquire) == 1
+    }
+}
+
+test "representation avoids loading LUTs on 304 responses and JPEG cache hits" {
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        let loads = std.sync.Atomic.new(0u64)
+        check_lut_cache_loads(move log, loads)?
+    }
+}
+
+test "explicit --allow-host permits LAN and Tailscale hosts on 0.0.0.0 while rejecting foreign hosts" {
+    assert !allowed_host("192.168.1.10:8090", 0u32, 8090)
+    assert allowed_host("192.168.1.10:8090", 0u32, 8090, ["192.168.1.10"])
+    assert allowed_host("photos.ts.net:8090", 0u32, 8090, ["photos.ts.net"])
+    assert allowed_host("192.168.1.10:8090", 0u32, 8090, ["192.168.1.10:8090"])
+    assert !allowed_host("192.168.1.10:9999", 0u32, 8090, ["192.168.1.10"])
+    assert !allowed_host("evil.test:8090", 0u32, 8090, ["192.168.1.10"])
+    provide { soret.ingest.CpuExport, soret.ai.Native, soret.ingest.WithoutLibRaw, std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let log = soret.catalog.SyncLog.open("db")?
+        provide {
+            http.SseHub.None, Broadcast, soret.catalog.LocalBlobStore("db"),
+            soret.catalog.Database(move log), CachedPreviews,
+            Handlers("", [], true, std.tasks.CancelSource.new()), Workers, RoutesWithHosts(0u32, 8090, ["192.168.1.10"]),
+        } {
+            assert http.call_exchange(http.TestReq.get("/health").host("192.168.1.10:8090")).status == 200
+            assert http.call_exchange(http.TestReq.get("/health").host("evil.test:8090")).status == 403
+            let ok_post = http.TestReq.post("/api/ops").host("192.168.1.10:8090")
+                .header("Origin", "http://192.168.1.10:8090").body_json("{\"ops\":[]}")
+            assert http.call_exchange(ok_post).status == 200
+            let bad_origin = http.TestReq.post("/api/ops").host("192.168.1.10:8090")
+                .header("Origin", "http://evil.test:8090").body_json("{\"ops\":[]}")
+            assert http.call_exchange(bad_origin).status == 403
+        }
     }
 }

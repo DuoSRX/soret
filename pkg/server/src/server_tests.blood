@@ -7,3 +7,13 @@ test "CLI defaults and IPv4 validation" {
     assert (try address("255.2.3.256")) is .Err
     assert (try options(["--port", "0"])) is .Err
 }
+
+test "repeatable --allow-host normalizes hosts and rejects malformed values" {
+    let config = options(["--host", "0.0.0.0", "--allow-host", "192.168.1.10", "--allow-host", " Photos.TS.Net:8090 "])?
+    assert config.host == 0u32
+    assert config.allowed_hosts.len() == 2
+    assert config.allowed_hosts[0] == "192.168.1.10" && config.allowed_hosts[1] == "photos.ts.net:8090"
+    assert (try options(["--allow-host", "http://192.168.1.10"])) is .Err
+    assert (try options(["--allow-host", "bad host"])) is .Err
+    assert (try options(["--allow-host", "   "])) is .Err
+}

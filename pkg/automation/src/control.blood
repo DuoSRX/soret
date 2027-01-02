@@ -133,8 +133,47 @@ priv fn dial(e: Endpoint) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.task
     fail runtime("Desktop connection failed")
 }
 
+priv fn read_frame_progress(fd: std.os.Fd, limit: u64, ms: u64, stop: std.tasks.CancelToken) -> str
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, Progress } fails { RuntimeFailure } {
+    let bytes = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now()+ms*1000000
+    while bytes.len() <= limit && std.sys.Clock.now() < deadline && !stop.is_cancelled() && !Progress.cancelled() {
+        let start = bytes.len()
+        let count = try {
+            std.sys.Net.recv_upto(fd,mut bytes,std.num.min(65536u64,limit+1-start))?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { let _ = stop.wait_timeout(2000000); continue },
+            _ => fail runtime("control read failed"),
+        }
+        if count == 0 { fail runtime("control connection closed") }
+        if std.bytes.find_byte_opt(bytes.view_of()[start..],10) is .Some(i) {
+            if start+i+1 != bytes.len() { fail runtime("unexpected data after frame") }
+            return bytes.to_str_range(0,start+i) ?? fail runtime("invalid UTF-8 frame")
+        }
+    }
+    if Progress.cancelled() { fail runtime("cancelled") }
+    fail runtime("oversized or incomplete control frame")
+}
+
+priv fn write_frame_progress(fd: std.os.Fd, line: str, stop: std.tasks.CancelToken) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, Progress } {
+    let tx = std.text.into_bytes("$line\n")
+    let at = 0u64
+    let deadline = std.sys.Clock.now()+5000000000
+    while at < tx.len() && std.sys.Clock.now() < deadline && !stop.is_cancelled() && !Progress.cancelled() {
+        let n = try { std.sys.Net.send_from(fd,tx,at)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { let _ = stop.wait_timeout(2000000); continue },
+            std.sys.IoError { .. } => return false,
+        }
+        if n == 0 { return false }
+        at += n
+    }
+    at == tx.len()
+}
+
 priv fn rpc(e: Endpoint, epoch: str, method: str, params: std.json.Value) -> Output
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { RuntimeFailure } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Progress } fails { RuntimeFailure } {
+    if Progress.cancelled() { fail runtime("cancelled") }
     let id = std.sys.Clock.now()
     let request = std.json.encode(ControlRequest { id, method: method.clone(), params: params.clone(), epoch: epoch.clone() })
     if request.len() > CONTROL_REQUEST { fail runtime("control request exceeds 1 MiB") }
@@ -143,17 +182,44 @@ priv fn rpc(e: Endpoint, epoch: str, method: str, params: std.json.Value) -> Out
     let stop = std.tasks.CancelSource.new()
     defer stop.close()
     std.sys.Net.set_nonblocking(fd,true) ?? fail runtime("cannot configure socket")
+    if Progress.cancelled() { fail runtime("cancelled") }
     if std.os.windows() {
         let token = e.token ?? fail runtime("missing auth token")
-        if !write_frame(fd,std.json.encode(Auth { auth: token.clone() }),stop.token())
-            || read_frame(fd,128,2000,stop.token())? != "{\"ok\":true}" { fail runtime("desktop authentication failed") }
+        if !write_frame_progress(fd,std.json.encode(Auth { auth: token.clone() }),stop.token()) {
+            if Progress.cancelled() { fail runtime("cancelled") }
+            fail runtime("desktop authentication failed")
+        }
+        let ok = try { read_frame_progress(fd,128,2000,stop.token())? } catch {
+            _ => {
+                if Progress.cancelled() { fail runtime("cancelled") }
+                fail runtime("desktop authentication failed")
+            },
+        }
+        if ok != "{\"ok\":true}" { fail runtime("desktop authentication failed") }
     } else if !same_user(fd) { fail runtime("desktop UID mismatch") }
+    if Progress.cancelled() { fail runtime("cancelled") }
     let mutating = method != "hello" && method != "ui_inspect" && method != "ui_screenshot"
     // No reconnect or HTTP fallback after a possibly delivered mutation.
     let lost = if mutating { unknown("Desktop reply lost. Run ui_inspect before deciding whether to retry.") }
         else { runtime("Desktop reply lost") }
-    if !write_frame(fd,request,stop.token()) { fail move lost }
-    let raw = read_frame(fd,CONTROL_RESPONSE,if method == "hello" { 2500 } else { 40000 },stop.token()) ?? fail move lost
+    if !write_frame_progress(fd,request,stop.token()) {
+        if Progress.cancelled() {
+            if mutating { fail unknown("Desktop call cancelled while sending. Run ui_inspect before deciding whether to retry.") }
+            fail runtime("cancelled")
+        }
+        fail move lost
+    }
+    let raw = try {
+        read_frame_progress(fd,CONTROL_RESPONSE,if method == "hello" { 2500 } else { 40000 },stop.token())?
+    } catch {
+        _ => {
+            if Progress.cancelled() {
+                if mutating { fail unknown("Desktop call cancelled awaiting reply. Run ui_inspect before deciding whether to retry.") }
+                fail runtime("cancelled")
+            }
+            fail move lost
+        },
+    }
     let reply = std.json.decode<ControlReply>(raw) ?? fail move lost
     if reply.id != id || !(reply.result is .Object) { fail move lost }
     Output { json: reply.result.encode(), error: reply.error, image: move reply.image, mime_type: move reply.mime_type }
@@ -202,7 +268,7 @@ pub fn discover(path: str, pid: u64 = 0) -> Option<Endpoint>
         }
     }
     let empty = std.json.Value.parse("{}") ?? fail bad("Invalid handshake")
-    let hello = try { rpc(e,"","hello",empty)? } catch {
+    let hello = try { provide { Quiet } { rpc(e,"","hello",empty)? } } catch {
         RuntimeFailure { code, message } => {
             if code == "DESKTOP_CLOSED" { return .None }
             fail bad(move message)
@@ -280,7 +346,7 @@ pub layer Offline: Desktop {
     }
 }
 
-pub layer Connected: Desktop needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+pub layer Connected: Desktop needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Progress } {
     fn invoke(e: Endpoint, epoch: str, method: str, params: std.json.Value) -> Output fails { RuntimeFailure } {
         rpc(e,epoch,method,params)?
     }

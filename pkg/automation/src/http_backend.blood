@@ -135,6 +135,8 @@ priv fn ops_body(epoch: str, ops: [soret.catalog.SyncOp]) -> str {
 
 pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.tasks.Tasks, Progress } {
+    let cas_checked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
     fn predict(r: soret.catalog.PhotoRecord,q: soret.ai.Request) -> soret.ai.Prediction fails { soret.catalog.Error, RuntimeFailure } {
         let job_id = ai_job_id()?
         defer { if stop.is_cancelled() { cancel_remote_ai(base,job_id) } }
@@ -144,6 +146,7 @@ pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
 
     fn info() -> Info fails { soret.catalog.Error, RuntimeFailure } {
         let health = read<Health>("$base/health",stop.token())?
+        cas_checked.store(if health.capabilities.cas_recipe { 1u64 } else { 2u64 }, .Release)
         let delta = read<soret.catalog.Delta>("$base/api/sync?since=0&limit=1",stop.token())?
         if delta.epoch == "" { fail runtime("server did not supply a catalog epoch") }
         let facets = read<soret.catalog.Facets>("$base/api/facets",stop.token())?
@@ -178,7 +181,13 @@ pub layer HttpBackend(move base: str, stop: std.tasks.CancelSource): Backend
 
     fn commit(id: str, input: ConditionalRecipe) -> soret.catalog.RecipeCommit fails { soret.catalog.Error, RuntimeFailure } {
         if !soret.catalog.valid_id(id) || input.epoch == "" { fail bad("invalid conditional write") }
-        if !read<Health>("$base/health",stop.token())?.capabilities.cas_recipe { fail runtime("server lacks cas_recipe support") }
+        let cas = cas_checked.load(.Acquire)
+        if cas == 0 {
+            let ok = read<Health>("$base/health",stop.token())?.capabilities.cas_recipe
+            cas = if ok { 1u64 } else { 2u64 }
+            cas_checked.store(cas, .Release)
+        }
+        if cas != 1 { fail runtime("server lacks cas_recipe support") }
         read<soret.catalog.RecipeCommit>("$base/api/photos/$id/recipe",stop.token(),.Recipe,std.json.encode(input))?
     }
 

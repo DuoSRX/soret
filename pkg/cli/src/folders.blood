@@ -31,7 +31,9 @@ priv fn folder_command(args: [str]) -> u8
             report.ignored += one.ignored
             report.offline += one.offline
             report.failed += one.failed
+            report.storage_errors += one.storage_errors
             for err in move one.errors { report.errors.push(move err) }
+            for id in move one.photo_ids { report.photo_ids.push(move id) }
         }
     } else if (args[0] == "relocate" && args.len() == 3)
         || (args[0] == "remove-folder" && args.len() == 2) || (args[0] == "folders" && args.len() == 1) {
@@ -43,5 +45,5 @@ priv fn folder_command(args: [str]) -> u8
         return 0
     } else { fail bad(USAGE.clone()) }
     std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? fail bad("Cannot write stdout")
-    if report.failed > 0 { 1u8 } else { 0u8 }
+    if report.failed > 0 || report.storage_errors > 0 { 1u8 } else { 0u8 }
 }

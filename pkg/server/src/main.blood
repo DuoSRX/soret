@@ -1,14 +1,25 @@
 namespace soret.server
 
-priv const USAGE: str = "soret-server [--data DIR] [--web DIR] [--host 127.0.0.1] [--port 8090] [--import DIR] [--allow-import ROOT]... [--help]"
+priv const USAGE: str = "soret-server [--data DIR] [--web DIR] [--host 127.0.0.1] [--port 8090] [--allow-host HOST]... [--import DIR] [--allow-import ROOT]... [--help]"
 
 priv struct Config {
     data: str = "soret-data",
     web: str = "",
     host: u32 = http.LOOPBACK,
     port: u16 = 8090,
+    allowed_hosts: Vec<str> = [],
     folder: str = "",
     roots: Vec<str> = [],
+}
+
+priv fn normalize_allow_host(raw: str) -> str fails { soret.catalog.Error } {
+    let host = raw.trim().lower()
+    if host == "" || host.contains("/") || host.contains("?") || host.contains("#")
+        || host.contains("@") || host.contains(" ") || host.contains("\t")
+        || host.contains("\r") || host.contains("\n") || host.contains("\x00") {
+        fail bad("invalid --allow-host value")
+    }
+    move host
 }
 
 priv fn address(host: str) -> u32 fails { soret.catalog.Error } {
@@ -40,6 +51,7 @@ priv fn options(args: [str]) -> Config fails { soret.catalog.Error } {
                 if port == 0 || port > 65535 { fail bad("port outside [1,65535]") }
                 config.port = port.to_u16()
             },
+            "--allow-host" => config.allowed_hosts.push(normalize_allow_host(value)?),
             "--allow-import" => config.roots.push(value.clone()),
             "--import" => config.folder = value.clone(),
             _ => fail bad("unknown option $key"),
@@ -76,7 +88,7 @@ priv fn serve(move config: Config) needs {
             let report = soret.ingest.ingest_folder(config.folder, true)
             std.sys.Stdio.eprintln(std.json.encode(report))
         }
-        soret.server_lib.serve(listener,config.host,move config.web,move config.roots,stop)?
+        soret.server_lib.serve(listener,config.host,move config.web,move config.roots,stop,false,config.allowed_hosts)?
     }
 }
 

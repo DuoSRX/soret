@@ -278,7 +278,13 @@ priv fn paste(c: Config, epoch: str, a: std.json.Value) -> Output
     let results: Vec<Outcome> = []
     let failure: Option<RuntimeFailure> = .None
     for i in 0..ids.len() {
-        if Progress.cancelled() { break }
+        if Progress.cancelled() {
+            for j in i..ids.len() {
+                results.push(Outcome { photo_id: ids[j].clone(), field: "recipe", status: "not_attempted" })
+            }
+            if failure is .None { failure = .Some(runtime("cancelled")) }
+            break
+        }
         let item = Outcome { photo_id: ids[i].clone(), field: "recipe", status: "rejected" }
         try {
             let r = Backend.photo(ids[i])?

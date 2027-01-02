@@ -59,7 +59,9 @@ pub layer LocalBackend: Backend needs {
     }
 
     fn push(epoch: str, ops: [soret.catalog.SyncOp]) -> soret.catalog.Applied fails { soret.catalog.Error, RuntimeFailure } {
-        if epoch == "" || soret.catalog.Library.since(0,1,.None).epoch != epoch { fail runtime("CATALOG_CHANGED") }
+        if epoch == "" || soret.catalog.Library.since(0,1,.None).epoch != epoch {
+            fail RuntimeFailure { code: "CATALOG_CHANGED", message: "Catalog epoch changed" }
+        }
         soret.catalog.Library.apply(ops) ?? fail runtime("cannot commit catalog operations")
     }
 

@@ -22,7 +22,7 @@ priv layer Until(stop: std.tasks.CancelToken): http.Ticker needs { std.tasks.Tas
 }
 
 // The caller owns the listener, the catalog lock and the shared service graph.
-pub fn serve(listener: std.os.Fd, host: u32, move web: str, move roots: Vec<str>, stop: std.tasks.CancelSource, embedded: bool = false) needs {
+pub fn serve(listener: std.os.Fd, host: u32, move web: str, move roots: Vec<str>, stop: std.tasks.CancelSource, embedded: bool = false, allowed_hosts: [str] = []) needs {
     soret.ai.Native, soret.ingest.ExportEngine, soret.ingest.LibRaw, http.SseHub, soret.catalog.Library, soret.catalog.BlobStore, std.sys.Fs, std.sys.Net, std.sys.Poll,
     std.sys.Clock, std.tasks.Tasks,
 } fails { soret.catalog.Error, std.sys.IoError } {
@@ -33,7 +33,7 @@ pub fn serve(listener: std.os.Fd, host: u32, move web: str, move roots: Vec<str>
     if embedded { options.tick_ms = .Some(50); options.drain_ms = 250 }
     provide {
         Until(stop.token()), http.PipeLane.None, http.WorkerLane.FromPool(pool),
-        CachedPreviews, Handlers(move web,move roots,!embedded,stop.share()), Workers, Routes(host,port),
+        CachedPreviews, Handlers(move web,move roots,!embedded,stop.share()), Workers, RoutesWithHosts(host,port,allowed_hosts.to_vec()),
     } {
         scope {
             let workers = fork { pool.run() }

@@ -28,7 +28,7 @@ priv fn inside(path: str, roots: [str], allow_equal: bool, flavor: std.path.Path
 pub fn confined_dir(path: str, roots: [str], allow_equal: bool) -> str
     needs { std.sys.Fs } fails { soret.catalog.Error } {
     if roots.is_empty() { fail bad("no permitted directories configured") }
-    let dir = canonical_dir(path)?
+    let dir = canonical_dir(path) ?? fail bad("outside allowed roots")
     if !inside(dir, roots, allow_equal) { fail bad("outside allowed roots") }
     move dir
 }
@@ -41,6 +41,7 @@ pub struct ImportPlan { pub files: Vec<str>, pub ignored: u64 }
 pub fn scan_import(input: Import) -> ImportPlan needs { std.sys.Fs, Progress } fails { soret.catalog.Error } {
     let root = confined_dir(input.path, input.allowed_roots, true)?
     if input.selected_file is .Some(name) {
+        let _ = checked_import_file(root, name, input.recursive)?
         return ImportPlan { files: [name.clone()], ignored: 0 }
     }
     let dirs: Vec<(str,str)> = [(root.clone(),"")]
@@ -92,18 +93,35 @@ priv fn import_failure(mut report: soret.catalog.IngestReport, name: str, messag
     report.errors.push("$leaf: $message")
 }
 
-priv fn checked_import_file(root: str, name: str) -> str needs { std.sys.Fs } fails { soret.catalog.Error } {
+priv fn checked_import_file(root: str, name: str, recursive: bool = true) -> str needs { std.sys.Fs } fails { soret.catalog.Error } {
     if name == "" || name.contains("\x00") || std.path.is_abs_in(std.path.host_flavor(),name) {
         fail bad("invalid relative import path")
     }
+    if !recursive && (name.contains("/") || name.contains("\\")) {
+        fail bad("subdirectory import requires recursive mode")
+    }
+    let root_entries = std.sys.Fs.list(root) ?? fail bad("cannot list import directory")
+    if soret.ingest.catalog_directory(root_entries) {
+        fail bad("cannot import from a Soret catalog directory")
+    }
     let file = root.clone()
-    for part in portable(name).split("/") {
+    let parts = portable(name).split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
         if part == "" || part.starts_with(".") || (std.path.host_flavor() == .Windows && part.contains(":")) {
             fail bad("invalid relative import component")
         }
         file = soret.catalog.join_path(file,part)
-        if (std.sys.Fs.lstat(file) ?? fail bad("cannot inspect import entry")).kind == .Symlink {
+        let st = std.sys.Fs.lstat(file) ?? fail bad("cannot inspect import entry")
+        if st.kind == .Symlink {
             fail bad("symlink in import path")
+        }
+        if i + 1 < parts.len() {
+            if st.kind != .Dir { fail bad("invalid relative import path") }
+            let entries = std.sys.Fs.list(file) ?? fail bad("cannot list import directory")
+            if soret.ingest.catalog_directory(entries) {
+                fail bad("cannot import from a Soret catalog directory")
+            }
         }
     }
     // ingest_file additionally opens the final component with no-follow.
@@ -121,7 +139,7 @@ pub fn restricted_import(input: Import) -> soret.catalog.IngestReport
     for i in 0..plan.files.len() {
         if Progress.cancelled() { report.not_attempted = plan.files.len()-i; break }
         let name = plan.files[i]
-        let file = try { checked_import_file(root,name)? } catch {
+        let file = try { checked_import_file(root,name,input.recursive)? } catch {
             err => {
                 // A direct selected_file request must still reject invalid paths.
                 if input.selected_file is .Some { fail err }
@@ -146,7 +164,14 @@ pub fn safe_stem(filename: str) -> str {
             || c == 60 || c == 62 || c == 124 || (c == 46 && (safe == "" || safe.ends_with("."))) { safe.push("_") }
         else { safe.push_scalar(c) }
     }
-    safe = safe.trim()
+    loop {
+        let trimmed = safe.trim()
+        let next = if (try trimmed.strip_prefix(".")) is .Ok(rest) { move rest }
+            else if (try trimmed.strip_suffix(".")) is .Ok(rest) { move rest }
+            else { move trimmed }
+        if next == safe { break }
+        safe = move next
+    }
     if safe == "" { return "photo" }
     let first = safe.splitn(".", 2)[0].trim().lower()
     if first == "con" || first == "prn" || first == "aux" || first == "nul" || first == "conin$" || first == "conout$" { return "_$safe" }
