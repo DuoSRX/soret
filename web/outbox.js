@@ -15,13 +15,17 @@ export class Outbox {
   waiters = new Set();
   controller = new AbortController();
 
-  constructor(epoch, events) {
+  constructor(epoch, events, { pruneStale = false } = {}) {
     this.epoch = epoch;
     this.prefix = 'soret.outbox.' + epoch + '.';
     this.events = events;
     try {
       for (const key of Object.keys(localStorage)) {
-        if (!key.startsWith(this.prefix)) continue;
+        if (!key.startsWith('soret.outbox.')) continue;
+        if (!key.startsWith(this.prefix)) {
+          if (pruneStale) try { localStorage.removeItem(key); } catch {}
+          continue;
+        }
         try {
           const op = JSON.parse(localStorage.getItem(key));
           if (op?.photo_id && op.kind && key === this.prefix + op.op_id) this.queue(op);
@@ -31,6 +35,16 @@ export class Outbox {
       // After a restart one head from each independent FIFO can share a request.
       const lists = [...this.queues.values()];
       for (let i = 0; lists.some(list => list[i]); i++) this.group(lists.map(list => list[i]).filter(Boolean));
+    } catch { /* Private browsing may disable storage. */ }
+  }
+
+  pruneStaleEpochs() {
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith('soret.outbox.') && !key.startsWith(this.prefix)) {
+          try { localStorage.removeItem(key); } catch {}
+        }
+      }
     } catch { /* Private browsing may disable storage. */ }
   }
 

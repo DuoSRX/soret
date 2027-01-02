@@ -767,7 +767,7 @@ async function start() {
     state.epoch = epoch;
     state.cursor = state.head = seq;
     seenConnected = checkEpoch = false;
-    outbox = new Outbox(epoch, { status: writeStatus, settled, epochChanged: () => reset() });
+    outbox = new Outbox(epoch, { status: writeStatus, settled, epochChanged: () => reset() }, { pruneStale: true });
     $('#empty').hidden = true;
     loadGrid();
     facets();
@@ -948,16 +948,18 @@ $('#files').onchange = event => {
   event.target.value = '';
 };
 document.addEventListener('dragover', event => {
-  if (!event.dataTransfer.types.includes('Files')) return;
+  if (!event.dataTransfer?.types?.includes('Files')) return;
   event.preventDefault();
   if (!document.querySelector('dialog[open]')) showImport();
   $('#drop').classList.add('over');
 });
 document.addEventListener('dragleave', () => $('#drop').classList.remove('over'));
 document.addEventListener('drop', event => {
+  if (!event.dataTransfer?.types?.includes('Files')) return;
   event.preventDefault();
   $('#drop').classList.remove('over');
-  if (!$('#shortcuts').open) upload([...event.dataTransfer.files]);
+  const openModal = document.querySelector('dialog[open]');
+  if (!openModal || openModal === dialog) upload([...event.dataTransfer.files]);
 });
 
 document.addEventListener('keydown', event => {

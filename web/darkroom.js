@@ -171,19 +171,32 @@ export function constrainCrop(box, meta) {
   return { ...box, left: .5+t*x-k*w, right: .5+t*x+k*w, top: .5+t*y-k*h, bottom: .5+t*y+k*h };
 }
 
+const toSRGB = v => Math.round(255 * (v <= .0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - .055));
+
 // Oklab a/b are the wheel's horizontal/vertical axes. Compress chroma at
 // constant hue and lightness until all three linear channels are in gamut.
-export function wheelRGB(x, y) {
+export function wheelRGB(x, y, out, offset = 0) {
   let lo = 0, hi = .14;
   for (let i = 0; i < 10; i++) {
-    const c = i ? (lo + hi) / 2 : hi, a = x*c, b = y*c;
-    const l = (.72 + .39633778*a + .21580376*b)**3;
-    const m = (.72 - .10556135*a - .06385417*b)**3;
-    const s = (.72 - .08948418*a - 1.29148555*b)**3;
-    const rgb = [4.07674166*l - 3.30771159*m + .23096993*s,
-      -1.268438*l + 2.6097574*m - .3413194*s, -.00419609*l - .70341861*m + 1.7076147*s];
-    if (i === 9 || rgb.every(v => v >= 0 && v <= 1)) {
-      if (!i || i === 9) return rgb.map(v => Math.round(255 * (v <= .0031308 ? 12.92*v : 1.055*v**(1/2.4)-.055)));
+    const c = i ? (lo + hi) / 2 : hi, a = x * c, b = y * c;
+    const l = (.72 + .39633778 * a + .21580376 * b) ** 3;
+    const m = (.72 - .10556135 * a - .06385417 * b) ** 3;
+    const s = (.72 - .08948418 * a - 1.29148555 * b) ** 3;
+    const r = 4.07674166 * l - 3.30771159 * m + .23096993 * s;
+    const g = -1.268438 * l + 2.6097574 * m - .3413194 * s;
+    const bl = -.00419609 * l - .70341861 * m + 1.7076147 * s;
+    if (i === 9 || (r >= 0 && r <= 1 && g >= 0 && g <= 1 && bl >= 0 && bl <= 1)) {
+      if (!i || i === 9) {
+        const sr = toSRGB(r), sg = toSRGB(g), sb = toSRGB(bl);
+        if (out) {
+          out[offset] = sr;
+          out[offset + 1] = sg;
+          out[offset + 2] = sb;
+          out[offset + 3] = 255;
+          return out;
+        }
+        return [sr, sg, sb];
+      }
       lo = c;
     } else hi = c;
   }

@@ -61,8 +61,8 @@ export class LocalTools {
   get size() { return axes(this.dev.meta); }
   get needsBrushOperation() {
     // Repeating either operation with a separate stroke can erase or fill the mask.
-    return this.kind === 'Brush' && this.mask.components[this.componentIndex]?.shape.Brush &&
-      (this.current.op === 'Intersect' || this.current.invert);
+    const prev = this.mask?.components[this.componentIndex];
+    return this.kind === 'Brush' && Boolean(prev?.shape.Brush && (prev.op === 'Intersect' || prev.invert));
   }
 
   open(mode) {

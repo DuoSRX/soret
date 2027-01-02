@@ -432,7 +432,10 @@ export class PhotoGrid {
           const i = items.findIndex(p => this.marked.has(p.id));
           if (i >= 0) return this.select(offset + i, items[i], true);
         }
-        return this.clearMarks();
+        if (!this.marked.size) return this.clearMarks();
+        this.events.selection(this.selected);
+        this.schedule();
+        return;
       }
       if (!this.invalid.has(photo.id)) this.marked.add(photo.id);
     }

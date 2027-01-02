@@ -84,9 +84,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: blood check
       - run: blood lint
-      - run: ./scripts/build.ps1
+      - run: ./scripts/build.ps1 -Wasm
+      - name: Check standalone Wasm
+        run: node -e 'const m = new WebAssembly.Module(require("fs").readFileSync("web/soret.wasm")); require("assert").deepStrictEqual(WebAssembly.Module.imports(m), [])'
       - run: blood test --release
       - run: python pkg/mcp/tests/protocol_test.py
       - run: ./soret-server.exe --help

@@ -1,12 +1,7 @@
-// Server JPEGs have no side channel. Count the actually displayed sRGB pixels
-// for those frames, using the same any-channel clipping rule as heme.develop.
-export function jpegHistogram(image) {
-  const canvas = document.createElement('canvas');
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(image, 0, 0);
-  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+// Compute RGB/luma histogram and clipping counts from RGBA pixels.
+// When clipInPlace is true, also transform `data` into clipping warning pixels
+// in the same pass (red for highlights, blue for shadows, transparent otherwise).
+export function histogramFromPixels(data, clipInPlace = false) {
   const bins = () => new Uint32Array(256);
   const h = { r: bins(), g: bins(), b: bins(), luma: bins(), clipped_shadows: 0, clipped_highlights: 0 };
   for (let i = 0; i < data.length; i += 4) {
@@ -15,10 +10,38 @@ export function jpegHistogram(image) {
     h.g[g]++;
     h.b[b]++;
     h.luma[Math.round(.2126 * r + .7152 * g + .0722 * b)]++;
-    if (!r || !g || !b) h.clipped_shadows++;
-    if (r === 255 || g === 255 || b === 255) h.clipped_highlights++;
+    const hi = r === 255 || g === 255 || b === 255;
+    const lo = !r || !g || !b;
+    if (lo) h.clipped_shadows++;
+    if (hi) h.clipped_highlights++;
+    if (clipInPlace) {
+      if (hi) {
+        data[i] = 255;
+        data[i + 1] = data[i + 2] = 0;
+      } else if (lo) {
+        data[i] = data[i + 1] = 0;
+        data[i + 2] = 255;
+      } else data[i + 3] = 0;
+    }
   }
-  canvas.width = canvas.height = 0;
+  return h;
+}
+
+// Server JPEGs have no side channel. Count the actually displayed sRGB pixels
+// for those frames, using the same any-channel clipping rule as heme.develop.
+// When clipTarget is passed, populate that clipping canvas from the same single
+// getImageData readback so clipping mode never reads the decoded JPEG twice.
+export function jpegHistogram(image, clipTarget = null) {
+  const width = image.naturalWidth, height = image.naturalHeight;
+  const canvas = clipTarget || document.createElement('canvas');
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(image, 0, 0);
+  const frame = ctx.getImageData(0, 0, width, height);
+  const h = histogramFromPixels(frame.data, Boolean(clipTarget));
+  if (clipTarget) ctx.putImageData(frame, 0, 0);
+  else canvas.width = canvas.height = 0;
   return h;
 }
 

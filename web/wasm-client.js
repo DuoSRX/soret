@@ -15,9 +15,9 @@ class WorkerChannel {
         this.close();
       };
       this.#worker.onmessageerror = () => this.close();
-      this.#worker.onmessage = ({ data: { token, result, error } }) => {
-        if (error) return this.close();
-        this.#pending.get(token)?.(result);
+      this.#worker.onmessage = ({ data: { token, result, error, recoverable } }) => {
+        if (error && !recoverable) return this.close();
+        this.#pending.get(token)?.(error ? null : result);
         this.#pending.delete(token);
       };
     } catch {
@@ -49,6 +49,7 @@ class WorkerChannel {
 export class LocalDeveloper {
   #image = new WorkerChannel();
   #geometry;
+  #geometryRestarts = 0;
   #initialized = false;
 
   constructor(photo) {
@@ -77,7 +78,15 @@ export class LocalDeveloper {
 
   async #local(message, signal, fallback) {
     if (this.#initialized && this.#image.active) {
-      const worker = message.mode === 'map' ? (this.#geometry ??= new WorkerChannel()) : this.#image;
+      let worker = this.#image;
+      if (message.mode === 'map') {
+        if (!this.#geometry) this.#geometry = new WorkerChannel();
+        else if (!this.#geometry.active && this.#geometryRestarts < 3) {
+          this.#geometryRestarts++;
+          this.#geometry = new WorkerChannel();
+        }
+        worker = this.#geometry;
+      }
       const result = await worker.send(message);
       if (result) return result;
     }

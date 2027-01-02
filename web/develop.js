@@ -461,18 +461,26 @@ export class Develop {
     const group = this.panel('Color grading', 'grading', `
       <div class="segments"></div><div id="wheel" aria-label="Hue and saturation"><i></i></div>
       <output id="wheel-values"></output><div class="sliders"></div><button>Reset grading</button>`);
-    let zone = 'shadows';
+    let zone = 'shadows', wheelDrawn = false;
     this.tabs(group, ['shadows', 'midtones', 'highlights'], name => { zone = name; });
     const wheel = group.querySelector('#wheel');
     const disk = document.createElement('canvas');
     disk.width = disk.height = 300;
-    const ctx = disk.getContext('2d'), image = ctx.createImageData(300, 300);
-    for (let y = 0; y < 300; y++) for (let x = 0; x < 300; x++) {
-      const u = (x-149.5)/150, v = (y-149.5)/150;
-      if (u*u+v*v <= 1) image.data.set([...wheelRGB(u, v), 255], 4*(300*y+x));
-    }
-    ctx.putImageData(image, 0, 0);
     wheel.append(disk);
+    this.drawWheel = () => {
+      if (wheelDrawn || !group.open) return;
+      wheelDrawn = true;
+      const ctx = disk.getContext('2d'), image = ctx.createImageData(300, 300), { data } = image;
+      for (let y = 0; y < 300; y++) {
+        const v = (y - 149.5) / 150, v2 = v * v;
+        for (let x = 0; x < 300; x++) {
+          const u = (x - 149.5) / 150;
+          if (u * u + v2 <= 1) wheelRGB(u, v, data, 4 * (300 * y + x));
+        }
+      }
+      ctx.putImageData(image, 0, 0);
+    };
+    group.addEventListener('toggle', () => { if (group.open && !this.root.hidden) this.drawWheel(); });
     const grade = r => r.color.grade;
     const current = r => grade(r)[zone];
     this.gesture(wheel, (x, y) => Object.assign(current(this.recipe), polar(2*x - 1, 2*y - 1)));
@@ -582,6 +590,10 @@ export class Develop {
     };
     this.controls.push(redraw);
     group.append(row);
+  }
+
+  show() {
+    this.drawWheel?.();
   }
 
   bind({ meta, state }) {
